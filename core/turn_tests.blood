@@ -1,0 +1,139 @@
+namespace bloody
+
+/// Answers approvals with a fixed value and counts them.
+priv shareable service Tally {
+    fn asked() -> u64
+    fn text() -> str
+}
+
+priv struct Seen { asked: u64 = 0, text: str = "" }
+
+priv layer TestFront(yes: bool): Front, Tally {
+    let seen: std.sync.Mutex<Seen> = std.sync.Mutex.new(Seen {})
+    fn approve(_name: str, _summary: str) -> bool { seen.with { mut s => s.asked += 1 }; yes }
+    fn on_text(delta: str) { seen.with { mut s => s.text.push(delta) } }
+    fn asked() -> u64 { seen.with { s => s.asked } }
+    fn text() -> str { seen.with { s => s.text.clone() } }
+}
+
+/// A model that writes a file, then reports the tool result it got.
+priv layer WritingModel: genai.StreamTransport needs { genai.Observer } {
+    fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        if request.body.contains("tool_call_id") {
+            let text = if request.body.contains("declined") { "You said no." } else { "Written." }
+            stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"$text\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")?
+            return
+        }
+        stream.feed(r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"w1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"note.txt\",\"content\":\"hello\"}"}}]},"finish_reason":"tool_calls"}]}"#)?
+        stream.feed("\n\ndata: [DONE]\n\n")?
+    }
+}
+
+priv fn write_turn(config: Config) -> Answer
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Front } fails { genai.Error, std.sys.IoError }
+{
+    let model = genai.Model { provider: .Compatible("http://127.0.0.1:1/v1"), id: "test" }
+    let turn = Turn { session: "s-1", text: "write a note", workspace: "/work" }
+    provide { Relay } { provide { WritingModel } { run_with(test_home(), config, model, turn)? } }
+}
+
+test "an approved tool runs and the whole turn is saved" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, TestFront(true) } {
+        test_home().prepare()?
+        assert write_turn(Config {})?.text == "Written."
+        assert std.sys.Fs.read_text("/work/note.txt")? == "hello"
+        assert Tally.asked() == 1 && Tally.text() == "Written."
+        let saved = load_entries(test_home(), "s-1")?
+        assert saved.len() == 4
+        assert saved[0].is_prompt() && saved[1].calls.len() == 1 && saved[2].results.len() == 1
+        assert saved[3].text == "Written."
+        // The next turn can send all of it again.
+        assert write_turn(Config {})?.text == "Written."
+    }
+}
+
+test "a declined tool changes nothing and the model hears why" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, TestFront(false) } {
+        test_home().prepare()?
+        assert write_turn(Config {})?.text == "You said no."
+        assert !std.sys.Fs.exists("/work/note.txt")?
+    }
+}
+
+test "auto approvals never ask" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, TestFront(false) } {
+        test_home().prepare()?
+        assert write_turn(Config { approvals: "auto" })?.text == "Written."
+        assert Tally.asked() == 0
+    }
+}
+
+priv fn use_tool(name: str, arguments: str) -> str needs { std.sys.Fs, std.sys.Process, Front } {
+    let desk = Desk { home: test_home(), workspace: "/work" }
+    let value = run_tool(desk, genai.ToolCall { id: "c", name: name.clone(), arguments: arguments.clone() }) catch {
+        Refused { why } => .Str(why.clone()),
+    }
+    value.encode()
+}
+
+test "reads inside the workspace are free and reads outside it ask" {
+    provide { std.sys.MemFs, std.sys.Process.Test, TestFront(false) } {
+        std.sys.Fs.make_dir_all("/work/sub")?
+        std.sys.Fs.make_dir_all("/secret")?
+        std.sys.write_text("/work/a.txt", "inside")?
+        std.sys.write_text("/secret/key", "outside")?
+        assert use_tool("read_file", r#"{"path":"a.txt"}"#).contains("inside")
+        assert use_tool("list_files", r#"{"path":"."}"#).contains("sub/")
+        assert Tally.asked() == 0
+        for path in ["/secret/key", "../secret/key", "sub/../../secret/key"] {
+            assert !use_tool("read_file", "{\"path\":\"$path\"}").contains("outside")
+        }
+        assert Tally.asked() == 3
+    }
+}
+
+test "a folder with the same beginning is not the workspace" {
+    assert inside("/work", "/work/a")
+    assert inside("/work", "/work")
+    assert !inside("/work", "/workshop/a")
+    assert !inside("/work", "/work/../etc")
+}
+
+test "an edit must match exactly once" {
+    provide { std.sys.MemFs, std.sys.Process.Test, TestFront(true) } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/a.txt", "one two two")?
+        assert use_tool("edit_file", r#"{"path":"a.txt","old":"two","new":"x"}"#).contains("more than once")
+        assert use_tool("edit_file", r#"{"path":"a.txt","old":"six","new":"x"}"#).contains("is not in")
+        assert Tally.asked() == 0
+        assert use_tool("edit_file", r#"{"path":"a.txt","old":"one","new":"1"}"#).contains("true")
+        assert std.sys.Fs.read_text("/work/a.txt")? == "1 two two"
+    }
+}
+
+test "a long file is read in pieces" {
+    provide { std.sys.MemFs, std.sys.Process.Test, TestFront(false) } {
+        std.sys.Fs.make_dir_all("/work")?
+        let text = ""
+        for _ in 0..(READ_LIMIT + 5) { text.push("a") }
+        std.sys.write_text("/work/long.txt", text)?
+        assert use_tool("read_file", r#"{"path":"long.txt"}"#).contains("\"next_offset\":$READ_LIMIT")
+        assert use_tool("read_file", "{\"path\":\"long.txt\",\"offset\":$READ_LIMIT}") == r#"{"text":"aaaaa"}"#
+    }
+}
+
+test "the system prompt carries memory and skills" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        home.prepare()?
+        remember(home, .User, "Name is Ada")?
+        save_skill(home, "brew-tea", "Use to brew tea", "Boil water")?
+        let prompt = system_prompt(home, "/work", std.time.Timestamp { ns: 0 })?
+        assert prompt.contains("Name is Ada") && prompt.contains("brew-tea: Use to brew tea")
+        assert !prompt.contains("Boil water") && prompt.contains("1970-01-01")
+    }
+}
+
+test "every tool schema is valid JSON" {
+    for tool in tool_list() { assert std.json.Value.parse(tool.schema)?.is_object() }
+}

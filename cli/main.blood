@@ -1,0 +1,115 @@
+namespace bloody.cli
+
+priv const HELP: str = "Usage: bloody [command]
+
+  chat              Talk in the terminal. This is the default.
+  chat --continue   Continue the latest session.
+  chat SESSION      Continue one session.
+  ask TEXT          Answer once and exit.
+  sessions          List sessions, newest first.
+  init              Write a config file to fill in.
+  help              Show this text.
+
+The current folder is the workspace. Settings and sessions are in ~/.bloody,
+or in the folder that BLOODY_HOME names.
+"
+
+priv struct Stop { message: str }
+
+priv fn read_home() -> bloody.Home needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let home = bloody.Home.locate() catch { bloody.NoHome { .. } => fail Stop { message: "Set BLOODY_HOME to a folder." } }
+    home.prepare() catch { std.sys.IoError { path, .. } => fail Stop { message: "Could not create $path." } }
+    home
+}
+
+priv struct Setup { config: bloody.Config, model: genai.Model, workspace: str }
+
+priv fn read_setup(home: bloody.Home) -> Setup needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let workspace = std.path.resolve(".") catch { std.sys.IoError { .. } => fail Stop { message: "Could not read the current folder." } }
+    try {
+        let config = bloody.Config.load(home)?
+        let model = config.model(home)?
+        Setup { config, model, workspace }
+    } catch { e => fail Stop { message: e.explain() } }
+}
+
+priv fn run_one(home: bloody.Home, setup: Setup, session: str, text: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Console }
+{
+    let turn = bloody.Turn { session: session.clone(), text: text.clone(), workspace: setup.workspace.clone() }
+    try {
+        let answer = provide { TerminalFront } { bloody.run_streaming(home, setup.config, setup.model, turn)? }
+        say(if answer.out_of_steps { "\n\nStopped after ${setup.config.max_steps} steps. Say continue to go on.\n" } else { "\n" })
+        true
+    } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("\nCould not use $path."); false },
+        e => { std.sys.Stdio.eprintln("\n${bloody.explain_error(e)}"); false },
+    }
+}
+
+priv fn pick_session(home: bloody.Home, args: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Stop }
+{
+    if args.len() < 2 { return bloody.new_session_id() }
+    let found = bloody.list_sessions(home) catch { std.sys.IoError { path, .. } => fail Stop { message: "Could not read $path." } }
+    if args[1] == "--continue" { return if found.is_empty() { bloody.new_session_id() } else { found[0].id.clone() } }
+    if !found.any({ info => info.id == args[1] }) { fail Stop { message: "There is no session ${args[1]}. See bloody sessions." } }
+    args[1].clone()
+}
+
+priv fn chat(home: bloody.Home, args: Vec<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Console }
+    fails { Stop }
+{
+    let setup = read_setup(home)?
+    let session = pick_session(home, args)?
+    say("Session $session with ${setup.model.id}. Type /quit to leave.\n")
+    loop {
+        say("\n> ")
+        let .Some(line) = Console.read_line() else { return }
+        let text = line.trim()
+        if text.is_empty() { continue }
+        if text == "/quit" || text == "/exit" { return }
+        let _ = run_one(home, setup, session, text)
+    }
+}
+
+priv fn show_sessions(home: bloody.Home) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let found = bloody.list_sessions(home) catch { std.sys.IoError { path, .. } => fail Stop { message: "Could not read $path." } }
+    if found.is_empty() { say("No sessions yet.\n") }
+    for info in found { say("${info.id}  ${info.title}\n") }
+}
+
+priv fn init(home: bloody.Home) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let path = home.config_path()
+    if std.sys.Fs.exists(path) ?? false { say("$path already exists.\n"); return }
+    bloody.Config {}.save(home) catch { std.sys.IoError { .. } => fail Stop { message: "Could not write $path." } }
+    say("Wrote $path. Set `provider` and `model` in it.\n")
+}
+
+priv fn run(args: Vec<str>) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Console }
+    fails { Stop }
+{
+    let command = if args.is_empty() { "chat" } else { args[0].clone() }
+    match command {
+        "chat" => chat(read_home()?, args)?,
+        "ask" => {
+            if args.len() != 2 { fail Stop { message: "Write the question in quotes: bloody ask \"...\"" } }
+            let home = read_home()?
+            return run_one(home, read_setup(home)?, bloody.new_session_id(), args[1])
+        },
+        "sessions" => show_sessions(read_home()?)?,
+        "init" => init(read_home()?)?,
+        "help" | "--help" | "-h" => say(HELP),
+        _ => fail Stop { message: "Unknown command $command. See bloody help." },
+    }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Console.Stdin } {
+        let ok = run(std.os.args()) catch { Stop { message } => { std.sys.Stdio.eprintln(message); false } }
+        if ok { 0 } else { 1 }
+    }
+}

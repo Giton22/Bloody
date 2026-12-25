@@ -1,0 +1,150 @@
+namespace bloody.gateway
+
+/// Hands turns to the workers.
+pub shareable service Turns {
+    fn submit(move turn: bloody.Turn) -> bool
+}
+
+pub layer Turns.Queue(queue: std.sync.Channel<bloody.Turn>): Turns {
+    fn submit(move turn: bloody.Turn) -> bool { queue.try_send(move turn) is .Ok(_) }
+}
+
+/// What every request needs to know.
+pub struct Site {
+    pub home: bloody.Home,
+    pub token: str,
+    pub workspace: str,
+    /// The folder with the web client.
+    pub web: str,
+}
+
+@derive(std.Json)
+pub struct SessionRow { pub id: str, pub title: str, pub updated_ms: i64, pub busy: bool }
+
+@derive(std.Json)
+pub struct SessionPage { pub id: str, pub entries: Vec<bloody.Entry>, pub live: bloody.LiveView }
+
+@derive(std.Json)
+pub struct NewMessage { pub text: str }
+
+@derive(std.Json)
+pub struct Started { pub id: str }
+
+@derive(std.Json, Copy)
+pub struct Decision { pub id: u64, pub allow: bool }
+
+priv const PAGE: u32 = 0
+priv const SCRIPT: u32 = 1
+priv const STYLE: u32 = 2
+priv const LIST: u32 = 3
+priv const START: u32 = 4
+priv const SHOW: u32 = 5
+priv const SEND: u32 = 6
+priv const DECIDE: u32 = 7
+priv const STOP: u32 = 8
+
+priv const MESSAGE_LIMIT: u64 = 200000
+
+priv fn problem(status: u16, message: str) -> http.Response { http.Response.error_json(status, "refused", message) }
+
+priv fn web_file(site: Site, name: str, content_type: str) -> http.Response needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${site.web}/$name") catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return http.Response.text(500, "The web client is missing. Set BLOODY_WEB to its folder.\n"),
+    }
+    http.Response.ok(move text)
+        .with_content_type(content_type)
+        .with_header("Content-Security-Policy", "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Cache-Control", "no-cache")
+}
+
+priv fn allowed(site: Site, req: http.Request) -> bool {
+    let .Some(given) = req.bearer() else { return false }
+    std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(site.token))
+}
+
+priv fn session_of(req: http.Request) -> str {
+    let id = req.param(0) ?? ""
+    if bloody.valid_session_id(id) { id } else { "" }
+}
+
+priv fn read_body<T: std.Json>(req: http.Request) -> Option<T> {
+    let text = std.bytes.to_str(req.body_bytes()) catch { std.Malformed { .. } => return .None }
+    (try std.json.decode<T>(text)).ok()
+}
+
+priv fn send(site: Site, id: str, req: http.Request) -> http.Response needs { bloody.Board, Turns } {
+    let .Some(message) = read_body<NewMessage>(req) else { return problem(400, "Send a JSON object with a text field.") }
+    let text = message.text.trim()
+    if text.is_empty() { return problem(400, "The message is empty.") }
+    if text.len() > MESSAGE_LIMIT { return problem(413, "The message is too long.") }
+    if !bloody.Board.begin(id) { return problem(409, "This session is still working on the last message.") }
+    let turn = bloody.Turn { session: id.clone(), text, workspace: site.workspace.clone() }
+    if !Turns.submit(move turn) {
+        bloody.Board.finish(id, "Too many sessions are waiting.")
+        return problem(503, "Too many sessions are waiting. Try again in a moment.")
+    }
+    http.Response.json(202, Started { id: id.clone() })
+}
+
+priv fn api(site: Site, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board, Turns } fails { std.sys.IoError }
+{
+    match req.route_id {
+        LIST => {
+            let rows = [SessionRow {
+                id: info.id.clone(), title: info.title.clone(), updated_ms: info.updated_ms,
+                busy: bloody.Board.view(info.id).busy,
+            } for info in bloody.list_sessions(site.home)?]
+            return http.Response.json(200, rows)
+        },
+        START => return send(site, bloody.new_session_id(), req),
+        _ => {},
+    }
+    let id = session_of(req)
+    if id.is_empty() { return problem(404, "There is no such session.") }
+    match req.route_id {
+        SHOW => {
+            // Read the live state first. A turn that ends in between then shows up in the file.
+            let live = bloody.Board.view(id)
+            let entries = bloody.load_entries(site.home, id)?
+            if entries.is_empty() && !live.busy && live.error.is_empty() { return problem(404, "There is no such session.") }
+            http.Response.json(200, SessionPage { id, entries, live })
+        },
+        SEND => send(site, id, req),
+        DECIDE => {
+            let .Some(decision) = read_body<Decision>(req) else { return problem(400, "Send a JSON object with id and allow.") }
+            if bloody.Board.answer(id, decision.id, decision.allow) { http.Response.no_content() } else { problem(409, "That question is no longer open.") }
+        },
+        STOP => { bloody.Board.stop(id); http.Response.no_content() },
+        _ => http.Response.status(404),
+    }
+}
+
+/// The web client is public to this machine. Everything under /api needs the token.
+pub layer Api(site: Site): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board, Turns } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", PAGE)?
+        b.add(.Get, "/app.js", SCRIPT)?
+        b.add(.Get, "/style.css", STYLE)?
+        b.add(.Get, "/api/sessions", LIST)?
+        b.add(.Post, "/api/sessions", START)?
+        b.add(.Get, "/api/sessions/{id}", SHOW)?
+        b.add(.Post, "/api/sessions/{id}/messages", SEND)?
+        b.add(.Post, "/api/sessions/{id}/approvals", DECIDE)?
+        b.add(.Post, "/api/sessions/{id}/stop", STOP)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer.clone() }
+        match req.route_id {
+            PAGE => return web_file(site, "index.html", "text/html; charset=utf-8"),
+            SCRIPT => return web_file(site, "app.js", "text/javascript; charset=utf-8"),
+            STYLE => return web_file(site, "style.css", "text/css; charset=utf-8"),
+            _ => {},
+        }
+        if !allowed(site, req) { return problem(401, "Open the address that bloody-gateway printed.") }
+        api(site, req) catch { std.sys.IoError { path, .. } => problem(500, "Could not use $path.") }
+    }
+}

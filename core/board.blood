@@ -1,0 +1,179 @@
+namespace bloody
+
+/// One piece of a running turn, in order.
+@derive(std.Json, Eq)
+pub enum Progress {
+    Text { text: str },
+    Tool { name: str, label: str },
+}
+
+/// A question that waits for the person.
+@derive(std.Json, Eq)
+pub struct Approval {
+    pub id: u64,
+    pub name: str,
+    pub summary: str,
+}
+
+@derive(std.Json, Eq)
+pub struct LiveView {
+    pub busy: bool = false,
+    pub progress: Vec<Progress> = [],
+    pub approval: Option<Approval> = .None,
+    /// Why the latest turn failed, or "".
+    pub error: str = "",
+}
+
+priv struct Slot {
+    view: LiveView = LiveView {},
+    answer: Option<bool> = .None,
+    stop: bool = false,
+}
+
+priv struct BoardState {
+    slots: Map<str, Slot> = Map.new(),
+    next_id: u64 = 1,
+    closing: bool = false,
+}
+
+/// The live state of every session with a turn in this process. Workers write
+/// to it and front ends read it, so neither waits for the other.
+pub shareable service Board {
+    /// Claims a session for one turn. False if it already has one.
+    fn begin(session: str) -> bool
+    fn finish(session: str, error: str)
+    fn add_text(session: str, delta: str)
+    fn add_tool(session: str, name: str, label: str)
+    fn ask(session: str, name: str, summary: str) -> u64
+    /// The answer to a question, once there is one. Stopping the turn declines it.
+    fn answered(session: str, id: u64) -> Option<bool>
+    /// False if that question is no longer open.
+    fn answer(session: str, id: u64, allow: bool) -> bool
+    fn stop(session: str)
+    fn stopping(session: str) -> bool
+    fn view(session: str) -> LiveView
+    /// Stops every turn, for shutdown.
+    fn close()
+}
+
+pub layer Board.Memory: Board {
+    let state: std.sync.Mutex<BoardState> = std.sync.Mutex.new(BoardState {})
+
+    fn begin(session: str) -> bool {
+        state.with { mut s =>
+            let busy = if s.slots.get_view(session) is .Some(slot) { slot.view.busy } else { false }
+            if busy || s.closing { false } else {
+                s.slots.insert(session.clone(), Slot { view: LiveView { busy: true } })
+                true
+            }
+        }
+    }
+    fn finish(session: str, error: str) {
+        state.with { mut s => s.slots.insert(session.clone(), Slot { view: LiveView { error: error.clone() } }) }
+    }
+    fn add_text(session: str, delta: str) {
+        state.with { mut s =>
+            let slot = s.slots.get(session) ?? Slot {}
+            let joined = false
+            let last = slot.view.progress.len()
+            if last > 0 && slot.view.progress[last - 1] is .Text(text) {
+                slot.view.progress[last - 1] = .Text("$text$delta")
+                joined = true
+            }
+            if !joined { slot.view.progress.push(.Text(delta.clone())) }
+            s.slots.insert(session.clone(), move slot)
+        }
+    }
+    fn add_tool(session: str, name: str, label: str) {
+        state.with { mut s =>
+            let slot = s.slots.get(session) ?? Slot {}
+            slot.view.progress.push(.Tool { name: name.clone(), label: label.clone() })
+            s.slots.insert(session.clone(), move slot)
+        }
+    }
+    fn ask(session: str, name: str, summary: str) -> u64 {
+        state.with { mut s =>
+            let id = s.next_id
+            s.next_id += 1
+            let slot = s.slots.get(session) ?? Slot {}
+            slot.answer = .None
+            slot.view.approval = .Some(Approval { id, name: name.clone(), summary: summary.clone() })
+            s.slots.insert(session.clone(), move slot)
+            id
+        }
+    }
+    fn answered(session: str, id: u64) -> Option<bool> {
+        state.with { mut s =>
+            let slot = s.slots.get(session) ?? Slot {}
+            if slot.stop || s.closing { Option<bool>.Some(false) } else if slot.view.approval is .Some(open) && open.id == id { .None } else { slot.answer }
+        }
+    }
+    fn answer(session: str, id: u64, allow: bool) -> bool {
+        state.with { mut s =>
+            let slot = s.slots.get(session) ?? Slot {}
+            let open = if slot.view.approval is .Some(question) { question.id == id } else { false }
+            if open {
+                slot.view.approval = .None
+                slot.answer = .Some(allow)
+                s.slots.insert(session.clone(), move slot)
+            }
+            open
+        }
+    }
+    fn stop(session: str) {
+        state.with { mut s =>
+            let slot = s.slots.get(session) ?? Slot {}
+            if slot.view.busy {
+                slot.stop = true
+                slot.view.approval = .None
+                s.slots.insert(session.clone(), move slot)
+            }
+        }
+    }
+    fn stopping(session: str) -> bool {
+        state.with { s => s.closing || (if s.slots.get_view(session) is .Some(slot) { slot.stop } else { false }) }
+    }
+    fn view(session: str) -> LiveView {
+        state.with { s => if s.slots.get_view(session) is .Some(slot) { slot.view.clone() } else { LiveView {} } }
+    }
+    fn close() { state.with { mut s => s.closing = true } }
+}
+
+/// Connects a turn to its place on the board.
+pub layer BoardFront(session: str): Front needs { Board, std.sys.Clock } {
+    fn approve(name: str, summary: str) -> bool {
+        let id = Board.ask(session, name, plain(summary))
+        loop {
+            if Board.answered(session, id) is .Some(allow) { return allow }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+    }
+    fn on_text(delta: str) { Board.add_text(session, delta) }
+    fn on_tool(name: str, summary: str) { Board.add_tool(session, name, summary) }
+    fn cancelled() -> bool { Board.stopping(session) }
+}
+
+/// Runs one claimed turn and always releases its session.
+pub fn run_on_board(home: Home, config: Config, key: str, turn: Turn)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Board }
+{
+    let model = config.model_with_key(key) catch { e => { Board.finish(turn.session, e.explain()); return } }
+    let error = try {
+        let answer = provide { BoardFront(turn.session) } { run_streaming(home, config, model, turn)? }
+        if answer.out_of_steps { "Stopped after ${config.max_steps} steps. Say continue to go on." } else { "" }
+    } catch {
+        std.sys.IoError { path, .. } => "Could not use $path.",
+        e => explain_error(e),
+    }
+    Board.finish(turn.session, error)
+}
+
+/// Takes turns from the queue until it closes. Start one per turn that may run at once.
+pub fn work(queue: std.sync.Channel<Turn>, home: Home, config: Config, key: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Board }
+{
+    loop {
+        let turn = queue.recv() catch { std.sync.ChannelClosed { .. } => return }
+        run_on_board(home, config, key, turn)
+    }
+}

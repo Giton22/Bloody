@@ -1,0 +1,100 @@
+namespace bloody
+
+/// The contents of `config.json`. The API key itself is never stored here,
+/// only the name of the environment variable that holds it.
+@derive(std.Json, Eq)
+pub struct Config {
+    /// openai, responses, anthropic, gemini or compatible.
+    pub provider: str = "compatible",
+    pub model: str = "",
+    /// Used by the compatible provider only.
+    pub base_url: str = "http://127.0.0.1:11434/v1",
+    /// Leave empty to use the provider's usual variable.
+    pub api_key_env: str = "",
+    /// "ask" confirms commands and writes. "auto" runs them without asking.
+    pub approvals: str = "ask",
+    pub max_steps: u64 = 24,
+    pub max_tokens: u64 = 4096,
+    /// How many characters of earlier conversation go into each request.
+    pub history_chars: u64 = 120000,
+    pub port: u16 = 7717,
+}
+
+@derive(Show)
+pub enum ConfigError {
+    Unreadable { path: str },
+    Invalid { path: str, field: str },
+    UnknownProvider { name: str },
+    UnknownApprovals { value: str },
+    NoModel { path: str },
+    NoKey { variable: str },
+}
+
+/// One sentence that says what to change.
+pub fn ConfigError.explain(e: ConfigError) -> str {
+    match e {
+        .Unreadable(path) => "Could not read $path.",
+        .Invalid { path, field } => "$path is not valid JSON for a config. Check `$field`.",
+        .UnknownProvider(name) => "Unknown provider `$name`. Use openai, responses, anthropic, gemini or compatible.",
+        .UnknownApprovals(value) => "Unknown approvals setting `$value`. Use ask or auto.",
+        .NoModel(path) => "No model is set. Put a model ID in the `model` field of $path.",
+        .NoKey(variable) => "Set $variable to your API key.",
+    }
+}
+
+/// Reads the config. A missing file gives the defaults.
+pub fn Config.load(home: Home) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let path = home.config_path()
+    let text = read_or_empty(path) catch { std.sys.IoError { .. } => fail .Unreadable(path.clone()) }
+    if text.trim().is_empty() { return Config {} }
+    let config = std.json.decode<Config>(text) catch {
+        bad => fail .Invalid { path: path.clone(), field: bad.field ?? "the whole file" },
+    }
+    if config.approvals != "ask" && config.approvals != "auto" {
+        fail .UnknownApprovals(config.approvals.clone())
+    }
+    config
+}
+
+pub fn Config.save(config: Config, home: Home) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.format_pretty(std.json.encode(config)) catch { std.json.Bad { .. } => std.json.encode(config) }
+    std.sys.Fs.write_atomic(home.config_path(), "$text\n")?
+}
+
+priv fn default_key_variable(provider: str) -> str {
+    match provider {
+        "openai" | "responses" => "OPENAI_API_KEY",
+        "anthropic" => "ANTHROPIC_API_KEY",
+        "gemini" => "GEMINI_API_KEY",
+        _ => "",
+    }
+}
+
+/// The genai model for this config, with its key from the environment.
+pub fn Config.model(config: Config, home: Home) -> genai.Model needs { std.sys.Env } fails { ConfigError } {
+    config.model_with_key(config.key(home)?)?
+}
+
+/// Checks the provider and model, then reads the key. A local server needs no
+/// key, so "" is fine unless the config or the provider names a variable.
+pub fn Config.key(config: Config, home: Home) -> str needs { std.sys.Env } fails { ConfigError } {
+    let _ = config.model_with_key("")?
+    if config.model.is_empty() { fail .NoModel(home.config_path()) }
+    let variable = if config.api_key_env.is_empty() { default_key_variable(config.provider) } else { config.api_key_env.clone() }
+    if variable.is_empty() { return "" }
+    let .Some(key) = std.sys.Env.var_non_empty(variable) else { fail .NoKey(variable.clone()) }
+    key.clone()
+}
+
+/// A Model cannot cross threads, so each worker builds its own.
+pub fn Config.model_with_key(config: Config, key: str) -> genai.Model fails { ConfigError } {
+    let provider: genai.Provider = match config.provider {
+        "openai" => .OpenAI,
+        "responses" => .Responses,
+        "anthropic" => .Anthropic,
+        "gemini" => .Gemini,
+        "compatible" => .Compatible(config.base_url.clone()),
+        _ => fail .UnknownProvider(config.provider.clone()),
+    }
+    genai.Model { provider: move provider, id: config.model.clone(), api_key: key.clone() }
+}

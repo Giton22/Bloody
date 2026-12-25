@@ -1,0 +1,246 @@
+namespace bloody.desktop
+
+pub enum Msg {
+    Tick,
+    Open(str),
+    Fresh,
+    Typed(str),
+    Send,
+    Stop,
+    Decide { id: u64, allow: bool },
+}
+
+/// Everything the window shows.
+pub struct State {
+    pub home: bloody.Home,
+    pub workspace: str,
+    /// The provider's model ID, or "" when the config is not usable yet.
+    pub model: str = "",
+    pub sessions: Vec<bloody.SessionInfo> = [],
+    /// "" for a session that has not started.
+    pub session: str = "",
+    pub entries: Vec<bloody.Entry> = [],
+    pub live: bloody.LiveView = bloody.LiveView {},
+    pub input: str = "",
+    pub problem: str = "",
+    /// Set to bring the end of the transcript into view, wherever it was scrolled to.
+    pub follow: bool = false,
+}
+
+priv struct Look {
+    ground: ui.Color,
+    side: ui.Color,
+    raised: ui.Color,
+    line: ui.Color,
+    text: ui.Color,
+    quiet: ui.Color,
+    blood: ui.Color,
+    bright: ui.Color,
+}
+
+priv fn look() -> Look {
+    Look {
+        ground: ui.Color.from_rgb(0x161213, 1.0),
+        side: ui.Color.from_rgb(0x1b1617, 1.0),
+        raised: ui.Color.from_rgb(0x211a1b, 1.0),
+        line: ui.Color.from_rgb(0x3b2e30, 1.0),
+        text: ui.Color.from_rgb(0xede4e2, 1.0),
+        quiet: ui.Color.from_rgb(0xa8999a, 1.0),
+        blood: ui.Color.from_rgb(0xb3262e, 1.0),
+        bright: ui.Color.from_rgb(0xcf3a42, 1.0),
+    }
+}
+
+priv fn plain_button(l: Look) -> ui.Style {
+    ui.Style {
+        pad: ui.Insets.xy(14.0, 8.0), radius: 8.0, bg: .Some(l.raised), hover_bg: .Some(l.line)
+        border_w: 1.0, border: .Some(l.line), color: .Some(l.text)
+    }
+}
+
+priv fn main_button(l: Look) -> ui.Style {
+    ui.Style { bg: .Some(l.blood), hover_bg: .Some(l.bright), border: .Some(l.blood), ..plain_button(l) }
+}
+
+priv fn draw_message(mut v: ui.View<Msg>, key: str, text: str, mine: bool, l: Look) {
+    let body = v.style(ui.Style { color: .Some(l.text) })
+    if !mine {
+        v.text_box(key, text, .Fill, .Hug, body)
+        return
+    }
+    let bubble = v.style(ui.Style { bg: .Some(l.raised), radius: 8.0, pad: ui.Insets.xy(16.0, 12.0) })
+    v.col(key, ui.Box { style: bubble }) { mut v => v.text_box("text", text, .Fill, .Hug, body) }
+}
+
+priv fn draw_tool(mut v: ui.View<Msg>, key: str, name: str, label: str, l: Look) {
+    v.text_box(key, "$name $label", .Fill, .Hug, v.style(ui.Style { color: .Some(l.quiet), font: ui.Font.sized(12.0, ui.FACE_USER) }))
+}
+
+priv fn draw_log(s: State, mut v: ui.View<Msg>, l: Look) {
+    v.scroll("log", ui.Box { h: .Fill, gap: 16.0, style: v.style(ui.Style { pad: ui.Insets.all(24.0) }) }) { mut v =>
+        if s.entries.is_empty() && s.live.progress.is_empty() {
+            v.text_box("empty", "Send a message to start. The agent asks before it runs commands or changes files.", .Fill, .Hug, v.style(ui.Style { color: .Some(l.quiet) }))
+        }
+        for i in 0..s.entries.len() {
+            let entry = s.entries[i]
+            if !entry.text.is_empty() { draw_message(mut v, "entry$i", entry.text, entry.speaker == .User, l) }
+            for k in 0..entry.calls.len() {
+                let call = entry.calls[k]
+                let label = bloody.call_label(genai.ToolCall { id: "", name: call.name.clone(), arguments: call.arguments.clone() })
+                draw_tool(mut v, "entry$i-$k", call.name, label, l)
+            }
+        }
+        for i in 0..s.live.progress.len() {
+            match s.live.progress[i] {
+                .Text(text) => draw_message(mut v, "live$i", text, false, l),
+                .Tool { name, label } => draw_tool(mut v, "live$i", name, label, l),
+            }
+        }
+    }
+}
+
+priv fn draw_question(question: bloody.Approval, mut v: ui.View<Msg>, l: Look) {
+    let card = v.style(ui.Style {
+        bg: .Some(l.raised), radius: 8.0, border_w: 1.0, border: .Some(l.blood), pad: ui.Insets.all(16.0)
+    })
+    v.col("question", ui.Box { style: card, gap: 12.0 }) { mut v =>
+        v.text("title", "Allow ${question.name}?", v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(l.text) }))
+        v.scroll("summary", ui.Box { h: .Hug, max_h: 180.0 }) { mut v =>
+            v.text_box("text", question.summary, .Fill, .Hug, v.style(ui.Style { color: .Some(l.text) }))
+        }
+        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+            v.button_styled("allow", "Allow", v.style(main_button(l)), .Decide { id: question.id, allow: true })
+            v.button_styled("decline", "Decline", v.style(plain_button(l)), .Decide { id: question.id, allow: false })
+        }
+    }
+}
+
+priv fn draw_sidebar(s: State, mut v: ui.View<Msg>, l: Look) {
+    let side = v.style(ui.Style { pad: ui.Insets.all(12.0), bg: .Some(l.side) })
+    v.col("side", ui.Box { w: .Fixed(250.0), h: .Fill, gap: 12.0, style: side }) { mut v =>
+        v.row("head", ui.Box { align: .Center }) { mut v =>
+            v.text("name", "Bloody", v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(l.text) }))
+            v.space()
+            v.button_styled("new", "New", v.style(plain_button(l)), .Fresh)
+        }
+        v.scroll("sessions", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            for i in 0..s.sessions.len() {
+                let info = s.sessions[i]
+                let open = info.id == s.session
+                let row = v.style(ui.Style {
+                    pad: ui.Insets.xy(8.0, 8.0), radius: 6.0, hover_bg: .Some(l.raised)
+                    bg: .Some(if open { l.raised } else { l.side })
+                    color: .Some(if open { l.text } else { l.quiet })
+                })
+                v.button_box(info.id, bloody.one_line(info.title, 30), .Fill, .Hug, row, .Open(info.id.clone()))
+            }
+        }
+        let note = v.style(ui.Style { color: .Some(l.quiet), font: ui.Font.sized(12.0, ui.FACE_USER) })
+        v.text_box("model", if s.model.is_empty() { "No model yet" } else { s.model.clone() }, .Fill, .Hug, note)
+        v.text_box("workspace", s.workspace, .Fill, .Hug, note)
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let l = look()
+    v.row("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(l.ground) }) }) { mut v =>
+        draw_sidebar(s, mut v, l)
+        v.col("main", ui.Box { h: .Fill }) { mut v =>
+            draw_log(s, mut v, l)
+            v.col("foot", ui.Box { gap: 12.0, style: v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 8.0, right: 24.0, bottom: 20.0 } }) }) { mut v =>
+                if s.live.approval is .Some(question) { draw_question(question, mut v, l) }
+                let problem = if s.problem.is_empty() { s.live.error.clone() } else { s.problem.clone() }
+                if !problem.is_empty() {
+                    v.text_box("problem", problem, .Fill, .Hug, v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xf0a4a0, 1.0)) }))
+                }
+                v.row("composer", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    let field = ui.FieldSpec { h: .Fixed(36.0), style: v.style(ui.Style { bg: .Some(l.raised), radius: 8.0, border_w: 1.0, border: .Some(l.line), color: .Some(l.text) }) }
+                    v.field("input", "Message", s.input, field) { move text => Msg.Typed(move text) }
+                    if s.live.busy {
+                        v.button_styled("stop", "Stop", v.style(plain_button(l)), .Stop)
+                    } else {
+                        v.button_styled("send", "Send", v.style(main_button(l)), .Send)
+                    }
+                }
+            }
+        }
+    }
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .Send)
+}
+
+/// Keeps the end of the transcript in view as it grows, unless the reader has scrolled up.
+/// `end` is where the end was the last time. Returns where it is now.
+pub fn follow(mut scene: ui.Scene<Msg>, mut s: State, end: f32) -> f32 {
+    let log = ui.key("root").child("main").child("log")
+    let .Some(box) = scene.rect_of(log) else { return end }
+    let .Some(range) = scene.scroll_range(box.x + box.w / 2.0, box.y + box.h / 2.0) else { return end }
+    if range.key != log.bits { return end }
+    let at = scene.scroll_of(log)
+    if s.follow || (range.most > end && at >= end - 24.0) {
+        s.follow = false
+        if scene.eph.scroll_by(log, range.most - at, range.most, scene.now_ns) { scene.invalidate() }
+    }
+    range.most
+}
+
+priv fn reload(mut s: State) needs { std.sys.Fs } {
+    try {
+        s.sessions = bloody.list_sessions(s.home)?
+        s.entries = if s.session.is_empty() { [] } else { bloody.load_entries(s.home, s.session)? }
+    } catch { std.sys.IoError { path, .. } => { s.problem = "Could not read $path." } }
+}
+
+priv fn send(mut s: State, queue: std.sync.Channel<bloody.Turn>)
+    needs { std.sys.Clock, std.sys.Random, bloody.Board }
+{
+    let text = s.input.trim()
+    if text.is_empty() || s.live.busy || s.model.is_empty() { return }
+    if s.session.is_empty() { s.session = bloody.new_session_id() }
+    if !bloody.Board.begin(s.session) { return }
+    let turn = bloody.Turn { session: s.session.clone(), text: text.clone(), workspace: s.workspace.clone() }
+    if !(queue.try_send(move turn) is .Ok(_)) {
+        bloody.Board.finish(s.session, "Too many sessions are waiting.")
+        return
+    }
+    s.input = ""
+    s.problem = ""
+    // Shown now. The worker writes the same entry to the session file.
+    s.entries.push(bloody.Entry { speaker: .User, text })
+    s.live = bloody.Board.view(s.session)
+    s.follow = true
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.Channel<bloody.Turn>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board }
+{
+    match move msg {
+        .Tick => {
+            let next = bloody.Board.view(s.session)
+            if next != s.live {
+                let ended = s.live.busy && !next.busy
+                s.live = move next
+                if ended { reload(mut s) }
+            }
+        },
+        .Open(id) => {
+            s.session = move id
+            s.problem = ""
+            s.live = bloody.Board.view(s.session)
+            reload(mut s)
+            s.follow = true
+        },
+        .Fresh => {
+            s.session = ""
+            s.entries = []
+            s.live = bloody.LiveView {}
+            cmds.focus(ui.key("root").child("main").child("foot").child("composer").child("input"))
+        },
+        .Typed(text) => s.input = move text,
+        .Send => send(mut s, queue),
+        .Stop => bloody.Board.stop(s.session),
+        .Decide { id, allow } => {
+            let _ = bloody.Board.answer(s.session, id, allow)
+            s.live = bloody.Board.view(s.session)
+        },
+    }
+}

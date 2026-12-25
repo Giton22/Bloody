@@ -1,0 +1,78 @@
+namespace bloody.gateway
+
+priv shareable service Sent { fn texts() -> Vec<str> }
+
+/// Keeps submitted turns instead of running them.
+priv layer Kept(room: bool): Turns, Sent {
+    let turns: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn submit(move turn: bloody.Turn) -> bool {
+        if room { turns.with { mut t => t.push(turn.text.clone()) } }
+        room
+    }
+    fn texts() -> Vec<str> { turns.with { t => t.clone() } }
+}
+
+priv const TOKEN: str = "0123456789abcdef0123456789abcdef"
+
+priv fn test_site() -> Site {
+    Site { home: bloody.Home { root: "/home/bloody" }, token: TOKEN, workspace: "/work", web: "/web" }
+}
+
+priv fn ask(method: http.Method, path: str, body: str = "", token: str = TOKEN) -> http.Response needs { http.App } {
+    http.call(method, path, "Authorization: Bearer $token\r\n", body)
+}
+
+priv fn body_text(r: http.Response) -> str { std.text.from_utf8_lossy(r.body.as_bytes()) }
+
+test "the API refuses a missing or wrong token" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, bloody.Board.Memory, Kept(true), Api(test_site()) } {
+        test_site().home.prepare()?
+        for token in ["", "wrong", "0123456789abcdef0123456789abcdeF"] {
+            assert ask(.Get, "/api/sessions", "", token).status == 401
+            assert ask(.Post, "/api/sessions", "{\"text\":\"hi\"}", token).status == 401
+        }
+        assert Sent.texts().is_empty()
+        assert ask(.Get, "/api/sessions").status == 200
+    }
+}
+
+test "a message starts one turn and a second one has to wait" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, bloody.Board.Memory, Kept(true), Api(test_site()) } {
+        test_site().home.prepare()?
+        assert ask(.Post, "/api/sessions/s-1/messages", "{\"text\":\" hi \"}").status == 202
+        assert Sent.texts() == ["hi"]
+        assert ask(.Post, "/api/sessions/s-1/messages", "{\"text\":\"again\"}").status == 409
+        assert body_text(ask(.Get, "/api/sessions/s-1")).contains("\"busy\":true")
+    }
+}
+
+test "bad messages and sessions are refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, bloody.Board.Memory, Kept(true), Api(test_site()) } {
+        test_site().home.prepare()?
+        assert ask(.Post, "/api/sessions/s-1/messages", "{\"text\":\"  \"}").status == 400
+        assert ask(.Post, "/api/sessions/s-1/messages", "not json").status == 400
+        assert ask(.Get, "/api/sessions/s-9").status == 404
+        assert ask(.Get, "/api/sessions/..%2Fconfig").status == 404
+        assert Sent.texts().is_empty()
+    }
+}
+
+test "a full queue leaves the session free" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, bloody.Board.Memory, Kept(false), Api(test_site()) } {
+        test_site().home.prepare()?
+        assert ask(.Post, "/api/sessions/s-1/messages", "{\"text\":\"hi\"}").status == 503
+        assert !bloody.Board.view("s-1").busy
+    }
+}
+
+test "an approval is answered once over HTTP" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, bloody.Board.Memory, Kept(true), Api(test_site()) } {
+        test_site().home.prepare()?
+        let _ = bloody.Board.begin("s-1")
+        let id = bloody.Board.ask("s-1", "run_command", "ls")
+        assert body_text(ask(.Get, "/api/sessions/s-1")).contains("run_command")
+        assert ask(.Post, "/api/sessions/s-1/approvals", "{\"id\":$id,\"allow\":true}").status == 204
+        assert ask(.Post, "/api/sessions/s-1/approvals", "{\"id\":$id,\"allow\":true}").status == 409
+        assert bloody.Board.answered("s-1", id) == .Some(true)
+    }
+}

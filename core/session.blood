@@ -1,0 +1,214 @@
+namespace bloody
+
+@derive(std.Json, Copy, Eq)
+pub enum Speaker { User, Agent }
+
+/// One tool call that the model made.
+@derive(std.Json, Eq)
+pub struct SavedCall {
+    pub id: str,
+    pub name: str,
+    pub arguments: str,
+    /// Gemini wants its signature back with the call.
+    pub signature: Option<str> = .None,
+}
+
+@derive(std.Json, Eq)
+pub struct SavedResult {
+    pub id: str,
+    pub name: str,
+    pub json: str,
+}
+
+/// One line of a session file.
+@derive(std.Json, Eq)
+pub struct Entry {
+    pub speaker: Speaker,
+    pub at_ms: i64 = 0,
+    pub text: str = "",
+    pub calls: Vec<SavedCall> = [],
+    pub results: Vec<SavedResult> = [],
+}
+
+pub struct SessionInfo {
+    pub id: str,
+    pub title: str,
+    pub updated_ms: i64,
+}
+
+/// What a person typed, as opposed to tool results sent in the user role.
+pub fn Entry.is_prompt(entry: Entry) -> bool { entry.speaker == .User && entry.results.is_empty() }
+
+/// IDs sort by creation time and are safe as file names.
+pub fn new_session_id() -> str needs { std.sys.Clock, std.sys.Random } {
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    let id = ""
+    for i in 0..std.num.min(now.len(), 19) {
+        let b = now.byte(i)
+        if b >= '0' && b <= '9' { id.push(now[i..i + 1]) }
+        if b == 'T' { id.push("-") }
+    }
+    let noise = std.sys.Random.bytes(4) catch { std.os.Errno { .. } => [] }
+    "$id-${std.text.to_hex(noise)}"
+}
+
+/// Keeps a session ID from naming a file outside the sessions folder.
+pub fn valid_session_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn session_path(home: Home, id: str) -> str fails { std.sys.IoError } {
+    if !valid_session_id(id) { fail std.sys.IoError { kind: .Invalid, path: id.clone() } }
+    "${home.sessions_dir()}/$id.jsonl"
+}
+
+/// Adds entries to the end of a session. The file is created on the first call.
+pub fn append_entries(home: Home, id: str, entries: Vec<Entry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if entries.is_empty() { return }
+    let lines = ""
+    for entry in entries {
+        lines.push(std.json.encode(entry))
+        lines.push("\n")
+    }
+    let fd = std.sys.Fs.open(session_path(home, id)?, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, lines)?
+}
+
+/// Reads a session. A line cut short by a crash is skipped.
+pub fn load_entries(home: Home, id: str) -> Vec<Entry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<Entry> = []
+    for line in read_or_empty(session_path(home, id)?)?.lines() {
+        if line.trim().is_empty() { continue }
+        if (try std.json.decode<Entry>(line)) is .Ok(entry) { entries.push(entry.clone()) }
+    }
+    entries
+}
+
+/// The first `limit` bytes of `text` on one line, cut between characters.
+pub fn one_line(text: str, limit: u64) -> str {
+    let flat = text.replace("\r", " ").replace("\n", " ").trim()
+    if flat.len() <= limit { return flat }
+    "${flat[0..flat.floor_char_boundary(limit)]}…"
+}
+
+/// Every session, newest first.
+pub fn list_sessions(home: Home) -> Vec<SessionInfo> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<SessionInfo> = []
+    for file in std.sys.Fs.list(home.sessions_dir())? {
+        if !file.name.ends_with(".jsonl") { continue }
+        let id = file.name[0..file.name.len() - 6].clone()
+        if !valid_session_id(id) { continue }
+        let entries = load_entries(home, id)?
+        if entries.is_empty() { continue }
+        let title = "Untitled"
+        for entry in entries {
+            if entry.is_prompt() { title = one_line(entry.text, 60); break }
+        }
+        found.push(SessionInfo { id, title, updated_ms: entries[entries.len() - 1].at_ms })
+    }
+    found.sort_by { a, b => b.updated_ms.cmp(a.updated_ms) }
+    found
+}
+
+pub struct Hit {
+    pub session: str,
+    pub text: str,
+}
+
+/// Finds past messages that contain every word of the query, newest session first.
+pub fn search_sessions(home: Home, query: str, limit: u64) -> Vec<Hit> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let words = [word.clone() for word in std.text.ascii_lower_str(query).split(" ") if !word.is_empty()]
+    let hits: Vec<Hit> = []
+    if words.is_empty() { return hits }
+    for info in list_sessions(home)? {
+        for entry in load_entries(home, info.id)? {
+            if hits.len() >= limit { return hits }
+            if entry.text.is_empty() { continue }
+            let text = std.text.ascii_lower_str(entry.text)
+            if words.all({ word => text.contains(word) }) {
+                hits.push(Hit { session: info.id.clone(), text: one_line(entry.text, 400) })
+            }
+        }
+    }
+    hits
+}
+
+priv fn Entry.size(entry: Entry) -> u64 {
+    let size = entry.text.len()
+    for call in entry.calls { size += call.arguments.len() }
+    for result in entry.results { size += result.json.len() }
+    size
+}
+
+/// The newest entries that fit in `limit` characters. It starts at something the
+/// person typed, so a tool result never appears without its call.
+pub fn recent_entries(entries: Vec<Entry>, limit: u64) -> Vec<Entry> {
+    let start = entries.len()
+    let size: u64 = 0
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        size += entries[i].size()
+        if size > limit && start < entries.len() { break }
+        if entries[i].is_prompt() { start = i }
+    }
+    [entries[k].clone() for k in start..entries.len()]
+}
+
+pub fn to_messages(entries: Vec<Entry>) -> Vec<genai.Message> {
+    let messages: Vec<genai.Message> = []
+    for entry in entries {
+        let calls = [genai.ToolCall {
+            id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
+            thought_signature: call.signature.clone(),
+        } for call in entry.calls]
+        let results = [genai.ToolResult {
+            id: result.id.clone(), name: result.name.clone(), json: result.json.clone(),
+        } for result in entry.results]
+        messages.push(genai.Message {
+            role: if entry.speaker == .User { genai.Role.User } else { genai.Role.Assistant },
+            text: entry.text.clone(), calls, results,
+        })
+    }
+    messages
+}
+
+pub fn from_messages(messages: Vec<genai.Message>, from: u64, at_ms: i64) -> Vec<Entry> {
+    let entries: Vec<Entry> = []
+    for i in from..messages.len() {
+        let calls = [SavedCall {
+            id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
+            signature: call.thought_signature.clone(),
+        } for call in messages[i].calls]
+        let results = [SavedResult {
+            id: result.id.clone(), name: result.name.clone(), json: result.json.clone(),
+        } for result in messages[i].results]
+        entries.push(Entry {
+            speaker: if messages[i].role == .User { Speaker.User } else { Speaker.Agent },
+            at_ms, text: messages[i].text.clone(), calls, results,
+        })
+    }
+    entries
+}
+
+/// Drops control characters, so text from a model or a file cannot move the cursor,
+/// clear the screen or disguise what a person is asked to approve.
+pub fn plain(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        // U+0080 to U+009F are control characters too. They are 0xC2 and one more byte.
+        if b == 0xC2 && i + 1 < text.len() && text.byte(i + 1) < 0xA0 { i += 2; continue }
+        if (b >= 32 && b != 127) || b == '\n' || b == '\t' { out.push_byte(b) }
+        i += 1
+    }
+    out.to_str() ?? ""
+}

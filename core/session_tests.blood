@@ -1,0 +1,92 @@
+namespace bloody
+
+priv fn test_home() -> Home { Home { root: "/home/bloody" } }
+
+priv fn said(speaker: Speaker, text: str, at_ms: i64 = 0) -> Entry { Entry { speaker, at_ms, text: text.clone() } }
+
+test "a session reads back what was appended" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        home.prepare()?
+        let call = SavedCall { id: "c1", name: "read_file", arguments: "{\"path\":\"a.txt\"}" }
+        let entries: Vec<Entry> = [
+            said(.User, "read it\nplease"),
+            Entry { speaker: .Agent, calls: [move call] },
+            Entry { speaker: .User, results: [SavedResult { id: "c1", name: "read_file", json: "\"hi\"" }] },
+        ]
+        append_entries(home, "s-1", [entries[0].clone()])?
+        append_entries(home, "s-1", [entries[1].clone(), entries[2].clone()])?
+        assert load_entries(home, "s-1")? == entries
+    }
+}
+
+test "a line cut short by a crash does not lose the session" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        home.prepare()?
+        append_entries(home, "s-1", [said(.User, "hello")])?
+        let path = "${home.sessions_dir()}/s-1.jsonl"
+        std.sys.write_text(path, "${std.sys.Fs.read_text(path)?}{\"speaker\":\"Ag")?
+        assert load_entries(home, "s-1")?.len() == 1
+    }
+}
+
+test "session IDs cannot name other files" {
+    for id in ["", "../config", "a/b", "a\\b", "C:x", "A"] { assert !valid_session_id(id) }
+    assert valid_session_id("20261225-214512-0a1b2c3d")
+}
+
+test "new session IDs are valid" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } { assert valid_session_id(new_session_id()) }
+}
+
+test "sessions are listed newest first with the first prompt as title" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        home.prepare()?
+        append_entries(home, "old", [said(.User, "first question", 10)])?
+        append_entries(home, "new", [said(.User, "second question", 20), said(.Agent, "answer", 21)])?
+        let found = list_sessions(home)?
+        assert found.len() == 2
+        assert found[0].id == "new" && found[0].title == "second question"
+        assert found[1].id == "old"
+    }
+}
+
+test "search needs every word and ignores case" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        home.prepare()?
+        append_entries(home, "a", [said(.User, "Fix the Docker build"), said(.Agent, "The build works")])?
+        assert search_sessions(home, "docker BUILD", 10)?.len() == 1
+        assert search_sessions(home, "build", 10)?.len() == 2
+        assert search_sessions(home, "build", 1)?.len() == 1
+        assert search_sessions(home, "  ", 10)?.is_empty()
+    }
+}
+
+test "trimmed history starts at a prompt" {
+    let entries: Vec<Entry> = [
+        said(.User, "one"),
+        Entry { speaker: .Agent, calls: [SavedCall { id: "c", name: "t", arguments: "{}" }] },
+        Entry { speaker: .User, results: [SavedResult { id: "c", name: "t", json: "\"0123456789\"" }] },
+        said(.Agent, "done"),
+        said(.User, "two"),
+        said(.Agent, "ok"),
+    ]
+    assert recent_entries(entries, 1000).len() == 6
+    let kept = recent_entries(entries, 12)
+    assert kept.len() == 2 && kept[0].text == "two"
+    // A prompt that is too long on its own is still sent.
+    assert recent_entries([said(.User, "far too long")], 3).len() == 1
+}
+
+test "one_line cuts between characters" {
+    assert one_line("a\nb", 10) == "a b"
+    assert one_line("ééé", 3) == "é…"
+}
+
+test "plain drops control characters and keeps other text" {
+    assert plain("a\u{1b}[2Jb\rc\n\td é ©") == "a[2Jbc\n\td é ©"
+    assert plain("x\u{9b}2Jy") == "x2Jy"
+}
