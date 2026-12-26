@@ -51,6 +51,8 @@ test "always means what the person chose, and no more" {
         // The same command was waiting too.
         assert Board.answered("a", same) == .Some(Verdict { allow: true })
         assert Board.granted("a", command("git push origin")) && !Board.granted("a", command("git push -f"))
+        // It counts for the bot that asked, and where it asked.
+        assert !Board.granted("a", Question { bot: "scout", ..command("git push origin") }) && !Board.granted("a", Question { folder: "/else", ..command("git push origin") })
         let strict = command("git push origin")
         strict.strict = true
         assert !Board.granted("a", strict)
@@ -92,6 +94,55 @@ test "an edited message gets its old place back" {
         let _ = Board.finish("a", "", false, 1)
         Board.put_back("a", second)
         assert [message.text.clone() for message in Board.view("a").queue] == ["one, but better", "two", "three"] && !Board.view("a").busy
+    }
+}
+
+/// Remembers what was sent off.
+priv fn asking(session: str) -> Turn { Turn { session: session.clone(), text: "hello", workspace: "/work" } }
+
+test "a question that waits gives its seat to somebody else" {
+    provide { Board.Memory } {
+        for _ in 0..SEATS { assert Board.sit(false) }
+        assert !Board.sit(false) && Board.sit(true)
+        Board.rise(false)
+        assert Board.sit(false) && !Board.sit(false)
+        // Whoever has an answer goes on, even if all seats are taken again.
+        Board.sit_down(false)
+        Board.rise(false)
+        assert !Board.sit(false)
+        Board.rise(false)
+        assert Board.sit(false)
+    }
+}
+
+test "too many open sessions are refused with a reason, and a message that waits keeps its folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        let queue = std.sync.Channel.new<Turn>(64)
+        defer std.sync.Channel.release(move queue)
+        for i in 0..OPEN_TURNS { assert send(queue, home, asking("s-$i")) == "" }
+        assert send(queue, home, asking("s-more")).contains("Answer or stop one") && !Board.view("s-more").busy
+        assert send(queue, home, Turn { workspace: "/else", ..asking("s-0") }) == "" && Board.view("s-0").queue[0].folder == "/else"
+        let _ = Board.finish("s-1", "", true, 0)
+        assert send(queue, home, asking("s-more")) == ""
+    }
+}
+
+test "a job that could not start is tried again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        let jobs: Vec<Job> = [Job { id: "one", text: "Say hello", at: 0 }]
+        save_json(home.jobs_path(), jobs)?
+        let queue = std.sync.Channel.new<Turn>(64)
+        defer std.sync.Channel.release(move queue)
+        for i in 0..OPEN_TURNS { let _ = send(queue, home, asking("s-$i")) }
+        start_jobs(queue, home, "/work")
+        assert load_jobs(home)?[0].last == "" && Board.running().len() == OPEN_TURNS
+        let _ = Board.finish("s-1", "", true, 0)
+        start_jobs(queue, home, "/work")
+        assert load_jobs(home)?[0].last != "" && Board.running().len() == OPEN_TURNS
     }
 }
 

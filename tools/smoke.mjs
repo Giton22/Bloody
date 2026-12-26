@@ -91,6 +91,17 @@ try {
   assert.equal((await call("/api/do/decide", { session: id, number: question.id, choice: "once" })).status, 409);
   console.log("ok  an allowed command runs and a declined one does not");
 
+  // A question waits as long as the person wants. That must not keep others from working, helpers included.
+  const helper = (await order("make-bot", { made: { name: "Scribe" }, text: "Write." })).id;
+  const waits = [];
+  for (let i = 0; i < 5; i++) waits.push(await send(i < 4 ? `run: echo ${i}` : "ask: Scribe run: echo helper"));
+  for (const one of waits) await asked(one);
+  assert.equal(last(await idle(await send("anybody there"))).answer_text, "You said: anybody there");
+  for (const one of waits) await order("decide", { session: one, number: (await asked(one)).id, choice: "once" });
+  for (const one of waits) assert.equal(last(await idle(one)).state, "done");
+  await order("delete-bot", { bot: helper });
+  console.log("ok  open questions do not block anybody else");
+
   await order("set", { choice: "approvals", text: "auto" });
   await send("write: list.txt", { session: id });
   await idle(id);
@@ -112,8 +123,9 @@ try {
   await send("last", { session: slow });
   const number = busy.queue[0].id;
   assert.equal((await order("unqueue", { session: slow, number })).text, "later");
-  await order("put-back", { session: slow, number, text: "later", files: [] });
-  assert.equal((await order("unqueue", { session: slow, number })).text, "later");
+  await order("put-back", { session: slow, number, text: "later", files: [], folder: home });
+  const back = await order("unqueue", { session: slow, number });
+  assert.deepEqual([back.text, back.folder], ["later", home]);
   await send("sooner", { session: slow, number });
   assert.deepEqual((await talk(slow)).queue.map((one) => one.text), ["sooner", "last"]);
   const stopped = Date.now();

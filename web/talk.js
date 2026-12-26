@@ -250,7 +250,7 @@ function askCard(ask) {
     h("div.facts", {}, diff ? [h("span.add", {}, `+${q.diff.added}`), q.diff.removed > 0 && h("span.del", {}, `−${q.diff.removed}`), S.showChanges && !inside ? "Shown on the right" : button({ class: "word", onclick: () => { S.showChanges = true; S.file = ""; loadChanges(); render(); } }, inside ? "Show it larger" : "Show the change")]
       : [q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), run && h("span", {}, icon("term", 14), `PowerShell${q.timeout_s ? `, stops after ${span(q.timeout_s)}` : ""}`)]),
     narrow ? [h("div.acts", {}, button({ class: "big", onclick: () => decide(ask.id, "no") }, "Don’t"), button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes)), always, instead]
-      : [h("div.acts", {}, button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes, h("kbd", {}, "Ctrl Enter")), button({ class: "big", onclick: () => decide(ask.id, "no") }, "Don’t", h("kbd", {}, "Esc")), h("span.grow"), always), instead]);
+      : [h("div.acts", {}, button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes, !S.instead.trim() && h("kbd", {}, "Ctrl Enter")), button({ class: "big", onclick: () => decide(ask.id, "no") }, "Don’t", h("kbd", {}, "Esc")), h("span.grow"), always), instead]);
 }
 
 // ---------- The files that a session changed

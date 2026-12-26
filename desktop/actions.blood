@@ -161,7 +161,8 @@ priv fn write_down(mut s: State, text: str, files: Vec<bloody.Attached>) {
 /// Puts a message into the field to change it. What is in there already comes back afterwards.
 priv fn begin_redo(mut s: State, text: str, files: Vec<bloody.Attached>, waited: Option<bloody.Waiting>, mut cmds: ui.Cmds<Msg>) needs { bloody.Board } {
     if s.redo is .Some(_) { end_redo(mut s, true) }
-    s.redo = .Some(Redo { waited: waited.clone(), text: s.composer.text.clone(), files: s.files.clone() })
+    s.redo = .Some(Redo { waited: waited.clone(), text: s.composer.text.clone(), files: s.files.clone(), folder: s.folder.clone() })
+    if waited is .Some(message) { if !message.folder.is_empty() { s.folder = message.folder.clone() } }
     write_down(mut s, text, files)
     cmds.focus(composer_id(s))
 }
@@ -172,6 +173,7 @@ priv fn end_redo(mut s: State, unchanged: bool) needs { bloody.Board } {
     let redo = open.clone()
     s.redo = .None
     if unchanged { if redo.waited is .Some(message) { bloody.Board.put_back(s.session, message); look(mut s) } }
+    if !redo.folder.is_empty() { s.folder = redo.folder.clone() }
     write_down(mut s, redo.text, redo.files)
 }
 
@@ -272,7 +274,8 @@ priv fn send(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
     let place: u64 = 0
     let again = false
     if s.redo is .Some(redo) { if redo.waited is .Some(message) { place = message.id } else { again = true } }
-    send_text(mut s, text, s.files.clone(), queue, looks, place, again)
+    // What could not be sent stays where it was written.
+    if !send_text(mut s, text, s.files.clone(), s.folder.clone(), queue, looks, place, again) { return }
     let wide = s.composer.wide
     s.composer = Area { wide, focused: s.composer.focused, touched_ms: s.now_ms }
     s.files = []
@@ -282,16 +285,20 @@ priv fn send(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
     cmds.focus(composer_id(s))
 }
 
-priv fn send_text(mut s: State, text: str, files: Vec<bloody.Attached>, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>, place: u64 = 0, again: bool = false) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
-    if s.session.is_empty() { s.session = bloody.new_session_id() }
+/// False if the message was not taken, and then the person knows why.
+priv fn send_text(mut s: State, text: str, files: Vec<bloody.Attached>, folder: str, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>, place: u64 = 0, again: bool = false) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
+    let place_of = if folder.is_empty() { s.folder.clone() } else { folder.clone() }
+    let session = if s.session.is_empty() { bloody.new_session_id() } else { s.session.clone() }
     let waits = s.live.busy
-    let problem = bloody.send(queue, s.home, bloody.Turn { bot: s.bot.clone(), session: s.session.clone(), text: text.clone(), files: files.clone(), workspace: s.folder.clone(), place, again })
-    if !problem.is_empty() { complain(mut s, problem); return }
-    if !waits { s.sent = .Some(bloody.Entry { speaker: .User, at_ms: std.sys.Clock.wall().ns / 1000000, text: text.clone(), files: files.clone(), folder: s.folder.clone() }) }
-    keep_folder(mut s, s.folder.clone())
+    let problem = bloody.send(queue, s.home, bloody.Turn { bot: s.bot.clone(), session: session.clone(), text: text.clone(), files: files.clone(), workspace: place_of.clone(), place, again })
+    if !problem.is_empty() { complain(mut s, problem); return false }
+    s.session = move session
+    if !waits { s.sent = .Some(bloody.Entry { speaker: .User, at_ms: std.sys.Clock.wall().ns / 1000000, text: text.clone(), files: files.clone(), folder: place_of.clone() }) }
+    keep_folder(mut s, place_of)
     look(mut s)
     load_session(mut s)
     s.follow = true
+    true
 }
 
 priv fn keep_folder(mut s: State, folder: str) needs { std.sys.Fs } {
@@ -334,7 +341,11 @@ priv fn write_rules(mut s: State, move rules: Vec<bloody.Rule>) needs { std.sys.
 
 priv fn decide(mut s: State, id: u64, choice: str) needs { std.sys.Fs, bloody.Board } {
     let done = bloody.decide(s.home, s.session, id, choice, s.instead) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
-    if done { s.instead = "" }
+    if done {
+        let said = std.mem.take(mut s.instead).trim()
+        // What was typed for another answer is not lost.
+        if choice != "no" && !said.is_empty() { write_down(mut s, if s.composer.is_blank() { said } else { "${s.composer.text.trim()}\n\n$said" }, s.files.clone()) }
+    }
     s.menu = .None
     look(mut s)
     load_session(mut s)
@@ -672,8 +683,10 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             if s.draft is .Some(_) { cmds.send(.Create) }
             else if s.soul is .Some(_) { cmds.send(.SaveSoul) }
             else if s.job is .Some(_) { cmds.send(.SaveJob) }
-            else if s.question() is .Some(open) { decide(mut s, open.id, "once") }
-            else if s.page == .Talk { send(mut s, queue, looks, mut cmds) }
+            // It answers only a question that the person sees.
+            else if s.page != .Talk || s.palette || s.menu is .Some(_) || !s.renames.is_empty() { cmds.send(.Enter) }
+            else if s.question() is .Some(open) { decide(mut s, open.id, if s.instead.trim().is_empty() { "once" } else { "no" }) }
+            else { send(mut s, queue, looks, mut cmds) }
         },
         .Tick | .Edit { .. } => {},
 
@@ -691,7 +704,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             }
             look(mut s)
         },
-        .SendNow(id) => if bloody.Board.unqueue(s.session, id) is .Some(message) { send_text(mut s, message.text, message.files, queue, looks) },
+        .SendNow(id) => if bloody.Board.unqueue(s.session, id) is .Some(message) { if !send_text(mut s, message.text, message.files, message.folder, queue, looks) { bloody.Board.put_back(s.session, message) } },
         .Suggest(text) => { let now = s.now_ms; s.composer.anchor = 0; s.composer.caret = s.composer.text.len(); s.composer.insert(text, now); cmds.focus(composer_id(s)) },
         .DropEdit => { end_redo(mut s, true); cmds.focus(composer_id(s)) },
 
@@ -707,13 +720,13 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .CopyAnswer(id) => cmds.send(.CopyText(turn_text(s, id))),
         .Again => if !s.turns.is_empty() && !s.live.busy {
             let last = s.turns[s.turns.len() - 1].clone()
-            send_text(mut s, last.text, last.files, queue, looks, 0, true)
+            let _ = send_text(mut s, last.text, last.files, "", queue, looks, 0, true)
         },
         .EditLast => if !s.turns.is_empty() {
             let last = s.turns[s.turns.len() - 1].clone()
             begin_redo(mut s, last.text, last.files, .None, mut cmds)
         },
-        .GoOn => if !s.live.busy { send_text(mut s, "Go on.", [], queue, looks) },
+        .GoOn => if !s.live.busy { let _ = send_text(mut s, "Go on.", [], "", queue, looks) },
         .UndoTurn => cmds.send(.UndoAll),
         .Visit(page) => s.wants.push(.Visit(page)),
         .Bar(button) => s.wants.push(.Bar(button)),
@@ -879,7 +892,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             tell(mut s, "Job deleted", .Job { bot: s.bot.clone(), job: job.clone() })
         } },
         .ToggleJob(id) => for job in s.jobs.clone() { if job.id == id { let _ = try bloody.save_job(s.own(), bloody.Job { on: !job.on, ..job.clone() }, bloody.local_now(), id); load_bot_page(mut s) } },
-        .RunJob(id) => for job in s.jobs.clone() { if job.id == id { go_talk(mut s, s.bot.clone(), "", mut cmds); send_text(mut s, job.text, [], queue, looks) } },
+        .RunJob(id) => for job in s.jobs.clone() { if job.id == id { go_talk(mut s, s.bot.clone(), "", mut cmds); let _ = send_text(mut s, job.text, [], job.folder, queue, looks) } },
 
         .Provider(id) => { show_provider(mut s, bloody.Choice { provider: id }, queue, looks); cmds.focus(key_id(s)) },
         .Address(text) => { s.account.address = text; s.account.problem = "" },

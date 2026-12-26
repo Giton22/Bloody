@@ -163,7 +163,7 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
     let given: Vec<str> = []
     for entry in entries { for file in entry.files { given.push(file.path.clone()) } }
     let desk = Desk {
-        home: home.clone(), workspace: turn.workspace.clone(), mode: config.approvals.clone(), rules: load_rules(home)?, given
+        home: home.clone(), workspace: turn.workspace.clone(), mode: config.approvals.clone(), given
         session: turn.session.clone(), base: home.clone()
     }
     let run = provide { DeskTools(desk), Watch } { genai.stream_agent(model, history, agent_options(home, config, turn.session, system, true))? }
@@ -182,8 +182,12 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
 priv layer BoardOthers(home: Home): Others needs { std.sys.Clock, Board } {
     fn help(desk: Desk, call: str, errands: Vec<Errand>) -> Vec<str> {
         for i in 0..errands.len() { Board.hand(Handed { id: "$call-$i", home: home.clone(), desk: desk.clone(), errand: errands[i].clone() }) }
+        // Who waits for helpers does not work, so somebody else can.
+        Board.rise(false)
         let left: u64 = 100
-        [wait_for("$call-$i", desk.session, mut left) for i in 0..errands.len()]
+        let answers = [wait_for("$call-$i", desk.session, mut left) for i in 0..errands.len()]
+        Board.sit_down(false)
+        answers
     }
 }
 
@@ -196,17 +200,20 @@ priv fn wait_for(id: str, session: str, mut left: u64) -> str needs { std.sys.Cl
     }
 }
 
-/// Does errands for other bots until the board closes. Start one for each bot that may help at once.
-pub fn help_out() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Board } {
+/// Does errands for other bots until the board closes.
+priv fn help_out() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Board } {
     while !Board.closing() {
         if Board.take_handed() is .Some(next) {
+            take_seat(true, next.desk.session)
             let answer = provide { BoardFront(next.home.bot_id(), next.desk.session) } { help_once(next.home, next.desk, next.id, next.errand) }
+            Board.rise(true)
             Board.hand_back(next.id, answer)
         } else { std.sys.Clock.sleep(std.time.millis(60)) }
     }
 }
 
-/// One bot works for another one, in the same folder, but with its own instructions, memory, model and permissions.
+/// One bot works for another one, in the same folder, but with its own instructions, memory and model. It may
+/// do no more without a question than the bot that asks.
 priv fn help_once(home: Home, desk: Desk, id: str, errand: Errand) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Front }
 {
@@ -222,7 +229,7 @@ priv fn help_once(home: Home, desk: Desk, id: str, errand: Errand) -> str
         let model = config.model(own) catch { e => fail CallFailed { why: e.explain() } }
         let system = "${system_prompt(own, bot, desk.workspace, local_now(), [])?}\n\nAnother bot asks you for help with a task for the person. It gets your last message, so put the whole result in there."
         let inner = Desk {
-            home: own, workspace: desk.workspace.clone(), mode: config.approvals.clone(), rules: desk.rules.clone(), given: desk.given.clone()
+            home: own, workspace: desk.workspace.clone(), mode: stricter(desk.mode, config.approvals), given: desk.given.clone()
             session: desk.session.clone(), base: desk.base.clone(), branch: id.clone(), helper: bot.id.clone()
         }
         let ask: Vec<genai.Message> = [genai.Message { role: .User, text: errand.task.clone() }]

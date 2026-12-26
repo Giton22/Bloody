@@ -13,6 +13,8 @@ pub struct Waiting {
     pub id: u64 = 0,
     pub text: str,
     pub files: Vec<Attached> = [],
+    /// Where the session worked when the message was written, or "" for wherever it works now.
+    pub folder: str = "",
 }
 
 /// A session with a turn right now.
@@ -58,18 +60,26 @@ pub struct Found {
     pub loading: bool = false,
 }
 
-/// What a person allowed for the rest of a session.
-priv struct Grants {
-    commands: Vec<str> = [],
-    every_command: bool = false,
-    every_change: bool = false,
+/// What a person allowed one bot in one folder, for the rest of a session.
+@derive(Eq)
+priv struct Grant {
+    /// "command", "commands" or "changes".
+    kind: str,
+    command: str = "",
+    folder: str,
+    bot: str,
 }
+
+/// How many sessions may have a turn at once. Most of them wait for a person then.
+pub const OPEN_TURNS: u64 = 12
+/// How many of them may work at once, and how many helpers besides.
+priv const SEATS: u64 = 3
 
 priv struct Slot {
     bot: str = "",
     view: LiveView = LiveView {},
     answers: Map<u64, Verdict> = Map.new(),
-    grants: Grants = Grants {},
+    grants: Vec<Grant> = [],
     stop: bool = false,
 }
 
@@ -83,6 +93,9 @@ pub struct Handed {
 }
 
 priv struct BoardState {
+    /// How many turns work right now, and how many helpers. Who waits for a person does not count.
+    turns: u64 = 0,
+    helpers: u64 = 0,
     handed: Vec<Handed> = [],
     back: Map<str, str> = Map.new(),
     slots: Map<str, Slot> = Map.new(),
@@ -110,8 +123,8 @@ pub shareable service Board {
     fn answered(session: str, id: u64) -> Option<Verdict>
     /// False if that question is no longer open.
     fn answer(session: str, id: u64, verdict: Verdict) -> bool
-    /// Allows more than one thing: "command", "commands" or "changes".
-    fn grant(session: str, kind: str, command: str)
+    /// Allows more than one thing: "command", "commands" or "changes". It counts for the bot and the folder of the question.
+    fn grant(session: str, kind: str, question: Question)
     fn granted(session: str, question: Question) -> bool
     /// Keeps a message for after the turn. False if there is no turn.
     fn queue(session: str, message: Waiting) -> bool
@@ -132,6 +145,11 @@ pub shareable service Board {
     fn set_catalog(next: Catalog)
     fn found() -> Found
     fn set_found(next: Found)
+    /// Takes a seat to work, if one is free. Helpers have seats of their own.
+    fn sit(helper: bool) -> bool
+    /// Takes a seat in any case, to go on after a question.
+    fn sit_down(helper: bool)
+    fn rise(helper: bool)
     /// Puts an errand down for a helper.
     fn hand(work: Handed)
     fn take_handed() -> Option<Handed>
@@ -232,27 +250,23 @@ pub layer Board.Memory: Board {
             open
         }
     }
-    fn grant(session: str, kind: str, command: str) {
+    fn grant(session: str, kind: str, question: Question) {
         state.with { mut s =>
             let slot = s.slots.get(session) ?? Slot {}
-            match kind {
-                "command" => slot.grants.commands.push(command.clone()),
-                "commands" => slot.grants.every_command = true,
-                "changes" => slot.grants.every_change = true,
-                _ => {},
-            }
+            slot.grants.push(Grant { kind: kind.clone(), command: if kind == "command" { question.detail.clone() } else { "" }, folder: question.folder.clone(), bot: question.bot.clone() })
             s.slots.insert(session.clone(), move slot)
         }
     }
     fn granted(session: str, question: Question) -> bool {
         if question.strict { return false }
         state.with { mut s =>
-            let grants = (s.slots.get(session) ?? Slot {}).grants
-            match question.kind {
-                "run" => grants.every_command || grants.commands.contains(question.detail),
-                "change" => grants.every_change,
-                _ => false,
-            }
+            (s.slots.get(session) ?? Slot {}).grants.any({ grant =>
+                grant.folder == question.folder && grant.bot == question.bot && match question.kind {
+                    "run" => grant.kind == "commands" || (grant.kind == "command" && grant.command == question.detail),
+                    "change" => grant.kind == "changes",
+                    _ => false,
+                }
+            })
         }
     }
     fn queue(session: str, message: Waiting) -> bool {
@@ -341,6 +355,16 @@ pub layer Board.Memory: Board {
     }
     fn found() -> Found { state.with { s => s.found.clone() } }
     fn set_found(next: Found) { state.with { mut s => if next.loading || s.found.query == next.query { s.found = next.clone() } } }
+    fn sit(helper: bool) -> bool {
+        state.with { mut s =>
+            if (if helper { s.helpers } else { s.turns }) >= SEATS { false } else {
+                if helper { s.helpers += 1 } else { s.turns += 1 }
+                true
+            }
+        }
+    }
+    fn sit_down(helper: bool) { state.with { mut s => if helper { s.helpers += 1 } else { s.turns += 1 } } }
+    fn rise(helper: bool) { state.with { mut s => if helper { if s.helpers > 0 { s.helpers -= 1 } } else if s.turns > 0 { s.turns -= 1 } } }
     fn hand(work: Handed) { state.with { mut s => s.handed.push(work.clone()) } }
     fn take_handed() -> Option<Handed> {
         state.with { mut s =>
@@ -365,8 +389,12 @@ pub layer BoardFront(bot: str, session: str): Front needs { Board, std.sys.Clock
         if Board.granted(session, question) { return Verdict { allow: true } }
         let id = Board.ask(session, Question { why: plain(question.why), detail: plain(question.detail), ..question.clone() })
         Board.tell(bot, session, "asks", question.title)
+        // The person may take an hour. Somebody else can work in the meantime.
+        let helper = !question.bot.is_empty()
+        Board.rise(helper)
         loop {
             if Board.answered(session, id) is .Some(verdict) {
+                Board.sit_down(helper)
                 Board.resume(session, question.bot, std.sys.Clock.wall().ns / 1000000)
                 return verdict.clone()
             }
@@ -386,7 +414,7 @@ pub fn decide(home: Home, session: str, id: u64, choice: str, instead: str) -> b
     for ask in Board.view(session).asks { if ask.id == id { open = .Some(ask.question.clone()) } }
     let .Some(question) = open else { return false }
     match choice {
-        "command" | "commands" | "changes" => Board.grant(session, choice, question.detail),
+        "command" | "commands" | "changes" => Board.grant(session, choice, question),
         "like" => {
             let words = words_like(question.detail)
             if words.is_empty() { return false }
@@ -436,6 +464,7 @@ pub fn run_claimed(home: Home, first: Turn)
         let started = false
         let model_name = ""
         let state = "failed"
+        let unfinished = false
         let error = try {
             let config = bot_config(own) catch { e => fail CallFailed { why: e.explain() } }
             model_name = config.model.clone()
@@ -443,6 +472,7 @@ pub fn run_claimed(home: Home, first: Turn)
             started = true
             let answer = run_streaming(own, config, model, turn)?
             state = "done"
+            unfinished = answer.out_of_steps
             if answer.out_of_steps { "It used all ${config.max_steps} steps. Say continue to go on." } else { "" }
         } catch {
             std.sys.IoError { path, .. } => "Could not use $path.",
@@ -456,9 +486,9 @@ pub fn run_claimed(home: Home, first: Turn)
         let steps = close_turn(own, turn.session, state, error, model_name)
         let said = answer_of(steps)
         let quiet = turn.by_itself && std.text.ascii_lower_str(said.trim()).starts_with("nothing to report")
-        let next = Board.finish(turn.session, "", state == "done", std.sys.Clock.wall().ns / 1000000)
+        let next = Board.finish(turn.session, "", state == "done" && !unfinished, std.sys.Clock.wall().ns / 1000000)
         if next is .Some(waiting) {
-            turn = Turn { text: waiting.text.clone(), files: waiting.files.clone(), by_itself: false, ..turn.clone() }
+            turn = Turn { text: waiting.text.clone(), files: waiting.files.clone(), by_itself: false, workspace: if waiting.folder.is_empty() { turn.workspace.clone() } else { waiting.folder.clone() }, ..turn.clone() }
             continue
         }
         if state == "failed" { Board.tell(own.bot_id(), turn.session, "failed", error) }
@@ -485,13 +515,33 @@ priv fn name_session(home: Home, turn: Turn, answered: str) needs { std.sys.Fs, 
     Board.tell(home.bot_id(), turn.session, "named", title)
 }
 
-/// Takes turns from the queue until it closes. Start one per turn that may run at once.
+/// Waits for a seat, or takes one anyway once the session is stopped, so that it can end.
+priv fn take_seat(helper: bool, session: str) needs { std.sys.Clock, Board } {
+    while !Board.sit(helper) {
+        if Board.stopping(session) { Board.sit_down(helper); return }
+        std.sys.Clock.sleep(std.time.millis(40))
+    }
+}
+
+/// Does the turns from the queue until it closes, several at once. It also runs the bots that help.
 pub fn work(queue: std.sync.Channel<Turn>, home: Home)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Board }
+{
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..OPEN_TURNS * 2 { workers.push_linear(fork { if i < OPEN_TURNS { do_turns(queue, home) } else { help_out() } }) }
+        workers.drain_with { move worker => worker.join_ok() }
+    }
+}
+
+priv fn do_turns(queue: std.sync.Channel<Turn>, home: Home)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Board }
 {
     loop {
         let turn = queue.recv() catch { std.sync.ChannelClosed { .. } => return }
+        take_seat(false, turn.session)
         provide { BoardFront(home.of(turn.bot).bot_id(), turn.session) } { run_claimed(home, turn) }
+        Board.rise(false)
     }
 }
 
@@ -499,13 +549,17 @@ pub fn work(queue: std.sync.Channel<Turn>, home: Home)
 pub fn send(queue: std.sync.Channel<Turn>, home: Home, turn: Turn) -> str needs { std.sys.Fs, std.sys.Clock, Board } {
     let bot = home.of(turn.bot).bot_id()
     if !Board.begin(bot, turn.session, std.sys.Clock.wall().ns / 1000000) {
-        return if Board.queue(turn.session, Waiting { id: turn.place, text: turn.text.clone(), files: turn.files.clone() }) { "" } else { "Bloody is closing." }
+        return if Board.queue(turn.session, Waiting { id: turn.place, text: turn.text.clone(), files: turn.files.clone(), folder: turn.workspace.clone() }) { "" } else { "Bloody is closing." }
+    }
+    if [turn.session.clone() for turn in Board.running() if !turn.helps].len() > OPEN_TURNS {
+        let _ = Board.finish(turn.session, "", false, 0)
+        return "$OPEN_TURNS sessions work or wait for you already. Answer or stop one of them first."
     }
     // Losing the old answer is what the person wants. Keeping it is no harm.
     if turn.again { let _ = try rewind_session(home.of(turn.bot), turn.session) }
     if queue.try_send(turn.clone()) is .Ok(_) { return "" }
     let _ = Board.finish(turn.session, "", false, 0)
-    "Too many sessions work at once. Try again in a moment."
+    "Bloody is closing."
 }
 
 /// Starts every job that is due, each in a session of its own.
@@ -514,7 +568,9 @@ pub fn start_jobs(queue: std.sync.Channel<Turn>, home: Home, workspace: str) nee
         let own = home.of(bot.id)
         for job in claim_jobs(own, local_now()) ?? [] {
             let folder = if !job.folder.is_empty() { job.folder.clone() } else if !bot.folder.is_empty() { bot.folder.clone() } else { workspace.clone() }
-            let _ = send(queue, home, Turn { bot: bot.id.clone(), session: new_session_id(), text: job.text.clone(), workspace: folder, by_itself: true })
+            let wrong = send(queue, home, Turn { bot: bot.id.clone(), session: new_session_id(), text: job.text.clone(), workspace: folder, by_itself: true })
+            // It is still due then, so the next look at the clock tries again.
+            if !wrong.is_empty() { let _ = try hand_back_job(own, job) }
         }
     }
 }

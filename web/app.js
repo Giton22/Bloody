@@ -360,37 +360,41 @@ function ring(item) {
 
 const plain = (files) => files.map(({ path, name, picture }) => ({ path, name, picture }));
 
-export async function send(text = S.text.trim(), files = S.files, again = false) {
-  if (files.some((file) => file.loading)) { tell("A file is still on its way"); return; }
-  if (!text && !files.length) return;
-  if (!hasModel()) return;
+/** Whether the message was taken. */
+export async function send(text = S.text.trim(), files = S.files, again = false, folder = S.folder) {
+  if (files.some((file) => file.loading)) { tell("A file is still on its way"); return false; }
+  if (!text && !files.length) return false;
+  if (!hasModel()) return false;
   const own = text === S.text.trim(), { bot, id } = S.route, waits = busy(), redo = own ? S.redo : undefined, { talk } = S;
   again ||= Boolean(redo && !redo.waited);
-  if (own) { S.text = redo?.text ?? ""; S.files = redo?.files ?? []; S.redo = undefined; keepDraft(); }
+  if (own) { S.text = redo?.text ?? ""; S.files = redo?.files ?? []; S.redo = undefined; if (redo) S.folder = redo.folder; keepDraft(); }
   // The last message and what came of it make room for the new one.
   if (again && talk && !waits) S.talk = { ...talk, turns: talk.turns.slice(0, -1) };
   if (!waits) S.sent = { id, text: text || `Look at ${files.length === 1 ? "this file" : "these files"}.`, files, at_ms: Date.now() };
   S.follow = true;
   render();
   let done;
-  try { done = await call("/api/do/send", { bot, session: id, text, files: plain(files), folder: S.folder, number: redo?.waited ?? 0, again }); }
+  try { done = await call("/api/do/send", { bot, session: id, text, files: plain(files), folder, number: redo?.waited ?? 0, again }); }
   catch (problem) {
     S.sent = undefined;
-    if (S.route.id !== id || S.route.bot !== bot) { complain(problem.message); return; }
+    if (S.route.id !== id || S.route.bot !== bot) { complain(problem.message); return false; }
     if (again && talk) S.talk = talk;
-    if (own) { S.text = text; S.files = files; S.redo = redo; }
+    if (own) { S.text = text; S.files = files; S.redo = redo; S.folder = folder; }
     if (problem.status === 410) gone(bot, id, { text, files }); else complain(problem.message);
     render();
-    return;
+    return false;
   }
   write("folder", S.folder);
   if (S.sent) S.sent.id = done.id;
   if (!id && S.route.bot === bot && !S.route.id) go(`/${bot}/s/${done.id}`); else loadTalk();
   loadHome().catch(() => {});
+  return true;
 }
 export const stop = async () => { await act("stop", { session: S.route.id }); loadTalk(); };
 export async function decide(id, choice) {
   const text = choice === "no" ? S.instead.trim() : "";
+  // What was typed for another answer is not lost.
+  if (choice !== "no" && S.instead.trim()) S.text = [S.text.trim(), S.instead.trim()].filter(Boolean).join("\n\n");
   S.menu = undefined;
   if (S.talk) S.talk = { ...S.talk, asks: S.talk.asks.filter((ask) => ask.id !== id) };
   S.instead = "";
@@ -411,19 +415,21 @@ export async function unqueue(id, edit) {
   loadTalk();
 }
 /** Puts a message into the field again. What stood there comes back afterwards. */
-function change(text, files, more) { S.redo = { text: S.text, files: S.files, ...more }; S.text = text; S.files = files; if (S.talk?.asks.length) S.typing = true; focusWrite(); }
+function change(text, files, more) { S.redo = { text: S.text, files: S.files, folder: S.folder, ...more }; S.text = text; S.files = files; S.folder = more.message?.folder || S.folder; if (S.talk?.asks.length) S.typing = true; focusWrite(); }
 export async function cancelRedo() {
   const { redo } = S;
   if (!redo) return;
-  S.text = redo.text; S.files = redo.files; S.redo = undefined;
+  S.text = redo.text; S.files = redo.files; S.folder = redo.folder; S.redo = undefined;
   if (S.typing && !S.text.trim()) S.typing = false;
   if (!phone() && !S.talk?.asks.length) focusWrite(); else render();
-  if (redo.waited) { await act("put-back", { session: S.route.id, number: redo.waited, text: redo.message.text, files: plain(redo.message.files) }); loadTalk(); }
+  if (redo.waited) { await act("put-back", waited(S.route.id, redo.waited, redo.message)); loadTalk(); }
 }
+/** The order that lets a message wait again where it was. */
+const waited = (session, number, { text, files, folder }) => ({ session, number, text, files: plain(files), folder });
 /** Sends a message that still waits after a stop. */
 export async function sendWaiting(id) {
-  const message = await act("unqueue", { session: S.route.id, number: id });
-  if (message) send(message.text, message.files);
+  const session = S.route.id, message = await act("unqueue", { session, number: id });
+  if (message && !(await send(message.text, message.files, false, message.folder || S.folder))) { await act("put-back", waited(session, id, message)); loadTalk(); }
 }
 export const focusWrite = () => { render(); requestAnimationFrame(() => { const node = document.getElementById("write"); node?.focus(); node?.setSelectionRange(node.value.length, node.value.length); }); };
 export const again = () => { const last = S.talk?.turns.at(-1); if (last && !busy()) send(last.text, last.files, true); };
@@ -650,7 +656,7 @@ function keys(event) {
   if (key === "escape") { if (back()) event.preventDefault(); return; }
   if (mod && key === "enter") {
     const ask = S.route.page === "talk" && S.talk?.asks[0];
-    if (S.draft) { event.preventDefault(); makeBot(); } else if (ask && !S.palette) { event.preventDefault(); decide(ask.id, "once"); }
+    if (S.draft) { event.preventDefault(); makeBot(); } else if (ask && !S.palette && !S.menu && !S.ask && !S.drawer) { event.preventDefault(); decide(ask.id, S.instead.trim() ? "no" : "once"); }
     return;
   }
   // With nothing written, Ctrl Z is about what was just deleted.
@@ -686,7 +692,7 @@ addEventListener("popstate", popped);
 addEventListener("pagehide", () => {
   const open = [...redos].map(([session, { redo }]) => ({ session, redo }));
   if (S.redo) open.push({ session: S.route.id, redo: S.redo });
-  for (const { session, redo } of open) if (redo.waited) fetch("/api/do/put-back", { method: "POST", keepalive: true, headers: { authorization: `Bearer ${S.token}` }, body: JSON.stringify({ session, number: redo.waited, text: redo.message.text, files: plain(redo.message.files) }) });
+  for (const { session, redo } of open) if (redo.waited) fetch("/api/do/put-back", { method: "POST", keepalive: true, headers: { authorization: `Bearer ${S.token}` }, body: JSON.stringify(waited(session, redo.waited, redo.message)) });
   redos.clear();
   if (S.redo) { S.text = S.redo.text; S.files = S.redo.files; S.redo = undefined; }
   if (S.route.page === "talk") keepDraft();
