@@ -169,15 +169,23 @@ async function notify() {
   if ((await Notification.requestPermission()) !== "granted") { tell("Your browser does not allow it"); return; }
   setting("notify", "on");
 }
+/** Like `site_of` in the core. */
+const siteName = (text) => { const site = text.trim().toLowerCase().replace(/^[a-z]+:\/\//, "").split(/[/?#:]/)[0].replace(/^\*\./, "").replace(/^www\./, ""); return site === "*" || /^[^\s@*.][^\s@*]*\.[^\s@*]*[^\s@*.]$/.test(site) ? site : ""; };
 const goodRule = (rule) => ({ allow: "Allow", ask: "Ask", never: "Never" })[rule.action];
 function permissions() {
-  const { rules } = S.settings, now = S.home.config.approvals, edit = S.edit?.kind === "rule" ? S.edit : undefined, put = () => { if (hasRule(edit.text)) complain(`There is a rule for “${edit.text.trim()}” already. Change that one.`); else if (edit.text.trim()) saveRules([...rules, { text: edit.text.trim(), action: "allow", folder: "" }]); };
+  const { rules } = S.settings, now = S.home.config.approvals;
+  const listed = (kind, holder, name, none) => {
+    const edit = S.edit?.kind === "rule" && (S.edit.of ?? "") === kind ? S.edit : undefined, own = rules.map((rule, index) => ({ rule, index })).filter(({ rule }) => (rule.kind ?? "") === kind);
+    const put = () => { const text = kind ? siteName(edit.text) : edit.text.trim(); if (kind && !text && edit.text.trim()) complain("Write a site like docs.rs, or * for every site"); else if (hasRule(text, kind)) complain(`There is a rule for “${text}” already. Change that one.`); else if (text) saveRules([...rules, { text, kind, action: "allow", folder: "" }]); };
+    return h("div.card", {}, edit ? h("div.edit-line", { key: "new" }, h("input.plain.mono", { value: edit.text, placeholder: holder, "aria-label": name, autocapitalize: "off", spellcheck: "false", ref: focused, oninput: (event) => { edit.text = event.target.value; }, onkeydown: enter(put) }), small("Add", put, true), iconButton("x", "Do not add it", () => { S.edit = undefined; render(); }, 14)) : !own.length && h("p.none", {}, none),
+      own.map(({ rule, index }) => h("div.rule", { key: `${index}-${rule.text}` }, rule.text === "*" && kind ? h("span.cut.every", {}, "Every site") : h("code.cut", { title: rule.text }, rule.text, kind && rule.text === "exa.ai" && h("span.dim", {}, "  looks things up")), !kind && picker(rule.folder ? folderName(rule.folder) : "Every folder", (event) => openMenu(event, { kind: "rule-folder", index }), "quiet"), picker(goodRule(rule), (event) => openMenu(event, { kind: "rule-action", index }), "short"))));
+  };
+  const add = (of) => { S.edit = { kind: "rule", of, text: "" }; render(); };
   return [title("Permissions", "What bots may do without asking you first. A bot can have its own answer, on its page."),
     h("div.modes", { role: "radiogroup", "aria-label": "Permissions" }, ["ask", "edits", "auto"].map((mode) => button({ role: "radio", "aria-checked": String(mode === now), onclick: () => setting("approvals", mode) }, h("b", {}, approvalsName(mode)), h("span", {}, approvalsNote(mode))))),
-    label("Your own rules", small("Add a rule", () => { S.edit = { kind: "rule", text: "" }; render(); })),
-    h("div.card", {}, edit ? h("div.edit-line", { key: "new" }, h("input.plain.mono", { value: edit.text, placeholder: "The words a command starts with, such as git push", "aria-label": "Command", autocapitalize: "off", spellcheck: "false", ref: focused, oninput: (event) => { edit.text = event.target.value; }, onkeydown: enter(put) }), small("Add", put, true), iconButton("x", "Do not add it", () => { S.edit = undefined; render(); }, 14)) : !rules.length && h("p.none", {}, "None. “Always allow” in a question makes one too"),
-      rules.map((rule, index) => h("div.rule", { key: `${index}-${rule.text}` }, h("code.cut", { title: rule.text }, rule.text), picker(rule.folder ? folderName(rule.folder) : "Every folder", (event) => openMenu(event, { kind: "rule-folder", index }), "quiet"), picker(goodRule(rule), (event) => openMenu(event, { kind: "rule-action", index }), "short")))),
+    label("Commands", small("Add a rule", () => add(""))), listed("", "The words a command starts with, such as git push", "Command", "None. “Always allow” in a question makes one too"),
     h("div.card.try", {}, h("input.plain.mono", { value: S.trial?.text ?? "", placeholder: "Try a command to see what happens", "aria-label": "Try a command", autocapitalize: "off", autocomplete: "off", spellcheck: "false", oninput: (event) => tryCommand(event.target.value) }), S.trial?.action && h("p", { role: "status" }, h("b", {}, S.trial.action), S.trial.because)),
+    label("Websites", small("Add a site", () => add("site"))), listed("site", "docs.rs, or * for every site", "Site", "None. A bot asks before it reads a site for the first time"),
     h("div.card.alone", {}, row("Tell me when a bot waits or is done", globalThis.Notification ? "A notification, if this page is not in front" : "This browser only allows it over https", toggle("Notifications", S.home.config.notify && globalThis.Notification?.permission === "granted", notify)))];
 }
 
@@ -257,11 +265,12 @@ function sourceDialog() {
   const d = S.source;
   if (!d) return undefined;
   const shut = () => { S.source = undefined; render(); }, quote = d.words.trim();
+  const page = /^https?:/.test(d.path);
   const note = d.old ? "The file changed or moved since the bot read it. This is what the bot read." : !d.found ? `The bot quotes “${quote}”, which is not word for word on this ${d.paged ? "page" : "part"}.` : "";
   return h("div.over-all.top", { key: "source" }, h("div.veil.dim", { onclick: shut }), h("div.dialog.source-page", { role: "dialog", "aria-label": d.name },
-    h("header", {}, icon("file", 16), h("h2.cut", { title: d.path }, d.name), h("span.grow"), iconButton("x", "Close", shut)),
+    h("header", {}, icon(page ? "globe" : "file", 16), h("h2.cut", { title: d.path }, d.name), h("span.grow"), page && h("a.word", { href: d.path, target: "_blank", rel: "noopener noreferrer" }, "Open the page"), iconButton("x", "Close", shut)),
     note && h("p.note", {}, note),
-    h("div.paper.work", { key: `page-${d.page}`, tabindex: 0, ref: focused }, d.passages.length ? passages(d.passages) : h("p.none", {}, "There is no text here")),
+    h("div.paper.work", { key: `page-${d.page}`, tabindex: 0, ref: (node, fresh) => { focused(node, fresh); if (fresh) requestAnimationFrame(() => node.querySelector("mark, td.mark")?.scrollIntoView({ block: "center" })); } }, d.passages.length ? passages(d.passages) : h("p.none", {}, "There is no text here")),
     d.count > 1 && h("footer", {}, h("span", {}, `${d.paged ? "Page" : "Part"} ${d.page} of ${d.count}`), h("span.grow"), iconButton("left", "Previous", () => turnPage(-1), 16, d.page === 1 ? "off" : ""), iconButton("right", "Next", () => turnPage(1), 16, d.page === d.count ? "off" : ""))));
 }
 

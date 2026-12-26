@@ -1,0 +1,135 @@
+namespace bloody
+
+test "a bot only gets to public addresses" {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("good.example.org", ["2606:2800:21f:cb07:6820:80da:af6b:8b2c", "93.184.215.14"])
+        assert (public_addresses("good.example.org") catch { _ => { assert false; return } }) == ["93.184.215.14", "[2606:2800:21f:cb07:6820:80da:af6b:8b2c]"]
+        // One address of this computer or the network at home is enough to stay away.
+        for bad in ["127.0.0.1", "10.0.0.7", "192.168.1.1", "172.16.3.4", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fe80::1", "fd00::1", "::ffff:127.0.0.1", "64:ff9b::a00:1", "no address"] {
+            std.sys.DnsTable.set("trap.example.org", ["93.184.215.14", bad.clone()])
+            assert (try public_addresses("trap.example.org")) is .Err(_)
+        }
+        for bad in ["127.0.0.1", "[::1]", "192.168.0.10", "missing.example.org"] { assert (try public_addresses(bad)) is .Err(_) }
+    }
+}
+
+test "only addresses of web pages are taken" {
+    for (text, full) in [("docs.rs/regex", "https://docs.rs/regex"), ("http://example.org/a?b=1#c", "http://example.org/a?b=1"), ("https://Example.org", "https://example.org/")] { assert http.url_text(parse_address(text) catch { _ => { assert false; return } }) == full }
+    for bad in ["file:///c:/x", "ftp://example.org/x", "localhost", "http://router/", "https://a b.org", "https://me:pw@example.org/", "", "javascript:x()", "http://2130706433/", "http://0x7f.1/"] {
+        let there = provide { std.sys.Dns.Memory } { try { let _ = public_addresses(parse_address(bad)?.host)?; true } catch { Refused { .. } => false } }
+        assert !there
+    }
+}
+
+test "curl gets one checked address and nothing else to decide" {
+    let url = parse_address("https://example.org:8443/a[1]?q={x}") catch { _ => parse_address("https://example.org:8443/a?q=x") catch { _ => { assert false; return } } }
+    let args = curl_for(url, "93.184.215.14", "").args
+    assert args[0] == "-q" && args[args.len() - 2] == "--url" && args[args.len() - 1].starts_with("https://example.org:8443/a")
+    let line = std.text.join(args, " ")
+    for part in ["--globoff", "--noproxy *", "--resolve example.org:8443:93.184.215.14", "--proto =http,https", "--max-filesize"] { assert line.contains(part) }
+    assert !args.contains("-L") && !args.contains("--location") && !args.contains("--data-raw")
+    assert curl_for(url, "93.184.215.14", "{}").args.contains("--data-raw")
+}
+
+priv fn replied(text: str, code: u8 = 0) -> str {
+    let stdout = std.bytes.Bytes.new()
+    stdout.push_str(text)
+    let url = parse_address("https://example.org/") catch { _ => return "" }
+    let (moved, page) = read_reply(Ran { code: .Some(code), stdout, stderr: std.bytes.Bytes.new() }, url) catch { Refused { why } => return why }
+    if moved.is_empty() { "${page.status} ${page.kind}: ${std.text.from_utf8_lossy(page.body)}" } else { "to $moved" }
+}
+
+test "a reply is a page, a way to another one, or a reason" {
+    assert replied("<p>One\ntwo</p>\n200\nText/HTML; charset=utf-8\n") == "200 text/html; charset=utf-8: <p>One\ntwo</p>"
+    assert replied("\n302\ntext/html\nhttp://10.0.0.1/admin") == "to http://10.0.0.1/admin"
+    assert replied("\n204\n\n") == "204 : "
+    assert replied("", 60) == "example.org has no safe connection." && replied("", 63).contains("more than") && replied("\n000\n\n", 7) == "example.org does not answer."
+}
+
+test "a rule for a site counts for its parts, and the one that names it comes first" {
+    for (text, site) in [("https://www.Example.org/a", "example.org"), ("*", "*"), ("*.rs", ""), ("docs.rs", "docs.rs"), ("localhost", ""), ("a b.org", ""), ("*.wikipedia.org", "wikipedia.org"), ("example.org:80", "example.org")] { assert site_of(text) == site }
+    let rules: Vec<Rule> = [Rule { text: "*", kind: "site", action: "never" }, Rule { text: "wikipedia.org", kind: "site" }, Rule { text: "de.wikipedia.org", kind: "site", action: "ask" }, Rule { text: "docs.rs" }]
+    for (site, ruling) in [("en.wikipedia.org", Ruling.Allow), ("wikipedia.org", .Allow), ("de.wikipedia.org", .Ask), ("notwikipedia.org", .Never), ("docs.rs", .Never)] { assert weigh_site(rules, site) == ruling }
+    assert weigh_site([], "docs.rs") == .Open
+    // A site is no command, and a command is no site.
+    assert judge([Rule { text: "example.org", kind: "site" }], "example.org", "/w") == .Open
+    provide { std.sys.MemFs } {
+        test_home().prepare()?
+        save_rules(test_home(), [Rule { text: " https://www.docs.rs/x ", kind: "site", folder: "/w" }, Rule { text: "docs.rs", kind: "site" }, Rule { text: "nothing", kind: "site" }, Rule { text: "docs.rs" }])?
+        assert load_rules(test_home())? == [Rule { text: "docs.rs", kind: "site" }, Rule { text: "docs.rs" }]
+    }
+}
+
+test "a new site asks once, a rule decides without a question, and a search asks too" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        // The addresses are private, so nothing goes out after the yes.
+        std.sys.DnsTable.set("docs.rs", ["10.0.0.1"])
+        std.sys.DnsTable.set("example.org", ["10.0.0.1"])
+        let said = use_tool("read_pages", r#"{"addresses":["https://docs.rs/a","docs.rs/b","https://www.example.org/"],"why":"To compare."}"#)
+        assert said.contains("not on the public web") && Tally.asked() == 1
+        let q = Tally.last()
+        assert q.title == "Read 3 pages on the web?" && q.sites == ["docs.rs", "example.org"] && q.detail == "https://docs.rs/a\nhttps://docs.rs/b\nhttps://www.example.org/" && q.ways[0].label == "Always for these 2 sites" && q.why == "To compare."
+        std.sys.Fs.make_dir_all(test_home().root)?
+        save_rules(test_home(), [Rule { text: "docs.rs", kind: "site" }])?
+        let _ = use_tool("read_pages", r#"{"addresses":["docs.rs/a"]}"#)
+        assert Tally.asked() == 1
+        let _ = use_tool("read_pages", r#"{"addresses":["docs.rs/a","example.org"]}"#)
+        assert Tally.asked() == 2 && Tally.last().sites == ["example.org"]
+        save_rules(test_home(), [Rule { text: "*", kind: "site", action: "never" }])?
+        assert use_tool("read_pages", r#"{"addresses":["docs.rs/a"]}"#).contains("never let a bot open docs.rs") && use_tool("search_web", r#"{"query":"cats"}"#).contains("never") && Tally.asked() == 2
+        save_rules(test_home(), [])?
+        std.sys.DnsTable.set("mcp.exa.ai", ["10.0.0.1"])
+        let _ = use_tool("search_web", r#"{"query":"cats","goal":"Which cats live long"}"#)
+        assert Tally.last().sites == ["exa.ai"] && Tally.last().detail == "cats\nWhich cats live long" && Tally.last().because.contains("Exa")
+    }
+}
+
+test "a yes to a site holds for the session, and always writes a rule" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        let _ = Board.begin("bloody", "s-1", 1)
+        let ask = fn_question(["docs.rs"])
+        let first = Board.ask("s-1", ask)
+        assert decide(home, "s-1", first, "once", "")? && Board.granted("s-1", ask) && Board.granted("s-1", fn_question(["docs.rs"])) && !Board.granted("s-1", fn_question(["docs.rs", "example.org"])) && load_rules(home)?.is_empty()
+        assert !Board.granted("s-2", ask) && !Board.granted("s-1", Question { strict: true, ..ask.clone() })
+        let second = Board.ask("s-1", fn_question(["example.org", "example.com"]))
+        let third = Board.ask("s-1", fn_question(["example.com"]))
+        assert decide(home, "s-1", second, "site", "")? && Board.answered("s-1", third) == .Some(Verdict { allow: true })
+        assert [rule.text.clone() for rule in load_rules(home)?] == ["example.org", "example.com"] && load_rules(home)?.all({ rule => rule.kind == "site" })
+    }
+}
+
+priv fn fn_question(sites: Vec<str>) -> Question { Question { tool: "read_pages", kind: "site", title: "Read?", sites: sites.clone() } }
+
+test "the hits of a search are read, and one without an address is left out" {
+    let reply = "event: message\ndata: {\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Title: Long [paths]\\nURL: https://example.org/a\\nPublished: N/A\\nHighlights:\\n# One\\n\\nTwo\\n\\n---\\n\\nTitle: Odd\\nURL: file:///c:/x\\nHighlights:\\nx\\n\\n---\\n\\nTitle: \\nURL: https://www.example.com/b\\nHighlights:\\nThree\"}]}}\n\n"
+    let hits = read_hits(reply)
+    assert hits.len() == 2 && hits[0].title == "Long [paths]" && hits[0].pages[0] == "# One\n\nTwo" && hits[1].title == "example.com" && hits[1].pages[0] == "Three"
+    for broken in ["", "data: {", "{}", "data: {\"result\":{\"content\":[]}}"] { assert read_hits(broken).is_empty() }
+    assert link_words(Paper { id: "w12", title: "Long [paths]" }, 2) == "[Long (paths)](source:w12#2 \"a few exact words from there\")"
+}
+
+test "pages get numbers in the answer and stand below it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = test_home()
+        home.prepare()?
+        let (a, b, lost) = (page_id("https://docs.rs/a"), page_id("https://example.org/b_(c)"), page_id("https://gone.org/"))
+        assert a.len() == 12 && is_page(a) && !is_page(paper_id("/work/Lease.pdf"))
+        keep_paper(home, Paper { id: a.clone(), title: "Regex", path: "https://docs.rs/a", kind: "Web page", stamp: "page", pages: ["It matches in linear time."] })?
+        keep_paper(home, Paper { id: b.clone(), title: "Speed", path: "https://example.org/b_(c)", kind: "Web page", stamp: "page", pages: ["Fast."] })?
+        let answer = "Linear [Regex](source:$a#1 \"linear time\"). Fast [Speed](source:$b#1 \"Fast\"), and [Regex](source:$a#1). Old [Gone](source:$lost#1 \"x\"). See [this](https://e.com) and [Lease · p. 3](source:0123456789ab#3 \"three\")."
+        let said: Vec<Entry> = [Entry { speaker: .User, at_ms: 1, text: "Go" }, Entry { speaker: .Agent, at_ms: 2, text: answer }]
+        let turn = dress_turns(home, "s-1", turn_views(said, LiveView {}))[0].clone()
+        assert [span.text.clone() for span in turn.answer[0].spans if span.kind == "source"] == ["1", "2", "1", "3", "Lease · p. 3"]
+        assert turn.sites == [SiteView { n: 1, title: "Regex", site: "docs.rs", address: "https://docs.rs/a" }, SiteView { n: 2, title: "Speed", site: "example.org", address: "https://example.org/b_(c)" }, SiteView { n: 3, title: "Gone", site: "", address: "" }]
+        assert turn.answer_text == "Linear [Regex](https://docs.rs/a). Fast [Speed](https://example.org/b_%28c%29), and [Regex](https://docs.rs/a). Old [Gone]. See [this](https://e.com) and (Lease · p. 3)."
+        // A model may link the address itself. What stands in a sentence stays there.
+        let plain = "It is fast. [the docs](https://docs.rs/a) See [regex](https://docs.rs/a) for more ([speed](https://example.org/b_%28c%29)). Read this: [other](https://other.org/)"
+        let next: Vec<Entry> = [Entry { speaker: .User, at_ms: 1, text: "Go" }, Entry { speaker: .Agent, at_ms: 2, text: plain }]
+        let second = dress_turns(home, "s-1", turn_views(next, LiveView {}))[0].clone()
+        assert second.answer[0].spans[1] == Span { text: "1", kind: "source", to: "$a#1#" } && second.answer[0].spans[3].kind == "link" && second.sites[0].address == "https://docs.rs/a"
+        let .Some(place) = open_source(home, "$a#1#linear TIME") else { assert false; return }
+        assert place.found && !place.old && place.name == "Regex" && place.path == "https://docs.rs/a"
+    }
+}

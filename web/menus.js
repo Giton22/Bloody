@@ -106,8 +106,8 @@ const ITEMS = {
   letters: ({ file, list }) => list.map((one) => ({ title: one.sample, side: one.letters, on: file.charset === one.charset, act: () => readAs(file, one.charset) })),
   later: ({ turn }) => (S.talk?.later ?? []).map((day) => ({ title: day.title, side: day.when, act: () => remind({ session: S.route.id, turn, kind: "reminder", title: S.talk.title, day: day.day }) })),
   "rule-action": ({ index }) => {
-    const now = S.settings.rules[index]?.action;
-    return [["allow", "Allow", "Runs without a question"], ["ask", "Ask", "Asks every time, whatever the bot may do"], ["never", "Never", "No bot can run it"]].map(([id, title, note]) => ({ title, note, on: now === id, act: () => changeRule(index, { action: id }) }))
+    const now = S.settings.rules[index]?.action, site = S.settings.rules[index]?.kind === "site";
+    return [["allow", "Allow", site ? "Opens without a question" : "Runs without a question"], ["ask", "Ask", "Asks every time, whatever the bot may do"], ["never", "Never", site ? "No bot can open it" : "No bot can run it"]].map(([id, title, note]) => ({ title, note, on: now === id, act: () => changeRule(index, { action: id }) }))
       .concat({ group: " ", icon: "bin", title: "Delete this rule", act: () => saveRules(S.settings.rules.filter((_, i) => i !== index)) });
   },
   "rule-folder": ({ index }) => {

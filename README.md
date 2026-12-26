@@ -13,6 +13,7 @@ Bloody is young, and has been run on Windows 11 only.
 - **Questions.** A bot asks before a command or a change, and shows the change line by line. Answer in words if you want something else. Rules such as "always allow `git status`" save the next question. Each question says why it is asked, and Settings shows what would happen to a command before a bot tries it.
 - **Waiting on you.** One list has every question, failure and finished piece of work from all bots. Answer right there: run it or not, reply, or go on with another model where a turn broke off, without doing anything twice.
 - **Documents.** Send PDF, Word, Excel, PowerPoint, EPUB or mail files along. Each one says whether the bot can read it, and a picture that is too large gets a smaller copy. Place and camera are taken out of photos before a model sees them, and the bot asks you if it needs to know where one was taken. Pictures show where they are sent, and an answer shows the charts and pictures that a bot made. A click opens them large. An answer links to the page that a fact comes from, with the words marked. Tables go to Excel, letters to your mail program, dates to your calendar. Old text files in Hungarian, Polish, Russian and many other languages open too, and if the letters look wrong, you pick the line that looks right.
+- **Web.** A bot can search the web and read pages. Each fact gets a number that opens the page at the words it came from. Settings lists the sites you always or never allow.
 - **Reminders.** "Follow this up" brings a session back on the day you pick, with its files.
 - **Exact lists.** Deleting and moving shows every file with its size first. Deleted files go to the Recycle Bin, and for many files you can try one before the rest.
 - **Undo.** Every file that a session changed, moved or deleted is listed, with a way back for one or for all. Go back to any earlier message and take the files along, or fork the session there and try it another way.
@@ -80,13 +81,14 @@ Everything is in `~/.bloody`, or in the folder that `BLOODY_HOME` names. Bots, n
 | `SOUL.md`, `memory/`, `sessions/`, `jobs.json` | The first bot |
 | `bots/NAME/` | The same for every other bot |
 | `skills/NAME/SKILL.md` | Ways to do something, for all bots |
-| `files/`, `papers/` | Files that you sent along, and the text of documents that were read |
+| `files/`, `papers/` | Files that you sent along, and the text of documents and web pages that were read |
 | `trash/` | Deleted bots and sessions |
 
 ## Safety
 
 - A command that you allow has all of your rights. The folder of a session limits the file tools, not the commands. "Never asks" is for folders that you can lose.
 - Keys are saved without encryption, and only your user can read the file on macOS and Linux. On Windows it has the rights of your user folder. The file tools cannot open it, but a command that you allow can.
+- A web search sends its words to [Exa](https://exa.ai), without an account or a key. A page is fetched straight from its site, without cookies, and never from an address inside your network.
 - Web access is off at first. The first switch opens it for this computer only, the second for your network. The address holds the key, and whoever has it can use your bots, so treat it like a password.
 - The connection in your network is not encrypted, and Blood's cryptography is unaudited. Do not put Bloody on the internet.
 

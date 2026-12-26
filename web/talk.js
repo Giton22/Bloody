@@ -193,7 +193,7 @@ export function passages(all, lead, acts) {
   });
 }
 
-const TOOL = { run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", delete_files: "bin", move_files: "arrow", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock" };
+const TOOL = { run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock" };
 
 function did(one) {
   const no = one.state === "declined", more = no ? "" : one.output.trim(), there = !more && one.path && S.talk?.changed.some((file) => file.path === one.path), open = more && S.unfolded.has(one.id), live = one.state === "live" || one.state === "asks", bad = one.state === "failed";
@@ -280,6 +280,9 @@ function offered({ offer, preview, replaces }) {
     h("div.acts", {}, small("Save skill", () => takeOffer(offer), true), small("Edit first", () => { S.skill = { offer, name: offer.name, description: offer.description, body: offer.body }; render(); }), h("span.grow"), button({ class: "word", onclick: () => dropOffer(offer) }, "Not now")));
 }
 
+/** The pages that the answer points to, with the numbers that stand in it. */
+const sites = (list) => list.length > 0 && h("div.sites", { key: "sites", role: "group", "aria-label": "Where this comes from" }, list.map((one) => h(one.address ? "a" : "span", { key: one.n, title: one.address, ...(one.address && { href: one.address, target: "_blank", rel: "noopener noreferrer" }) }, h("i", {}, one.n), h("b", {}, one.title), one.site && h("small", {}, one.site))));
+
 function turnView(turn, last) {
   const live = turn.state === "live", asks = turn.state === "asks", done = !live && !asks, steps = S.home.config.steps, key = `${turn.id}-work`;
   const shows = !done || steps === "full" || S.unfolded.has(key), end = turn.work.at(-1);
@@ -291,7 +294,7 @@ function turnView(turn, last) {
       done && turn.took && steps !== "full" && button({ class: "took", "aria-expanded": String(shows), onclick: () => unfold(key) }, turn.took, icon(shows ? "down" : "right", 13)),
       shows && turn.work.length > 0 && h("div.steps", {}, pieces(work)),
       live && !moves && h("div.thinks", {}, turn.work.length ? "Thinks" : `Thinks, ${lasts(S.talk?.began_ms || turn.at_ms)}`),
-      h("div.said", {}, passages(turn.answer, true, done)), done && shots(turn.pictures, turn.ended_ms), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.plans.map(planned), done && ending(turn, last)));
+      h("div.said", {}, passages(turn.answer, true, done)), done && sites(turn.sites), done && shots(turn.pictures, turn.ended_ms), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.plans.map(planned), done && ending(turn, last)));
 }
 
 // ---------- A question that waits for the person

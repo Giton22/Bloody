@@ -132,10 +132,16 @@ const plan = (messages) => {
     if ((found = /^cron (.+?): (.+)/s.exec(text))) return { calls: [call("add_job", { text: found[2], days: "other", at: "08:00", every: found[1] })] };
     if ((found = /^every (day|weekday|hour) (.+)/s.exec(text))) return { calls: [call("add_job", { text: found[2], days: { day: "daily", weekday: "weekdays", hour: "hourly" }[found[1]], at: "08:00" })] };
     if ((found = /^read: (.+)/s.exec(text))) return { calls: found[1].split("\n")[0].split(" & ").map((path) => call("read_document", { path })) };
+    if ((found = /^web: (.+)/s.exec(text))) return { calls: [call("search_web", { query: found[1], goal: `Find out about ${found[1]}` })] };
+    if ((found = /^pages: (.+)/s.exec(text))) return { calls: [call("read_pages", { addresses: found[1].split(" & "), why: "These say it at first hand." })] };
     if ((found = /^offer (\S+)/.exec(text))) return { calls: [call("offer_skill", { name: found[1], description: "When a release is due.", body: "1. Read `CHANGELOG.md` and the commits since the last tag.\n2. Group them: **New**, **Better**, **Fixed**.\n3. Write one line for each, in plain words.\n4. Leave out what nobody can see.\n5. Show the text before you publish anything.\n6. Wait for a yes.\n7. Publish it." })] };
     if ((found = /^remember (.+)/s.exec(text))) return { calls: [call("remember", { book: "user", text: found[1] })] };
   }
   if (/^read: /.test(text) && results.length) return { say: results.map((one) => { try { const { text, link_to_a_page } = JSON.parse(one); return `${link_to_a_page ?? ""} begins with: ${text.slice(0, 200).replace(/\s+/g, " ")}`; } catch { return one.slice(0, 300); } }).join("\n\n") };
+  if (/^(web|pages): /.test(text) && results.length && !results.at(-1).includes('"error"')) {
+    const pages = JSON.parse(results.at(-1)).text.split(/^# /m).filter((page) => /^Link to cite: /m.test(page)).map((page) => { const [, link, words] = /^Link to cite: (.+?)\n+([\s\S]*)/m.exec(page); const quote = (words.replace(/^\[Part.+$/m, "").match(/[A-Za-z ]{25,60}\b/) ?? [""])[0].trim(); return { link: link.replace("a few exact words from there", quote), quote }; });
+    return { say: `This is what the web says:\n\n${pages.map((page) => `- ${page.quote || "Nothing much"} ${page.link}`).join("\n")}\n\nThe first one is the best place to start ${pages[0].link}.` };
+  }
   if (text === "markdown") return { say: sample };
   if (/^which /i.test(text)) return { say: "The 27 inch shows more code at once, and the 24 inch has the better colours.\n\nDo you want it for coding only, or also for photos?" };
   if (text.startsWith("show: ")) return { say: "Here you are. The bars say that Thursday was the busiest day.\n\n" + text.slice(6).split(" & ").map((path) => `![${path.includes("chart") ? "Visitors by day" : path.split("/").pop()}](${path})`).join("\n") };

@@ -67,7 +67,7 @@ pub struct Found {
 /// What a person allowed one bot in one folder, for the rest of a session.
 @derive(Eq)
 priv struct Grant {
-    /// "command", "commands" or "changes".
+    /// "command", "commands", "changes" or "site".
     kind: str,
     command: str = "",
     folder: str,
@@ -275,12 +275,22 @@ pub layer Board.Memory: Board {
     fn grant(session: str, kind: str, question: Question) {
         state.with { mut s =>
             let slot = s.slots.get(session) ?? Slot {}
-            slot.grants.push(Grant { kind: kind.clone(), command: if kind == "command" { question.detail.clone() } else { "" }, folder: question.folder.clone(), bot: question.bot.clone() })
+            let commands: Vec<str> = [if kind == "command" { question.detail.clone() } else { "" }]
+            if kind == "site" { commands = question.sites.clone() }
+            for command in commands {
+                slot.grants.push(Grant { kind: kind.clone(), command: command.clone(), folder: question.folder.clone(), bot: question.bot.clone() })
+            }
             s.slots.insert(session.clone(), move slot)
         }
     }
     fn granted(session: str, question: Question) -> bool {
         if question.strict { return false }
+        if question.kind == "site" {
+            return state.with { s =>
+                let grants = (s.slots.get(session) ?? Slot {}).grants
+                !question.sites.is_empty() && question.sites.all({ site => grants.any({ grant => grant.kind == "site" && covers(grant.command, site) }) })
+            }
+        }
         state.with { mut s =>
             (s.slots.get(session) ?? Slot {}).grants.any({ grant =>
                 grant.folder == question.folder && grant.bot == question.bot && match question.kind {
@@ -461,13 +471,20 @@ pub layer BoardFront(bot: str, session: str): Front needs { Board, std.sys.Clock
 }
 
 /// Answers the question `id` the way a person chose: "once", "no", one of `Question.ways`, or for longer: "command", "like",
-/// "commands" or "changes". "like" writes a rule. False if the question is no longer open.
+/// "commands" or "changes". "like" and "site" write a rule, and a yes to a site counts for the rest of the session. False if the question is no longer open.
 pub fn decide(home: Home, session: str, id: u64, choice: str, instead: str) -> bool needs { std.sys.Fs, Board } fails { std.sys.IoError } {
-    if choice == "once" { return Board.answer(session, id, Verdict { allow: true }) }
     let open: Option<Question> = .None
     for ask in Board.view(session).asks { if ask.id == id { open = .Some(ask.question.clone()) } }
     let .Some(question) = open else { return false }
     match choice {
+        "once" => { if question.kind != "site" { return Board.answer(session, id, Verdict { allow: true }) }; Board.grant(session, "site", question) },
+        "site" => {
+            if question.sites.is_empty() || question.strict { return false }
+            Board.grant(session, "site", question)
+            let rules = load_rules(home)?
+            for site in question.sites { rules.push(Rule { text: site.clone(), kind: "site" }) }
+            save_rules(home, rules)?
+        },
         "command" | "commands" | "changes" => Board.grant(session, choice, question),
         "like" => {
             let words = words_like(question.detail)
@@ -515,7 +532,7 @@ priv fn answer_of(steps: Vec<Step>) -> str {
 /// Runs one claimed turn, then the messages that waited for it, and always releases the session. It reads
 /// the settings first, so a new model or key counts from the next message on.
 pub fn run_claimed(home: Home, first: Turn)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Board, Front }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Board, Front }
 {
     let own = home.of(first.bot)
     let turn = first.clone()
@@ -594,7 +611,7 @@ priv fn take_seat(helper: bool, session: str) needs { std.sys.Clock, Board } {
 
 /// Does the turns from the queue until it closes, several at once. It also runs the bots that help.
 pub fn work(queue: std.sync.Channel<Turn>, home: Home)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Board }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Board }
 {
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -604,7 +621,7 @@ pub fn work(queue: std.sync.Channel<Turn>, home: Home)
 }
 
 priv fn do_turns(queue: std.sync.Channel<Turn>, home: Home)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Board }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Board }
 {
     loop {
         let turn = queue.recv() catch { std.sync.ChannelClosed { .. } => return }

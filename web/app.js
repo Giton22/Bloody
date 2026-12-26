@@ -225,7 +225,7 @@ function finish({ bot }) {
   const text = edit.text?.trim();
   if (edit.kind === "soul" && edit.text !== edit.was) act("save-soul", { bot, text: edit.text }).then((done) => done && tell("Instructions saved"));
   if (edit.kind === "note" && text && text !== edit.old) act("save-note", { bot: edit.bot ?? bot, choice: edit.book, old: edit.old, text }).then((done) => done && tell("Note saved"));
-  if (edit.kind === "rule" && text && !hasRule(text)) act("save-rules", { rules: [...S.settings.rules, { text, action: "allow", folder: "" }] }).then((done) => done && tell("Rule saved"));
+  if (edit.kind === "rule" && text && !hasRule(text, edit.of)) act("save-rules", { rules: [...S.settings.rules, { text, kind: edit.of ?? "", action: "allow", folder: "" }] }).then((done) => done && tell("Rule saved"));
   if (edit.kind === "job" && edit.job.text.trim() && JSON.stringify(jobOf(edit)) !== edit.was) act("save-job", { bot, job: jobOf(edit) }).then((done) => done && tell("Job saved"));
   if (edit.kind === "name" && text && text !== mate(bot).bot.name) saveBot(bot, { name: text });
   if (edit.kind === "job-line" && text !== mate(bot).bot.job) saveBot(bot, { job: text });
@@ -565,7 +565,7 @@ async function work(one, what, order, said) {
   return outcome;
 }
 const folderOf = (one) => info(one.session)?.folder || S.home.workspace;
-export const answerMatter = (one, choice) => work(one, "decide", { number: one.ask.id, choice }, choice === "no" ? `Declined, ${mate(one.bot).bot.name} goes on without it` : choice === "like" ? `“${one.like}” is always allowed here now` : `Allowed, ${mate(one.bot).bot.name} goes on`);
+export const answerMatter = (one, choice) => work(one, "decide", { number: one.ask.id, choice }, choice === "no" ? `Declined, ${mate(one.bot).bot.name} goes on without it` : choice === "like" ? `“${one.like}” is always allowed here now` : choice === "site" ? `${one.ask.question.ways[0].label} from now on` : `Allowed, ${mate(one.bot).bot.name} goes on`);
 export async function replyTo(one, words) {
   const text = words ?? (S.replies[one.session] ?? "").trim();
   if (!text) return;
@@ -750,7 +750,7 @@ export async function dropOffer(offer) {
   loadTalk(S.talk?.from);
   tell("Not saved", async () => { await act("put-offer", { bot, skill: offer }); loadTalk(S.talk?.from); });
 }
-export const hasRule = (text) => S.settings.rules.some((rule) => !rule.folder && rule.text.toLowerCase() === text.trim().replace(/\s+/g, " ").toLowerCase());
+export const hasRule = (text, kind = "") => S.settings.rules.some((rule) => !rule.folder && (rule.kind ?? "") === kind && rule.text.toLowerCase() === text.trim().replace(/\s+/g, " ").toLowerCase());
 /** Asks what the rules say about a command. Nothing runs. */
 export async function tryCommand(text) {
   S.trial = { ...S.trial, text };
