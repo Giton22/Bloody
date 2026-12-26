@@ -1,0 +1,69 @@
+// The page with everything that waits for the person, from every bot.
+import { ago, button, count, face, folderName, h, icon, iconButton, small } from "/kit.js";
+import { S, answerMatter, bots, dropHeld, goSession, goSettings, mate, matters, modelName, phone, render, replyTo, retry, seeAll, seeMatter, sendHeld } from "/app.js";
+import { diffView } from "/talk.js";
+
+const word = (text, act, title) => button({ class: "word", onclick: act, title }, text);
+const files = (path) => path.replaceAll("\\", "/").split("/").pop();
+
+/** What the bot wants, as the end of a sentence that begins with its name. */
+function wants({ question: q }) {
+  if (q.kind === "run") return "wants to run a command";
+  if (q.path && q.title.startsWith("Create ")) return `wants to create ${files(q.path)}`;
+  if (q.path && q.diff.lines.length) return `wants to change ${files(q.path)}`;
+  return "asks";
+}
+const yes = (q) => (q.kind === "run" ? "Run it" : q.title.startsWith("Create ") ? "Create it" : q.kind === "change" || q.diff.lines.length ? "Change it" : "Allow it");
+
+const row = (one, sign, name, about, ...kids) => h("article.matter", { key: `${one.kind}-${one.session}-${one.ask?.id ?? one.number}`, class: one.kind },
+  h("div.sign-of", {}, sign), h("div.inside", {}, h("header", {}, h("h3.cut", {}, name), h("small.cut", {}, [about, one.at_ms && ago(one.at_ms)].filter(Boolean).join(" · "))), kids));
+const open = (one) => button({ class: "word open", onclick: () => goSession(one.owner, one.session) }, "Open", icon("right", 13));
+
+function approval(one, first) {
+  const { bot } = mate(one.bot), { ask } = one, q = ask.question, diff = q.diff.lines.length > 0, said = wants(ask);
+  return row(one, face(bot.shape, 30, "asks"), `${bot.name} ${said}`, one.title, said === "asks" && h("p", {}, q.title), q.why && h("p", {}, q.why), diff ? h("div.change", {}, diffView(q.diff)) : q.detail && h("pre", {}, q.detail),
+    h("div.facts", {}, diff && h("span.add", {}, `+${q.diff.added}`), diff && q.diff.removed > 0 && h("span.del", {}, `−${q.diff.removed}`), q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), q.because && h("span", {}, icon("shield", 14), q.because)),
+    h("div.acts", {}, button({ class: "small yes", onclick: () => answerMatter(one, "once") }, yes(q), first && !phone() && h("kbd", {}, "Ctrl Enter")), small("Don’t", () => answerMatter(one, "no")), one.like && word(`Always allow “${one.like}” here`, () => answerMatter(one, "like")), h("span.grow"), open(one)));
+}
+
+function question(one) {
+  const { bot } = mate(one.bot), text = S.replies[one.session] ?? "";
+  return row(one, face(bot.shape, 30, "done"), `${bot.name} asks you`, one.title, h("p.said-so", {}, one.text),
+    h("form.reply", { onsubmit: (event) => { event.preventDefault(); replyTo(one); } }, h("input", { value: text, placeholder: `Answer ${bot.name}`, "aria-label": `Answer ${bot.name}`, autocomplete: "off", enterkeyhint: "send", oninput: (event) => { S.replies[one.session] = event.target.value; render(); } }), text.trim() ? button({ class: "small main", type: "submit" }, "Send") : !phone() && h("kbd", {}, "Enter")),
+    h("div.acts", {}, h("span.grow"), word("Mark seen", () => seeMatter(one)), open(one)));
+}
+
+function failed(one) {
+  const { bot } = mate(one.bot), key = /key/i.test(one.text), other = one.other;
+  return row(one, face(bot.shape, 30, "stuck"), `${bot.name} could not finish`, one.title, h("p", {}, one.text || "Nobody said why."),
+    h("div.acts", {}, key && small("Change key", () => goSettings("models"), true), other && small(`Try again with ${modelName({ provider: other.choice.provider, base_url: other.choice.base_url }, other.model)}`, () => retry(one, other), !key), small("Try again", () => retry(one), !key && !other), h("span.grow"), word("Mark seen", () => seeMatter(one)), open(one)));
+}
+
+const paused = (one) => row(one, face(mate(one.bot).bot.shape, 30, one.kind === "cut" ? "idle" : "done"), `${mate(one.bot).bot.name} ${one.kind === "cut" ? "was cut short" : "ran out of steps"}`, one.title, h("p", {}, one.text), h("div.acts", {}, small("Go on", () => replyTo(one, "Go on."), true), h("span.grow"), word("Mark seen", () => seeMatter(one)), open(one)));
+
+const held = (one) => row(one, face(mate(one.bot).bot.shape, 30, "idle"), `Your message to ${mate(one.bot).bot.name} was not sent`, one.title, h("p.said-so", {}, one.text), h("div.acts", {}, small("Send now", () => sendHeld(one), true), small("Leave it out", () => dropHeld(one)), h("span.grow"), open(one)));
+
+const done = (one) => row(one, one.by_itself ? icon("clock", 22) : face(mate(one.bot).bot.shape, 30, "done"), one.title, one.by_itself ? `${mate(one.bot).bot.name}, by itself` : mate(one.bot).bot.name, one.text && h("p", {}, one.text), h("div.acts", {}, small("Open", () => goSession(one.owner, one.session)), word("Mark seen", () => seeMatter(one))));
+
+const KINDS = { approval, question, failed, paused, cut: paused, held, done };
+
+export function summary() {
+  const all = matters(), mine = all.filter((one) => one.kind !== "done").length, over = all.length - mine;
+  return [mine && `${mine} need${mine === 1 ? "s" : ""} you`, over && `${over} done while you were away`].filter(Boolean).join(" · ");
+}
+
+export function inbox() {
+  const all = matters(), mine = all.filter((one) => one.kind !== "done"), over = all.filter((one) => one.kind === "done"), first = mine.find((one) => one.ask);
+  return h("div.session", { key: "inbox" }, h("div.main", {},
+    h("header.head", {}, phone() ? iconButton("menu", "Bots and sessions", () => { S.drawer = true; render(); }, 20) : !S.side && iconButton("side", "Show the sidebar, Ctrl B", () => { S.side = true; render(); }), h("b", {}, "Waiting on you"), h("span.title.cut", {}, phone() ? "" : summary())),
+    h("div.log", { tabindex: "-1" }, all.length ? h("div.column.inbox", {},
+      mine.length > 0 && h("h2", {}, "Needs you"), mine.map((one) => KINDS[one.kind](one, one === first)),
+      over.length > 0 && h("div.over", {}, h("h2.grow", {}, "Done while you were away"), over.length > 1 && word("Mark all seen", seeAll)), over.map(done))
+      : h("div.nothing", {}, face(bots()[0]?.bot.shape ?? "drop", 52, "idle"), h("b", {}, "Nothing waits on you"), h("p", {}, "When a bot asks, gets stuck or finishes while you look elsewhere, you can answer it here.")))));
+}
+
+/** The way to the list: a row above the bots. */
+export function inboxRow(go) {
+  const all = matters(), mine = all.filter((one) => one.kind !== "done").length, over = all.length - mine;
+  return button({ key: "waiting", class: `waits-row ${S.route.page === "waiting" ? "on" : ""} ${mine ? "hot" : ""}`, "aria-current": S.route.page === "waiting" ? "true" : undefined, onclick: go }, h("span.ring", {}, icon("check", 18)), h("span.about", {}, h("b.cut", {}, "Waiting on you"), h("span.cut", {}, over && !mine ? `${count(over, "session")} done` : "Every bot, one list")), mine > 0 && h("span.count", { "aria-label": `${mine} need you` }, String(mine)));
+}

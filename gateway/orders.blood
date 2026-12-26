@@ -39,6 +39,21 @@ priv fn choice_of(site: Site, order: Order) -> bloody.Choice fails { Refused } {
     bloody.Choice { provider: order.provider.clone(), base_url: address }
 }
 
+/// The model that an order names for one turn, if it does.
+priv fn once_of(site: Site, order: Order) -> Option<bloody.Once> needs { std.sys.Fs } fails { Refused } {
+    if order.model.trim().is_empty() { return .None }
+    .Some(bloody.Once { choice: choice_of(site, order)?, model: order.model.trim() })
+}
+
+/// Sends the last message of a session again.
+priv fn retry(site: Site, order: Order) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board, Turns } fails { Refused } {
+    if bloody.Board.view(order.session).busy { fail Refused { why: "It works already.", status: 409 } }
+    let .Some(turn) = bloody.retry_turn(site.home, order.bot, order.session, site.workspace, once_of(site, order)?) else { fail Refused { why: "This session was deleted.", status: 410 } }
+    let wrong = Turns.send(turn)
+    if !wrong.is_empty() { fail Refused { why: wrong, status: 503 } }
+    Outcome { id: order.session.clone() }
+}
+
 priv fn start(site: Site, order: Order) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board, Turns } fails { Refused } {
     let text = order.text.trim()
     if text.is_empty() && !order.files.is_empty() { text = "Look at ${if order.files.len() == 1 { "this file" } else { "these files" }}." }
@@ -49,7 +64,7 @@ priv fn start(site: Site, order: Order) -> Outcome needs { std.sys.Fs, std.sys.C
     // Another device may have deleted it. A reply must not begin it anew without its past.
     if !order.session.is_empty() && !bloody.Board.view(order.session).busy && (bloody.load_entries(site.home.of(order.bot), order.session) ?? []).is_empty() { fail Refused { why: "This session was deleted.", status: 410 } }
     let session = if order.session.is_empty() { bloody.new_session_id() } else { order.session.clone() }
-    let wrong = Turns.send(bloody.Turn { bot: order.bot.clone(), session: session.clone(), text, files: order.files.clone(), workspace: folder, place: order.number, again: order.again })
+    let wrong = Turns.send(bloody.Turn { bot: order.bot.clone(), session: session.clone(), text, files: order.files.clone(), workspace: folder, place: order.number, again: order.again, once: once_of(site, order)? })
     if !wrong.is_empty() { fail Refused { why: wrong, status: 503 } }
     Outcome { id: session }
 }
@@ -129,6 +144,9 @@ pub fn carry_out(site: Site, what: str, order: Order) -> Outcome
     let own = site.home.of(order.bot)
     match what {
         "send" => return start(site, order)?,
+        "retry" => return retry(site, order)?,
+        // Without a session it is about everything that only says that work is done.
+        "seen" => if order.session.is_empty() { for one in bloody.list_ended(site.home) { if one.kind == "done" { let _ = bloody.see(site.home, one.session) } } } else { let _ = bloody.see(site.home, order.session) },
         "stop" => bloody.Board.stop(order.session),
         "decide" => if !bloody.decide(site.home, order.session, order.number, order.choice, order.text)? { fail Refused { why: "That question is no longer open.", status: 409 } },
         "unqueue" => {

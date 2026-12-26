@@ -1,6 +1,7 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ago, agoWords, area, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
-import { S, again, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, editLast, focusWrite, forget, goBot, goPage, goSession, goSettings, info, loadChanges, mate, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, suggest, takeOffer, openSource, saveAs, shrink, toCalendar, remind, dropPlan } from "/app.js";
+import { S, again, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, editLast, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, suggest, takeOffer, openSource, saveAs, shrink, toCalendar, remind, dropPlan } from "/app.js";
+import { inboxRow } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
 
 // ---------- The field for messages
@@ -122,7 +123,7 @@ export function phoneHome() {
   const row = mate(S.route.bot), days = row.days.reduce((a, b) => a + b, 0) ? row.days.slice(-12) : quiet(12, 7);
   if (!Math.max(...days)) days.splice(0, 12, ...quiet(12, 7));
   return h("div.phone-start", { key: "home" }, drips(S.wide, Math.min(178, S.high * 0.21), days, { shape: row.bot.shape, mood: "idle", size: 76, solid: 50, bar: 96, key: `drips-${row.bot.id}` }),
-    h("div.scroll", {}, h("h1", {}, "What needs doing?"),
+    h("div.scroll", {}, h("h1", {}, "What needs doing?"), matters().length > 0 && inboxRow(goWaiting),
       bots().map((one) => {
         const last = one.sessions.find((s) => turnOf(s.id)) ?? one.sessions[0], turn = S.running.find((t) => t.bot === one.bot.id), mood = moodOf(one), now = last && gist(last);
         return button({ key: one.bot.id, class: "who", onclick: () => (turn ? goSession(info(turn.session)?.bot ?? one.bot.id, turn.session) : goBot(one.bot.id)) }, face(one.bot.shape, 40, mood),

@@ -1,6 +1,7 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ago, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, forget, fresh, go, goBot, goPage, goSession, goSettings, hasDraft, hasModel, hasRule, info, jobOf, loadBot, loadHome, makeBot, mate, modelName, moodOf, phone, rename, render, saveBot, saveJob, saveNote, saveRules, setting, showProvider, takeOffer, tell, tryCommand, turnOf, turnPage, unlock } from "/app.js";
+import { S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, loadBot, loadHome, makeBot, mate, modelName, moodOf, phone, rename, render, saveBot, saveJob, saveNote, saveRules, setting, showProvider, takeOffer, tell, tryCommand, turnOf, turnPage, unlock } from "/app.js";
+import { inbox, inboxRow } from "/inbox.js";
 import { DAYS, TABS, chosen, countModels, folderDialog, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { approvalsName, approvalsNote, chip, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
 
@@ -11,14 +12,14 @@ const field = (props) => h("input.field", { autocomplete: "off", spellcheck: "fa
 // ---------- The sidebar
 
 function botRow(row) {
-  const { bot, sessions } = row, on = bot.id === S.route.bot && S.route.page !== "settings", mood = moodOf(row), turn = S.running.find((one) => one.bot === bot.id), more = (event) => openMenu(event, { kind: "bot", id: bot.id });
+  const { bot, sessions } = row, on = bot.id === S.route.bot && S.route.page !== "settings" && S.route.page !== "waiting", mood = moodOf(row), turn = S.running.find((one) => one.bot === bot.id), more = (event) => openMenu(event, { kind: "bot", id: bot.id });
   return h("div.row.bot-row", { key: bot.id, class: on ? "on" : "", oncontextmenu: more }, button({ class: "open", "aria-current": on ? "true" : undefined, onclick: () => goBot(bot.id) }, face(bot.shape, 30, mood), h("span.about", {}, h("b.cut", {}, bot.name), bot.job && h("span.cut", {}, bot.job)), h("small", { class: mood === "asks" ? "asks" : "" }, mood === "asks" ? "Asks" : turn ? lasts(turn.began_ms) : sessions[0] && ago(sessions[0].updated_ms))),
     button({ class: "sign more", "aria-label": `More about ${bot.name}`, title: `More about ${bot.name}`, onclick: more }, icon("dots", 16)));
 }
 
 function sessionRow(one, bot) {
   if (S.edit?.kind === "rename" && S.edit.id === one.id) return field({ key: `${one.id}-name`, class: "renames", value: S.edit.text, "aria-label": "Name of the session", ref: focused, oninput: (event) => { S.edit.text = event.target.value; }, onkeydown: enter(() => rename(bot, one.id, S.edit.text)), onblur: () => { if (S.edit?.id === one.id) rename(bot, one.id, S.edit.text); } });
-  const on = one.id === S.route.id && S.route.page === "talk", turn = turnOf(one.id), waits = S.home.waiting.includes(one.id), unseen = S.unseen.has(one.id), more = (event) => openMenu(event, { kind: "session", id: one.id, bot });
+  const on = one.id === S.route.id && S.route.page === "talk", turn = turnOf(one.id), waits = S.home.waiting.includes(one.id), unseen = isUnseen(one.id), more = (event) => openMenu(event, { kind: "session", id: one.id, bot });
   return h("div.row.session-row", { key: one.id, class: `${on ? "on" : ""} ${unseen ? "unseen" : ""}`, oncontextmenu: more }, button({ class: "open", "aria-current": on ? "true" : undefined, onclick: () => goSession(bot, one.id) }, h("span.cut.grow", { title: one.title }, one.title), (turn || unseen) && h("i.dot", { class: turn ? "" : "quiet" }), h("small", { class: turn?.asks ? "asks" : "" }, turn ? (turn.asks ? "Asks" : lasts(turn.began_ms)) : waits ? "Waiting" : !on && hasDraft(bot, one.id) ? "Draft" : ago(one.updated_ms))),
     button({ class: "sign more", "aria-label": "Rename or delete", title: "Rename or delete", onclick: more }, icon("dots", 15)));
 }
@@ -27,6 +28,7 @@ function sidebar() {
   const row = mate(S.route.bot);
   return h("nav.sidebar", { key: "side", "aria-label": "Bots and sessions" },
     h("div.side-head", {}, phone() ? button({ class: "name", onclick: () => go("/") }, "Bloody") : h("span.name", {}, "Bloody"), h("span.grow"), iconButton("search", "Search, Ctrl K", search), phone() ? iconButton("x", "Close", () => { S.drawer = false; render(); }) : iconButton("side", "Hide the sidebar, Ctrl B", () => { S.side = false; render(); })),
+    inboxRow(goWaiting),
     h("div.group", {}, h("span.grow", {}, "Bots"), iconButton("plus", "New bot", newBot, 15)),
     h("div.bots", {}, bots().map(botRow)),
     h("div.group.second", {}, h("span.cut", {}, `${row.bot.name}’s sessions`)),
@@ -279,6 +281,6 @@ export function page() {
   if (!S.home) return h("div.wait", { key: "wait" }, S.away && h("p", {}, "Cannot reach Bloody. Is it still open on your computer?"));
   const small = phone(), { page: which, id } = S.route, top = [renameDialog(), draft(), skillDialog(), sourceDialog(), folderDialog(), palette(), menu(), toast(), S.away && h("div.toast.away", { key: "away", role: "status" }, h("i.dot"), "Cannot reach Bloody. Trying again")];
   if (!hasModel()) { if (!S.settings || !S.account) import("/app.js").then((app) => { if (!S.asking) { S.asking = true; app.loadSettings().finally(() => { S.asking = false; }); } }); return [h("main.panel.alone", { key: "panel" }, setup()), ...top]; }
-  const inner = which === "settings" ? settings() : which === "bot" ? botPage() : which === "home" ? phoneHome() : id ? session() : small ? phoneBotStart() : start();
+  const inner = which === "waiting" ? inbox() : which === "settings" ? settings() : which === "bot" ? botPage() : which === "home" ? phoneHome() : id ? session() : small ? phoneBotStart() : start();
   return [!small && S.side && sidebar(), small && S.drawer && h("div.drawer", { key: "drawer" }, h("div.veil.dim", { onclick: () => { S.drawer = false; render(); } }), sidebar()), h("main.panel", { key: "panel", class: !small && !S.side ? "alone" : "" }, inner), ...top];
 }

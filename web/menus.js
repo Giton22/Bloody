@@ -1,6 +1,6 @@
 // Menus, the search over everything, and the picker for a folder. On a phone they come up from the lower edge.
 import { ago, face, focused, folderName, h, icon, small } from "/kit.js";
-import { S, act, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, folders, fresh, goBot, goPage, goSession, goSettings, hasModel, info, loadChanges, mate, modelName, openBot, phone, remind, render, sameChoice, saveBot, saveRules, search, setting, turnOf, wantAllModels } from "/app.js";
+import { S, act, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, folders, fresh, goBot, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, mate, matters, modelName, openBot, phone, remind, render, sameChoice, saveBot, saveRules, search, setting, turnOf, wantAllModels } from "/app.js";
 import { approvalsName, approvalsNote, name } from "/talk.js";
 
 export const TABS = [["models", "cpu", "Models"], ["permissions", "shield", "Permissions"], ["memory", "note", "Shared memory"], ["skills", "skill", "Skills"], ["look", "sun", "Look"], ["web", "globe", "Web access"]];
@@ -190,7 +190,7 @@ function paletteItems() {
     for (const hit of S.palette.hits) if (!seen.has(hit.session) && seen.size < 5) { seen.add(hit.session); list.push({ group: "In your sessions", id: hit.session, icon: "search", title: `“${hit.text.replace(/\*\*|`|---|\s?\|\s?|## /g, " ").replace(/\s+/g, " ").trim()}”`, note: `${info(hit.session)?.title ?? hit.title}, ${mate(hit.bot).bot.name}`, side: info(hit.session) && ago(info(hit.session).updated_ms), wide: true, act: () => goSession(hit.bot, hit.session) }); }
   }
   const mode = hasModel() && S.home ? configOf(bot).approvals : "ask", todo = [
-    { icon: "plus", title: "New session", side: phone() ? "" : "Alt N", act: fresh }, { icon: "plus", title: "New bot", act: newBot },
+    { icon: "check", title: "Waiting on you", side: matters().length ? String(matters().length) : "", act: goWaiting }, { icon: "plus", title: "New session", side: phone() ? "" : "Alt N", act: fresh }, { icon: "plus", title: "New bot", act: newBot },
     S.route.id && S.talk?.changed.length && { icon: "file", title: "See this session’s changes", act: () => { S.showChanges = true; loadChanges(); } },
     mode !== "auto" && { icon: "shield", title: `Never ask in ${bot.name}’s sessions`, act: () => setMode("bot", "auto") }, mode !== "ask" && { icon: "shield", title: `Ask first in ${bot.name}’s sessions`, act: () => setMode("bot", "ask") },
     { icon: "sun", title: dark ? "Use the light look" : "Use the dark look", act: () => setting("theme", dark ? "light" : "dark") },

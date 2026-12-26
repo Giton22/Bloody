@@ -38,7 +38,7 @@ pub fn load_mates(mut s: State) needs { std.sys.Fs } {
 }
 
 /// Tells open browsers that something changed. The window itself knows already.
-priv fn touch(mut s: State) needs { bloody.Board } {
+pub fn touch(mut s: State) needs { bloody.Board } {
     let up_to_date = bloody.Board.touches() == s.touches
     bloody.Board.touch()
     if up_to_date { s.touches = bloody.Board.touches() }
@@ -309,7 +309,7 @@ priv fn go_talk(mut s: State, bot: str, session: str, mut cmds: ui.Cmds<Msg>) ne
     s.before = 0
     s.instead = ""
     s.sure = ""
-    s.unseen = [id.clone() for id in s.unseen if id != session]
+    see_open(mut s)
     let own = s.open_bot().folder
     let folder = if s.info(session) is .Some(info) { info.folder.clone() } else { "" }
     if folder.is_empty() { folder = if !own.is_empty() { own.clone() } else if !s.folders.is_empty() { s.folders[0].clone() } else { s.started_in.clone() } }
@@ -600,6 +600,7 @@ priv fn take_back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.
             write_rules(mut s, move rules)
         },
         .Words(was) => bring_back(mut s, was, mut cmds),
+        .Held { session, message } => { bloody.Board.put_back(session, message); load_matters(mut s) },
     }
 }
 
@@ -647,14 +648,15 @@ priv fn is_job_day(days: str) -> bool { days == "hourly" }
 priv fn job_clock(job: bloody.Job) -> str { if is_job_day(job.days) { "${job.at}" } else { bloody.clock_text(job.at) } }
 
 /// Reads the news, and rings only if nobody looks. Returns true if a session has a new name.
-priv fn read_news(mut s: State) -> bool needs { bloody.Board } {
+priv fn read_news(mut s: State) -> bool needs { std.sys.Fs, bloody.Board } {
     let named = false
-    for item in bloody.Board.news(s.news) {
+    let news = bloody.Board.news(s.news)
+    if !news.is_empty() { load_matters(mut s) }
+    for item in news {
         s.news = item.id
         if item.kind == "named" { named = true; continue }
         let looks = s.focused && s.page == .Talk && item.session == s.session
-        if looks { continue }
-        if item.kind != "asks" && !s.has_unseen(item.session) { s.unseen.push(item.session.clone()) }
+        if looks { see_open(mut s); continue }
         if s.config.notify && !s.focused { s.alerts.push(item.clone()) }
     }
     named
@@ -691,15 +693,15 @@ priv fn tick(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
     }
     if s.now_ms > s.unsent_ms + 1000 { s.unsent_ms = s.now_ms; if s.page == .Talk { keep_unsent(mut s) }; save_drafts(mut s) }
     let waits = [held.session.clone() for held in bloody.Board.waiting() if held.queue.any({ message => message.held })]
-    if waits != s.waits { s.waits = move waits }
+    if waits != s.waits { s.waits = move waits; load_matters(mut s) }
     if s.palette { let found = bloody.Board.found(); if !found.loading && found.query == s.search.trim() { s.hits = found.hits.clone() } }
     let running = bloody.Board.running()
     let next = bloody.Board.view(s.session)
     let fresh = running.len() != s.running.len()
-    if running != s.running { s.running = move running }
+    if running != s.running { s.running = move running; load_matters(mut s) }
     if read_news(mut s) { fresh = true }
     let touches = bloody.Board.touches()
-    if touches != s.touches { s.touches = touches; fresh = true; read_again(mut s) }
+    if touches != s.touches { s.touches = touches; fresh = true; read_again(mut s); load_matters(mut s) }
     if next != s.live {
         let was = s.live.asks.len()
         s.live = move next
@@ -749,6 +751,22 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             load_settings(mut s)
             want_all_models(mut s, queue, looks)
         },
+        .GoWaiting => {
+            close_menu(mut s)
+            close_forms(mut s)
+            if s.palette { s.palette = false; s.search = "" }
+            keep_unsent(mut s)
+            s.page = .Waiting
+            load_matters(mut s)
+        },
+        .Settle { session, id, choice } => settle_ask(mut s, session, id, choice),
+        .ReplyText { session, text } => type_reply(mut s, session, text),
+        .Reply { session, text } => { let _ = send_there(mut s, session, text, [], "", queue) },
+        .Retry { session, other } => retry_there(mut s, session, other, queue),
+        .See(session) => see_one(mut s, session),
+        .SeeAll => see_all(mut s),
+        .SendHeld { session, id } => send_held(mut s, session, id, queue),
+        .DropHeld { session, id } => drop_held(mut s, session, id),
         .Side => { s.side = !s.side; save_recent(s) },
         .Back => back(mut s, mut cmds),
         .Move(down) => if !s.items.is_empty() { s.cursor = (s.cursor + (if down { 1 } else { s.items.len() - 1 })) % s.items.len() },
@@ -769,6 +787,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
                 for info in catalog.models { if matches("${info.name} ${info.id}", query) { id = info.id.clone(); break } }
                 cmds.send(.PickModel { whose: .Every, choice: catalog.choice.clone(), id })
             }
+            else if s.page == .Waiting { if !s.reply_at.is_empty() { let to = s.reply_at.clone(); let _ = send_there(mut s, to, s.reply_of(to), [], "", queue) } }
             else if s.page == .Settings && s.tab != .Models {}
             else if s.page == .Settings || !s.has_model() { if !s.account.key.is_empty() || s.account.choice.provider == "compatible" { connect(mut s, queue, looks) } }
             else if s.page == .Talk {
@@ -782,6 +801,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             else if s.skill is .Some(_) { cmds.send(.SaveSkill) }
             else if s.soul is .Some(_) { cmds.send(.SaveSoul) }
             else if s.job is .Some(_) { cmds.send(.SaveJob) }
+            else if s.page == .Waiting && !s.palette && s.menu is .None && s.renames.is_empty() { if s.reply_of(s.reply_at).trim().is_empty() { settle_top(mut s) } else { cmds.send(.Enter) } }
             // It answers only a question that the person sees.
             else if s.page != .Talk || s.palette || s.menu is .Some(_) || !s.renames.is_empty() { cmds.send(.Enter) }
             else if s.question() is .Some(open) { decide(mut s, open.id, if s.instead.trim().is_empty() { "once" } else { "no" }) }
@@ -1114,7 +1134,8 @@ priv fn changes_something(msg: Msg) -> bool {
         .SaveRule | .RuleAction { .. } | .RuleFolder { .. } | .DeleteRule { .. } | .Undo => true,
         .Notify | .Theme { .. } | .TextSize { .. } | .Steps { .. } | .Motion { .. } => true,
         // Leaving a page saves what is written there.
-        .GoBot { .. } | .GoSession { .. } | .Fresh | .EditBot { .. } | .GoSettings { .. } | .Enter | .Back => true,
+        .GoBot { .. } | .GoSession { .. } | .Fresh | .EditBot { .. } | .GoSettings { .. } | .GoWaiting | .Enter | .Back => true,
+        .Settle { .. } | .Reply { .. } | .Retry { .. } | .See { .. } | .SeeAll | .SendHeld { .. } | .DropHeld { .. } => true,
         _ => false,
     }
 }

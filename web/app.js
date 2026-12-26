@@ -8,7 +8,7 @@ const write = (name, value) => { try { localStorage.setItem(`bloody.${name}`, JS
 /** Everything that the page shows. */
 export const S = {
   token: "", locked: false, away: false,
-  home: undefined, running: [], news: 0, unseen: new Set(read("unseen", [])),
+  home: undefined, running: [], news: 0,
   route: { page: "talk", bot: "", id: "" },
   /** The open session, its turns from `from` on. */
   talk: undefined, sent: undefined, follow: true, atEnd: true, unfolded: new Set(),
@@ -23,6 +23,8 @@ export const S = {
   bot: undefined, settings: undefined,
   menu: undefined, palette: undefined, draft: undefined, putBy: undefined, ask: undefined, drawer: false, side: read("side", true), sure: "", toast: undefined,
   edit: undefined, account: undefined,
+  /** Answers that are being written in the list of what waits. */
+  replies: {},
   wide: innerWidth, high: innerHeight,
 };
 /** For trying the page out. */
@@ -89,13 +91,17 @@ export function modelName(choice, id) {
   for (const catalog of S.home?.catalogs ?? []) if (sameChoice(catalog.choice, choice)) for (const model of catalog.models) if (model.id === id) return model.name;
   return (id ?? "").split("/").pop();
 }
+/** Everything that waits for the person, without what they look at right now. */
+export const matters = () => (S.home?.matters ?? []).filter((one) => !(S.route.page === "talk" && one.session === S.route.id && !document.hidden && one.kind !== "held"));
+const ended = () => matters().filter((one) => one.kind !== "approval" && one.kind !== "held");
+export const isUnseen = (id) => ended().some((one) => one.session === id);
 export function moodOf(row) {
   const turns = S.running.filter((turn) => turn.bot === row.bot.id);
   if (turns.some((turn) => turn.asks)) return "asks";
   if (turns.length) return "live";
   if (!row.sessions.length) return row.bot.id === S.route.bot ? "idle" : "sleep";
-  const fresh = row.sessions.find((one) => S.unseen.has(one.id));
-  if (fresh) return fresh.state === "failed" ? "stuck" : "done";
+  const fresh = ended().find((one) => one.owner === row.bot.id);
+  if (fresh) return fresh.kind === "failed" ? "stuck" : "done";
   return Date.now() - row.sessions[0].updated_ms > 259200000 && row.bot.id !== S.route.bot ? "sleep" : "idle";
 }
 export const folders = () => {
@@ -145,6 +151,7 @@ export const goBot = (id) => go(`/${id}`);
 export const goSession = (bot, id) => go(`/${bot}/s/${id}`);
 export const goPage = (id, part = "") => go(`/${id}/page${part ? `/${part}` : ""}`);
 export const goSettings = (tab = phone() ? "" : "models") => go(`/settings${tab ? `/${tab}` : ""}`);
+export const goWaiting = () => go("/waiting");
 export const fresh = () => go(`/${S.route.bot || "bloody"}`);
 
 const draftKey = (r = S.route) => `${r.bot}/${r.id}`;
@@ -165,6 +172,7 @@ function arrive() {
   if (was.bot && begun && (was.page === "talk" || was.page === "home")) keepDraft();
   let next = { page: "home", bot: was.bot || read("bot", "bloody"), id: "" };
   if (parts[0] === "settings") next = { ...next, page: "settings", tab: parts[1] ?? (phone() ? "" : "models") };
+  else if (parts[0] === "waiting") next = { ...next, page: "waiting" };
   else if (parts[0]) {
     next.bot = parts[0];
     next.page = parts[1] === "page" ? "bot" : "talk";
@@ -180,7 +188,9 @@ function arrive() {
   S.menu = S.palette = S.edit = undefined;
   S.drawer = false;
   S.sure = "";
-  if (next.page !== "settings") write("bot", next.bot);
+  // The list says the same as a message about a bot.
+  if (next.page === "waiting" && S.toast?.bot) S.toast = undefined;
+  if (next.page !== "settings" && next.page !== "waiting") write("bot", next.bot);
   if (next.page === "talk" || next.page === "home") {
     if (moved) {
       // What was typed while the first message was on its way belongs to the session that it began.
@@ -228,7 +238,13 @@ const pickFolder = (at = S.route) => {
   const latest = bots().flatMap((row) => row.sessions).sort((a, b) => b.updated_ms - a.updated_ms)[0]?.folder;
   return (open || own || read("folder", "") || latest || S.home?.workspace || "").replaceAll("\\", "/");
 };
-function see(id) { if (S.unseen.delete(id)) write("unseen", [...S.unseen]); }
+/** The person has seen how the last turn of a session ended, on every device. */
+async function see(id) {
+  const there = (one) => one.session === id && one.kind !== "approval" && one.kind !== "held";
+  if (!S.home?.matters.some(there)) return;
+  S.home.matters = S.home.matters.filter((one) => !there(one));
+  await call("/api/do/seen", { session: id }).catch(() => {});
+}
 
 // ---------- Keeping up
 
@@ -238,7 +254,7 @@ export async function loadHome() {
   look();
   if (!S.folder) S.folder = pickFolder();
   if (!bots().some((row) => row.bot.id === S.route.bot)) {
-    if (begun && S.route.page !== "settings" && S.route.page !== "home") go(phone() ? "/" : "/bloody", true); else S.route.bot = "bloody";
+    if (begun && S.route.page !== "settings" && S.route.page !== "waiting" && S.route.page !== "home") go(phone() ? "/" : "/bloody", true); else S.route.bot = "bloody";
   }
   render();
 }
@@ -324,14 +340,17 @@ async function pulse() {
   const first = !since;
   since = Date.now();
   let stale = next.running.length !== S.running.length || next.running.some((turn) => !info(turn.session));
+  // A question that came or went changes the list of what waits.
+  if (next.running.map((turn) => turn.session + turn.asks).join() !== S.running.map((turn) => turn.session + turn.asks).join()) stale = true;
   if (!same(next.running, S.running)) { S.running = next.running; render(); }
   for (const item of next.news) {
     S.news = Math.max(S.news, item.id);
     stale = true;
     if (first || item.kind === "named") continue;
     const here = !document.hidden && S.route.page === "talk" && S.route.id === item.session;
-    if (here) continue;
-    if (item.kind !== "asks") { S.unseen.add(item.session); write("unseen", [...S.unseen]); }
+    if (here) { if (item.kind !== "asks") await call("/api/do/seen", { session: item.session }).catch(() => {}); continue; }
+    // The list on the page shows it already.
+    if (S.route.page === "waiting" && !document.hidden) continue;
     ring(item);
   }
   if (touched) await sync(); else if (stale) await loadHome();
@@ -459,6 +478,41 @@ export const again = () => { const last = S.talk?.turns.at(-1); if (last && !bus
 export const editLast = () => { const last = S.talk?.turns.at(-1); if (last && !S.redo) change(last.text, last.files, {}); };
 export const earlier = async () => { const log = document.getElementById("log"), below = log.scrollHeight - log.scrollTop; await loadTalk(Math.max(0, S.talk.from - 30)); requestAnimationFrame(() => requestAnimationFrame(() => (log.scrollTop = log.scrollHeight - below))); };
 export function unfold(id) { if (!S.unfolded.delete(id)) S.unfolded.add(id); S.follow = false; S.atEnd = false; render(); }
+
+// ---------- The list of what waits
+
+/** The question at the top of the list, and since when it is there. */
+const top = { id: 0, since: 0 };
+const leave = (one) => { S.home.matters = S.home.matters.filter((item) => item !== one); render(); };
+/** Does something about one line, which is gone at once and comes back if it did not work. */
+async function work(one, what, order, said) {
+  leave(one);
+  const outcome = await act(what, { bot: one.owner, session: one.session, ...order });
+  if (outcome && said) tell(said);
+  loadHome().catch(() => {});
+  return outcome;
+}
+const folderOf = (one) => info(one.session)?.folder || S.home.workspace;
+export const answerMatter = (one, choice) => work(one, "decide", { number: one.ask.id, choice }, choice === "no" ? `Declined, ${mate(one.bot).bot.name} goes on without it` : choice === "like" ? `“${one.like}” is always allowed here now` : `Allowed, ${mate(one.bot).bot.name} goes on`);
+export async function replyTo(one, words) {
+  const text = words ?? (S.replies[one.session] ?? "").trim();
+  if (!text) return;
+  if (await work(one, "send", { text, folder: folderOf(one) }, `Sent to ${mate(one.bot).bot.name}`)) delete S.replies[one.session];
+}
+export const retry = (one, other) => work(one, "retry", other ? { ...other.choice, model: other.model } : {}, other ? `Trying again with ${modelName(other.choice, other.model)}` : "Trying again");
+export const seeMatter = (one) => work(one, "seen", {});
+export async function seeAll() { S.home.matters = S.home.matters.filter((one) => one.kind !== "done"); render(); await act("seen"); loadHome().catch(() => {}); }
+export async function dropHeld(one) {
+  const message = await work(one, "unqueue", { number: one.number });
+  if (message) tell("Left out", async () => { await act("put-back", waited(one.session, one.number, message)); loadHome().catch(() => {}); });
+}
+export async function sendHeld(one) {
+  const message = await work(one, "unqueue", { number: one.number });
+  if (!message) return;
+  if (await act("send", { bot: one.owner, session: one.session, text: message.text, files: plain(message.files), folder: message.folder || folderOf(one) })) tell(`Sent to ${mate(one.bot).bot.name}`);
+  else await act("put-back", waited(one.session, one.number, message));
+  loadHome().catch(() => {});
+}
 
 export async function undo(path = "", turn = 0) {
   if (!path && !turn && S.sure !== "undo") { S.sure = "undo"; render(); return; }
@@ -693,7 +747,7 @@ function closeTop() {
 export function back() {
   if (closeTop()) { /* one thing at a time */ }
   else if (S.account?.change) S.account.change = false;
-  else if (S.route.page === "bot" || S.route.page === "settings") { history.length > 1 ? history.back() : fresh(); return true; }
+  else if (S.route.page === "bot" || S.route.page === "settings" || S.route.page === "waiting") { history.length > 1 ? history.back() : fresh(); return true; }
   else if (S.talk?.asks.length) decide(S.talk.asks[0].id, "no");
   else if (S.redo) { cancelRedo(); return true; }
   else if (busy()) stop();
@@ -720,6 +774,8 @@ function look() {
 let high = 0;
 function after() {
   hold();
+  const first = S.route.page === "waiting" ? matters().find((one) => one.ask)?.ask.id ?? 0 : 0;
+  if (first !== top.id) Object.assign(top, { id: first, since: Date.now() });
   const log = document.getElementById("log");
   if (log) {
     const most = log.scrollHeight - log.clientHeight;
@@ -728,8 +784,8 @@ function after() {
     if (S.follow || (S.atEnd && grew)) { if (Math.abs(most - log.scrollTop) > 1) log.scrollTop = most; S.follow = false; S.atEnd = true; }
     else if (!S.atEnd && most - log.scrollTop < 40) { S.atEnd = true; render(); }
   }
-  const asks = S.running.some((turn) => turn.asks), name = S.route.id && (S.talk?.title || info(S.route.id)?.title);
-  const next = `${asks ? "● " : ""}${name ? `${name}, ` : ""}${S.route.page === "settings" ? "Settings, " : ""}${name || S.route.page === "settings" ? "Bloody" : openBot().name || "Bloody"}`;
+  const asks = S.running.some((turn) => turn.asks), place = { settings: "Settings", waiting: "Waiting on you" }[S.route.page], name = S.route.id && (S.talk?.title || info(S.route.id)?.title);
+  const next = `${asks ? "● " : ""}${name ? `${name}, ` : ""}${place ? `${place}, ` : ""}${name || place ? "Bloody" : openBot().name || "Bloody"}`;
   if (next !== title) document.title = title = next;
 }
 export function scrolled(log) {
@@ -746,6 +802,14 @@ function keys(event) {
   if (key === "escape") { if (back()) event.preventDefault(); return; }
   if (mod && key === "enter") {
     const ask = S.route.page === "talk" && S.talk?.asks[0];
+    if (S.route.page === "waiting" && !S.palette && !S.menu && !S.ask && !S.drawer && !S.draft) {
+      const one = matters().find((item) => item.ask);
+      if (/^input$/i.test(document.activeElement?.tagName ?? "")) return;
+      event.preventDefault();
+      // Two quick presses must not allow something that nobody has read.
+      if (one && one.ask.id === top.id && Date.now() - top.since > 700) answerMatter(one, "once");
+      return;
+    }
     if (S.draft) { event.preventDefault(); makeBot(); } else if (S.skill) { event.preventDefault(); takeOffer(S.skill.offer, S.skill); } else if (ask && !S.palette && !S.menu && !S.ask && !S.source && !S.drawer) { event.preventDefault(); decide(ask.id, S.instead.trim() ? "no" : "once"); }
     else if (S.route.page === "talk" && S.talk?.turns.at(-1)?.unfinished && !busy() && !S.text.trim() && !S.files.length && !S.palette && !S.menu && !S.ask && !S.drawer) { event.preventDefault(); send("Go on.", []); }
     return;
@@ -794,7 +858,7 @@ addEventListener("resize", () => { const was = phone(); S.wide = innerWidth; S.h
 addEventListener("focus", () => { if (S.route.id) see(S.route.id); });
 // A phone may throw a page away that nobody looks at.
 document.addEventListener("visibilitychange", () => { if (document.hidden && (S.route.page === "talk" || S.route.page === "home")) keepDraft(); if (!document.hidden && S.home) { if (S.route.id) see(S.route.id); refresh(); } });
-document.addEventListener("paste", (event) => { const files = [...(event.clipboardData?.files ?? [])]; if (files.length && S.route.page !== "settings" && S.route.page !== "bot") { event.preventDefault(); attach(files); } });
+document.addEventListener("paste", (event) => { const files = [...(event.clipboardData?.files ?? [])]; if (files.length && (S.route.page === "talk" || S.route.page === "home")) { event.preventDefault(); attach(files); } });
 document.addEventListener("dragover", (event) => event.preventDefault());
 document.addEventListener("drop", (event) => { event.preventDefault(); if (S.route.page === "talk" || S.route.page === "home") attach([...event.dataTransfer.files]); });
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (S.home) { look(); render(); } });

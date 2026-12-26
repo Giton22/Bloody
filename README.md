@@ -11,6 +11,7 @@ Bloody is young, and has been run on Windows 11 only.
 
 - **Bots.** Say what a bot is for, and it works that way. It notes what it learns, shows each new note below its answer, and you can change or undo every one. It can offer to keep good work as a skill.
 - **Questions.** A bot asks before a command or a change, and shows the change line by line. Answer in words if you want something else. Rules such as "always allow `git status`" save the next question. Each question says why it is asked, and Settings shows what would happen to a command before a bot tries it.
+- **Waiting on you.** One list has every question, failure and finished piece of work from all bots. Answer right there: run it or not, reply, or try again with another model.
 - **Documents.** Send PDF, Word, Excel, PowerPoint, EPUB or mail files along. Each one says whether the bot can read it, and a picture that is too large gets a smaller copy. An answer links to the page that a fact comes from, with the words marked. Tables go to Excel, letters to your mail program, dates to your calendar.
 - **Reminders.** "Follow this up" brings a session back on the day you pick, with its files.
 - **Undo.** Every file that a session changed is listed, with a way back for one or for all.

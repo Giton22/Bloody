@@ -1,0 +1,160 @@
+/// Everything that waits for the person, from every bot, in one list.
+namespace bloody
+
+/// A turn that ended while nobody looked at its session.
+@derive(std.Json, Eq)
+pub struct Ended {
+    pub bot: str,
+    pub session: str,
+    pub at_ms: i64,
+    /// "done", "failed", "question" if the answer ends with one, "paused" if there were no steps left,
+    /// or "cut" if Bloody closed in the middle of it.
+    pub kind: str,
+    pub text: str = "",
+    pub by_itself: bool = false,
+}
+
+/// A line of the list.
+@derive(std.Json, Eq)
+pub struct Matter {
+    /// "approval", "held" for a message that was not sent, or what `Ended` says.
+    pub kind: str,
+    /// The bot that speaks. A helper asks in the session of another bot.
+    pub bot: str,
+    /// Whose session it is.
+    pub owner: str,
+    pub session: str,
+    pub title: str,
+    pub text: str = "",
+    pub at_ms: i64 = 0,
+    pub by_itself: bool = false,
+    pub ask: Option<Approval> = .None,
+    /// The words that "always" could stand for, or "".
+    pub like: str = "",
+    /// The message that waits, for "held".
+    pub number: u64 = 0,
+    /// Another model that could try it, for "failed".
+    pub other: Option<Once> = .None,
+}
+
+/// A model for one turn, whatever the settings say.
+@derive(std.Json, Eq)
+pub struct Once { pub choice: Choice, pub model: str }
+
+/// Whether nothing happens here until the person does something.
+pub fn Matter.needs_you(one: Matter) -> bool { one.kind != "done" }
+
+/// Each session has a file of its own, so two that end at once do not get in each other's way.
+priv fn ended_dir(home: Home) -> str { "${home.root}/ended" }
+
+/// Keeps the end of a turn until somebody has seen it. Losing one only costs a line in the list.
+pub fn keep_ended(home: Home, one: Ended) needs { std.sys.Fs } {
+    if !valid_session_id(one.session) { return }
+    let _ = try { std.sys.Fs.make_dir_all(ended_dir(home))?; save_json("${ended_dir(home)}/${one.session}.json", one)? }
+}
+
+/// The person has seen how the last turn of this session ended. True if they had not before.
+pub fn see(home: Home, session: str) -> bool needs { std.sys.Fs } {
+    if !valid_session_id(session) { return false }
+    let path = "${ended_dir(home)}/$session.json"
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    (try std.sys.Fs.remove(path)) is .Ok(_)
+}
+
+/// The turns that nobody has seen the end of, the latest first.
+pub fn list_ended(home: Home) -> Vec<Ended> needs { std.sys.Fs } {
+    let list: Vec<Ended> = []
+    for file in std.sys.Fs.list(ended_dir(home)) ?? [] {
+        if !file.name.ends_with(".json") { continue }
+        let text = read_or_empty("${ended_dir(home)}/${file.name}") ?? ""
+        if (try std.json.decode<Ended>(text)) is .Ok(one) { if has_session(home.of(one.bot), one.session) { list.push(one.clone()) } }
+    }
+    list.sort_by { a, b => b.at_ms.cmp(a.at_ms) }
+    list
+}
+
+/// How a turn ended, in the words of the list.
+pub fn ending_of(bot: str, session: str, at_ms: i64, state: str, error: str, unfinished: bool, said: str, by_itself: bool) -> Ended {
+    let asks = last_question(said)
+    let (kind, text) = if state == "failed" { ("failed".clone(), error.clone()) } else if unfinished { ("paused".clone(), error.clone()) } else if !asks.is_empty() { ("question".clone(), asks) } else { ("done".clone(), first_words(said)) }
+    Ended { bot: bot.clone(), session: session.clone(), at_ms, kind, text, by_itself }
+}
+
+/// The end of an answer, if it asks the person something, else "".
+priv fn last_question(said: str) -> str {
+    let list = passages(said)
+    if list.is_empty() { return "" }
+    let last = list[list.len() - 1]
+    let text = last.text.trim()
+    if last.shape == .Code || last.shape == .Table || !text.ends_with("?") { "" } else { one_line(text, 400) }
+}
+
+/// The list: what holds up work first, then what is only news.
+pub fn list_matters(home: Home) -> Vec<Matter> needs { std.sys.Fs, Board } {
+    let ended = list_ended(home)
+    if ended.is_empty() && Board.waiting().is_empty() && !Board.running().any({ turn => !turn.asks.is_empty() }) { return [] }
+    let names: Map<str, SessionInfo> = Map.new()
+    let others: Vec<(str, Once)> = []
+    let bots = list_bots(home)
+    let every = Config.load(home) ?? Config {}
+    for bot in bots {
+        for info in list_sessions(home.of(bot.id)) ?? [] { names.insert(info.id.clone(), info.clone()) }
+        let own = every.for_bot(bot)
+        others.push((bot.id.clone(), Once { choice: own.choice(), model: own.model.clone() }))
+    }
+    let title = "New session"
+    let list: Vec<Matter> = []
+    for turn in Board.running() {
+        if turn.helps { continue }
+        let live = Board.view(turn.session)
+        for ask in live.asks {
+            let q = ask.question
+            let at_ms = live.began_ms
+            for step in live.steps { if step.id == q.step { at_ms = step.at_ms } }
+            list.push(Matter {
+                kind: "approval", bot: if q.bot.is_empty() { turn.bot.clone() } else { q.bot.clone() }, owner: turn.bot.clone(), session: turn.session.clone()
+                title: if names.lookup(turn.session) is .Some(info) { info.title.clone() } else { title.clone() }, text: q.title.clone(), at_ms
+                ask: .Some(ask.clone()), like: if q.kind == "run" && !q.strict { words_like(q.detail) } else { "" }
+            })
+        }
+    }
+    for one in ended {
+        if one.kind == "done" || Board.view(one.session).busy { continue }
+        list.push(matter_of(one, names, if one.kind == "failed" { other_model(one.bot, every, others) } else { .None }))
+    }
+    for held in Board.waiting() {
+        if Board.view(held.session).busy { continue }
+        for message in held.queue {
+            if !message.held { continue }
+            list.push(Matter {
+                kind: "held", bot: held.bot.clone(), owner: held.bot.clone(), session: held.session.clone(), title: if names.lookup(held.session) is .Some(info) { info.title.clone() } else { title.clone() }
+                text: one_line(message.text, 400), at_ms: if names.lookup(held.session) is .Some(info) { info.updated_ms } else { 0 }, number: message.id
+            })
+        }
+    }
+    for one in ended { if one.kind == "done" && !Board.view(one.session).busy { list.push(matter_of(one, names, .None)) } }
+    list
+}
+
+priv fn matter_of(one: Ended, names: Map<str, SessionInfo>, other: Option<Once>) -> Matter {
+    let title = if names.lookup(one.session) is .Some(info) { info.title.clone() } else { "" }
+    Matter { kind: one.kind.clone(), bot: one.bot.clone(), owner: one.bot.clone(), session: one.session.clone(), title, text: one.text.clone(), at_ms: one.at_ms, by_itself: one.by_itself, other: other.clone() }
+}
+
+/// A model that the person chose for something else already: the one of every bot, or of another bot.
+priv fn other_model(bot: str, every: Config, all: Vec<(str, Once)>) -> Option<Once> {
+    let mine = ""
+    for (id, once) in all { if id == bot { mine = once.model.clone() } }
+    if !every.model.is_empty() && every.model != mine { return .Some(Once { choice: every.choice(), model: every.model.clone() }) }
+    for (_, once) in all { if !once.model.is_empty() && once.model != mine { return .Some(once.clone()) } }
+    .None
+}
+
+/// The last message of a session as a turn that takes its place, or `.None` without one.
+pub fn retry_turn(home: Home, bot: str, session: str, workspace: str, once: Option<Once>) -> Option<Turn> needs { std.sys.Fs } {
+    let entries = load_entries(home.of(bot), session) ?? []
+    let last: Option<Entry> = .None
+    for entry in entries { if entry.is_prompt() { last = .Some(entry.clone()) } }
+    let .Some(prompt) = last else { return .None }
+    .Some(Turn { bot: bot.clone(), session: session.clone(), text: prompt.text.clone(), files: prompt.files.clone(), workspace: if prompt.folder.is_empty() { workspace.clone() } else { prompt.folder.clone() }, again: true, once: once.clone() })
+}

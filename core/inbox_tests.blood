@@ -1,0 +1,77 @@
+namespace bloody
+
+priv fn talk(home: Home, bot: str, id: str, text: str, answer: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    append_entries(home.of(bot), id, [Entry { speaker: .User, at_ms: 1, text: text.clone(), folder: "/work" }, Entry { speaker: .Agent, at_ms: 2, text: answer.clone() }])?
+}
+
+test "an answer that ends with a question waits for the person" {
+    let end = ending_of("scout", "s-1", 5, "done", "", false, "Two would fit.\n\nFor coding only, or **also for photos**?", false)
+    assert end.kind == "question" && end.text == "For coding only, or also for photos?"
+    assert ending_of("scout", "s-1", 5, "done", "", false, "Why? Because.", false).kind == "done"
+    assert ending_of("scout", "s-1", 5, "done", "", false, "Run this:\n\n```\nls ?\n```", false).kind == "done"
+    assert ending_of("scout", "s-1", 5, "done", "Used all 40 steps.", true, "", false) == Ended { bot: "scout", session: "s-1", at_ms: 5, kind: "paused", text: "Used all 40 steps." }
+    assert ending_of("scout", "s-1", 5, "failed", "No network.", false, "Shall I?", true).text == "No network."
+}
+
+test "the list says first what holds up work" {
+    provide { std.sys.MemFs, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        for (id, text) in [("s-1", "Name the page"), ("s-2", "Why is it slow"), ("s-3", "Run the tests")] { talk(home, FIRST_BOT, id, text, "Done")? }
+        keep_ended(home, Ended { bot: FIRST_BOT.clone(), session: "s-1", at_ms: 10, kind: "done", text: "Settings" })
+        keep_ended(home, Ended { bot: FIRST_BOT.clone(), session: "s-2", at_ms: 20, kind: "failed", text: "No answer." })
+        // This one is gone, so nobody can look at it.
+        keep_ended(home, Ended { bot: FIRST_BOT.clone(), session: "s-9", at_ms: 30, kind: "done" })
+        let _ = Board.begin(FIRST_BOT, "s-3", 5)
+        let _ = Board.ask("s-3", Question { tool: "run_command", kind: "run", title: "Run this command?", detail: "cargo test --all", folder: "/work" })
+        let list = list_matters(home)
+        assert [one.kind.clone() for one in list] == ["approval", "failed", "done"]
+        assert list[0].title == "Run the tests" && list[0].like == "cargo test" && list[0].needs_you()
+        assert list[1].other is .None && !list[2].needs_you()
+        assert see(home, "s-1") && !see(home, "s-1") && list_matters(home).len() == 2
+        // Work on it again makes the old end uninteresting.
+        let _ = Board.begin(FIRST_BOT, "s-2", 6)
+        assert list_matters(home).len() == 1
+    }
+}
+
+test "a message that was held back is on the list too" {
+    provide { std.sys.MemFs, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        talk(home, FIRST_BOT, "s-1", "Name the page", "Done")?
+        Board.hold(FIRST_BOT, "s-1", Waiting { id: 4, text: "And then the button" })
+        let list = list_matters(home)
+        assert list.len() == 1 && list[0].kind == "held" && list[0].number == 4 && list[0].text == "And then the button"
+    }
+}
+
+test "a failed turn can go to a model that is chosen elsewhere" {
+    provide { std.sys.MemFs, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        Config { provider: "openai", model: "gpt-9" }.save(home)?
+        let scout = make_bot(home, Bot { name: "Scout", provider: "gemini", model: "flash" }, "Look.", 1)?
+        talk(home, scout.id, "s-1", "Compare them", "")?
+        keep_ended(home, Ended { bot: scout.id.clone(), session: "s-1", at_ms: 20, kind: "failed" })
+        let .Some(other) = list_matters(home)[0].other else { assert false; return }
+        assert other.model == "gpt-9" && other.choice.provider == "openai"
+        let .Some(turn) = retry_turn(home, scout.id, "s-1", "/else", .Some(other.clone())) else { assert false; return }
+        assert turn.text == "Compare them" && turn.workspace == "/work" && turn.again && turn.once == .Some(other.clone())
+        assert retry_turn(home, scout.id, "s-2", "/else", .None) is .None
+    }
+}
+
+test "work that was cut short by closing Bloody is on the list after the next start" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        home.prepare()?
+        talk(home, FIRST_BOT, "s-1", "Name the page", "")?
+        keep_ended(home, Ended { bot: FIRST_BOT.clone(), session: "s-1", at_ms: 5, kind: "cut" })
+        provide { Board.Memory } {
+            let _ = Board.begin(FIRST_BOT, "s-1", 5)
+            assert list_matters(home).is_empty()
+        }
+        provide { Board.Memory } { assert list_matters(home)[0].kind == "cut" && list_matters(home)[0].needs_you() }
+    }
+}

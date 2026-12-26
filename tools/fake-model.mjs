@@ -15,6 +15,7 @@
 //   endless                 looks around until it has no steps left
 //   slow ...                answers a word at a time
 //   markdown                answers with every kind of block
+//   Which ...               answers with a question back
 //   fail                    ends in the middle of the answer
 // Anything else gets a short answer. The model "thinking" refuses a conversation whose thoughts are missing,
 // as DeepSeek does. The key "bad" is refused.
@@ -118,6 +119,7 @@ const plan = (messages) => {
   }
   if (/^read: /.test(text) && results.length) return { say: results.map((one) => { try { const { text, link_to_a_page } = JSON.parse(one); return `${link_to_a_page ?? ""} begins with: ${text.slice(0, 200).replace(/\s+/g, " ")}`; } catch { return one.slice(0, 300); } }).join("\n\n") };
   if (text === "markdown") return { say: sample };
+  if (/^which /i.test(text)) return { say: "The 27 inch shows more code at once, and the 24 inch has the better colours.\n\nDo you want it for coding only, or also for photos?" };
   if (text === "fail") return { say: "This answer ends in the", fail: true };
   if (results.length) return { say: /declined|instead/i.test(results.at(-1)) ? "Then I leave it as it is." : `Done. ${results.at(-1).slice(0, 300)}` };
   return { say: `You said: ${text}` };
