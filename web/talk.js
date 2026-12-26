@@ -1,6 +1,6 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ago, agoWords, area, button, count, drips, face, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
-import { S, again, attach, bots, busy, cancelRedo, configOf, copyText, decide, earlier, editLast, focusWrite, goBot, goPage, goSession, goSettings, info, loadChanges, mate, modelName, moodOf, openBot, phone, render, roomy, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting } from "/app.js";
+import { S, again, attach, bots, busy, cancelRedo, configOf, copyText, decide, earlier, editLast, focusWrite, goBot, goPage, goSession, goSettings, info, loadChanges, mate, modelName, moodOf, openBot, phone, render, roomy, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, suggest } from "/app.js";
 import { newBot, openMenu } from "/menus.js";
 
 // ---------- The field for messages
@@ -100,7 +100,7 @@ export const helps = (bot) => S.running.filter((turn) => turn.bot === bot && (in
 
 function pickUp(row, most) {
   const others = helps(row.bot.id);
-  if (!row.sessions.length && !others.length) return h("div.again", {}, h("div.over", {}, "Something to begin with"), (IDEAS[row.bot.job] ?? ["Look around this folder and tell me what is in it", "Find files that I can delete", "Remember how I like to work"]).map((idea) => button({ class: "pick", onclick: () => { S.text = idea; focusWrite(); } }, h("b", {}, idea))));
+  if (!row.sessions.length && !others.length) return h("div.again", {}, h("div.over", {}, "Something to begin with"), (IDEAS[row.bot.job] ?? ["Look around this folder and tell me what is in it", "Find files that I can delete", "Remember how I like to work"]).map((idea) => button({ class: "pick", onclick: () => suggest(idea) }, h("b", {}, idea))));
   const steps = row.days.reduce((a, b) => a + b, 0), order = [...row.sessions.filter((one) => turnOf(one.id)), ...row.sessions.filter((one) => !turnOf(one.id))];
   return h("div.again", {}, h("div.over", {}, h("span.grow", {}, "Pick up again"), steps > 0 && `28 days, ${count(steps, "step")}`),
     others.map(([turn, owner, title]) => button({ key: `help-${turn.session}`, class: `pick ${turn.asks ? "asks" : ""}`, onclick: () => goSession(owner.id, turn.session) }, h("b.cut", {}, `For ${owner.name}`), h("span.what.cut", {}, turn.asks || title), h("i.dot"), h("small", {}, turn.asks ? "Asks" : lasts(turn.began_ms)))),
@@ -220,7 +220,7 @@ function ending(turn, last) {
     return h("div.trouble", {}, icon("x", 18, { heavy: true }), h("div", {}, h("b", {}, "This did not work"), h("p", {}, turn.error ? `${turn.error} Your message is still here.` : "Nobody said why. Your message is still here."),
       free && h("div.acts", {}, key ? small("Change key", () => goSettings("models"), true) : small("Try again", again, true), key && small("Try again", again), small("Use another model", (event) => openMenu(event, { kind: "model", whose: "bot" })))));
   }
-  if (turn.state === "stopped") return h("div.stopped", {}, h("p", {}, "Stopped by you"), free && h("div.acts", {}, small("Go on", () => send("Go on.", []), true), undoOf(turn)));
+  if (turn.state === "stopped" || turn.state === "cut") return h("div.stopped", {}, h("p", {}, turn.state === "cut" ? "Cut short, because Bloody closed" : "Stopped by you"), free && h("div.acts", {}, small("Go on", () => send("Go on.", []), true), undoOf(turn)));
   return [turn.error && h("p.quiet", {}, turn.error), turn.unfinished && free && h("div.acts.go-on", {}, small("Go on", () => send("Go on.", []), true), !phone() && h("kbd", {}, "Ctrl Enter")), !turn.answer_text && !turn.error && h("p.quiet", {}, "Done, without a word"),
     h("div.after", {}, iconButton("copy", "Copy the answer", () => copyText(turn.answer_text), 15), free && iconButton("retry", "Try again", again, 15), free && iconButton("pen", "Edit your message", editLast, 15), h("small", {}, `${turn.model ? `${modelName(configOf(openBot()), turn.model)}, ` : ""}${turn.spent ? `${turn.spent}, ` : ""}${agoWords(turn.ended_ms)}`))];
 }
@@ -286,7 +286,7 @@ function head() {
   return h("header.head", {}, !S.side && iconButton("side", "Show the sidebar, Ctrl B", () => { S.side = true; render(); }), button({ class: "bot", title: `Open ${bot.name}’s page`, onclick: () => goPage(bot.id) }, face(bot.shape, 24, mood), bot.name), h("span.title.cut", {}, title), h("span.grow"), changes);
 }
 
-const queue = () => (S.talk?.queue ?? []).map((one, i) => h("div.waiting", { key: `waits-${one.id}` }, h("span.cut.grow", {}, one.text), busy() ? h("small", {}, i ? "Then" : "Next") : !i && button({ class: "word", onclick: () => sendWaiting(one.id) }, "Send now"), iconButton("pen", "Edit this message", () => unqueue(one.id, true), 15), iconButton("x", "Do not send it", () => unqueue(one.id), 15)));
+const queue = () => (S.talk?.queue ?? []).map((one, i) => h("div.waiting", { key: `waits-${one.id}` }, h("span.cut.grow", {}, one.text), busy() && !one.held ? h("small", {}, i && !S.talk.queue[i - 1].held ? "Then" : "Next") : [h("small", {}, "Waiting"), button({ class: "word", onclick: () => sendWaiting(one.id) }, busy() ? "Send next" : "Send now")], iconButton("pen", "Edit this message", () => unqueue(one.id, true), 15), iconButton("x", "Do not send it", () => unqueue(one.id), 15)));
 
 export function session() {
   const talk = S.talk, turns = [...(talk?.turns ?? [])], ask = talk?.asks[0];

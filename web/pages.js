@@ -1,6 +1,6 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ago, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, forget, fresh, go, goBot, goPage, goSession, goSettings, hasModel, hasRule, info, jobOf, loadBot, loadHome, makeBot, mate, modelName, moodOf, phone, rename, render, saveBot, saveJob, saveNote, saveRules, setting, showProvider, tell, tryCommand, turnOf, unlock } from "/app.js";
+import { S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, forget, fresh, go, goBot, goPage, goSession, goSettings, hasDraft, hasModel, hasRule, info, jobOf, loadBot, loadHome, makeBot, mate, modelName, moodOf, phone, rename, render, saveBot, saveJob, saveNote, saveRules, setting, showProvider, tell, tryCommand, turnOf, unlock } from "/app.js";
 import { DAYS, TABS, chosen, countModels, folderDialog, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { approvalsName, approvalsNote, chip, helps, phoneBotStart, phoneHome, session, start } from "/talk.js";
 
@@ -18,8 +18,8 @@ function botRow(row) {
 
 function sessionRow(one, bot) {
   if (S.edit?.kind === "rename" && S.edit.id === one.id) return field({ key: `${one.id}-name`, class: "renames", value: S.edit.text, "aria-label": "Name of the session", ref: focused, oninput: (event) => { S.edit.text = event.target.value; }, onkeydown: enter(() => rename(bot, one.id, S.edit.text)), onblur: () => { if (S.edit?.id === one.id) rename(bot, one.id, S.edit.text); } });
-  const on = one.id === S.route.id && S.route.page === "talk", turn = turnOf(one.id), unseen = S.unseen.has(one.id), more = (event) => openMenu(event, { kind: "session", id: one.id, bot });
-  return h("div.row.session-row", { key: one.id, class: `${on ? "on" : ""} ${unseen ? "unseen" : ""}`, oncontextmenu: more }, button({ class: "open", "aria-current": on ? "true" : undefined, onclick: () => goSession(bot, one.id) }, h("span.cut.grow", { title: one.title }, one.title), (turn || unseen) && h("i.dot", { class: turn ? "" : "quiet" }), h("small", { class: turn?.asks ? "asks" : "" }, turn ? (turn.asks ? "Asks" : lasts(turn.began_ms)) : ago(one.updated_ms))),
+  const on = one.id === S.route.id && S.route.page === "talk", turn = turnOf(one.id), waits = S.home.waiting.includes(one.id), unseen = S.unseen.has(one.id), more = (event) => openMenu(event, { kind: "session", id: one.id, bot });
+  return h("div.row.session-row", { key: one.id, class: `${on ? "on" : ""} ${unseen ? "unseen" : ""}`, oncontextmenu: more }, button({ class: "open", "aria-current": on ? "true" : undefined, onclick: () => goSession(bot, one.id) }, h("span.cut.grow", { title: one.title }, one.title), (turn || unseen) && h("i.dot", { class: turn ? "" : "quiet" }), h("small", { class: turn?.asks ? "asks" : "" }, turn ? (turn.asks ? "Asks" : lasts(turn.began_ms)) : waits ? "Waiting" : !on && hasDraft(bot, one.id) ? "Draft" : ago(one.updated_ms))),
     button({ class: "sign more", "aria-label": "Rename or delete", title: "Rename or delete", onclick: more }, icon("dots", 15)));
 }
 
@@ -248,7 +248,7 @@ function toast() {
   const t = S.toast;
   if (!t) return undefined;
   const shut = () => { S.toast = undefined; render(); };
-  return h("div.toast", { key: "toast", role: t.bad ? "alert" : "status", class: t.bad ? "bad" : "" }, t.bot ? face(mate(t.bot).bot.shape, 24, t.mood) : t.bad && icon("x", 16, { heavy: true }), h("span.words", { class: t.title ? "two" : "" }, t.title && h("b.cut", {}, t.title), t.title ? h("span.cut", {}, t.text) : t.text), t.undo && small("Undo", () => { shut(); t.undo(); }), t.open && small("Open", () => { shut(); t.open(); }), iconButton("x", "Close this message", shut, 14));
+  return h("div.toast", { key: "toast", role: t.bad ? "alert" : "status", class: t.bad ? "bad" : "" }, t.bot ? face(mate(t.bot).bot.shape, 24, t.mood) : t.bad && icon("x", 16, { heavy: true }), h("span.words", { class: t.title ? "two" : "" }, t.title && h("b.cut", {}, t.title), t.title ? h("span.cut", {}, t.text) : t.text), t.undo && small(t.word ?? "Undo", () => { shut(); t.undo(); }), t.open && small("Open", () => { shut(); t.open(); }), iconButton("x", "Close this message", shut, 14));
 }
 
 export function page() {

@@ -12,6 +12,7 @@ Bloody is young, and has been run on Windows 11 only.
 - **Bots.** Say what a bot is for, and it works that way. It notes what it learns, and you can read and change every note.
 - **Questions.** A bot asks before a command or a change, and shows the change line by line. Answer in words if you want something else. Rules such as "always allow `git status`" save the next question. Each question says why it is asked, and Settings shows what would happen to a command before a bot tries it.
 - **Undo.** Every file that a session changed is listed, with a way back for one or for all.
+- **Nothing gets lost.** What you were writing is still there after a restart, with its files. A message that waited for its turn waits on until you send it.
 - **Together.** Write `@Scout` in a message, and Scout helps with it in the same session.
 - **By itself.** Give a bot a job for every hour, every day or some weekdays. It runs while Bloody is open.
 - **Everywhere.** The window, a browser, a phone and the terminal show the same bots and sessions.

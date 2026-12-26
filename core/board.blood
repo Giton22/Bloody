@@ -15,6 +15,8 @@ pub struct Waiting {
     pub files: Vec<Attached> = [],
     /// Where the session worked when the message was written, or "" for wherever it works now.
     pub folder: str = "",
+    /// The turn before it was cut short, so it goes only when the person says so.
+    pub held: bool = false,
 }
 
 /// A session with a turn right now.
@@ -135,6 +137,14 @@ pub shareable service Board {
     fn unqueue(session: str, id: u64) -> Option<Waiting>
     /// Undoes `unqueue`. The message waits again where it was, whether or not the session works.
     fn put_back(session: str, message: Waiting)
+    /// Brings back a message from before a restart.
+    fn hold(bot: str, session: str, message: Waiting)
+    /// Keeps everything that waits in a session from going by itself.
+    fn hold_back(session: str)
+    /// Lets a message go by itself again.
+    fn let_go(session: str, id: u64)
+    /// Every session in which something waits.
+    fn waiting() -> Vec<Held>
     fn stop(session: str)
     fn stopping(session: str) -> bool
     fn view(session: str) -> LiveView
@@ -192,9 +202,10 @@ pub layer Board.Memory: Board {
             let slot = s.slots.get(session) ?? Slot {}
             let left = std.mem.take(mut slot.view.queue)
             let next: Option<Waiting> = .None
-            if go_on && !slot.stop && !s.closing && !left.is_empty() {
-                next = .Some(left[0].clone())
-                left = [left[i].clone() for i in 1..left.len()]
+            if go_on && !slot.stop && !s.closing {
+                let rest: Vec<Waiting> = []
+                for message in left { if next is .None && !message.held { next = .Some(message.clone()) } else { rest.push(message.clone()) } }
+                left = move rest
             }
             slot.view = LiveView { busy: next is .Some(_), began_ms: if next is .Some(_) { now_ms } else { 0 }, queue: move left, error: error.clone() }
             slot.answers = Map.new()
@@ -294,8 +305,39 @@ pub layer Board.Memory: Board {
     fn put_back(session: str, message: Waiting) {
         state.with { mut s =>
             let slot = s.slots.get(session) ?? Slot {}
-            slot.view.queue = in_place(slot.view.queue, message)
+            slot.view.queue = in_place(slot.view.queue, Waiting { held: message.held || !slot.view.busy, ..message.clone() })
             s.slots.insert(session.clone(), move slot)
+        }
+    }
+    fn hold(bot: str, session: str, message: Waiting) {
+        state.with { mut s =>
+            let slot = s.slots.get(session) ?? Slot {}
+            if slot.bot.is_empty() { slot.bot = bot.clone() }
+            slot.view.queue = in_place(slot.view.queue, Waiting { held: true, ..message.clone() })
+            // Its number stays taken.
+            s.next_id = std.num.max(s.next_id, message.id + 1)
+            s.slots.insert(session.clone(), move slot)
+        }
+    }
+    fn hold_back(session: str) {
+        state.with { mut s =>
+            let slot = s.slots.get(session) ?? Slot {}
+            for i in 0..slot.view.queue.len() { slot.view.queue[i].held = true }
+            s.slots.insert(session.clone(), move slot)
+        }
+    }
+    fn let_go(session: str, id: u64) {
+        state.with { mut s =>
+            let slot = s.slots.get(session) ?? Slot {}
+            for i in 0..slot.view.queue.len() { if slot.view.queue[i].id == id { slot.view.queue[i].held = false } }
+            s.slots.insert(session.clone(), move slot)
+        }
+    }
+    fn waiting() -> Vec<Held> {
+        state.with { s =>
+            let found: Vec<Held> = []
+            s.slots.for_each { session, slot => if !slot.view.queue.is_empty() { found.push(Held { bot: slot.bot.clone(), session: session.clone(), queue: slot.view.queue.clone() }) } }
+            found
         }
     }
     fn unqueue(session: str, id: u64) -> Option<Waiting> {
@@ -502,6 +544,7 @@ pub fn run_claimed(home: Home, first: Turn)
         let steps = close_turn(own, turn.session, state, error, unfinished, used)
         let said = answer_of(steps)
         let quiet = turn.by_itself && std.text.ascii_lower_str(said.trim()).starts_with("nothing to report")
+        if state != "done" { Board.hold_back(turn.session) }
         let next = Board.finish(turn.session, "", state == "done" && !unfinished, std.sys.Clock.wall().ns / 1000000)
         if next is .Some(waiting) {
             turn = Turn { text: waiting.text.clone(), files: waiting.files.clone(), by_itself: false, workspace: if waiting.folder.is_empty() { turn.workspace.clone() } else { waiting.folder.clone() }, ..turn.clone() }

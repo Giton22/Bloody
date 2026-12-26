@@ -1,0 +1,104 @@
+/// What a person wrote and nobody answered yet: drafts, and messages that waited for a turn when Bloody closed.
+/// Nothing in here is ever sent without a new yes.
+namespace bloody
+
+/// A message that is written again: one that waits, or the last one. What was in the field before comes back afterwards.
+@derive(std.Json, Eq)
+pub struct Redo {
+    /// The message that waited, as it was.
+    pub waited: Option<Waiting> = .None,
+    pub text: str = "",
+    pub files: Vec<Attached> = [],
+    /// The folder that was chosen before.
+    pub folder: str = "",
+}
+
+/// What a person typed and did not send. Without a session it is for a new one.
+@derive(std.Json, Eq)
+pub struct Unsent {
+    pub bot: str,
+    pub session: str = "",
+    pub text: str = "",
+    pub files: Vec<Attached> = [],
+    pub folder: str = "",
+    pub redo: Option<Redo> = .None,
+}
+
+pub fn Unsent.is_blank(one: Unsent) -> bool { one.text.trim().is_empty() && one.files.is_empty() && one.redo is .None }
+
+pub fn find_unsent(list: Vec<Unsent>, bot: str, session: str) -> Option<Unsent> {
+    for one in list { if one.bot == bot && one.session == session { return .Some(one.clone()) } }
+    .None
+}
+
+/// Puts a draft in the place of the one for the same session. A blank one only takes the old one away.
+pub fn put_unsent(mut list: Vec<Unsent>, one: Unsent) {
+    let at = list.len()
+    for i in 0..list.len() { if list[i].bot == one.bot && list[i].session == one.session { at = i } }
+    if at < list.len() {
+        if one.is_blank() { list = [list[i].clone() for i in 0..list.len() if i != at] } else if list[at] != one { list[at] = one.clone() }
+    } else if !one.is_blank() { list.push(one.clone()) }
+}
+
+/// The drafts from before. One for a session that is gone moves to the start page of its bot.
+pub fn load_unsent(home: Home) -> Vec<Unsent> needs { std.sys.Fs } {
+    let saved = std.json.decode<Vec<Unsent>>(std.sys.Fs.read_text(home.unsent_path()) ?? "") ?? []
+    let list: Vec<Unsent> = []
+    for one in saved { if one.session.is_empty() || session_stamp(home.of(one.bot), one.session).0 > 0 { put_unsent(mut list, one) } }
+    for one in saved {
+        if one.session.is_empty() || session_stamp(home.of(one.bot), one.session).0 > 0 { continue }
+        let there = find_unsent(list, one.bot, "") ?? Unsent { bot: one.bot.clone(), folder: one.folder.clone() }
+        there.text = if there.text.trim().is_empty() { one.text.clone() } else if one.text.trim().is_empty() { there.text.clone() } else { "${there.text}\n\n${one.text}" }
+        for file in one.files { if !there.files.contains(file) { there.files.push(file.clone()) } }
+        put_unsent(mut list, there)
+    }
+    list
+}
+
+pub fn save_unsent(home: Home, list: Vec<Unsent>) needs { std.sys.Fs } fails { std.sys.IoError } { save_json(home.unsent_path(), list)? }
+
+/// The messages that wait in one session.
+@derive(std.Json, Eq)
+pub struct Held {
+    pub bot: str,
+    pub session: str,
+    pub queue: Vec<Waiting> = [],
+}
+
+priv fn load_held(home: Home) -> Vec<Held> needs { std.sys.Fs } {
+    std.json.decode<Vec<Held>>(std.sys.Fs.read_text(home.waiting_path()) ?? "") ?? []
+}
+
+/// Brings back the messages that waited when Bloody closed. They stay where they are until the person sends them.
+pub fn restore_waiting(home: Home) needs { std.sys.Fs, Board } {
+    for held in load_held(home) {
+        if session_stamp(home.of(held.bot), held.session).0 == 0 { continue }
+        for message in held.queue { Board.hold(held.bot, held.session, message) }
+    }
+}
+
+/// Writes down what waits whenever it changes, until the board closes.
+pub fn keep_waiting(home: Home) needs { std.sys.Fs, std.sys.Clock, Board } {
+    let last = load_held(home)
+    let mine: Vec<str> = []
+    loop {
+        // A look after the board has closed sees the last change too.
+        let over = Board.closing()
+        let now = Board.waiting()
+        for held in now { if !mine.contains(held.session) { mine.push(held.session.clone()) } }
+        if now != last {
+            save_waiting(home, now, mine)
+            last = now
+        }
+        if over { return }
+        std.sys.Clock.sleep(std.time.millis(150))
+    }
+}
+
+/// `mine` names the sessions that this program looks after. Another one may have some of its own.
+priv fn save_waiting(home: Home, now: Vec<Held>, mine: Vec<str>) needs { std.sys.Fs } {
+    let all = [held.clone() for held in load_held(home) if !mine.contains(held.session)]
+    for held in now { all.push(held.clone()) }
+    // The next change tries again.
+    let _ = try save_json(home.waiting_path(), all)
+}

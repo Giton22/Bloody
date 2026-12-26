@@ -15,10 +15,14 @@ const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 writeFileSync(join(home, "config.json"), JSON.stringify({ port }));
 
 const model = spawn(process.execPath, [join(root, "tools/fake-model.mjs"), String(port + 1)], { stdio: "ignore" });
-const gateway = spawn(program, [], { cwd: work, env: { ...process.env, BLOODY_HOME: home } });
-let printed = "";
-gateway.stdout.on("data", (d) => (printed += d));
-gateway.stderr.on("data", (d) => (printed += d));
+let gateway, printed;
+function begin() {
+  printed = "";
+  gateway = spawn(program, [], { cwd: work, env: { ...process.env, BLOODY_HOME: home } });
+  gateway.stdout.on("data", (d) => (printed += d));
+  gateway.stderr.on("data", (d) => (printed += d));
+}
+begin();
 
 async function until(what, check) {
   for (const end = Date.now() + 15000; Date.now() < end; await pause(50)) {
@@ -165,6 +169,19 @@ try {
   assert.equal((await call("/api/bots/bloody/sessions/..%2f..%2fconfig")).status, 400);
   assert(!readFileSync(join(home, "config.json"), "utf8").includes(token));
   console.log("ok  bad session names");
+
+  const cut = await send("slow one two three four five six seven eight nine ten");
+  await until("it answers", async () => (await talk(cut)).busy);
+  await send("and this", { session: cut });
+  await until("the message is written down", () => existsSync(join(home, "waiting.json")) && readFileSync(join(home, "waiting.json"), "utf8").includes("and this"));
+  gateway.kill();
+  await new Promise((done) => gateway.once("exit", done));
+  begin();
+  await until("the gateway starts again", () => /#\S+/.test(printed));
+  const after = await until("the message is back", async () => { const page = await talk(cut); return page.queue.length && page; });
+  assert.deepEqual([after.busy, after.queue[0].text, after.queue[0].held, last(after).state], [false, "and this", true, "cut"]);
+  assert((await get("home")).waiting.includes(cut));
+  console.log("ok  a message that waited comes back after a crash, and is not sent by itself");
 } finally {
   gateway.kill();
   model.kill();

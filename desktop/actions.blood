@@ -166,13 +166,20 @@ pub fn composer_id(s: State) -> ui.Id {
     if s.session.is_empty() { talk.child("start").child("composer-place").child("field").child("composer").child("write").child("area") } else { talk.child("main").child("foot").child("composer").child("write").child("area") }
 }
 
-priv fn keep_unsent(mut s: State) {
-    let key = "${s.bot}/${s.session}"
-    if s.composer.is_blank() && s.files.is_empty() && s.redo is .None { let _ = s.unsent.remove(key) } else { s.unsent.insert(key, Unsent { text: s.composer.text.clone(), files: s.files.clone(), redo: s.redo.clone() }) }
+/// What is in the field right now.
+priv fn unsent_now(s: State) -> bloody.Unsent { bloody.Unsent { bot: s.bot.clone(), session: s.session.clone(), text: s.composer.text.clone(), files: s.files.clone(), folder: s.folder.clone(), redo: s.redo.clone() } }
+
+pub fn keep_unsent(mut s: State) { let now = unsent_now(s); bloody.put_unsent(mut s.unsent, now) }
+
+/// Writes the drafts down, so that closing the window loses nothing.
+pub fn save_drafts(mut s: State) needs { std.sys.Fs } {
+    if s.unsent == s.unsent_saved { return }
+    if (try bloody.save_unsent(s.home, s.unsent)) is .Ok(_) { s.unsent_saved = s.unsent.clone() }
 }
 
-priv fn take_unsent(mut s: State) {
-    let kept = s.unsent.lookup("${s.bot}/${s.session}") ?? Unsent { text: "", files: [] }
+pub fn take_unsent(mut s: State) {
+    let kept = bloody.find_unsent(s.unsent, s.bot, s.session) ?? bloody.Unsent { bot: "" }
+    if !kept.folder.is_empty() { s.folder = kept.folder.clone() }
     write_down(mut s, kept.text, kept.files)
     s.redo = kept.redo.clone()
     s.typing = false
@@ -187,7 +194,7 @@ priv fn write_down(mut s: State, text: str, files: Vec<bloody.Attached>) {
 /// Puts a message into the field to change it. What is in there already comes back afterwards.
 priv fn begin_redo(mut s: State, text: str, files: Vec<bloody.Attached>, waited: Option<bloody.Waiting>, mut cmds: ui.Cmds<Msg>) needs { bloody.Board } {
     if s.redo is .Some(_) { end_redo(mut s, true) }
-    s.redo = .Some(Redo { waited: waited.clone(), text: s.composer.text.clone(), files: s.files.clone(), folder: s.folder.clone() })
+    s.redo = .Some(bloody.Redo { waited: waited.clone(), text: s.composer.text.clone(), files: s.files.clone(), folder: s.folder.clone() })
     if waited is .Some(message) { if !message.folder.is_empty() { s.folder = message.folder.clone() } }
     write_down(mut s, text, files)
     cmds.focus(composer_id(s))
@@ -201,6 +208,28 @@ priv fn end_redo(mut s: State, unchanged: bool) needs { bloody.Board } {
     if unchanged { if redo.waited is .Some(message) { bloody.Board.put_back(s.session, message); look(mut s) } }
     if !redo.folder.is_empty() { s.folder = redo.folder.clone() }
     write_down(mut s, redo.text, redo.files)
+}
+
+/// Puts away what was changed in a message, and offers it back if that was some work.
+priv fn drop_redo(mut s: State, mut cmds: ui.Cmds<Msg>) needs { bloody.Board } {
+    let .Some(open) = s.redo else { return }
+    let was = if open.waited is .Some(message) { message.text.clone() } else if s.turns.is_empty() { "" } else { s.turns[s.turns.len() - 1].text.clone() }
+    let now = unsent_now(s)
+    end_redo(mut s, true)
+    if !now.text.trim().is_empty() && now.text.trim() != was.trim() { tell(mut s, "Your change is put away", .Words { was: now }) }
+    cmds.focus(composer_id(s))
+}
+
+/// Puts words back into the field that something else took the place of.
+priv fn bring_back(mut s: State, was: bloody.Unsent, mut cmds: ui.Cmds<Msg>) needs { bloody.Board } {
+    if was.bot != s.bot || was.session != s.session || s.redo is .Some(_) { bloody.put_unsent(mut s.unsent, was); return }
+    let open = was.redo.clone()
+    if open is .Some(redo) { if redo.waited is .Some(message) { if bloody.Board.unqueue(s.session, message.id) is .None { open = .None } } }
+    write_down(mut s, was.text, was.files)
+    s.redo = move open
+    if !was.folder.is_empty() { s.folder = was.folder.clone() }
+    look(mut s)
+    cmds.focus(composer_id(s))
 }
 
 /// Closes what is open on a page, and saves what is written there. Only Escape and "Cancel" throw it away.
@@ -301,6 +330,7 @@ priv fn send(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
     let place: u64 = 0
     let again = false
     if s.redo is .Some(redo) { if redo.waited is .Some(message) { place = message.id } else { again = true } }
+    let from = s.session.clone()
     // What could not be sent stays where it was written.
     if !send_text(mut s, text, s.files.clone(), s.folder.clone(), queue, looks, place, again) { return }
     let wide = s.composer.wide
@@ -308,7 +338,8 @@ priv fn send(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
     s.files = []
     end_redo(mut s, false)
     s.typing = s.typing && !s.composer.is_blank()
-    let _ = s.unsent.remove("${s.bot}/${s.session}")
+    bloody.put_unsent(mut s.unsent, bloody.Unsent { bot: s.bot.clone(), session: from })
+    keep_unsent(mut s)
     cmds.focus(composer_id(s))
 }
 
@@ -555,6 +586,7 @@ priv fn take_back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.
             if at >= s.rules.len() { rules.push(rule.clone()) }
             write_rules(mut s, move rules)
         },
+        .Words(was) => bring_back(mut s, was, mut cmds),
     }
 }
 
@@ -578,7 +610,7 @@ priv fn back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, bloody.Bo
     else if s.page != .Talk { s.page = .Talk; cmds.focus(composer_id(s)) }
     else if s.covers() { s.show_changes = false }
     else if s.question() is .Some(open) { decide(mut s, open.id, "no") }
-    else if s.redo is .Some(_) { end_redo(mut s, true); cmds.focus(composer_id(s)) }
+    else if s.redo is .Some(_) { drop_redo(mut s, mut cmds) }
     else if s.live.busy { bloody.Board.stop(s.session) }
     else if s.show_changes { s.show_changes = false }
 }
@@ -633,6 +665,9 @@ priv fn tick(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
             s.account = Account { choice: s.account.choice.clone(), address: s.account.address.clone(), keys: bloody.key_state(s.home, s.config, s.account.choice) ?? bloody.KeyState {} }
         } else { s.account.problem = refused; s.account.change = true }
     }
+    if s.now_ms > s.unsent_ms + 1000 { s.unsent_ms = s.now_ms; if s.page == .Talk { keep_unsent(mut s) }; save_drafts(mut s) }
+    let waits = [held.session.clone() for held in bloody.Board.waiting() if held.queue.any({ message => message.held })]
+    if waits != s.waits { s.waits = move waits }
     if s.palette { let found = bloody.Board.found(); if !found.loading && found.query == s.search.trim() { s.hits = found.hits.clone() } }
     let running = bloody.Board.running()
     let next = bloody.Board.view(s.session)
@@ -741,9 +776,16 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             }
             look(mut s)
         },
-        .SendNow(id) => if bloody.Board.unqueue(s.session, id) is .Some(message) { if !send_text(mut s, message.text, message.files, message.folder, queue, looks) { bloody.Board.put_back(s.session, message) } },
-        .Suggest(text) => { let now = s.now_ms; s.composer.anchor = 0; s.composer.caret = s.composer.text.len(); s.composer.insert(text, now); cmds.focus(composer_id(s)) },
-        .DropEdit => { end_redo(mut s, true); cmds.focus(composer_id(s)) },
+        .SendNow(id) => if s.live.busy { bloody.Board.let_go(s.session, id); look(mut s) } else if bloody.Board.unqueue(s.session, id) is .Some(message) { if !send_text(mut s, message.text, message.files, message.folder, queue, looks) { bloody.Board.put_back(s.session, message) } },
+        .Suggest(text) => {
+            if !s.composer.is_blank() && s.composer.text != text { let was = unsent_now(s); tell(mut s, "Your draft made room", .Words { was }) }
+            let now = s.now_ms
+            s.composer.anchor = 0
+            s.composer.caret = s.composer.text.len()
+            s.composer.insert(text, now)
+            cmds.focus(composer_id(s))
+        },
+        .DropEdit => drop_redo(mut s, mut cmds),
 
         .Unfold(id) => {
             let kept = [open.clone() for open in s.unfolded if open != id]

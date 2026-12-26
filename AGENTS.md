@@ -10,6 +10,7 @@
 4. `Board` holds what is live: steps, open questions, queues, news and helpers. The front ends read it several times a second.
 5. `core/view.blood` turns saved entries and live steps into what a person sees: Markdown, names of tools, times. The window, the browser and the terminal draw the same, so change wording there. `Tail` holds the open turn, so the window draws it many times a second without reading the session again.
 6. `note_change` keeps the old text of a file before a tool changes it. `undo_changes` puts it back, for one turn or for all, unless somebody else changed the file since.
+7. `core/unsent.blood` keeps drafts of the window in `unsent.json` and messages that wait in `waiting.json`. The browser keeps its own drafts. After a stop, a failure or a restart a waiting message is `held`: it goes only when the person says so. Never send one by itself.
 
 `core/bots.blood` has the bots, `core/jobs.blood` what they do by themselves. A `Home` opened with `of(bot)` points at the files of that bot.
 

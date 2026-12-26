@@ -66,7 +66,8 @@ export async function act(what, order = {}) {
   try { return await call(`/api/do/${what}`, order); } catch (problem) { complain(problem.message); return undefined; }
 }
 
-export function tell(text, undo) { toast({ text, undo, until: Date.now() + (undo ? 8000 : 2500) }); }
+/** `undo` is what the button does, and `word` is what it says. */
+export function tell(text, undo, word = "Undo") { toast({ text, undo, word, until: Date.now() + (undo ? 8000 : 2500) }); }
 export function complain(text) { toast({ text, bad: true, until: Date.now() + 8000 }); }
 function toast(next) { S.toast = next; render(); setTimeout(() => { if (S.toast === next) { S.toast = undefined; render(); } }, next.until - Date.now()); }
 
@@ -146,11 +147,17 @@ export const goSettings = (tab = phone() ? "" : "models") => go(`/settings${tab 
 export const fresh = () => go(`/${S.route.bot || "bloody"}`);
 
 const draftKey = (r = S.route) => `${r.bot}/${r.id}`;
-function keepDraft() {
-  const drafts = read("drafts", {});
-  if (S.text.trim()) drafts[draftKey()] = S.text; else delete drafts[draftKey()];
+/** What was written and not sent, with its files and the folder that was chosen for it. */
+export function draftOf(key) { const kept = read("drafts", {})[key]; return typeof kept === "string" ? { text: kept, files: [], folder: "" } : kept; }
+function saveDraft(key, { text, files, folder }) {
+  const drafts = read("drafts", {}), ready = plain(files.filter((file) => !file.loading));
+  if (text.trim() || ready.length) drafts[key] = { text, files: ready, folder }; else delete drafts[key];
   write("drafts", drafts);
 }
+/** While a message is being changed, what stood in the field before is the draft. */
+const keepDraft = (key = draftKey()) => saveDraft(key, S.redo ?? S);
+const nothing = { text: "", files: [], folder: "" };
+export const hasDraft = (bot, id) => Boolean(draftOf(`${bot}/${id}`));
 
 function arrive() {
   const parts = location.hash.slice(1).split("/").filter(Boolean), was = S.route;
@@ -165,9 +172,9 @@ function arrive() {
   }
   // Only a phone has a page with every bot. On a wide window the sidebar shows them.
   if (next.page === "home" && !phone()) next.page = "talk";
-  const moved = next.bot !== was.bot || next.id !== was.id || next.page !== was.page || next.part !== was.part || next.tab !== was.tab;
+  const moved = !begun || next.bot !== was.bot || next.id !== was.id || next.page !== was.page || next.part !== was.part || next.tab !== was.tab;
   finish(was);
-  if (moved && was.id && S.redo) { redos.set(was.id, { redo: S.redo, text: S.text, files: S.files }); const drafts = read("drafts", {}); if (S.redo.text.trim()) drafts[draftKey(was)] = S.redo.text; else delete drafts[draftKey(was)]; write("drafts", drafts); }
+  if (moved && was.id && S.redo) redos.set(was.id, { redo: S.redo, text: S.text, files: S.files, folder: S.folder });
   S.route = next;
   S.menu = S.palette = S.edit = undefined;
   S.drawer = false;
@@ -177,11 +184,11 @@ function arrive() {
     if (moved) {
       // What was typed while the first message was on its way belongs to the session that it began.
       const typed = !was.id && next.id && S.sent?.id === next.id ? { text: S.text, files: S.files } : {};
-      if (typed.text) { const drafts = read("drafts", {}); delete drafts[draftKey(was)]; write("drafts", drafts); }
-      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: "", changes: undefined, showChanges: false, file: "", files: draftKey(was) === draftKey(next) ? S.files : [], text: read("drafts", {})[draftKey(next)] ?? "", redo: undefined, typing: false, ...typed, ...redos.get(next.id) });
+      if (typed.text !== undefined) saveDraft(draftKey(was), nothing);
+      const draft = draftOf(draftKey(next)) ?? nothing;
+      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: "", changes: undefined, showChanges: false, file: "", files: begun && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: draft.folder || pickFolder(next), redo: undefined, typing: false, ...typed, ...redos.get(next.id) });
       redos.delete(next.id);
       S.unfolded.clear();
-      S.folder = pickFolder();
     }
     if (next.id) { see(next.id); loadTalk(); }
   }
@@ -215,8 +222,8 @@ export function jobOf({ job, clock, minute }) {
   return { ...job, text: job.text.trim(), at: job.days === "hourly" ? Math.min(Math.max(Number(minute) || 0, 0), 59) : (hour || 0) * 60 + (late || 0) };
 }
 
-const pickFolder = () => {
-  const own = openBot().folder, open = S.route.id && info(S.route.id)?.folder;
+const pickFolder = (at = S.route) => {
+  const own = mate(at.bot).bot.folder, open = at.id && info(at.id)?.folder;
   const latest = bots().flatMap((row) => row.sessions).sort((a, b) => b.updated_ms - a.updated_ms)[0]?.folder;
   return (open || own || read("folder", "") || latest || S.home?.workspace || "").replaceAll("\\", "/");
 };
@@ -292,13 +299,13 @@ export async function loadTalk(from) {
   } finally { loading = false; if (missed) { missed = false; loadTalk(S.talk?.from); } }
 }
 /** The open session was deleted on another device. What was being written stays. */
-function gone(bot, id, { text, files } = S) {
+function gone(bot, id, { text, files, folder } = S.redo && !S.redo.waited ? S.redo : S) {
   if (S.route.id !== id) return;
   S.redo = undefined;
-  S.text = "";
-  if (text.trim()) { const drafts = read("drafts", {}); drafts[`${bot}/`] = text; write("drafts", drafts); }
+  Object.assign(S, { text: "", files: [] });
+  const there = draftOf(`${bot}/`) ?? nothing;
+  saveDraft(`${bot}/`, { text: [there.text, text].filter((one) => one.trim()).join("\n\n"), files: [...there.files, ...files], folder: there.folder || folder });
   go(`/${bot}`, true);
-  if (files.length) S.files = files;
   loadHome().catch(() => {});
   tell("This session was deleted on another device", async () => { if (await act("restore-session", { bot, session: id })) { await loadHome(); goSession(bot, id); } });
 }
@@ -380,7 +387,7 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
     if (S.route.id !== id || S.route.bot !== bot) { complain(problem.message); return false; }
     if (again && talk) S.talk = talk;
     if (own) { S.text = text; S.files = files; S.redo = redo; S.folder = folder; }
-    if (problem.status === 410) gone(bot, id, { text, files }); else complain(problem.message);
+    if (problem.status === 410) gone(bot, id, { text, files, folder }); else complain(problem.message);
     render();
     return false;
   }
@@ -413,22 +420,37 @@ export async function unqueue(id, edit) {
   const message = await act("unqueue", { session: S.route.id, number: id });
   if (message && edit) change(message.text, message.files, { waited: id, message });
   loadTalk();
+  loadHome().catch(() => {});
 }
 /** Puts a message into the field again. What stood there comes back afterwards. */
-function change(text, files, more) { S.redo = { text: S.text, files: S.files, folder: S.folder, ...more }; S.text = text; S.files = files; S.folder = more.message?.folder || S.folder; if (S.talk?.asks.length) S.typing = true; focusWrite(); }
+function change(text, files, more) { S.redo = { text: S.text, files: S.files, folder: S.folder, first: text, count: files.length, ...more }; S.text = text; S.files = files; S.folder = more.message?.folder || S.folder; if (S.talk?.asks.length) S.typing = true; focusWrite(); }
 export async function cancelRedo() {
   const { redo } = S;
   if (!redo) return;
+  const { text, files } = S, { id } = S.route, changed = text.trim() && (text !== redo.first || files.length !== redo.count);
   S.text = redo.text; S.files = redo.files; S.folder = redo.folder; S.redo = undefined;
   if (S.typing && !S.text.trim()) S.typing = false;
   if (!phone() && !S.talk?.asks.length) focusWrite(); else render();
   if (redo.waited) { await act("put-back", waited(S.route.id, redo.waited, redo.message)); loadTalk(); }
+  if (changed) tell("Your changes are left out", () => { if (S.route.id === id) bringBack({ text, files }); }, "Bring it back");
 }
+/** Puts something into the field. What had to make room for it comes back with one click. */
+function bringBack(next) {
+  const key = draftKey();
+  const was = { text: S.text, files: S.files, folder: S.folder };
+  Object.assign(S, next);
+  if (S.talk?.asks.length) S.typing = true;
+  focusWrite();
+  if (was.text.trim() && was.text !== S.text) tell("Your draft made room", () => (draftKey() === key ? bringBack(was) : saveDraft(key, was)), "Bring it back");
+}
+export const suggest = (text) => bringBack({ text });
 /** The order that lets a message wait again where it was. */
-const waited = (session, number, { text, files, folder }) => ({ session, number, text, files: plain(files), folder });
-/** Sends a message that still waits after a stop. */
+const waited = (session, number, { text, files, folder, held }) => ({ session, number, text, files: plain(files), folder, held });
+/** Sends a message that waits for the person, or lets it go after the turn that runs. */
 export async function sendWaiting(id) {
-  const session = S.route.id, message = await act("unqueue", { session, number: id });
+  const session = S.route.id;
+  if (busy()) { await act("let-go", { session, number: id }); loadTalk(); loadHome().catch(() => {}); return; }
+  const message = await act("unqueue", { session, number: id });
   if (message && !(await send(message.text, message.files, false, message.folder || S.folder))) { await act("put-back", waited(session, id, message)); loadTalk(); }
 }
 export const focusWrite = () => { render(); requestAnimationFrame(() => { const node = document.getElementById("write"); node?.focus(); node?.setSelectionRange(node.value.length, node.value.length); }); };
@@ -451,7 +473,7 @@ export async function undo(path = "", turn = 0) {
 }
 
 export async function attach(list) {
-  const { bot } = S.route;
+  const { bot } = S.route, key = draftKey();
   for (const file of list) {
     if (file.size > 26214400) { complain(`${file.name} is larger than 25 MB.`); continue; }
     if (file.type.startsWith("image/") && file.size > 8000000) complain(`${file.name} is larger than 8 MB, so the bot will not see it.`);
@@ -459,7 +481,7 @@ export async function attach(list) {
     const chip = { name, picture: file.type.startsWith("image/") ? file.type : "", loading: true };
     S.files = [...S.files, chip];
     render();
-    try { const kept = await call(`/api/bots/${bot}/files/${encodeURIComponent(name)}`, file, true); S.files = S.files.map((one) => (one === chip ? kept : one)); }
+    try { const kept = await call(`/api/bots/${bot}/files/${encodeURIComponent(name)}`, file, true); if (S.files.includes(chip)) S.files = S.files.map((one) => (one === chip ? kept : one)); else if (draftKey() !== key) { const draft = draftOf(key) ?? nothing; saveDraft(key, { ...draft, files: [...draft.files, kept] }); } }
     catch (problem) { S.files = S.files.filter((one) => one !== chip); complain(problem.message); }
     render();
   }
@@ -707,7 +729,7 @@ addEventListener("pagehide", () => {
   if (S.redo) open.push({ session: S.route.id, redo: S.redo });
   for (const { session, redo } of open) if (redo.waited) fetch("/api/do/put-back", { method: "POST", keepalive: true, headers: { authorization: `Bearer ${S.token}` }, body: JSON.stringify(waited(session, redo.waited, redo.message)) });
   redos.clear();
-  if (S.redo) { S.text = S.redo.text; S.files = S.redo.files; S.redo = undefined; }
+  if (S.redo) { S.text = S.redo.text; S.files = S.redo.files; S.folder = S.redo.folder; S.redo = undefined; }
   if (S.route.page === "talk" || S.route.page === "home") keepDraft();
 });
 addEventListener("hashchange", () => { const key = /^#([0-9a-f]{64})$/.exec(location.hash)?.[1]; if (key) { history.replaceState(null, "", "#/"); unlock(key); } });
@@ -715,7 +737,7 @@ addEventListener("keydown", keys);
 addEventListener("resize", () => { const was = phone(); S.wide = innerWidth; S.high = innerHeight; if (was !== phone()) arrive(); render(); });
 addEventListener("focus", () => { if (S.route.id) see(S.route.id); });
 // A phone may throw a page away that nobody looks at.
-document.addEventListener("visibilitychange", () => { if (document.hidden && !S.redo && (S.route.page === "talk" || S.route.page === "home")) keepDraft(); if (!document.hidden && S.home) { if (S.route.id) see(S.route.id); refresh(); } });
+document.addEventListener("visibilitychange", () => { if (document.hidden && (S.route.page === "talk" || S.route.page === "home")) keepDraft(); if (!document.hidden && S.home) { if (S.route.id) see(S.route.id); refresh(); } });
 document.addEventListener("paste", (event) => { const files = [...(event.clipboardData?.files ?? [])]; if (files.length && S.route.page !== "settings" && S.route.page !== "bot") { event.preventDefault(); attach(files); } });
 document.addEventListener("dragover", (event) => event.preventDefault());
 document.addEventListener("drop", (event) => { event.preventDefault(); if (S.route.page === "talk" || S.route.page === "home") attach([...event.dataTransfer.files]); });
