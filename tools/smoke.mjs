@@ -1,7 +1,7 @@
 // Runs the built gateway against the fake model, in throwaway folders.
 // Usage: node tools/smoke.mjs dist/bloody-gateway.exe
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import assert from "node:assert/strict";
@@ -12,10 +12,10 @@ const home = mkdtempSync(join(tmpdir(), "bloody-home-"));
 const work = mkdtempSync(join(tmpdir(), "bloody-work-"));
 const port = 20000 + Math.floor(Math.random() * 20000);
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
-writeFileSync(join(home, "config.json"), JSON.stringify({ model: "fake", base_url: `http://127.0.0.1:${port + 1}/v1`, port }));
+writeFileSync(join(home, "config.json"), JSON.stringify({ port }));
 
 const model = spawn(process.execPath, [join(root, "tools/fake-model.mjs"), String(port + 1)], { stdio: "ignore" });
-const gateway = spawn(program, [], { cwd: work, env: { ...process.env, BLOODY_HOME: home, BLOODY_WEB: join(root, "web") } });
+const gateway = spawn(program, [], { cwd: work, env: { ...process.env, BLOODY_HOME: home } });
 let printed = "";
 gateway.stdout.on("data", (d) => (printed += d));
 gateway.stderr.on("data", (d) => (printed += d));
@@ -33,58 +33,126 @@ try {
   const call = (path, body, key = token) => fetch(`http://127.0.0.1:${port}${path}`, {
     method: body ? "POST" : "GET", headers: { authorization: `Bearer ${key}` }, body: body && JSON.stringify(body),
   });
-  const api = async (path, body) => { const r = await call(`/api/sessions${path}`, body); const t = await r.text(); assert(r.ok, `${path}: ${r.status} ${t}`); return t ? JSON.parse(t) : null; };
-  const idle = (id) => until("the turn ends", async () => { const p = await api(`/${id}`); return !p.live.busy && p; });
-  const asked = (id) => until("an approval", async () => (await api(`/${id}`)).live.approval);
+  const get = async (path, body) => {
+    const reply = await call(`/api/${path}`, body);
+    const text = await reply.text();
+    assert(reply.ok, `${path}: ${reply.status} ${text}`);
+    assert(!/sk-secret/.test(text), `${path} gives the key away`);
+    return JSON.parse(text);
+  };
+  const order = (what, body) => get(`do/${what}`, body);
+  const talk = (id, bot = "bloody") => get(`bots/${bot}/sessions/${id}`);
+  const send = async (text, more = {}) => (await order("send", { text, ...more })).id;
+  const idle = (id, bot) => until("the turn ends", async () => { const page = await talk(id, bot); return !page.busy && page; });
+  const asked = (id, bot) => until("a question", async () => (await talk(id, bot)).asks[0]);
+  const last = (page) => page.turns.at(-1);
 
   const page = await call("/");
   assert.equal(page.status, 200);
   assert.match(page.headers.get("content-security-policy"), /default-src 'self'/);
-  for (const file of ["/app.js", "/style.css"]) assert.equal((await call(file)).status, 200);
-  assert.equal((await call("/api/sessions", undefined, "wrong")).status, 401);
-  assert.equal((await fetch(`http://127.0.0.1:${port}/api/sessions`)).status, 401);
+  for (const file of ["app.js", "kit.js", "talk.js", "pages.js", "menus.js", "style.css", "manifest.webmanifest"]) assert.equal((await call(`/${file}`)).status, 200, file);
+  const font = await call("/assets/HostGrotesk.woff2");
+  assert.deepEqual([font.headers.get("content-type"), (await font.arrayBuffer()).byteLength], ["font/woff2", statSync(join(root, "web/assets/HostGrotesk.woff2")).size]);
+  assert.equal((await call("/assets/HostGrotesk-OFL.txt")).status, 404);
+  assert.equal((await call("/api/home", undefined, "wrong")).status, 401);
+  assert.equal((await fetch(`http://127.0.0.1:${port}/api/home`)).status, 401);
   console.log("ok  pages and token");
 
-  const { id } = await api("", { text: "hello there" });
-  const first = await idle(id);
-  assert.deepEqual(first.entries.map((e) => [e.speaker, e.text]), [["User", "hello there"], ["Agent", "You said: hello there"]]);
-  console.log("ok  a streamed answer is saved");
+  const server = { provider: "compatible", base_url: `http://127.0.0.1:${port + 1}/v1` };
+  const listed = (check) => until("the models", async () => (await get("home")).catalogs.find((c) => c.choice.provider === "compatible" && !c.loading && check(c)));
+  await order("connect", { ...server, key: "bad" });
+  await listed((c) => /refused this key/.test(c.refused));
+  await order("connect", { ...server, key: "sk-secret-0042" });
+  assert((await listed((c) => c.models.length)).models.some((m) => m.id === "fake"));
+  await order("choose-model", { ...server, model: "thinking" });
+  const thinker = await send("run: echo thought");
+  await order("decide", { session: thinker, number: (await asked(thinker)).id, choice: "once" });
+  assert.equal(last(await idle(thinker)).error, "");
+  await send("and again", { session: thinker });
+  assert.equal(last(await idle(thinker)).answer_text, "You said: and again");
+  await order("choose-model", { ...server, model: "fake" });
+  console.log("ok  a key and a model are chosen while it runs, and a thinking model keeps its thoughts");
 
-  await api(`/${id}/messages`, { text: "run: echo yes > made.txt" });
+  const id = await send("hello there");
+  assert.equal(last(await idle(id)).answer_text, "You said: hello there");
+  console.log("ok  an answer is saved");
+
+  await send("run: echo yes > made.txt", { session: id });
   let question = await asked(id);
   assert(!existsSync(join(work, "made.txt")));
-  assert.equal((await call(`/api/sessions/${id}/messages`, { text: "again" })).status, 409);
-  await api(`/${id}/approvals`, { id: question.id, allow: true });
-  await idle(id);
+  await order("decide", { session: id, number: question.id, choice: "once" });
+  assert.equal(last(await idle(id)).state, "done");
   assert.match(readFileSync(join(work, "made.txt"), "utf8"), /yes/);
-  console.log("ok  an allowed command runs");
-
-  await api(`/${id}/messages`, { text: "run: echo no > not-made.txt" });
+  await send("run: echo no > not-made.txt", { session: id });
   question = await asked(id);
-  await api(`/${id}/approvals`, { id: question.id, allow: false });
+  await order("decide", { session: id, number: question.id, choice: "no" });
   await idle(id);
   assert(!existsSync(join(work, "not-made.txt")));
-  assert.equal((await call(`/api/sessions/${id}/approvals`, { id: question.id, allow: true })).status, 409);
-  console.log("ok  a declined command does not run");
+  assert.equal((await call("/api/do/decide", { session: id, number: question.id, choice: "once" })).status, 409);
+  console.log("ok  an allowed command runs and a declined one does not");
 
-  const slow = (await api("", { text: `slow ${"word ".repeat(40)}` })).id;
-  await until("some text", async () => (await api(`/${slow}`)).live.progress.length);
-  const other = (await api("", { text: "at the same time" })).id;
+  await order("set", { choice: "approvals", text: "auto" });
+  await send("write: list.txt", { session: id });
+  await idle(id);
+  await send("edit: list.txt two => zwei", { session: id });
+  await idle(id);
+  assert.match(readFileSync(join(work, "list.txt"), "utf8"), /zwei/);
+  assert.equal((await get(`bots/bloody/sessions/${id}/changes`)).length, 1);
+  assert.deepEqual((await order("undo", { session: id, path: "" })).left, []);
+  assert(!existsSync(join(work, "list.txt")));
+  console.log("ok  changes are listed and undone");
+
+  const slow = await send(`slow ${"word ".repeat(40)}`);
+  await until("some text", async () => last(await talk(slow))?.work.length);
+  const other = await send("at the same time");
   await idle(other);
-  assert((await api(`/${slow}`)).live.busy);
+  await send("later", { session: slow });
+  const busy = await talk(slow);
+  assert(busy.busy);
+  await send("last", { session: slow });
+  const number = busy.queue[0].id;
+  assert.equal((await order("unqueue", { session: slow, number })).text, "later");
+  await order("put-back", { session: slow, number, text: "later", files: [] });
+  assert.equal((await order("unqueue", { session: slow, number })).text, "later");
+  await send("sooner", { session: slow, number });
+  assert.deepEqual((await talk(slow)).queue.map((one) => one.text), ["sooner", "last"]);
   const stopped = Date.now();
-  await api(`/${slow}/stop`, {});
-  await idle(slow);
+  await order("stop", { session: slow });
+  assert.equal(last(await idle(slow)).state, "stopped");
   const took = Date.now() - stopped;
   assert(took < 5000, "stop took too long");
-  console.log(`ok  sessions run side by side and stop works (${took} ms)`);
+  console.log(`ok  sessions run side by side, messages wait, and stop works (${took} ms)`);
 
-  assert.equal((await api("")).length, 3);
-  assert.equal((await call("/api/sessions/no-such-session")).status, 404);
+  const again = await send("one");
+  await idle(again);
+  await send("two", { session: again });
+  await idle(again);
+  await send("zwei", { session: again, again: true });
+  assert.deepEqual((await idle(again)).turns.map((turn) => turn.text), ["one", "zwei"]);
+  const pulse = await get("pulse/0");
+  await order("rename-session", { session: again, text: "Numbers" });
+  const next = await get("pulse/0");
+  assert(next.touches > pulse.touches && next.began === pulse.began);
+  await order("delete-session", { session: again });
+  assert.equal((await call("/api/do/send", { session: again, text: "three" })).status, 410);
+  await order("restore-session", { session: again });
+  assert.equal((await talk(again)).turns.length, 2);
+  console.log("ok  a message is replaced, others hear of a change, and nothing is added to a deleted session");
+
+  const bot = (await order("make-bot", { made: { name: "Quill" }, text: "Write short texts." })).id;
+  const helped = await send("ask: Quill say hi");
+  assert.match(last(await idle(helped)).answer_text, /hi/);
+  assert.equal((await get("home")).bots.length, 2);
+  const trash = (await order("delete-bot", { bot })).id;
+  await order("restore-bot", { bot, path: trash });
+  assert.equal((await get("home")).bots.length, 2);
+  console.log("ok  a bot is made, helps another one, is deleted and comes back");
+
+  assert.equal((await call("/api/bots/bloody/sessions/no-such-session")).status, 404);
   // The HTTP library refuses an encoded slash before Bloody sees it.
-  assert.equal((await call("/api/sessions/..%2f..%2fconfig")).status, 400);
+  assert.equal((await call("/api/bots/bloody/sessions/..%2f..%2fconfig")).status, 400);
   assert(!readFileSync(join(home, "config.json"), "utf8").includes(token));
-  console.log("ok  listing and bad session names");
+  console.log("ok  bad session names");
 } finally {
   gateway.kill();
   model.kill();

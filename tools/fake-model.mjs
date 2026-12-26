@@ -1,35 +1,146 @@
 // A stand-in for an OpenAI-compatible model, for trying Bloody without a key or a cost.
 // Usage: node tools/fake-model.mjs [port]
-// "run: COMMAND" calls run_command. "slow" answers a word at a time. Anything else is echoed.
+// What it does depends on the message:
+//   run: COMMAND            calls run_command
+//   write: PATH             writes a small file
+//   edit: PATH OLD => NEW   changes one piece of a file
+//   ask: BOT TASK           gives work to another bot, several with " & " between them
+//   every day TASK          makes a job, also with "every weekday" and "every hour"
+//   remember TEXT           saves a note
+//   fix ...                 works for a while in the project of tools/seed.mjs, and changes two files there
+//   free up space ...       looks around, then wants to delete a folder
+//   slow ...                answers a word at a time
+//   markdown                answers with every kind of block
+//   fail                    ends in the middle of the answer
+// Anything else gets a short answer. The model "thinking" refuses a conversation whose thoughts are missing,
+// as DeepSeek does. The key "bad" is refused.
 import { createServer } from "node:http";
 
 const port = Number(process.argv[2] ?? 11999);
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 
+const sample = `## What I found
+
+The session list reads **every file** in \`sessions\` to get its title, see [the docs](https://example.com/sessions).
+
+1. Read \`core/session.blood\`
+2. Check the two callers
+   - the gateway
+   - the window
+
+> A session with 5000 messages takes 40 ms to list.
+
+\`\`\`blood
+let rows = saved_rows(entries)
+assert rows.len() == 3
+\`\`\`
+
+| Step | Time |
+|---|---|
+| Read the files | 31 ms |
+| Sort | 1 ms |
+`;
+
+const call = (name, input) => ({ name, input });
+// The command that "fix" and "@Scout find out ..." run.
+const COMMAND = process.env.FAKE_COMMAND ?? "Start-Sleep 1; 'ok'";
+// What the scenario "fix" does, one model step after the other.
+const fixing = [
+  { say: "", calls: [call("search_files", { text: "list_sessions", path: "core" })] },
+  { say: "", calls: ["core/session.blood", "core/home.blood", "core/session_tests.blood", "README.md"].map((path) => call("read_file", { path })) },
+  { say: "The list reads **every session from start to end**, only to show its first line. With 412 sessions that is 96 MB of reading each time it opens.", calls: [call("run_command", { command: COMMAND, why: "To see how long it takes now." })] },
+  { say: "I'll write a test for it first, then read only the first line of each file.", calls: [call("edit_file", { path: "core/session_tests.blood", old: "    assert true\n}\n", new: "    assert true\n}\n\ntest \"a title is the first line\" {\n    assert title_of(\"a.jsonl\") == \"Hello\"\n}\n\ntest \"a missing file has no title\" {\n    assert title_of(\"no.jsonl\").is_empty()\n}\n", why: "So the change can be checked." })] },
+  { say: "", calls: [call("edit_file", { path: "core/session.blood", old: "        let all = load_entries(home, name)?\n        let title = all[0].text.clone()\n        let at = all[all.len() - 1].at_ms\n", new: "        let path = home.session_path(name)\n        // One line is enough for a title.\n        let title = title_of(path)\n        let at = std.sys.Fs.modified(path)?\n", why: "So the list reads one line per session." })] },
+  { say: "The list opens at once now, however many sessions there are.\n\n- `title_of` reads the first 4 KB of a file and stops at the first line\n- The time comes from the file itself\n- Two tests cover it\n\nThe old files still work, so there is nothing to convert." },
+];
+const freeing = [
+  { say: "", calls: [call("list_files", { path: "." })] },
+  { say: "`dist` holds **240 MB** and can be built again. Git ignores it, so no source is lost.", calls: [call("run_command", { command: "Remove-Item -Recurse dist", why: "It deletes the folder for good. It does not go to the recycle bin." })] },
+  { say: "Done. The folder is gone and the source is as it was." },
+];
+// Two bots at work for a third one: "@Scout find out what changed in Blood 0.0.23, then @Patch make the app build with it."
+const together = [
+  { say: "I'll pass Scout's notes on to Patch, and check the result myself.", calls: [call("ask_bots", { errands: [{ bot: "Scout", task: "read the release notes" }] })] },
+  { say: "", calls: [call("ask_bots", { errands: [{ bot: "Patch", task: "make the app build" }] })] },
+  { say: "The app builds with Blood 0.0.23, and all tests pass.\n\n- Scout found three changes, two of them in code we own\n- Patch changed 4 files\n\nNothing else needed a change." },
+];
+const notes = [{ say: "Three things break. Two are in code we own.\n\n- A borrow now needs an owner that can lend it\n- A reply can't leave a match without a copy\n- Every package names what it may use" }];
+const building = [
+  { say: "", calls: [call("search_files", { text: "borrow", path: "core" })] },
+  { say: "", calls: ["core/session.blood", "core/home.blood"].map((path) => call("read_file", { path })) },
+  { say: "", calls: [call("run_command", { command: COMMAND, why: "To see what no longer builds." })] },
+  { say: "It builds, and the tests pass." },
+];
+
+// The next step for a conversation: { say, calls }.
+const plan = (messages) => {
+  const at = messages.findLastIndex((m) => m.role === "user");
+  const content = messages[at]?.content;
+  const text = (typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join(" ")).trim();
+  const done = messages.slice(at + 1).filter((m) => m.role === "assistant").length;
+  const results = messages.slice(at + 1).filter((m) => m.role === "tool").map((m) => String(m.content));
+  if (text.startsWith("Name this conversation")) {
+    const asked = /Person: (.*)/.exec(text)?.[1] ?? "A session";
+    return { say: asked.replace(/^(\w+): /, "$1 ").split(/\s+/).slice(0, 5).join(" ").slice(0, 40).replace(/[.,:]$/, "") };
+  }
+  const script = /^fix /i.test(text) ? fixing : /^free up/i.test(text) ? freeing : /^@Scout find out/.test(text) ? together : /read the release notes/.test(text) ? notes : /make the app build$/.test(text) ? building : null;
+  if (script) return script[Math.min(done, script.length - 1)];
+  if (done === 0) {
+    let found;
+    if ((found = /^run: (.+)/s.exec(text))) return { calls: [call("run_command", { command: found[1], why: "You asked for this command." })] };
+    if ((found = /^write: (\S+)/.exec(text))) return { calls: [call("write_file", { path: found[1], content: "one\ntwo\nthree\n", why: "You asked for this file." })] };
+    if ((found = /^edit: (\S+) (.+?) => (.*)/s.exec(text))) return { calls: [call("edit_file", { path: found[1], old: found[2], new: found[3], why: "You asked for this change." })] };
+    if ((found = /^ask: (.+)/s.exec(text))) return { calls: [call("ask_bots", { errands: found[1].split(" & ").map((part) => ({ bot: part.split(" ")[0], task: part.split(" ").slice(1).join(" ") })) })] };
+    if ((found = /^every (day|weekday|hour) (.+)/s.exec(text))) return { calls: [call("add_job", { text: found[2], days: { day: "daily", weekday: "weekdays", hour: "hourly" }[found[1]], at: "08:00" })] };
+    if ((found = /^remember (.+)/s.exec(text))) return { calls: [call("remember", { book: "user", text: found[1] })] };
+  }
+  if (text === "markdown") return { say: sample };
+  if (text === "fail") return { say: "This answer ends in the", fail: true };
+  if (results.length) return { say: /declined|instead/i.test(results.at(-1)) ? "Then I leave it as it is." : `Done. ${results.at(-1).slice(0, 300)}` };
+  return { say: `You said: ${text}` };
+};
+
 createServer(async (request, response) => {
+  const url = request.url.split("?")[0];
+  if (request.headers.authorization === "Bearer bad") {
+    response.writeHead(401, { "content-type": "application/json" }).end('{"error":{"message":"Invalid API key."}}');
+    return;
+  }
+  if (request.method === "GET" && url.endsWith("/models")) {
+    const data = [["glm-5.3", "GLM-5.3"], ["deepseek-v4.1-flash", "DeepSeek V4.1 Flash"], ["kimi-k3.1-pro", "Kimi K3.1 Pro"], ["fake", "Fake"], ["thinking", "Thinking"]].map(([id, display_name]) => ({ id, display_name }));
+    response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data }));
+    return;
+  }
   let body = "";
   for await (const chunk of request) body += chunk;
   if (request.method !== "POST" || !request.url.endsWith("/chat/completions")) {
     response.writeHead(404).end();
     return;
   }
-  const messages = JSON.parse(body).messages;
-  const last = messages.at(-1);
-  const text = typeof last.content === "string" ? last.content : JSON.stringify(last.content);
+  const { messages, model } = JSON.parse(body);
+  if (model === "thinking" && messages.some((m) => m.tool_calls && !m.reasoning_content)) {
+    response.writeHead(400, { "content-type": "application/json" }).end('{"error":{"message":"reasoning_content is missing"}}');
+    return;
+  }
+  const text = JSON.stringify(messages.findLast((m) => m.role === "user")?.content ?? "");
+  if (!JSON.parse(body).stream) {
+    const message = { role: "assistant", content: plan(messages).say ?? "" };
+    response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "1", model, choices: [{ index: 0, message, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+    return;
+  }
   response.writeHead(200, { "content-type": "text/event-stream" });
   const send = (delta, finish_reason = null) =>
     response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
-  const command = last.role === "user" && /^run: (.+)/s.exec(text)?.[1];
-  if (command) {
-    const call = { name: "run_command", arguments: JSON.stringify({ command }) };
-    send({ tool_calls: [{ index: 0, id: `call_${Date.now()}`, type: "function", function: call }] }, "tool_calls");
-  } else {
-    const answer = last.role === "tool" ? `The tool returned ${text}` : `You said: ${text}`;
-    for (const word of answer.split(/(?<= )/)) {
-      send({ content: word });
-      if (/slow/.test(text)) await pause(400);
-    }
-    send({}, "stop");
+  if (model === "thinking") send({ reasoning_content: "Let me see. " });
+  const next = plan(messages);
+  const wait = /slow/.test(text) ? 400 : /^fix |^free up/i.test(JSON.stringify(messages.at(-1)?.content ?? "").slice(1)) || next.calls ? 25 : 8;
+  for (const word of (next.say ?? "").split(/(?<= )/)) {
+    if (word) send({ content: word });
+    await pause(wait);
   }
+  if (next.fail) { response.destroy(); return; }
+  (next.calls ?? []).forEach((one, index) => send({ tool_calls: [{ index, id: `call_${Date.now()}_${index}`, type: "function", function: { name: one.name, arguments: JSON.stringify(one.input) } }] }));
+  send({}, next.calls ? "tool_calls" : "stop");
+  response.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: Math.round(body.length / 4), completion_tokens: 40 } })}\n\n`);
   response.end("data: [DONE]\n\n");
 }).listen(port, "127.0.0.1", () => console.log(`http://127.0.0.1:${port}/v1`));
