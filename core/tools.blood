@@ -23,6 +23,8 @@ pub struct Question {
     pub diff: Diff = Diff {},
     /// The bot that asks, if it helps another one.
     pub bot: str = "",
+    /// The step that waits for the answer.
+    pub step: str = "",
     /// A rule wants to be asked every time, so an earlier "always" does not count.
     pub strict: bool = false,
 }
@@ -42,6 +44,8 @@ pub shareable service Front {
     fn on_text(_branch: str, _delta: str) {}
     /// A step that begins, or the same step once it is over.
     fn on_step(_branch: str, _step: Step) {}
+    /// What a finished run sent to the model and got back.
+    fn on_tokens(_input: u64, _output: u64) {}
     fn cancelled() -> bool { false }
 }
 
@@ -79,6 +83,8 @@ pub struct Desk {
     pub branch: str = "",
     /// The bot that asks, if it helps another one.
     pub helper: str = "",
+    /// The step that runs now.
+    pub step: str = "",
 }
 
 priv const READ_LIMIT: u64 = 60000
@@ -251,6 +257,7 @@ priv fn permit(desk: Desk, move question: Question) needs { std.sys.Fs, Front } 
         else { "" }
     question.folder = desk.workspace.clone()
     question.bot = desk.helper.clone()
+    question.step = desk.step.clone()
     let verdict = Front.approve(question)
     if verdict.allow { return }
     let instead = verdict.instead.trim()
@@ -586,15 +593,20 @@ pub fn call_label(call: genai.ToolCall, workspace: str) -> str {
     ""
 }
 
+priv fn written_path(desk: Desk, call: genai.ToolCall) -> str {
+    let path = ((std.json.Value.parse(call.arguments) ?? .Null).get("path") ?? .Null).as_str() ?? ""
+    if path.is_empty() { "" } else { desk.full(path) }
+}
+
 pub layer DeskTools(desk: Desk): genai.Tools needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, Others } {
     fn execute(call: genai.ToolCall) -> str fails { genai.Error } {
         if Front.cancelled() { fail .Cancelled }
         let start = std.sys.Clock.wall().ns / 1000000
         // The bots that help have steps of their own.
         let quiet = call.name == "ask_bots"
-        let step = Step { id: call.id.clone(), name: call.name.clone(), label: call_label(call, desk.workspace), at_ms: start }
+        let step = Step { id: call.id.clone(), name: call.name.clone(), label: call_label(call, desk.workspace), at_ms: start, path: if call.name == "write_file" || call.name == "edit_file" { written_path(desk, call) } else { "" } }
         if !quiet { Front.on_step(desk.branch, step) }
-        let value = run_tool(desk, call) catch {
+        let value = run_tool(Desk { step: call.id.clone(), ..desk.clone() }, call) catch {
             Refused { why } => {
                 let out = std.json.object()
                 out.push("error", text_value(why))

@@ -173,11 +173,11 @@ export function passages(all, lead) {
 const TOOL = { run_command: "term", search_files: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock" };
 
 function did(one) {
-  const no = one.state === "declined", more = no ? "" : one.output.trim(), open = more && S.unfolded.has(one.id), live = one.state === "live" || one.state === "asks", bad = one.state === "failed";
+  const no = one.state === "declined", more = no ? "" : one.output.trim(), there = !more && one.path && S.talk?.changed.some((file) => file.path === one.path), open = more && S.unfolded.has(one.id), live = one.state === "live" || one.state === "asks", bad = one.state === "failed";
   const lines = open ? more.replaceAll("\r", "").split("\n") : [];
   return [
-    h(more ? "button" : "div", { key: one.id, class: `step ${live ? "live" : ""} ${bad ? "bad" : ""} ${no ? "no" : ""} ${more ? "more" : ""}`, type: more ? "button" : undefined, "aria-expanded": more ? String(open) : undefined, onclick: more ? () => unfold(one.id) : undefined },
-      h("span.pic", {}, icon(bad || no ? "x" : TOOL[one.tool] ?? "file", 15), more && icon(open ? "down" : "right", 15, { class: "fold" })), h("b", {}, one.title), h("span.what-for.cut", {}, one.label), one.instead && h("span.said-no.cut", {}, `“${one.instead}”`), h("small", {}, one.added + one.removed > 0 ? `+${one.added}${one.removed ? ` −${one.removed}` : ""}` : live ? lasts(one.at_ms) : one.time)),
+    h(more || there ? "button" : "div", { key: one.id, class: `step ${live ? "live" : ""} ${bad ? "bad" : ""} ${no ? "no" : ""} ${more ? "more" : there ? "there" : ""}`, type: more || there ? "button" : undefined, title: there ? "Show the change" : undefined, "aria-expanded": more ? String(open) : undefined, onclick: more ? () => unfold(one.id) : there ? () => { S.showChanges = true; S.openedChanges = false; S.file = one.path; loadChanges(); render(); } : undefined },
+      h("span.pic", {}, icon(bad || no ? "x" : TOOL[one.tool] ?? "file", 15), more && icon(open ? "down" : "right", 15, { class: "fold" })), h("b", {}, one.title), h("span.what-for.cut", {}, one.label), one.instead && h("span.said-no.cut", {}, `“${one.instead}”`), one.waited && h("small.waited", {}, one.waited), h("small", {}, one.added + one.removed > 0 ? [h("span.add", {}, `+${one.added}`), one.removed > 0 && h("span.del", {}, ` −${one.removed}`)] : live ? lasts(one.at_ms) : one.time)),
     open && h("pre.output", { key: `${one.id}-output` }, lines.slice(0, 200).map((line, i) => [i > 0 && "\n", /error|failed|cannot find/i.test(line) ? h("span.del", {}, line) : line]), lines.length > 200 && h("span.dim", {}, `\n… and ${lines.length - 200} more lines`)),
   ];
 }
@@ -221,8 +221,8 @@ function ending(turn, last) {
       free && h("div.acts", {}, key ? small("Change key", () => goSettings("models"), true) : small("Try again", again, true), key && small("Try again", again), small("Use another model", (event) => openMenu(event, { kind: "model", whose: "bot" })))));
   }
   if (turn.state === "stopped") return h("div.stopped", {}, h("p", {}, "Stopped by you"), free && h("div.acts", {}, small("Go on", () => send("Go on.", []), true), undoOf(turn)));
-  return [turn.error && h("p.quiet", {}, turn.error), !turn.answer_text && !turn.error && h("p.quiet", {}, "Done, without a word"),
-    h("div.after", {}, iconButton("copy", "Copy the answer", () => copyText(turn.answer_text), 15), free && iconButton("retry", "Try again", again, 15), free && iconButton("pen", "Edit your message", editLast, 15), h("small", {}, `${turn.model ? `${modelName(configOf(openBot()), turn.model)}, ` : ""}${agoWords(turn.ended_ms)}`))];
+  return [turn.error && h("p.quiet", {}, turn.error), turn.unfinished && free && h("div.acts.go-on", {}, small("Go on", () => send("Go on.", []), true), !phone() && h("kbd", {}, "Ctrl Enter")), !turn.answer_text && !turn.error && h("p.quiet", {}, "Done, without a word"),
+    h("div.after", {}, iconButton("copy", "Copy the answer", () => copyText(turn.answer_text), 15), free && iconButton("retry", "Try again", again, 15), free && iconButton("pen", "Edit your message", editLast, 15), h("small", {}, `${turn.model ? `${modelName(configOf(openBot()), turn.model)}, ` : ""}${turn.spent ? `${turn.spent}, ` : ""}${agoWords(turn.ended_ms)}`))];
 }
 
 function turnView(turn, last) {

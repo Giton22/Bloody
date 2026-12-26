@@ -9,6 +9,7 @@
 //   remember TEXT           saves a note
 //   fix ...                 works for a while in the project of tools/seed.mjs, and changes two files there
 //   free up space ...       looks around, then wants to delete a folder
+//   endless                 looks around until it has no steps left
 //   slow ...                answers a word at a time
 //   markdown                answers with every kind of block
 //   fail                    ends in the middle of the answer
@@ -85,6 +86,7 @@ const plan = (messages) => {
   }
   const script = /^fix /i.test(text) ? fixing : /^free up/i.test(text) ? freeing : /^@Scout find out/.test(text) ? together : /read the release notes/.test(text) ? notes : /make the app build$/.test(text) ? building : null;
   if (script) return script[Math.min(done, script.length - 1)];
+  if (text === "endless") return { calls: [call("list_files", { path: "." })] };
   if (done === 0) {
     let found;
     if ((found = /^run: (.+)/s.exec(text))) return { calls: [call("run_command", { command: found[1], why: "You asked for this command." })] };

@@ -51,6 +51,7 @@ priv const SHOWN: u64 = 30
 /// Reads the open session again.
 pub fn load_session(mut s: State) needs { std.sys.Fs } {
     if s.session.is_empty() { s.turns = []; s.before = 0; s.changes = []; s.show_changes = false; return }
+    let file = bloody.session_stamp(s.own(), s.session)
     let entries = bloody.load_entries(s.own(), s.session) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not read $path."); return } }
     if s.sent is .Some(entry) {
         // The worker writes the message itself. Until then it is only here.
@@ -61,8 +62,33 @@ pub fn load_session(mut s: State) needs { std.sys.Fs } {
     let count = bloody.count_turns(entries)
     if s.before + SHOWN * 2 < count || s.before > count { s.before = if count > SHOWN { count - SHOWN } else { 0 } }
     s.turns = bloody.turn_views(entries, s.live, s.before)
+    s.tail = if s.sent is .None && !s.turns.is_empty() { bloody.Tail.of(s.session, file, entries) } else { bloody.Tail {} }
+    read_changes(mut s)
+}
+
+priv fn read_changes(mut s: State) needs { std.sys.Fs } {
+    s.steps_over = steps_over(s.live)
     s.changes = bloody.list_changes(s.own(), s.session, s.folder) ?? []
     if s.changes.is_empty() && !asks_change(s) { s.show_changes = false }
+}
+
+priv fn steps_over(live: bloody.LiveView) -> u64 {
+    let n: u64 = 0
+    for step in live.steps { if step.over { n += 1 }; for inner in step.inner { if inner.over { n += 1 } } }
+    n
+}
+
+/// Draws the open turn as it is now. The turns before it do not change, so nobody reads them again.
+priv fn follow_turn(mut s: State) needs { std.sys.Fs } {
+    if s.sent is .None && !s.turns.is_empty() {
+        if s.tail.turn(s.own(), s.session, s.live) is .Some(turn) {
+            let at = s.turns.len() - 1
+            s.turns[at] = turn.clone()
+            if steps_over(s.live) != s.steps_over { read_changes(mut s) }
+            return
+        }
+    }
+    load_session(mut s)
 }
 
 priv fn asks_change(s: State) -> bool { if s.question() is .Some(open) { !open.question.diff.lines.is_empty() } else { false } }
@@ -618,7 +644,7 @@ priv fn tick(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
     if next != s.live {
         let was = s.live.asks.len()
         s.live = move next
-        load_session(mut s)
+        follow_turn(mut s)
         // A change to look at opens the comparison by itself.
         if s.live.asks.len() > was && !s.typing { s.typing = !s.composer.is_blank() && s.composer.focused }
         if s.live.asks.is_empty() { s.typing = false }
@@ -696,6 +722,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             // It answers only a question that the person sees.
             else if s.page != .Talk || s.palette || s.menu is .Some(_) || !s.renames.is_empty() { cmds.send(.Enter) }
             else if s.question() is .Some(open) { decide(mut s, open.id, if s.instead.trim().is_empty() { "once" } else { "no" }) }
+            else if s.composer.is_blank() && s.files.is_empty() && s.redo is .None && !s.live.busy && !s.turns.is_empty() && s.turns[s.turns.len() - 1].unfinished { cmds.send(.GoOn) }
             else { send(mut s, queue, looks, mut cmds) }
         },
         .Tick | .Stay | .Edit { .. } => {},
@@ -752,6 +779,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .Instead(text) => s.instead = text.clone(),
         .Changes => { s.showed_changes = false; s.show_changes = !s.show_changes; if s.show_changes { load_session(mut s) } },
         .OpenFile(path) => s.file = path.clone(),
+        .ShowFile(path) => { s.showed_changes = false; s.show_changes = true; s.file = path.clone(); load_session(mut s) },
         .UndoFile(path) => {
             let left = bloody.undo_changes(s.own(), s.session, path) catch { std.sys.IoError { path: at, .. } => { complain(mut s, "Could not write $at."); return } }
             load_session(mut s)

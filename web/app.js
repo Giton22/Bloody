@@ -669,6 +669,7 @@ function keys(event) {
   if (mod && key === "enter") {
     const ask = S.route.page === "talk" && S.talk?.asks[0];
     if (S.draft) { event.preventDefault(); makeBot(); } else if (ask && !S.palette && !S.menu && !S.ask && !S.drawer) { event.preventDefault(); decide(ask.id, S.instead.trim() ? "no" : "once"); }
+    else if (S.route.page === "talk" && S.talk?.turns.at(-1)?.unfinished && !busy() && !S.text.trim() && !S.files.length && !S.palette && !S.menu && !S.ask && !S.drawer) { event.preventDefault(); send("Go on.", []); }
     return;
   }
   // With nothing written, Ctrl Z is about what was just deleted.

@@ -37,6 +37,8 @@ pub struct LiveView {
     /// Open questions, the oldest first. Several bots can ask at once.
     pub asks: Vec<Approval> = [],
     pub queue: Vec<Waiting> = [],
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
     /// Why the latest turn could not run, or "".
     pub error: str = "",
 }
@@ -116,8 +118,9 @@ pub shareable service Board {
     fn finish(session: str, error: str, go_on: bool, now_ms: i64) -> Option<Waiting>
     fn add_text(session: str, branch: str, delta: str, now_ms: i64)
     fn add_step(session: str, branch: str, step: Step, now_ms: i64)
-    /// Goes on with what `bot` did before it asked.
-    fn resume(session: str, bot: str, now_ms: i64)
+    /// Goes on with the step of `bot` that asked.
+    fn resume(session: str, bot: str, step: str, now_ms: i64)
+    fn add_tokens(session: str, input: u64, output: u64)
     fn ask(session: str, question: Question) -> u64
     /// The answer to a question, once there is one. Stopping the turn declines it.
     fn answered(session: str, id: u64) -> Option<Verdict>
@@ -214,10 +217,18 @@ pub layer Board.Memory: Board {
             s.slots.insert(session.clone(), move slot)
         }
     }
-    fn resume(session: str, bot: str, now_ms: i64) {
+    fn resume(session: str, bot: str, step: str, now_ms: i64) {
         state.with { mut s =>
             let slot = s.slots.get(session) ?? Slot {}
-            resume_steps(mut slot.view.steps, bot, now_ms)
+            resume_steps(mut slot.view.steps, bot, step, now_ms)
+            s.slots.insert(session.clone(), move slot)
+        }
+    }
+    fn add_tokens(session: str, input: u64, output: u64) {
+        state.with { mut s =>
+            let slot = s.slots.get(session) ?? Slot {}
+            slot.view.input_tokens += input
+            slot.view.output_tokens += output
             s.slots.insert(session.clone(), move slot)
         }
     }
@@ -395,7 +406,7 @@ pub layer BoardFront(bot: str, session: str): Front needs { Board, std.sys.Clock
         loop {
             if Board.answered(session, id) is .Some(verdict) {
                 Board.sit_down(helper)
-                Board.resume(session, question.bot, std.sys.Clock.wall().ns / 1000000)
+                Board.resume(session, question.bot, question.step, std.sys.Clock.wall().ns / 1000000)
                 return verdict.clone()
             }
             std.sys.Clock.sleep(std.time.millis(50))
@@ -403,6 +414,7 @@ pub layer BoardFront(bot: str, session: str): Front needs { Board, std.sys.Clock
     }
     fn on_text(branch: str, delta: str) { Board.add_text(session, branch, delta, std.sys.Clock.wall().ns / 1000000) }
     fn on_step(branch: str, step: Step) { Board.add_step(session, branch, step, std.sys.Clock.wall().ns / 1000000) }
+    fn on_tokens(input: u64, output: u64) { Board.add_tokens(session, input, output) }
     fn cancelled() -> bool { Board.stopping(session) }
 }
 
@@ -435,12 +447,16 @@ pub fn decide(home: Home, session: str, id: u64, choice: str, instead: str) -> b
 }
 
 /// Says how a turn ended, and keeps its steps.
-priv fn close_turn(home: Home, session: str, state: str, error: str, model: str) -> Vec<Step> needs { std.sys.Fs, std.sys.Clock, Board } {
+priv fn close_turn(home: Home, session: str, state: str, error: str, unfinished: bool, config: Config) -> Vec<Step> needs { std.sys.Fs, std.sys.Clock, Board } {
     let now = std.sys.Clock.wall().ns / 1000000
     let live = Board.view(session)
     let steps = live.steps.clone()
     end_steps(mut steps, now)
-    let end = TurnEnd { state: state.clone(), error: error.clone(), model: model.clone(), steps: steps.clone(), ms: std.num.max(now - live.began_ms, 0).to_u64() }
+    let price = if Board.catalog(config.choice()) is .Some(catalog) { catalog.price(config.model) } else { (0u64, 0u64) }
+    let end = TurnEnd {
+        state: state.clone(), error: error.clone(), model: config.model.clone(), unfinished, input_tokens: live.input_tokens, output_tokens: live.output_tokens
+        cost: (live.input_tokens * price.0 + live.output_tokens * price.1) / 1000000, steps: steps.clone(), ms: std.num.max(now - live.began_ms, 0).to_u64()
+    }
     // The turn is over, so there is nobody left to tell about a second problem.
     let _ = try append_entries(home, session, [Entry { speaker: .Note, at_ms: now, end: .Some(move end) }])
     steps
@@ -462,18 +478,18 @@ pub fn run_claimed(home: Home, first: Turn)
     let turn = first.clone()
     loop {
         let started = false
-        let model_name = ""
+        let used = Config {}
         let state = "failed"
         let unfinished = false
         let error = try {
             let config = bot_config(own) catch { e => fail CallFailed { why: e.explain() } }
-            model_name = config.model.clone()
+            used = config.clone()
             let model = config.model(own) catch { e => fail CallFailed { why: e.explain() } }
             started = true
             let answer = run_streaming(own, config, model, turn)?
             state = "done"
             unfinished = answer.out_of_steps
-            if answer.out_of_steps { "It used all ${config.max_steps} steps. Say continue to go on." } else { "" }
+            if answer.out_of_steps { "Used all ${config.max_steps} steps." } else { "" }
         } catch {
             std.sys.IoError { path, .. } => "Could not use $path.",
             genai.Error.Cancelled => { state = "stopped"; "" },
@@ -483,7 +499,7 @@ pub fn run_claimed(home: Home, first: Turn)
         // Stopping can look like any other failure to the code that was interrupted.
         if state == "failed" && Board.stopping(turn.session) { state = "stopped"; error = "" }
         if !started { let _ = try append_entries(own, turn.session, [Entry { speaker: .User, at_ms: std.sys.Clock.wall().ns / 1000000, text: turn.text.clone(), files: turn.files.clone(), folder: turn.workspace.clone() }]) }
-        let steps = close_turn(own, turn.session, state, error, model_name)
+        let steps = close_turn(own, turn.session, state, error, unfinished, used)
         let said = answer_of(steps)
         let quiet = turn.by_itself && std.text.ascii_lower_str(said.trim()).starts_with("nothing to report")
         let next = Board.finish(turn.session, "", state == "done" && !unfinished, std.sys.Clock.wall().ns / 1000000)
