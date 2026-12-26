@@ -254,7 +254,7 @@ function askCard(ask) {
     h("h2", {}, h("span.grow", {}, q.bot ? `${who.name}: ${q.title}` : q.title), S.talk.asks.length > 1 && h("small", {}, `1 of ${S.talk.asks.length}`)), q.why && h("p", {}, q.why),
     q.detail && !diff && h("pre", {}, q.detail), inside && diffView(q.diff),
     h("div.facts", {}, diff ? [h("span.add", {}, `+${q.diff.added}`), q.diff.removed > 0 && h("span.del", {}, `−${q.diff.removed}`), S.showChanges && !inside ? "Shown on the right" : button({ class: "word", onclick: () => { S.showChanges = true; S.file = ""; loadChanges(); render(); } }, inside ? "Show it larger" : "Show the change")]
-      : [q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), run && h("span", {}, icon("term", 14), `${q.shell}${q.timeout_s ? `, stops after ${span(q.timeout_s)}` : ""}`)]),
+      : [q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), run && h("span", {}, icon("term", 14), `${q.shell}${q.timeout_s ? `, stops after ${span(q.timeout_s)}` : ""}`)], q.because && h("span.because", {}, icon("shield", 14), q.because)),
     narrow ? [h("div.acts", {}, button({ class: "big", onclick: () => decide(ask.id, "no") }, "Don’t"), button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes)), always, instead]
       : [h("div.acts", {}, button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes, !S.instead.trim() && h("kbd", {}, "Ctrl Enter")), button({ class: "big", onclick: () => decide(ask.id, "no") }, "Don’t", h("kbd", {}, "Esc")), h("span.grow"), always), instead]);
 }

@@ -536,7 +536,12 @@ export async function forget(book, note) {
   tell("Forgotten", async () => { await act("save-note", { bot, choice: book, text: note.text, day: note.day }); reloadNotes(); });
 }
 export const hasRule = (text) => S.settings.rules.some((rule) => !rule.folder && rule.text.toLowerCase() === text.trim().replace(/\s+/g, " ").toLowerCase());
-export async function saveRules(rules) { S.settings.rules = rules; S.menu = S.edit = undefined; render(); await act("save-rules", { rules }); loadSettings(); }
+/** Asks what the rules say about a command. Nothing runs. */
+export async function tryCommand(text) {
+  S.trial = { ...S.trial, text };
+  try { const { id, text: because } = await call("/api/do/try", { text }); if (S.trial.text === text) { S.trial = { text, action: id, because }; render(); } } catch { /* The next letter asks again. */ }
+}
+export async function saveRules(rules) { S.settings.rules = rules; S.menu = S.edit = undefined; render(); await act("save-rules", { rules }); loadSettings(); if (S.trial?.text) tryCommand(S.trial.text); }
 export async function saveJob(job) {
   const { bot } = S.route;
   try { await call("/api/do/save-job", { bot, job }); S.edit = undefined; await loadBot(); } catch (problem) { if (S.edit) { S.edit.problem = problem.message; render(); } else complain(problem.message); }

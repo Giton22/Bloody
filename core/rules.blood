@@ -41,46 +41,144 @@ priv fn squeeze(text: str) -> str {
     std.text.join([word.clone() for word in text.replace("\n", " ").replace("\t", " ").split(" ") if !word.is_empty()], " ")
 }
 
-/// The single commands in a line. Quotes are not understood, so this may cut too often, but never too rarely.
-priv fn pieces(command: str) -> Vec<str> {
-    let flat = command.replace("\r", "\n").replace(";", "\n").replace("|", "\n").replace("&", "\n")
-    [squeeze(line) for line in flat.split("\n") if !squeeze(line).is_empty()]
+/// The line with whatever stands in quotes made harmless, and without `2>&1` and the like, which only say where
+/// messages go. Where the quotes could be read in two ways, the line stays as it is.
+priv fn bare(command: str) -> str {
+    let flat = command.replace("\r", "\n")
+    for odd in ["`", "#", "\\\"", "\\'", "@\"", "@'", "--%"] { if flat.contains(odd) { return flat } }
+    let out = ""
+    let open: u8 = 0
+    for i in 0..flat.len() {
+        let c = flat.byte(i)
+        // PowerShell also takes curly quotes for quotes.
+        if c >= 128 { return flat }
+        if open == 0 {
+            if c == '"' || c == '\'' { open = c }
+        } else if c == open { open = 0 } else if c == '\n' { return flat }
+        else if c == ';' || c == '|' || c == '&' || c == '(' || c == ')' || c == '{' || c == '}' || c == '<' || c == '>' { out.push("_"); continue }
+        // A dollar means nothing between single quotes.
+        else if c == '$' && open == '\'' { out.push("_"); continue }
+        out.push(flat[i..i + 1])
+    }
+    if open != 0 { return flat }
+    let words: Vec<str> = []
+    for word in out.replace("2> $$null", "2>$$null").replace("\n", " \n ").split(" ") {
+        let left = word.clone()
+        for quiet in ["2>&1", "2>$$null", "2>/dev/null"] {
+            if !word.starts_with(quiet) { continue }
+            let after = word[quiet.len()..word.len()].clone()
+            if after.is_empty() || after.starts_with(";") || after.starts_with("|") || after.starts_with("&") { left = after }
+        }
+        words.push(left)
+    }
+    std.text.join(words, " ")
 }
 
-/// A line that can run something else than the words show, such as `$(...)`.
-priv fn hides_more(command: str) -> bool {
-    for mark in ["$$", "`", "(", "{", "<", ">", "%"] { if command.contains(mark) { return true } }
-    false
+/// The single commands in a bare line. This may cut too often, but never too rarely.
+priv fn pieces(line: str) -> Vec<str> {
+    let flat = line.replace(";", "\n").replace("|", "\n").replace("&", "\n")
+    [squeeze(part) for part in flat.split("\n") if !squeeze(part).is_empty()]
+}
+
+/// What makes a bare line do more than its words show, such as "$$(", or "".
+priv fn hides_more(line: str) -> str {
+    for mark in [">", "<", "$$", "`", "(", "{"] { if line.contains(mark) { return mark.clone() } }
+    ""
 }
 
 priv fn starts_with_words(command: str, words: str) -> bool {
-    let (a, b) = (std.text.ascii_lower_str(command), std.text.ascii_lower_str(words))
+    let (a, b) = (std.text.ascii_lower_str(command), std.text.ascii_lower_str(squeeze(bare(words))))
     a == b || a.starts_with("$b ")
+}
+
+/// What the rules say about a command, and why in a few words. The words may be "".
+@derive(Eq)
+pub struct Judgement { pub ruling: Ruling, pub because: str = "" }
+
+priv fn matches(rules: Vec<str>) -> str {
+    match rules.len() { 0 => "", 1 => "Matches your rule “${rules[0]}”", 2 => "Matches your rules “${rules[0]}” and “${rules[1]}”", n => "Matches $n of your rules" }
+}
+
+priv fn letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c >= 128 }
+
+/// Whether whole words are somewhere in a line, both in lower case. "format" is in "c:/format.com d:", but not in "--format" or "formatted".
+priv fn holds_words(line: str, words: str) -> bool {
+    let from: u64 = 0
+    loop {
+        let at = line.find_from(words, from) catch { NotFound { .. } => return false }
+        let end = at + words.len()
+        let begins = at == 0 || !letter(words.byte(0)) || !(letter(line.byte(at - 1)) || line.byte(at - 1) == '-')
+        let ends = end == line.len() || !letter(words.byte(words.len() - 1)) || !letter(line.byte(end))
+        if begins && ends { return true }
+        from = at + 1
+    }
 }
 
 /// Strict rules win over loose ones. "Never" and "ask" count anywhere in the line, while
 /// "allow" needs a line in which every single command is allowed.
-pub fn judge(rules: Vec<Rule>, command: str, folder: str) -> Ruling {
+pub fn weigh(rules: Vec<Rule>, command: str, folder: str) -> Judgement {
     let here = [rule.clone() for rule in rules if rule.folder.is_empty() || inside(rule.folder, folder)]
     let whole = std.text.ascii_lower_str(squeeze(command))
     for (action, ruling) in [("never", Ruling.Never), ("ask", Ruling.Ask)] {
         for rule in here {
-            if rule.action == action && whole.contains(std.text.ascii_lower_str(rule.text)) { return ruling }
+            if rule.action == action && holds_words(whole, std.text.ascii_lower_str(rule.text)) { return Judgement { ruling, because: matches([rule.text.clone()]) } }
         }
     }
-    if hides_more(command) { return .Open }
-    let parts = pieces(command)
-    if parts.is_empty() { return .Open }
-    for part in parts {
-        if !here.any({ rule => rule.action == "allow" && starts_with_words(part, rule.text) }) { return .Open }
+    let line = bare(command)
+    let used: Vec<str> = []
+    let left = ""
+    for part in pieces(line) {
+        let found = false
+        for rule in here {
+            if found || rule.action != "allow" || !starts_with_words(part, rule.text) { continue }
+            found = true
+            if !used.contains(rule.text) { used.push(rule.text.clone()) }
+        }
+        if !found && left.is_empty() { left = part.clone() }
     }
-    .Allow
+    let mark = hides_more(line)
+    if mark == ">" { return Judgement { ruling: .Open, because: "Writes with >" } }
+    if mark == "<" { return Judgement { ruling: .Open, because: "Reads with <" } }
+    if used.is_empty() { return Judgement { ruling: .Open } }
+    if !mark.is_empty() { return Judgement { ruling: .Open, because: "A rule cannot see what “$mark” does" } }
+    if !left.is_empty() { return Judgement { ruling: .Open, because: "No rule allows “${one_line(left, 40)}”" } }
+    Judgement { ruling: .Allow, because: matches(used) }
+}
+
+pub fn judge(rules: Vec<Rule>, command: str, folder: str) -> Ruling { weigh(rules, command, folder).ruling }
+
+/// What would happen to a command: "Allow", "Ask" or "Never", and why.
+@derive(std.Json, Eq)
+pub struct Trial { pub action: str = "", pub because: str = "" }
+
+/// Tries a command without running it, for a bot that asks as `mode` says. A rule for one folder counts
+/// only if no other rule decides, and says so.
+pub fn try_command(rules: Vec<Rule>, command: str, mode: str) -> Trial {
+    if command.trim().is_empty() { return Trial {} }
+    let found = weigh(rules, command, "")
+    if found.ruling == .Open {
+        for rule in rules {
+            if rule.folder.is_empty() { continue }
+            let there = weigh(rules, command, rule.folder)
+            if there.ruling == .Open { continue }
+            found = Judgement { ruling: there.ruling, because: "${there.because}, only in ${std.path.file_name(rule.folder.replace("\\", "/")) ?? rule.folder}" }
+            break
+        }
+    }
+    match found.ruling {
+        .Allow => Trial { action: "Allow", because: found.because.clone() },
+        .Ask => Trial { action: "Ask", because: found.because.clone() },
+        .Never => Trial { action: "Never", because: found.because.clone() },
+        .Open => if mode == "auto" { Trial { action: "Allow", because: "No rule decides, and bots do not ask" } } else { Trial { action: "Ask", because: if found.because.is_empty() { "No rule decides, so the bot asks" } else { found.because.clone() } } },
+    }
 }
 
 /// The words for a rule about commands like this one, or "" if it does more than one thing.
 pub fn words_like(command: str) -> str {
-    let parts = pieces(command)
-    if parts.len() != 1 || hides_more(command) { return "" }
+    let line = bare(command)
+    let parts = pieces(line)
+    if parts.len() != 1 || !hides_more(line).is_empty() { return "" }
     let words = parts[0].split(" ")
-    if words.len() > 1 && !words[1].starts_with("-") { "${words[0]} ${words[1]}" } else { words[0].clone() }
+    let quoted = [word.contains("\"") || word.contains("'") for word in words]
+    if quoted[0] { "" } else if words.len() > 1 && !words[1].starts_with("-") && !quoted[1] { "${words[0]} ${words[1]}" } else { words[0].clone() }
 }

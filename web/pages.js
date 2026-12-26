@@ -1,6 +1,6 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ago, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, forget, fresh, go, goBot, goPage, goSession, goSettings, hasModel, hasRule, info, jobOf, loadBot, loadHome, makeBot, mate, modelName, moodOf, phone, rename, render, saveBot, saveJob, saveNote, saveRules, setting, showProvider, tell, turnOf, unlock } from "/app.js";
+import { S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, forget, fresh, go, goBot, goPage, goSession, goSettings, hasModel, hasRule, info, jobOf, loadBot, loadHome, makeBot, mate, modelName, moodOf, phone, rename, render, saveBot, saveJob, saveNote, saveRules, setting, showProvider, tell, tryCommand, turnOf, unlock } from "/app.js";
 import { DAYS, TABS, chosen, countModels, folderDialog, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { approvalsName, approvalsNote, chip, helps, phoneBotStart, phoneHome, session, start } from "/talk.js";
 
@@ -172,6 +172,7 @@ function permissions() {
     label("Your own rules", small("Add a rule", () => { S.edit = { kind: "rule", text: "" }; render(); })),
     h("div.card", {}, edit ? h("div.edit-line", { key: "new" }, h("input.plain.mono", { value: edit.text, placeholder: "The words a command starts with, such as git push", "aria-label": "Command", autocapitalize: "off", spellcheck: "false", ref: focused, oninput: (event) => { edit.text = event.target.value; }, onkeydown: enter(put) }), small("Add", put, true), iconButton("x", "Do not add it", () => { S.edit = undefined; render(); }, 14)) : !rules.length && h("p.none", {}, "None. “Always allow” in a question makes one too"),
       rules.map((rule, index) => h("div.rule", { key: `${index}-${rule.text}` }, h("code.cut", { title: rule.text }, rule.text), picker(rule.folder ? folderName(rule.folder) : "Every folder", (event) => openMenu(event, { kind: "rule-folder", index }), "quiet"), picker(goodRule(rule), (event) => openMenu(event, { kind: "rule-action", index }), "short")))),
+    h("div.card.try", {}, h("input.plain.mono", { value: S.trial?.text ?? "", placeholder: "Try a command to see what happens", "aria-label": "Try a command", autocapitalize: "off", autocomplete: "off", spellcheck: "false", oninput: (event) => tryCommand(event.target.value) }), S.trial?.action && h("p", { role: "status" }, h("b", {}, S.trial.action), S.trial.because)),
     h("div.card.alone", {}, row("Tell me when a bot waits or is done", globalThis.Notification ? "A notification, if this page is not in front" : "This browser only allows it over https", toggle("Notifications", S.home.config.notify && globalThis.Notification?.permission === "granted", notify)))];
 }
 

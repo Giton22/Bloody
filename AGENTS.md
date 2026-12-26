@@ -4,12 +4,12 @@
 
 ## How a turn runs
 
-1. A front end makes a `Turn` and hands it to `send`, which claims the session or puts the message in its queue. Three `work` loops run the claimed ones, so three sessions work side by side.
+1. A front end makes a `Turn` and hands it to `send`, which claims the session or puts the message in its queue. One `work` call runs the claimed ones and the helpers, `SEATS` at a time. A turn that waits for an answer gives its seat away, and at most `OPEN_TURNS` are open.
 2. `run_with` in `core/turn.blood` builds the messages from the bot's instructions, its session, the notes and the list of skills, then calls `genai.stream_agent`.
-3. `DeskTools` in `core/tools.blood` runs the tools. `Front.approve` is asked inside `run_tool`, so no front end can skip it. `judge` in `core/rules.blood` answers first where a rule fits. A rule with "never" always wins.
+3. `DeskTools` in `core/tools.blood` runs the tools. `Front.approve` is asked inside `run_tool`, so no front end can skip it. `weigh` in `core/rules.blood` answers first where a rule fits, and says why in `Question.because`. A rule with "never" always wins.
 4. `Board` holds what is live: steps, open questions, queues, news and helpers. The front ends read it several times a second.
 5. `core/view.blood` turns saved entries and live steps into what a person sees: Markdown, names of tools, times. The window, the browser and the terminal draw the same, so change wording there.
-6. `note_change` keeps the old text of a file before a tool changes it. `undo_changes` puts it back, unless somebody else changed the file since.
+6. `note_change` keeps the old text of a file before a tool changes it. `undo_changes` puts it back, for one turn or for all, unless somebody else changed the file since.
 
 `core/bots.blood` has the bots, `core/jobs.blood` what they do by themselves. A `Home` opened with `of(bot)` points at the files of that bot.
 
