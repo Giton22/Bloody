@@ -1,6 +1,6 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ago, agoWords, area, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
-import { S, again, edit, fork, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, suggest, takeOffer, openSource, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
+import { S, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, suggest, takeOffer, openSource, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
 import { isShown, shot, shots } from "/shown.js";
@@ -152,12 +152,14 @@ export function phoneBotStart() {
 
 // ---------- What a bot says
 
+/** Whether this is the place that the search points at. */
+const isNow = (to) => Boolean(to && S.find && S.find.places[S.find.at] === to);
 const safe = (to) => (/^(https?:|mailto:)/i.test(to) ? to : undefined);
 const spans = (list) => list.map(({ text, kind, to }) => {
   if (kind === "bold") return h("strong", {}, text);
   if (kind === "em") return h("em", {}, text);
   if (kind === "code") return h("code", {}, text);
-  if (kind === "mark") return h("mark", {}, text);
+  if (kind === "mark") return h("mark", { class: isNow(to) ? "now" : "" }, text);
   if (kind === "source") return button({ class: "source", title: "Show the place", onclick: () => openSource(to) }, text);
   if (kind === "link") return safe(to) ? h("a", { href: to, target: "_blank", rel: "noopener noreferrer" }, text) : h("u", {}, text);
   return kind ? h("span", { class: kind }, text) : text;
@@ -184,8 +186,8 @@ export function passages(all, lead, acts) {
       case "Letter": return letter(one, acts);
       case "Table": {
         const [head, ...rows] = one.lines;
-        const bar = (row, r) => h("div", { class: one.bars[r] === 1000 ? "most" : "" }, h("span.cut", {}, row[0].text), h("span.track", {}, h("i", { style: `width: ${Math.max(one.bars[r] / 10, 0.6)}%` })), h("span.value", {}, row[1].text));
-        const line = (row) => h("tr", {}, row.map((cell) => h("td", { class: cell.kind === "mark" ? "mark" : "" }, spans([cell]))));
+        const bar = (row, r) => h("div", { class: one.bars[r] === 1000 ? "most" : "" }, h("span.cut", {}, spans([row[0]])), h("span.track", {}, h("i", { style: `width: ${Math.max(one.bars[r] / 10, 0.6)}%` })), h("span.value", {}, row[1].text));
+        const line = (row) => h("tr", {}, row.map((cell) => h("td", {}, spans([cell]))));
         return h("div.with-acts", {}, one.bars.length ? h("div.bars", {}, rows.map(bar)) : h("div.table", {}, h("table", {}, h("thead", {}, h("tr", {}, (head ?? []).map((cell) => h("th", {}, cell.text)))), h("tbody", {}, rows.map(line)))), acts && tableActs(one));
       }
       default: return h("p", { class: `${lead && i === 0 && one.text.length < 260 ? "lead" : ""} ${i > 0 && one.spans.length === 1 && one.spans[0].kind === "bold" ? "topic" : ""}` }, spans(one.spans));
@@ -232,7 +234,7 @@ function mine(turn) {
   const free = !busy(), tool = (name, text, does) => button({ class: "tool", onclick: () => { S.tapped = ""; does(turn); } }, icon(name, 14), text);
   // A mouse finds these by moving over the message, a finger by a tap on it.
   const tools = turn.at_ms > 0 && (free || !S.sent) && h("div.tools-of", { role: "group", "aria-label": "This message" }, free && tool("pen", "Edit", edit), free && tool("undo", "Rewind to here", (one) => rewind(one)), tool("fork", "Fork from here", fork));
-  return h("div.mine", { class: S.tapped === turn.id ? "tapped" : "", onclick: (event) => { if (matchMedia("(hover: none)").matches && !event.target.closest("button, a")) { S.tapped = S.tapped === turn.id ? "" : turn.id; render(); } } }, turn.by_itself && h("small", {}, "Did this by itself"), sentShots(turn.files.filter(isShown)), fileChips(turn.files.filter((file) => !isShown(file))), h("div.bubble", {}, h("div", { class: long && !open ? "folded" : "" }, named(turn.text)), long && !open && button({ class: "word", onclick: () => unfold(turn.id) }, "Show all of it")), tools);
+  return h("div.mine", { class: S.tapped === turn.id ? "tapped" : "", onclick: (event) => { if (matchMedia("(hover: none)").matches && !event.target.closest("button, a")) { S.tapped = S.tapped === turn.id ? "" : turn.id; render(); } } }, turn.by_itself && h("small", {}, "Did this by itself"), sentShots(turn.files.filter(isShown)), fileChips(turn.files.filter((file) => !isShown(file))), h("div.bubble", {}, h("div", { class: long && !open ? "folded" : "" }, turn.said?.length ? spans(turn.said) : named(turn.text)), long && !open && button({ class: "word", onclick: () => unfold(turn.id) }, "Show all of it")), tools);
 }
 
 /** The way back from what one turn changed, if it changed something. */
@@ -289,7 +291,7 @@ function turnView(turn, last) {
   const helped = end?.Help && (end.Help.state === "live" || end.Help.state === "asks");
   const moves = end && (end.Say || helped || end.Do?.did.state === "live");
   const work = steps === "hidden" && !done ? turn.work.filter((piece) => !piece.Do || piece.Do.did.state === "live") : turn.work;
-  return h("article.turn", { key: turn.id, class: `${turn.state} ${helped ? "helped" : ""}` }, mine(turn),
+  return h("article.turn", { key: turn.id, id: turn.id, class: `${turn.state} ${helped ? "helped" : ""}` }, mine(turn),
     h("div.work", {}, h("i.vein"), live && !helped && h("div.at-end", {}, face(openBot().shape, 26, "live")),
       done && turn.took && steps !== "full" && button({ class: "took", "aria-expanded": String(shows), onclick: () => unfold(key) }, turn.took, icon(shows ? "down" : "right", 13)),
       shows && turn.work.length > 0 && h("div.steps", {}, pieces(work)),
@@ -356,6 +358,17 @@ function head() {
 
 const queue = () => (S.talk?.queue ?? []).map((one, i) => h("div.waiting", { key: `waits-${one.id}` }, h("span.cut.grow", {}, one.text), busy() && !one.held ? h("small", {}, i && !S.talk.queue[i - 1].held ? "Then" : "Next") : [h("small", {}, "Waiting"), button({ class: "word", onclick: () => sendWaiting(one.id) }, busy() ? "Send next" : "Send now")], iconButton("pen", "Edit this message", () => unqueue(one.id, true), 15), iconButton("x", "Do not send it", () => unqueue(one.id), 15)));
 
+/** The words that somebody looks for in this session, and the way from one place to the next. */
+function findBar() {
+  const { find } = S;
+  if (!find) return undefined;
+  const n = find.places.length, few = n < 2;
+  return h("div.find-bar", { key: "find-bar", role: "search" }, icon("search", 15),
+    h("input", { id: "find", value: find.text, placeholder: "Find in this session", "aria-label": "Find in this session", autocomplete: "off", enterkeyhint: "search", oninput: (event) => findText(event.target.value), onkeydown: (event) => { if (event.key === "Enter" && !event.ctrlKey && !event.metaKey) { event.preventDefault(); findNext(event.shiftKey ? -1 : 1); } } }),
+    h("small", { role: "status" }, !find.text.trim() || find.fresh ? "" : n ? `${find.at + 1} of ${n}` : "Not found"),
+    iconButton("up", "Previous, Shift Enter", () => findNext(-1), 15, few ? "off" : ""), iconButton("down", "Next, Enter", () => findNext(1), 15, few ? "off" : ""), iconButton("x", "Close, Esc", stopFind, 14));
+}
+
 export function session() {
   const talk = S.talk, turns = [...(talk?.turns ?? [])], ask = talk?.asks[0];
   if (S.sent && S.sent.id === S.route.id) turns.push({ id: `turn-${(talk?.from ?? 0) + turns.length}`, text: S.sent.text, files: S.sent.files, at_ms: S.sent.at_ms, work: [], answer: [], state: "live", took: "", error: "" });
@@ -363,7 +376,7 @@ export function session() {
     h("div.main", {}, head(),
       h("div.log", { id: "log", key: "log", class: ask ? "asked" : "", tabindex: "-1", onscroll: (event) => scrolled(event.target) }, h("div.column", {},
         talk?.from > 0 && h("div.earlier", {}, small(`Show ${Math.min(talk.from, 30)} earlier messages`, earlier)), turns.map((turn, i) => turnView(turn, i === turns.length - 1)))),
-      !S.atEnd && button({ key: "latest", class: "latest", onclick: () => { S.follow = true; render(); } }, busy() ? "Follow along" : "Latest", icon("down", 13)),
+      findBar(), !S.atEnd && button({ key: "latest", class: "latest", onclick: () => { S.follow = true; render(); } }, busy() ? "Follow along" : "Latest", icon("down", 13)),
       h("div.foot", { key: "foot" }, ask ? [askCard(ask), !phone() && [queue(), S.typing && composer()]] : [queue(), composer()])),
     S.showChanges && talk && changesPanel());
 }

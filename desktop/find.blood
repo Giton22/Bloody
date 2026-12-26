@@ -1,0 +1,118 @@
+/// Looking for words in the open session: the bar with them, and the way from one place to the next.
+namespace bloody.desktop
+
+pub struct Find {
+    pub text: str = "",
+    /// Where the words stand, from top to bottom, as `bloody.find_in` names it.
+    pub places: Vec<str> = [],
+    pub at: u64 = 0,
+}
+
+pub fn find_id() -> ui.Id { panel_id().child("talk").child("main").child("middle").child("find").child("place").child("bar").child("text") }
+
+pub fn log_id() -> ui.Id { panel_id().child("talk").child("main").child("middle").child("log") }
+
+/// Marks the words in the session, which was just read.
+pub fn mark_found(mut s: State, entries: Vec<bloody.Entry>) {
+    let .Some(find) = s.find.clone() else { return }
+    let all = bloody.turn_views(entries, s.live)
+    let places = bloody.find_in(mut all, find.text)
+    s.find = .Some(Find { places: places.clone(), at: if find.at < places.len() { find.at } else { 0 }, ..find.clone() })
+    let _ = bloody.find_in(mut s.turns, find.text)
+    point(mut s)
+}
+
+priv fn point(mut s: State) { if s.find is .Some(find) { bloody.point_at(mut s.turns, if find.at < find.places.len() { find.places[find.at].clone() } else { "" }) } }
+
+/// Looks for other words, or for these from the turn `from` on.
+pub fn look_for(mut s: State, text: str, from: u64) needs { std.sys.Fs, std.sys.Clock } {
+    s.find = .Some(Find { text: text.clone() })
+    load_session(mut s)
+    let .Some(find) = s.find.clone() else { return }
+    if find.places.is_empty() { if from > 0 { go_to(mut s, "turn-$from/mine/0") }; return }
+    let at: u64 = 0
+    while at + 1 < find.places.len() && bloody.turn_of_place(find.places[at]) < from { at += 1 }
+    step_to(mut s, at)
+}
+
+pub fn find_next(mut s: State, down: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(find) = s.find.clone() else { return }
+    let count = find.places.len()
+    if count > 0 { step_to(mut s, (find.at + (if down { 1 } else { count - 1 })) % count) }
+}
+
+priv fn step_to(mut s: State, at: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(find) = s.find.clone() else { return }
+    s.find = .Some(Find { at, ..find.clone() })
+    point(mut s)
+    go_to(mut s, find.places[at])
+}
+
+/// Brings a place into view, and opens what is folded around it.
+priv fn go_to(mut s: State, place: str) needs { std.sys.Fs, std.sys.Clock } {
+    let turn = bloody.turn_of_place(place)
+    if turn < s.before { s.before = if turn > 3 { turn - 3 } else { 0 }; load_session(mut s) }
+    let parts = place.split("/")
+    let opens: Vec<str> = []
+    if parts.len() > 1 && parts[1] == "mine" { opens.push(parts[0].clone()) }
+    if parts.len() > 3 && parts[1] == "work" { opens.push("${parts[0]}-work"); for i in 2..parts.len() - 2 { opens.push(parts[i].clone()) } }
+    for id in opens { if !s.unfolded.contains(id) { s.unfolded.push(id.clone()) } }
+    s.goal = place.clone()
+}
+
+pub fn stop_find(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    s.find = .None
+    s.goal = ""
+    s.hold = "stay"
+    load_session(mut s)
+}
+
+/// Where such a place is drawn.
+pub fn place_id(s: State, place: str) -> ui.Id {
+    let parts = place.split("/")
+    let turn = log_id().child("turns").child(parts[0])
+    if parts.len() < 3 { return turn }
+    if parts[1] == "mine" { return turn.child("mine").child("said").child("bubble") }
+    let found = [one.clone() for one in s.turns if one.id == parts[0]]
+    if found.is_empty() { return turn }
+    let view = found[0]
+    let text = turn.child("bot").child("work").child("text")
+    let at = std.num.parse_u64(parts[parts.len() - 1]) ?? 0
+    if parts[1] == "answer" { return if at < view.answer.len() { text.child(passage_key(view.answer[at])).index(at) } else { text } }
+    let id = text.child("steps")
+    let pieces = view.work.clone()
+    for i in 2..parts.len() - 1 {
+        for k in 0..pieces.len() {
+            match pieces[k].clone() {
+                .Say { id: name, passages } => if name == parts[i] {
+                    // What another bot found out has a box of its own.
+                    id = if i > 2 && k + 1 == pieces.len() { id.child("result").child("box") } else { id.child(name) }
+                    return if at < passages.len() { id.child(passage_key(passages[at])).index(at) } else { id }
+                },
+                .Help { id: name, pieces: inner, .. } => if name == parts[i] { id = id.child(name); pieces = inner.clone(); break },
+                .Do(_) => {},
+            }
+        }
+    }
+    id
+}
+
+pub fn draw_find(mut v: ui.View<Msg>, s: State, t: Ink, left: f32, column: f32) {
+    let .Some(find) = s.find else { return }
+    let wide = std.num.min(column, 400.0)
+    let count = if find.text.trim().is_empty() { "" } else if find.places.is_empty() { "Not found" } else { "${find.at + 1} of ${find.places.len()}" }
+    v.col("find", ui.Box { h: .Fill }) { mut v =>
+        v.col("place", ui.Box { w: .Fixed(left + column), align: .End, pad: around(0.0, 4.0, 0.0, 0.0) }) { mut v =>
+            v.row("bar", ui.Box { w: .Fixed(wide), h: .Fixed(44.0), gap: 4.0, align: .Center, style: v.style(ui.Style { blocks_input: true, pad: around(14.0, 0.0, 6.0, 0.0), ..float(t, 13.0, 0.0) }) }) { mut v =>
+                sign(mut v, "icon", .Search, 15.0, t.muted)
+                v.spacer("gap", .Fixed(6.0), .Fixed(1.0))
+                entry_plain(mut v, "text", "Find in this session", find.text, t, 44.0, 14.5, false) { move text => Msg.FindText(move text) }
+                if !count.is_empty() { v.text("count", count, v.style(words(13.0, REGULAR, t.muted))); v.spacer("gap-count", .Fixed(4.0), .Fixed(1.0)) }
+                let rgb = if find.places.len() > 1 { t.second } else { t.muted }
+                icon_button(mut v, "up", "Previous, Shift Enter", t, .Up, 14.0, ui.Size { w: 32.0, h: 32.0 }, rgb, .FindNext(false))
+                icon_button(mut v, "down", "Next, Enter", t, .Down, 14.0, ui.Size { w: 32.0, h: 32.0 }, rgb, .FindNext(true))
+                icon_button(mut v, "close", "Close, Esc", t, .Cross, 14.0, ui.Size { w: 32.0, h: 32.0 }, t.muted, .FindClose)
+            }
+        }
+    }
+}

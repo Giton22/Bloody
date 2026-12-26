@@ -1,6 +1,6 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, setting, showProvider, takeOffer, tell, tryCommand, turnOf, turnPage, unlock } from "/app.js";
+import { S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, setting, showProvider, takeOffer, tell, tryCommand, turnOf, turnPage, unlock } from "/app.js";
 import { inbox, inboxRow } from "/inbox.js";
 import { DAYS, TABS, chosen, countModels, folderDialog, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { shownDialog } from "/shown.js";
@@ -222,7 +222,8 @@ const sleepy = Array.from({ length: 34 }, (_, i) => 30 + ((i * 37) % 23) + (i ==
 function setup() {
   if (!S.settings || !S.account) return h("div.wait");
   const a = S.account, wide = S.wide - 16, deep = Math.min(Math.max(118 + (S.high - 820) * 0.3, 80), 150), catalog = catalogOf(a.choice ?? { provider: a.provider, base_url: a.provider === "compatible" ? a.address : "" }), choose = catalog.models.length > 0 && !a.change;
-  const found = catalog.models.filter((one) => `${one.name} ${one.id}`.toLowerCase().includes((a.find ?? "").trim().toLowerCase()));
+  const typed = (a.find ?? "").trim(), fit = typed && choose ? fitting(a, typed, catalog.models.map((one) => `${one.name} ${one.id}`)) : undefined;
+  const found = fit ? catalog.models.map((one) => [one, fit(`${one.name} ${one.id}`)]).filter(([, at]) => at).sort((x, y) => x[1].i - y[1].i).map(([one]) => one) : catalog.models;
   return h("div.setup", { key: "setup" }, drips(phone() ? S.wide : wide, deep, phone() ? sleepy.slice(12, 25) : sleepy, { shape: "drop", mood: choose ? "idle" : "sleep", size: 88, key: "drips" }), h("div.inner", { style: `padding-top: ${deep + 66}px` },
     h("h1", {}, choose ? "Pick a model" : "Bring a model"), h("p", {}, choose ? "Bloody is awake. This is what every new bot thinks with, and you can change it at any time." : "Bloody lives on your computer and sleeps until it has a model to think with. Every bot you add later can have its own."),
     choose ? [h("div.card.pad", {}, h("label.find", {}, icon("search", 16), h("input", { value: a.find ?? "", placeholder: `Search ${catalog.models.length} models`, "aria-label": "Search models", ref: phone() ? undefined : focused, oninput: (event) => { a.find = event.target.value; render(); }, onkeydown: (event) => { if (event.key === "Enter" && a.find?.trim()) { event.preventDefault(); chooseModel("every", catalog.choice, found[0]?.id ?? a.find.trim()); } } })), h("div.list", {}, found.map((one, i) => button({ key: one.id, class: `item strong ${i === 0 && a.find?.trim() ? "lit" : ""}`, onclick: () => chooseModel("every", catalog.choice, one.id) }, h("span.title.cut", {}, one.name), h("span.grow"), h("span.side", {}, one.context))), !found.length && button({ class: "item strong", onclick: () => chooseModel("every", catalog.choice, a.find.trim()) }, `Use the model ID “${a.find.trim()}”`))), word("Another provider or key", "undo", () => { a.change = true; render(); })]
@@ -270,7 +271,7 @@ function sourceDialog() {
   return h("div.over-all.top", { key: "source" }, h("div.veil.dim", { onclick: shut }), h("div.dialog.source-page", { role: "dialog", "aria-label": d.name },
     h("header", {}, icon(page ? "globe" : "file", 16), h("h2.cut", { title: d.path }, d.name), h("span.grow"), page && h("a.word", { href: d.path, target: "_blank", rel: "noopener noreferrer" }, "Open the page"), iconButton("x", "Close", shut)),
     note && h("p.note", {}, note),
-    h("div.paper.work", { key: `page-${d.page}`, tabindex: 0, ref: (node, fresh) => { focused(node, fresh); if (fresh) requestAnimationFrame(() => node.querySelector("mark, td.mark")?.scrollIntoView({ block: "center" })); } }, d.passages.length ? passages(d.passages) : h("p.none", {}, "There is no text here")),
+    h("div.paper.work", { key: `page-${d.page}`, tabindex: 0, ref: (node, fresh) => { focused(node, fresh); if (fresh) requestAnimationFrame(() => node.querySelector("mark")?.scrollIntoView({ block: "center" })); } }, d.passages.length ? passages(d.passages) : h("p.none", {}, "There is no text here")),
     d.count > 1 && h("footer", {}, h("span", {}, `${d.paged ? "Page" : "Part"} ${d.page} of ${d.count}`), h("span.grow"), iconButton("left", "Previous", () => turnPage(-1), 16, d.page === 1 ? "off" : ""), iconButton("right", "Next", () => turnPage(1), 16, d.page === d.count ? "off" : ""))));
 }
 

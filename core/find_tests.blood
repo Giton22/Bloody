@@ -1,0 +1,59 @@
+namespace bloody
+
+priv fn said_here(speaker: Speaker, text: str) -> Entry { Entry { speaker, at_ms: 1, text: text.clone() } }
+
+test "search needs every word, and neither case nor accents matter" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        home.prepare()?
+        append_entries(home, "a", [said_here(.User, "Fix the Docker build"), said_here(.Agent, "The build works")])?
+        append_entries(home, "b", [said_here(.User, "Write to Frau Müller"), said_here(.Agent, "See [the build](https://example.org/docker) and [Lease · p. 4](source:p1#4 \"secret words\")")])?
+        assert search_sessions(home, "docker BUILD", 10)?.len() == 1
+        assert search_sessions(home, "build", 10)?.len() == 3
+        assert search_sessions(home, "build", 1)?.len() == 1
+        assert search_sessions(home, "  ", 10)?.is_empty()
+        // Nobody sees where a link goes, or the words behind the number of a source.
+        assert search_sessions(home, "example.org", 10)?.is_empty() && search_sessions(home, "secret", 10)?.is_empty()
+        let all = search_everything(home, "muller", 10)
+        assert all.len() == 1 && all[0].session == "b" && all[0].spans == [Span { text: "Write to Frau " }, Span { text: "Müller", kind: "mark" }]
+        // One line for each session, with the message that has the words as they were typed.
+        append_entries(home, "a", [said_here(.User, "The build with docker"), said_here(.Agent, "Yes"), said_here(.User, "docker build again")])?
+        let best = search_everything(home, "docker build", 10)
+        assert best.len() == 1 && best[0].turn == 0
+        assert search_everything(home, "build again", 10)[0].turn == 2
+        assert around("one two three four five six seven", 14, 12) == "…four five si…"
+    }
+}
+
+test "words are marked where they stand, and each place has a name" {
+    let steps: Vec<Step> = [Step { id: "t0", text: "I look at the tűz first.", over: true }, Step { id: "c1", name: "read_file", label: "tuz.txt", over: true }, Step { id: "t2", text: "No fire here.\n\nThe **Tűz** is out.\n\n| Kind | Cost |\n| --- | --- |\n| a tuz | b |\n\n```\nlet tuz = 1\n```", over: true }]
+    let entries: Vec<Entry> = [said_here(.User, "Where is the tuz?"), Entry { speaker: .Note, end: .Some(TurnEnd { steps }) }, said_here(.User, "And now?"), Entry { speaker: .Note, end: .Some(TurnEnd { steps: [Step { id: "t0", text: "Gone.", over: true }] }) }]
+    let turns = turn_views(entries, LiveView {})
+    let places = find_in(mut turns, "TUZ")
+    assert places == ["turn-0/mine/0", "turn-0/work/t0/0", "turn-0/answer/1", "turn-0/answer/2", "turn-0/answer/3"]
+    assert turns[0].said[1] == Span { text: "tuz", kind: "mark", to: "turn-0/mine/0" }
+    assert turns[0].answer[1].spans[1] == Span { text: "Tűz", kind: "mark", to: "turn-0/answer/1" }
+    assert turns[0].answer[2].lines[1][0].kind == "mark" && turns[0].answer[2].lines[1][1].kind == ""
+    assert turns[0].answer[3].lines[0].any({ span => span.text == "tuz" && span.kind == "mark" })
+    assert turn_of_place(places[4]) == 0 && turn_of_place("turn-12/mine/0") == 12
+    point_at(mut turns, places[2])
+    assert turns[0].answer[1].spans[1].kind == "found" && turns[0].said[1].kind == "mark"
+    // Several words count where most of them stand together.
+    let again = turn_views(entries, LiveView {})
+    assert find_in(mut again, "tűz out") == ["turn-0/answer/1"]
+    assert find_in(mut again, "nothing").is_empty() && find_in(mut again, " ").is_empty()
+}
+
+test "the best name comes first, and letters are enough" {
+    let names = ["Transfers of last year", "Name the settings page", "New session", "New bot", "Settings, models", "Müller, letter"]
+    for (query, name) in [("ns", "New session"), ("sett", "Settings, models"), ("nb", "New bot"), ("muller", "Müller, letter"), ("page name", "Name the settings page"), ("setings", "Settings, models")] {
+        let fits = rank(query, [one.clone() for one in names])
+        assert !fits.is_empty() && names[fits[0].at] == name
+    }
+    assert rank("xq", [one.clone() for one in names]).is_empty()
+    assert [fit.at for fit in rank("", [one.clone() for one in names])] == [0, 1, 2, 3, 4, 5]
+    // The group with the best name goes first, and otherwise nothing moves.
+    let groups = ["Sessions", "Sessions", "Do", "Do", "Do", "Sessions"]
+    assert [fit.at for fit in rank_groups("ns", [one.clone() for one in names], [one.clone() for one in groups])] == [2, 0]
+    assert [fit.at for fit in rank_groups("new", [one.clone() for one in names], [one.clone() for one in groups])] == [2, 3]
+}

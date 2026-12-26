@@ -15,6 +15,7 @@ Bloody is young, and has been run on Windows 11 only.
 - **Documents.** Send PDF, Word, Excel, PowerPoint, EPUB or mail files along. Each one says whether the bot can read it, and a picture that is too large gets a smaller copy. Place and camera are taken out of photos before a model sees them, and the bot asks you if it needs to know where one was taken. Pictures show where they are sent, and an answer shows the charts and pictures that a bot made. A click opens them large. An answer links to the page that a fact comes from, with the words marked. Tables go to Excel, letters to your mail program, dates to your calendar. Old text files in Hungarian, Polish, Russian and many other languages open too, and if the letters look wrong, you pick the line that looks right.
 - **Web.** A bot can search the web and read pages. Each fact gets a number that opens the page at the words it came from. Settings lists the sites you always or never allow.
 - **Reminders.** "Follow this up" brings a session back on the day you pick, with its files.
+- **Search.** Ctrl K finds sessions, bots, commands and what was said, and opens a session at the exact message. Accents do not matter, so "muller" finds "Müller", and "ns" is enough for "New session".
 - **Exact lists.** Deleting and moving shows every file with its size first. Deleted files go to the Recycle Bin, and for many files you can try one before the rest.
 - **Undo.** Every file that a session changed, moved or deleted is listed, with a way back for one or for all. Go back to any earlier message and take the files along, or fork the session there and try it another way.
 - **Nothing gets lost.** What you were writing is still there after a restart, with its files. A message that waited for its turn waits on until you send it.
@@ -66,6 +67,7 @@ bloody help
 | Enter, Shift Enter | Send, or begin a new line |
 | Ctrl Enter, Esc | Say yes or no to a question. Esc also stops the work |
 | Ctrl K | Search sessions, bots and commands |
+| Ctrl F, Enter, Shift Enter | Find words in the open session, the next and the previous place. In a browser this is in the menu of the session |
 | Ctrl N, Ctrl B | New session, or hide the sidebar. In a browser a new session is Alt N |
 | `@` | Name another bot |
 

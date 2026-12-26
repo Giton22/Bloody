@@ -62,6 +62,7 @@ pub fn load_session(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
     let count = bloody.count_turns(entries)
     if s.before + SHOWN * 2 < count || s.before > count { s.before = if count > SHOWN { count - SHOWN } else { 0 } }
     s.turns = bloody.dress_turns(s.own(), s.session, bloody.turn_views(entries, s.live, s.before))
+    mark_found(mut s, entries)
     s.tail = if s.sent is .None && !s.turns.is_empty() { bloody.Tail.of(s.session, file, entries) } else { bloody.Tail {} }
     read_changes(mut s)
 }
@@ -85,6 +86,7 @@ priv fn follow_turn(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
         if s.tail.turn(s.own(), s.session, s.live) is .Some(turn) {
             let at = s.turns.len() - 1
             s.turns[at] = turn.clone()
+            if s.find is .Some(find) { let _ = bloody.find_in(mut s.turns, find.text) }
             if steps_over(s.live) != s.steps_over { read_changes(mut s) }
             return
         }
@@ -300,7 +302,7 @@ priv fn save_soul(mut s: State, text: str) -> bool needs { std.sys.Fs, bloody.Bo
     true
 }
 
-priv fn go_talk(mut s: State, bot: str, session: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
+pub fn go_talk(mut s: State, bot: str, session: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
     keep_unsent(mut s)
     close_forms(mut s)
     let other = bot != s.bot
@@ -309,6 +311,8 @@ priv fn go_talk(mut s: State, bot: str, session: str, mut cmds: ui.Cmds<Msg>) ne
     s.page = .Talk
     s.sent = .None
     s.unfolded = []
+    s.find = .None
+    s.goal = ""
     s.show_changes = false
     s.file = ""
     s.before = 0
@@ -651,6 +655,7 @@ priv fn back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.C
     else if s.soul is .Some(_) { s.soul = .None }
     else if s.account.change { s.account.change = false; s.account.key = "" }
     else if s.page != .Talk { s.page = .Talk; cmds.focus(composer_id(s)) }
+    else if s.find is .Some(_) { stop_find(mut s); cmds.focus(composer_id(s)) }
     else if s.covers() { s.show_changes = false }
     else if s.question() is .Some(open) { decide(mut s, open.id, "no") }
     else if s.redo is .Some(_) { drop_redo(mut s, mut cmds) }
@@ -763,6 +768,21 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
     match msg.clone() {
         .GoBot(id) => if id == s.bot && s.page == .Talk && s.session.is_empty() { cmds.focus(composer_id(s)) } else { go_talk(mut s, id, "", mut cmds) },
         .GoSession { bot, id } => go_talk(mut s, bot, id, mut cmds),
+        .GoFound { bot, id, turn, text } => {
+            go_talk(mut s, bot, id, mut cmds)
+            s.follow = false
+            look_for(mut s, text, turn)
+            cmds.focus(find_id())
+        },
+        .FindHere => {
+            if s.palette || s.draft is .Some(_) || s.skill is .Some(_) || s.source is .Some(_) || s.gallery is .Some(_) || s.rewind != 0 { return }
+            close_menu(mut s)
+            if s.find is .None { s.find = .Some(Find {}) }
+            cmds.focus(find_id())
+        },
+        .FindText(text) => look_for(mut s, text, 0),
+        .FindNext(down) => find_next(mut s, down),
+        .FindClose => { stop_find(mut s); cmds.focus(composer_id(s)) },
         .Fresh => { close_draft(mut s); go_talk(mut s, s.bot.clone(), "", mut cmds) },
         .EditBot(id) => {
             close_menu(mut s)
@@ -815,14 +835,16 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
                 let query = s.search.trim()
                 if query.is_empty() { return }
                 let id = query.clone()
-                for info in catalog.models { if matches("${info.name} ${info.id}", query) { id = info.id.clone(); break } }
+                let fits = fitting_models(catalog.models, query)
+                if !fits.is_empty() { id = fits[0].id.clone() }
                 cmds.send(.PickModel { whose: .Every, choice: catalog.choice.clone(), id })
             }
             else if s.page == .Waiting { if !s.reply_at.is_empty() { let to = s.reply_at.clone(); let _ = send_there(mut s, to, s.reply_of(to), [], "", queue) } }
             else if s.page == .Settings && s.tab != .Models {}
             else if s.page == .Settings || !s.has_model() { if !s.account.key.is_empty() || s.account.choice.provider == "compatible" { connect(mut s, queue, looks) } }
             else if s.page == .Talk {
-                if s.question() is .Some(open) && !(s.typing && s.composer.focused) { if !s.instead.trim().is_empty() { decide(mut s, open.id, "no") } }
+                if s.find is .Some(_) && !s.composer.focused && s.instead.trim().is_empty() { find_next(mut s, true) }
+                else if s.question() is .Some(open) && !(s.typing && s.composer.focused) { if !s.instead.trim().is_empty() { decide(mut s, open.id, "no") } }
                 else { send(mut s, queue, looks, mut cmds) }
             }
         },
@@ -1188,7 +1210,7 @@ priv fn changes_something(msg: Msg) -> bool {
         .SaveRule | .RuleAction { .. } | .RuleFolder { .. } | .DeleteRule { .. } | .Undo => true,
         .Notify | .Theme { .. } | .TextSize { .. } | .Steps { .. } | .Motion { .. } => true,
         // Leaving a page saves what is written there.
-        .GoBot { .. } | .GoSession { .. } | .Fresh | .EditBot { .. } | .GoSettings { .. } | .GoWaiting | .Enter | .Back => true,
+        .GoBot { .. } | .GoSession { .. } | .GoFound { .. } | .Fresh | .EditBot { .. } | .GoSettings { .. } | .GoWaiting | .Enter | .Back => true,
         .Settle { .. } | .Reply { .. } | .Retry { .. } | .See { .. } | .SeeAll | .SendHeld { .. } | .DropHeld { .. } => true,
         _ => false,
     }

@@ -1,13 +1,11 @@
 // Menus, the search over everything, and the picker for a folder. On a phone they come up from the lower edge.
 import { ago, face, focused, folderName, h, icon, small } from "/kit.js";
-import { S, act, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, folders, fresh, goBot, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, mate, matters, modelName, openBot, phone, readAs, remind, render, sameChoice, saveBot, saveRules, search, setting, turnOf, wantAllModels } from "/app.js";
+import { S, act, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, mate, matters, modelName, openBot, phone, readAs, remind, render, sameChoice, saveBot, saveRules, search, setting, turnOf, wantAllModels } from "/app.js";
 import { approvalsName, approvalsNote, name } from "/talk.js";
 
 export const TABS = [["models", "cpu", "Models"], ["permissions", "shield", "Permissions"], ["memory", "note", "Shared memory"], ["skills", "skill", "Skills"], ["look", "sun", "Look"], ["web", "globe", "Web access"]];
 export const DAYS = [["daily", "Every day"], ["weekdays", "Weekdays"], ["hourly", "Every hour"], ["mon", "Mondays"], ["tue", "Tuesdays"], ["wed", "Wednesdays"], ["thu", "Thursdays"], ["fri", "Fridays"], ["sat", "Saturdays"], ["sun", "Sundays"]];
 
-const words = (text) => text.toLowerCase().split(/\s+/).filter(Boolean);
-const matches = (text, query) => { const low = text.toLowerCase(); return words(query).every((word) => low.includes(word)); };
 
 export function openMenu(event, menu) {
   event.stopPropagation();
@@ -43,19 +41,26 @@ export function chosen(whose) {
   return [{ provider: own.provider, base_url: own.base_url }, own.model];
 }
 
+/** The items that fit what was typed, the best group and the best item first. */
+function best(open, query, all) {
+  const fit = fitting(open, query, all.map((item) => item.found), all.map((item) => item.group));
+  return all.map((item) => ({ ...item, fit: fit(item.found, item.group) })).filter((item) => item.fit).sort((a, b) => a.fit.i - b.fit.i);
+}
+
 function modelItems({ whose, search: text }) {
   const [choice, model] = chosen(whose), query = text.trim(), list = [], every = S.home.config;
   if (!query && every.model) {
     if (whose === "bot" || whose === "draft") list.push({ title: "The same as new bots", side: modelName(every, every.model), on: !model, act: () => chooseModel(whose, {}, "") });
     if (whose === "small") list.push({ title: "None", side: "Titles are the first line", on: !model, act: () => chooseModel(whose, {}, "") });
   }
-  let exact = false;
+  let exact = false, all = [];
   for (const from of ready()) {
-    const group = providerName(from.choice), here = from.models.filter((one) => { exact ||= one.id === query; return matches(`${one.name} ${one.id}`, query); });
-    const mine = (one) => one.id === model && sameChoice(from.choice, choice);
+    const group = providerName(from.choice), here = from.models, mine = (one) => one.id === model && sameChoice(from.choice, choice);
+    exact ||= here.some((one) => one.id === query);
     // The one in use comes first, so that it is easy to find.
-    for (const one of [...here.filter(mine), ...here.filter((other) => !mine(other))]) list.push({ group, title: one.name, side: one.context, on: mine(one), act: () => chooseModel(whose, from.choice, one.id) });
+    for (const one of [...here.filter(mine), ...here.filter((other) => !mine(other))]) all.push({ found: `${one.name} ${one.id}`, group, title: one.name, side: one.context, on: mine(one), act: () => chooseModel(whose, from.choice, one.id) });
   }
+  list.push(...(query ? best(S.menu, query, all) : all));
   if (query && !exact && !/\s/.test(query)) for (const from of ready()) list.push({ group: "Use this ID", title: query, side: providerName(from.choice), act: () => chooseModel(whose, from.choice, query) });
   list.push({ group: " ", icon: "gear", title: "Providers and keys", act: () => goSettings("models") });
   return list;
@@ -96,6 +101,7 @@ const ITEMS = {
   session: ({ id, bot }) => [
     phone() && S.route.id === id && { icon: "cpu", title: "Model", side: modelName(configOf(openBot()), configOf(openBot()).model), stays: true, act: () => { S.menu = { ...S.menu, kind: "model", whose: "bot", at: -1, search: "" }; wantAllModels(); } },
     phone() && S.route.id === id && { icon: "shield", title: "Permissions", side: approvalsName(configOf(openBot()).approvals), stays: true, act: () => { S.menu = { ...S.menu, kind: "mode", whose: "bot", at: -1 }; } },
+    S.route.id === id && S.route.page === "talk" && { icon: "search", title: "Find in it", act: () => { S.drawer = false; findHere(); } },
     { icon: "pen", title: "Rename", act: () => { S.edit = { kind: "rename", id, bot, text: info(id)?.title ?? "" }; S.drawer = phone() ? false : S.drawer; } }, { icon: "bin", title: "Delete", act: () => deleteSession(bot, id) }].filter(Boolean),
   bot: ({ id }) => [!(S.route.page === "bot" && S.route.bot === id) && { icon: "gear", title: "Open its page", act: () => goPage(id) }, { icon: "copy", title: "Copy", act: () => copyBot(id) }, id !== "bloody" && { icon: "bin", title: "Delete", act: () => deleteBot(id) }].filter(Boolean),
   skills: () => {
@@ -137,7 +143,7 @@ function itemList(list, at, query, tall, choose) {
     const high = (tall && !item.icon) || (phone() && S.menu?.kind === "always" && item.side);
     return [title, h("button", { key: `${item.group ?? ""}-${item.id ?? item.title}-${item.side ?? ""}`, type: "button", class: `item ${i === at ? "lit" : ""} ${high ? "tall" : ""} ${item.group === " " ? "last" : ""} ${item.icon ? "" : "strong"} ${item.wide ? "wide" : ""}`, "aria-current": item.on ? "true" : undefined, tabindex: "-1", ref: i === at ? (node) => { if (node.wasLit !== at) { node.wasLit = at; node.scrollIntoView({ block: "nearest" }); } } : (node) => { node.wasLit = undefined; }, onpointermove: () => { const open = S.menu ?? S.palette; if (open && open.at !== i) { open.at = i; render(); } }, onmousedown: (event) => event.preventDefault(), onclick: () => choose(item) },
       item.shape ? face(item.shape, 22) : item.icon && icon(item.icon, 16),
-      high ? h("span.both", {}, h("span.title", {}, item.title), h("span.note", {}, item.note ?? item.side)) : [h("span.title.cut", {}, marked(item.title, query)), item.note ? h("span.note.cut", {}, item.note) : h("span.grow"), item.side && h("span.side.cut", {}, item.side)],
+      high ? h("span.both", {}, h("span.title", {}, item.title), h("span.note", {}, item.note ?? item.side)) : [h("span.title.cut", {}, item.spans ? ["“", item.spans.map((one) => (one.kind ? h("strong", {}, one.text) : one.text)), "”"] : marked(item.title, query)), item.note ? h("span.note.cut", {}, item.note) : h("span.grow"), item.side && h("span.side.cut", {}, item.side)],
       item.on && icon("check", 15))];
   });
 }
@@ -182,25 +188,29 @@ export const usageBar = (bar) => h("div.usage-bar", {}, h("div", {}, h("span.gro
 // ---------- The search over everything
 
 function paletteItems() {
-  const query = S.palette.text.trim(), list = [], bot = openBot(), dark = document.documentElement.dataset.theme === "dark";
-  const found = bots().flatMap((row) => row.sessions.filter((one) => matches(one.title, query)).map((one) => ({ one, bot: row.bot }))).sort((a, b) => b.one.updated_ms - a.one.updated_ms);
-  for (const { one, bot: whose } of found.slice(0, 6)) { const turn = turnOf(one.id); list.push({ group: query ? "Sessions" : "Recent", id: one.id, icon: "note", title: one.title, note: whose.name, side: turn ? (turn.asks ? "Asks" : "Running") : ago(one.updated_ms), act: () => goSession(whose.id, one.id) }); }
-  if (query) for (const { bot: one } of bots()) if (matches(`${one.name} ${one.job}`, query)) list.push({ group: "Bots", id: one.id, shape: one.shape, title: one.name, note: one.job, act: () => goBot(one.id) });
-  if (query.length > 1) {
-    const seen = new Set();
-    // One line per session is enough to find it.
-    for (const hit of S.palette.hits) if (!seen.has(hit.session) && seen.size < 5) { seen.add(hit.session); list.push({ group: "In your sessions", id: hit.session, icon: "search", title: `“${hit.text.replace(/\*\*|`|---|\s?\|\s?|## /g, " ").replace(/\s+/g, " ").trim()}”`, note: `${info(hit.session)?.title ?? hit.title}, ${mate(hit.bot).bot.name}`, side: info(hit.session) && ago(info(hit.session).updated_ms), wide: true, act: () => goSession(hit.bot, hit.session) }); }
-  }
+  const query = S.palette.text.trim(), bot = openBot(), dark = document.documentElement.dataset.theme === "dark";
+  const sessions = bots().flatMap((row) => row.sessions.map((one) => ({ one, bot: row.bot }))).sort((a, b) => b.one.updated_ms - a.one.updated_ms)
+    .map(({ one, bot: whose }) => { const turn = turnOf(one.id); return { found: one.title, group: query ? "Sessions" : "Recent", id: one.id, icon: "note", title: one.title, note: whose.name, side: turn ? (turn.asks ? "Asks" : "Running") : ago(one.updated_ms), act: () => goSession(whose.id, one.id) }; });
   const mode = hasModel() && S.home ? configOf(bot).approvals : "ask", todo = [
     { icon: "check", title: "Waiting on you", side: matters().length ? String(matters().length) : "", act: goWaiting }, { icon: "plus", title: "New session", side: phone() ? "" : "Alt N", act: fresh }, { icon: "plus", title: "New bot", act: newBot },
+    S.route.page === "talk" && S.route.id && { icon: "search", title: "Find in this session", act: findHere },
     S.route.id && S.talk?.changed.length && { icon: "file", title: "See this session’s changes", act: () => { S.showChanges = true; loadChanges(); } },
     mode !== "auto" && { icon: "shield", title: `Never ask in ${bot.name}’s sessions`, act: () => setMode("bot", "auto") }, mode !== "ask" && { icon: "shield", title: `Ask first in ${bot.name}’s sessions`, act: () => setMode("bot", "ask") },
     { icon: "sun", title: dark ? "Use the light look" : "Use the dark look", act: () => setting("theme", dark ? "light" : "dark") },
     ...TABS.map(([tab, sign, title]) => ({ icon: sign, title: `Settings, ${title.toLowerCase()}`, act: () => goSettings(tab) })),
   ];
-  let shown = 0;
-  for (const item of todo) if (item && matches(item.title, query) && (query || shown < 4)) { list.push({ group: "Do", ...item }); shown++; }
-  return list;
+  const does = todo.filter(Boolean).map((item) => ({ found: item.title, group: "Do", ...item }));
+  if (!query) return [...sessions.slice(0, 6), ...does.slice(0, 4)];
+  const who = bots().map(({ bot: one }) => ({ found: `${one.name} ${one.job}`, group: "Bots", id: one.id, shape: one.shape, title: one.name, note: one.job, act: () => goBot(one.id) }));
+  // One line for each session is enough to find it.
+  let said = query.length > 1 ? S.palette.hits.slice(0, 5).map((hit) => ({ group: "In your sessions", id: hit.session, icon: "search", title: `“${hit.text}”`, spans: hit.spans, note: `${info(hit.session)?.title ?? hit.title}, ${mate(hit.bot).bot.name}`, side: info(hit.session) && ago(info(hit.session).updated_ms), wide: true, act: () => goFound(hit, query) })) : [], count = 0;
+  const list = [];
+  for (const item of best(S.palette, query, [...sessions, ...who, ...does])) {
+    // What was said comes before what can be done, unless that is what was typed.
+    if (item.group === "Do" && item.fit.far > 3 && !list.some((one) => one.group === "Do")) { list.push(...said); said = []; }
+    if (item.group !== "Sessions" || count++ < 6) list.push(item);
+  }
+  return [...list, ...said];
 }
 export function newBot() { S.drawer = false; S.palette = S.menu = undefined; S.draft = S.putBy ?? { name: "", shape: "twin", soul: "", job: "", provider: "", base_url: "", model: "", approvals: "" }; if (!S.settings) wantAllModels(); render(); }
 
@@ -252,7 +262,12 @@ document.addEventListener("keydown", (event) => {
   if (!open) return;
   const list = S.palette ? paletteItems() : items(), n = list.length;
   if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Tab") { event.preventDefault(); open.at = (event.key === "ArrowUp" || event.shiftKey ? (open.at < 0 ? n : open.at) + n - 1 : open.at + 1) % n; }
-  else if (event.key === "Enter" && (list[open.at] || S.menu?.search)) { event.preventDefault(); event.stopPropagation(); (S.palette ? pick : take)(list[Math.max(open.at, 0)]); return; }
+  else if (event.key === "Enter" && (list[open.at] || S.menu?.search)) {
+    event.preventDefault(); event.stopPropagation();
+    // The list on the screen may still be the one for the letters before.
+    if (open.wants !== open.has) { open.ranking.then(() => { if (S.palette === open || S.menu === open) { const now = S.palette ? paletteItems() : items(); if (now.length) (S.palette ? pick : take)(now[Math.max(open.at, 0)] ?? now[0]); } }); return; }
+    (S.palette ? pick : take)(list[Math.max(open.at, 0)]); return;
+  }
   else return;
   event.stopPropagation();
   render();

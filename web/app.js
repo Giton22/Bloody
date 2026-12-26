@@ -24,7 +24,7 @@ export const S = {
   began: 0, touches: undefined,
   changes: undefined, showChanges: false, openedChanges: false, file: "",
   bot: undefined, settings: undefined,
-  menu: undefined, palette: undefined, draft: undefined, putBy: undefined, ask: undefined, drawer: false, side: read("side", true), sure: "", toast: undefined,
+  menu: undefined, palette: undefined, find: undefined, draft: undefined, putBy: undefined, ask: undefined, drawer: false, side: read("side", true), sure: "", toast: undefined,
   edit: undefined, account: undefined,
   /** Answers that are being written in the list of what waits. */
   replies: {},
@@ -200,7 +200,8 @@ function arrive() {
       const typed = !was.id && next.id && S.sent?.id === next.id ? { text: S.text, files: S.files } : {};
       if (typed.text !== undefined) saveDraft(draftKey(was), nothing);
       const draft = draftOf(draftKey(next)) ?? nothing;
-      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: "", changes: undefined, showChanges: false, file: "", files: begun && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: draft.folder || pickFolder(next), redo: undefined, typing: false, ...typed, ...redos.get(next.id) });
+      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: "", changes: undefined, showChanges: false, file: "", files: begun && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: draft.folder || pickFolder(next), redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
+      soon = undefined;
       redos.delete(next.id);
       S.unfolded.clear();
     }
@@ -211,7 +212,7 @@ function arrive() {
   if (S.home && !bots().some((row) => row.bot.id === next.bot)) { go("/bloody", true); return; }
   render();
   // Only after the drawing is there a field to type in.
-  if (next.page === "talk" && !phone()) requestAnimationFrame(() => document.getElementById("write")?.focus());
+  if (next.page === "talk" && !phone()) requestAnimationFrame(() => document.getElementById(S.find ? "find" : "write")?.focus());
 }
 
 /** Messages that were being changed when their session was left. */
@@ -291,13 +292,15 @@ export async function loadTalk(from) {
   if (!id) return;
   if (loading === id) { missed = true; return; }
   loading = id; missed = false;
+  const { find } = S, words = find?.text.trim(), start = find?.fresh ? Math.max(0, Math.min(from ?? S.talk?.from ?? 1e9, find.turn - 3)) : from ?? S.talk?.from ?? 1e9;
   try {
-    const next = await call(`/api/bots/${bot}/sessions/${id}${from === undefined ? "" : `/from/${from}`}`);
+    const next = words ? await call(`/api/bots/${bot}/sessions/${id}/find`, { text: words, number: start }) : await call(`/api/bots/${bot}/sessions/${id}${from === undefined ? "" : `/from/${from}`}`);
     if (S.route.id !== id) return;
     const old = S.talk?.id === id && from !== undefined ? S.talk : undefined;
     if (old && next.from > old.from) { next.turns = [...old.turns.slice(0, next.from - old.from), ...next.turns]; next.from = old.from; }
     const known = S.talk?.id === id, asked = known ? S.talk.asks[0]?.id : undefined, ask = next.asks[0], field = document.activeElement;
     S.talk = next;
+    if (words && S.find === find && find.text.trim() === words) placesFound(find, next.places);
     if (S.sent && next.turns.some((turn) => turn.at_ms >= S.sent.at_ms - 5000 && turn.text === S.sent.text)) S.sent = undefined;
     if (ask && ask.id !== asked) {
       S.instead = "";
@@ -548,6 +551,54 @@ export function review(turn) {
   S.follow = false;
   render();
 }
+// ---------- Looking for words in the open session
+
+/** What to look for in the session that opens next. */
+let soon;
+/** Opens a session at the message that the search found. */
+export function goFound(hit, text) {
+  const find = { id: hit.session, text, turn: hit.turn, places: [], at: 0, fresh: true };
+  if (S.route.page === "talk" && S.route.id === hit.session) { S.find = find; loadTalk(S.talk?.from); } else { soon = find; goSession(hit.bot, hit.session); }
+}
+export function findHere() { S.find ??= { id: S.route.id, text: "", turn: 0, places: [], at: 0 }; render(); requestAnimationFrame(() => { const field = document.getElementById("find"); field?.focus(); field?.select(); }); }
+let typedAt = 0;
+export function findText(text) {
+  Object.assign(S.find, { text, turn: 0, fresh: true, places: text.trim() ? S.find.places : [], at: 0 });
+  render();
+  clearTimeout(typedAt);
+  typedAt = setTimeout(() => loadTalk(S.talk?.from), 120);
+}
+export function findNext(by) {
+  const { find } = S, n = find.places.length;
+  if (!n) return;
+  find.at = (find.at + by + n) % n;
+  showPlace();
+}
+export function stopFind() { S.find = undefined; S.follow = false; render(); loadTalk(S.talk?.from); if (!phone()) document.getElementById("write")?.focus(); }
+function placesFound(find, places) {
+  find.places = places;
+  if (!find.fresh) { find.at = Math.min(find.at, Math.max(places.length - 1, 0)); return; }
+  find.fresh = false;
+  const first = places.findIndex((place) => turnOfPlace(place) >= find.turn);
+  find.at = first < 0 ? Math.max(places.length - 1, 0) : first;
+  if (places.length || find.turn) showPlace();
+  // From the search, so that Enter goes on. A phone would cover the place with its keyboard.
+  if (find.turn && !phone()) requestAnimationFrame(() => document.getElementById("find")?.focus({ preventScroll: true }));
+}
+const turnOfPlace = (place) => Number(/^turn-(\d+)/.exec(place)?.[1] ?? 0);
+/** Brings the place that is pointed at into view, and opens what is folded around it. */
+async function showPlace() {
+  const { find } = S, place = find.places[find.at], parts = (place ?? `turn-${find.turn}`).split("/"), turn = turnOfPlace(parts[0]);
+  S.follow = false; S.atEnd = false;
+  if (turn < S.talk.from) { await loadTalk(Math.max(0, turn - 3)); if (S.find !== find) return; }
+  if (parts[1] === "mine") S.unfolded.add(parts[0]);
+  if (parts[1] === "work") [`${parts[0]}-work`, ...parts.slice(2, -2)].forEach((id) => S.unfolded.add(id));
+  render();
+  const go = () => (document.querySelector("#log .now") ?? document.getElementById(parts[0]))?.scrollIntoView({ block: "center" });
+  // Once more when the pictures and the folded parts have their size.
+  requestAnimationFrame(() => { go(); requestAnimationFrame(go); });
+}
+
 export const earlier = async () => { const log = document.getElementById("log"), below = log.scrollHeight - log.scrollTop; await loadTalk(Math.max(0, S.talk.from - 30)); requestAnimationFrame(() => requestAnimationFrame(() => (log.scrollTop = log.scrollHeight - below))); };
 export function unfold(id) { if (!S.unfolded.delete(id)) S.unfolded.add(id); S.follow = false; S.atEnd = false; render(); }
 
@@ -797,6 +848,19 @@ export async function chooseModel(whose, choice, model) {
   if (first && hasModel() && !phone()) focusWrite();
 }
 
+/** How well names fit what was typed, as the core sees it: each name with its place in the list. Until the answer is there, the one before counts. */
+export function fitting(open, query, names, groups = []) {
+  const key = `${query}\n${names.length}`;
+  if (open.wants !== key) {
+    open.wants = key;
+    const words = query.toLowerCase().split(/\s+/).filter(Boolean), plain = () => names.flatMap((name, at) => (words.every((word) => name.toLowerCase().includes(word)) ? [{ at, far: 4 }] : []));
+    const put = (fits) => { if (open.wants !== key) return; open.has = key; open.fits = new Map(); fits.forEach(({ at, far }, i) => { const id = `${groups[at] ?? ""}\n${names[at]}`; if (!open.fits.has(id)) open.fits.set(id, { far, i }); }); };
+    if (!open.fits) { put(plain()); open.has = ""; }
+    open.ranking = call("/api/do/rank", { text: query, names, groups }).then((out) => out.fits, plain).then((fits) => { put(fits); render(); });
+  }
+  return (name, group = "") => open.fits.get(`${group}\n${name}`);
+}
+
 let asked = 0;
 export function search(text) {
   const p = S.palette;
@@ -826,6 +890,7 @@ function closeTop() {
   else if (S.skill) S.skill = undefined;
   else if (S.edit) S.edit = undefined;
   else if (S.drawer) S.drawer = false;
+  else if (S.find) { stopFind(); }
   else if (S.showChanges && S.route.id && !roomy()) S.showChanges = S.openedChanges = false;
   else return false;
   return true;
@@ -884,6 +949,7 @@ function keys(event) {
   const mod = event.ctrlKey || event.metaKey, key = event.key.toLowerCase();
   if (S.locked || event.isComposing) return;
   if (mod && key === "k") { event.preventDefault(); S.menu = undefined; S.palette = S.palette ? undefined : { text: "", at: 0, hits: [] }; render(); return; }
+  if (mod && key === "g" && S.find) { event.preventDefault(); findNext(event.shiftKey ? -1 : 1); return; }
   if (mod && key === "b" && !phone()) { event.preventDefault(); S.side = !S.side; write("side", S.side); render(); return; }
   if (event.altKey && key === "n") { event.preventDefault(); fresh(); return; }
   if (key === "escape") { if (back()) event.preventDefault(); return; }
