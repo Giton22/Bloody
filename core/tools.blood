@@ -95,6 +95,8 @@ priv struct PathInput { path: str = "." }
 @derive(std.Json)
 priv struct ReadInput { path: str, offset: u64 = 0 }
 @derive(std.Json)
+priv struct PaperInput { path: str, page: u64 = 1 }
+@derive(std.Json)
 priv struct FindInput { text: str, path: str = "." }
 @derive(std.Json)
 priv struct WriteInput { path: str, content: str, why: str = "" }
@@ -108,6 +110,8 @@ priv struct NoteInput { book: str = "own", text: str }
 priv struct NameInput { name: str }
 @derive(std.Json)
 priv struct SkillInput { name: str, description: str, body: str }
+@derive(std.Json)
+priv struct DateInput { kind: str = "event", title: str, day: str, at: str = "", minutes: u64 = 60, place: str = "" }
 @derive(std.Json)
 priv struct SearchInput { query: str }
 @derive(std.Json)
@@ -134,6 +138,10 @@ pub fn tool_list(others: bool) -> Vec<genai.Tool> {
         genai.Tool {
             name: "read_file", description: "Read a text file. For a long file, pass the offset from the previous result to continue.",
             schema: r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["path"],"additionalProperties":false}"#,
+        },
+        genai.Tool {
+            name: "read_document", description: "Read a PDF, a text document, a spreadsheet, slides, a book, a saved mail or a table as text, from one page on. The person can check what you take from it if a link stands right behind it, as the result shows: the page, and a few exact words from it.",
+            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"page":{"type":"integer","minimum":1,"description":"The first page that you want, 1 at first"}},"required":["path"],"additionalProperties":false}"#,
         },
         genai.Tool {
             name: "write_file", description: "Create a file or replace all of it. Missing folders are created.",
@@ -172,6 +180,10 @@ pub fn tool_list(others: bool) -> Vec<genai.Tool> {
         tools.push(genai.Tool {
             name: "offer_skill", description: "Offer to save a procedure that worked and may come up again. The person sees it below your answer and decides whenever they want, so do not ask about it.",
             schema: r#"{"type":"object","properties":{"name":{"type":"string","description":"Lowercase words joined by hyphens"},"description":{"type":"string","description":"When to use it"},"body":{"type":"string","description":"Steps in Markdown"}},"required":["name","description","body"],"additionalProperties":false}"#,
+        })
+        tools.push(genai.Tool {
+            name: "offer_date", description: "Offer a date below your answer. An event goes to the person's calendar. A reminder brings you back to this session at that time, so use it for something that stays open, some days before it is due, or when they ask to be reminded. They decide whenever they want, so do not ask about it.",
+            schema: r#"{"type":"object","properties":{"kind":{"type":"string","enum":["event","reminder"]},"title":{"type":"string","minLength":1,"maxLength":120,"description":"What it is, such as: Confirm the lease"},"day":{"type":"string","description":"Such as 2027-01-14"},"at":{"type":"string","description":"The local time, such as 14:30, if it has one"},"minutes":{"type":"integer","minimum":5,"description":"How long an event takes"},"place":{"type":"string"}},"required":["kind","title","day"],"additionalProperties":false}"#,
         })
         tools.push(genai.Tool {
             name: "add_job", description: "Do something by yourself at set times from now on. Use it when the person wants something done regularly.",
@@ -291,7 +303,7 @@ priv fn io_reason(kind: std.sys.IoKind, path: str) -> str {
 priv fn read_for_model(path: str) -> str needs { std.sys.Fs } fails { Refused } {
     std.sys.Fs.read_text(path) catch {
         std.sys.IoError { kind, .. } => fail Refused { why: io_reason(kind, path) },
-        std.Malformed { .. } => fail Refused { why: "$path is not a text file." },
+        std.Malformed { .. } => fail Refused { why: if paper_kind(path).is_empty() { "$path is not a text file." } else { "$path is not a text file. Use read_document." } },
     }
 }
 
@@ -394,6 +406,36 @@ priv fn read_file(desk: Desk, input: ReadInput) -> std.json.Value needs { std.sy
     out.push("text", text_value(text[start..end].clone()))
     if end < text.len() { out.push("next_offset", count_value(end)) }
     out.finish()
+}
+
+/// Some pages of a document, with how to point to them.
+priv fn read_document(desk: Desk, input: PaperInput) -> std.json.Value needs { std.sys.Fs, Front } fails { Refused } {
+    let path = desk.full(input.path)
+    permit_read(desk, "read_file", path)?
+    if paper_kind(path).is_empty() { fail Refused { why: "Bloody cannot open this kind of document. Use read_file for text." } }
+    let paper = read_paper(if desk.base.root.is_empty() { desk.home.clone() } else { desk.base.clone() }, path) catch { Unread { why } => fail Refused { why: "$why: $path" } }
+    let first = std.num.clamp(input.page, 1, paper.pages.len())
+    let word = if paper.paged { "Page" } else { "Part" }
+    let text = ""
+    let next = first
+    while next <= paper.pages.len() && (next == first || text.len() + paper.pages[next - 1].len() < READ_LIMIT) {
+        let page = paper.pages[next - 1]
+        text.push("[$word $next of ${paper.pages.len()}]\n${if page.is_empty() { "This page is a picture without text." } else { clip(page, READ_LIMIT) }}\n\n")
+        next += 1
+    }
+    let out = std.json.object()
+    out.push("text", text_value(text.trim()))
+    if next <= paper.pages.len() { out.push("next_page", count_value(next)) }
+    let name = title_of(path)
+    out.push("link_to_a_page", text_value("[$name${if paper.paged { " · p. $first" } else { "" }}](source:${paper.id}#$first \"a few exact words from there\")"))
+    out.finish()
+}
+
+/// The name of a file without its ending.
+priv fn title_of(path: str) -> str {
+    let name = name_of(path)
+    let dot = name.rfind(".") ?? 0
+    if dot == 0 { name } else { name[0..dot].clone() }
 }
 
 priv fn list_files(desk: Desk, input: PathInput) -> std.json.Value needs { std.sys.Fs, Front } fails { Refused } {
@@ -535,6 +577,7 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
         "list_files" => list_files(desk, read_input<PathInput>(call)?)?,
         "search_files" => search_files(desk, read_input<FindInput>(call)?)?,
         "read_file" => read_file(desk, read_input<ReadInput>(call)?)?,
+        "read_document" => read_document(desk, read_input<PaperInput>(call)?)?,
         "write_file" => {
             let input = read_input<WriteInput>(call)?
             change_file(desk, "write_file", desk.full(input.path), input.why, .All(input.content.clone()))?
@@ -580,6 +623,14 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
             put_offer(desk.home, offer) catch { std.sys.IoError { path, .. } => fail Refused { why: "Could not write $path." } }
             done()
         },
+        "offer_date" => {
+            let input = read_input<DateInput>(call)?
+            let plan = Plan { session: desk.session.clone(), turn: desk.turn, kind: if input.kind == "reminder" { "reminder" } else { "event" }, title: one_line(plain(input.title), 120), day: input.day.trim(), at: input.at.trim(), minutes: input.minutes, place: one_line(plain(input.place), 200) }
+            let wrong = plan.problem(local_now())
+            if !wrong.is_empty() { fail Refused { why: wrong } }
+            put_plan(desk.home, plan) catch { std.sys.IoError { path, .. } => fail Refused { why: "Could not write $path." } }
+            done()
+        },
         "search_sessions" => {
             let input = read_input<SearchInput>(call)?
             let hits = search_sessions(desk.home, input.query, 20) catch {
@@ -594,7 +645,7 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
 /// A short label for a step, such as the command, or the path below the workspace.
 pub fn call_label(call: genai.ToolCall, workspace: str) -> str {
     let input = std.json.Value.parse(call.arguments) catch { std.json.Bad { .. } => return "" }
-    for key in ["command", "path", "name", "query", "text"] {
+    for key in ["command", "path", "name", "title", "query", "text"] {
         let .Some(value) = input.get_view(key) else { continue }
         // Where a search looked says less than what it looked for.
         if key == "path" && call.name == "search_files" { continue }

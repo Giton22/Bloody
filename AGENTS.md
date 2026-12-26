@@ -12,6 +12,8 @@
 6. `note_change` keeps the old text of a file before a tool changes it. `undo_changes` puts it back, for one turn or for all, unless somebody else changed the file since.
 7. `core/unsent.blood` keeps drafts of the window in `unsent.json` and messages that wait in `waiting.json`. The browser keeps its own drafts. After a stop, a failure or a restart a waiting message is `held`: it goes only when the person says so. Never send one by itself.
 8. What a bot learns stands below its answer. `remember` puts the note into its step, and `offer_skill` keeps a skill in `offers.json` until the person saves or drops it. `dress_turns` adds both to the turns, with the words that a note has today. Nothing there asks a question or holds a turn up.
+9. `core/papers.blood` turns documents into pages of Markdown, once per file and change, and keeps them in `papers/`. `check_file` says what will happen to a file before it is sent. An answer names its place with a link such as `[Lease · p. 4](source:ID#4 "words")`, which `open_source` finds again. Text that leaves Bloody goes through `without_sources`.
+10. `offer_date` keeps an event or a reminder in `plans.json` until the person decides. A reminder is a job with the days "once" that goes on `into` its session.
 
 `core/bots.blood` has the bots, `core/jobs.blood` what they do by themselves. A `Home` opened with `of(bot)` points at the files of that bot.
 
@@ -70,6 +72,7 @@ node tools/smoke.mjs dist/bloody-gateway.exe
 - The toolkit's text field has one line only. `desktop/area.blood` is the one for several, and `desktop/flow.blood` draws text with bold words and links.
 - `std.path.parent` only knows `/`. Replace the backslashes in a Windows path first.
 - An icon has no name for a screen reader. Put it over a `button_box` whose label has font size 0, as `control` in `desktop/sidebar.blood` does.
+- A package from outside is pinned to a commit and gets only the `caps` that it needs. Read its code first, and add its licence to `docs/licences.txt`.
 - Copy what you need from the state before you change it. A view into it must not be alive then.
 - Run one `blood` command at a time. Parallel builds of changed source stop each other, and a program that runs cannot be built over.
 - `std.sys.Env.arg(0)` is the first argument, not the program.

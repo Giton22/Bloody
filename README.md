@@ -11,6 +11,8 @@ Bloody is young, and has been run on Windows 11 only.
 
 - **Bots.** Say what a bot is for, and it works that way. It notes what it learns, shows each new note below its answer, and you can change or undo every one. It can offer to keep good work as a skill.
 - **Questions.** A bot asks before a command or a change, and shows the change line by line. Answer in words if you want something else. Rules such as "always allow `git status`" save the next question. Each question says why it is asked, and Settings shows what would happen to a command before a bot tries it.
+- **Documents.** Send PDF, Word, Excel, PowerPoint, EPUB or mail files along. Each one says whether the bot can read it, and a picture that is too large gets a smaller copy. An answer links to the page that a fact comes from, with the words marked. Tables go to Excel, letters to your mail program, dates to your calendar.
+- **Reminders.** "Follow this up" brings a session back on the day you pick, with its files.
 - **Undo.** Every file that a session changed is listed, with a way back for one or for all.
 - **Nothing gets lost.** What you were writing is still there after a restart, with its files. A message that waited for its turn waits on until you send it.
 - **Together.** Write `@Scout` in a message, and Scout helps with it in the same session.
@@ -76,6 +78,7 @@ Everything is in `~/.bloody`, or in the folder that `BLOODY_HOME` names. Bots, n
 | `SOUL.md`, `memory/`, `sessions/`, `jobs.json` | The first bot |
 | `bots/NAME/` | The same for every other bot |
 | `skills/NAME/SKILL.md` | Ways to do something, for all bots |
+| `files/`, `papers/` | Files that you sent along, and the text of documents that were read |
 | `trash/` | Deleted bots and sessions |
 
 ## Safety
@@ -90,3 +93,4 @@ Everything is in `~/.bloody`, or in the folder that `BLOODY_HOME` names. Bots, n
 [AGENTS.md](AGENTS.md) describes how it is built, the checks and the traps.
 
 The typefaces are [Host Grotesk](https://github.com/Element-Type/HostGrotesk) and [Geist Mono](https://github.com/vercel/geist-font), both under the SIL Open Font License. Its text is next to the fonts in `web/assets`.
+Documents are read with [anydoc](https://github.com/bangedorrunt/bloody-anydoc) and [pdf-inspector](https://github.com/bangedorrunt/bloody-pdf-inspector), both under the MIT licence, see [docs/licences.txt](docs/licences.txt).

@@ -3,16 +3,16 @@
 namespace bloody
 
 @derive(std.Json, Copy, Eq)
-pub enum Shape { Text, Heading, Item, Quote, Code, Table, Rule }
+pub enum Shape { Text, Heading, Item, Quote, Code, Table, Rule, Letter }
 
 /// A piece of a line that looks the same from start to end.
 @derive(std.Json, Eq)
 pub struct Span {
     pub text: str,
-    /// "" for plain text, "bold", "em", "code" or "link". In code also "key" for words of the
+    /// "" for plain text, "bold", "em", "code", "link", or "source" for a place in a document. In code also "key" for words of the
     /// language and "dim" for comments.
     pub kind: str = "",
-    /// Where a link goes.
+    /// Where a link goes. For a source, the document, the page and the quoted words with "#" between them.
     pub to: str = "",
 }
 
@@ -153,6 +153,7 @@ pub struct TurnView {
     pub spent: str = "",
     pub learned: Vec<Learned> = [],
     pub offers: Vec<OfferView> = [],
+    pub plans: Vec<PlanView> = [],
     pub ended_ms: i64 = 0,
 }
 
@@ -166,8 +167,9 @@ priv fn spans_of(text: [u8], mut inlines: md.Inlines) -> Vec<Span> {
     let bold: u64 = 0
     let em: u64 = 0
     let to = ""
+    let source = false
     inlines.parse(text) { piece =>
-        let style = if !to.is_empty() { "link" } else if bold > 0 { "bold" } else if em > 0 { "em" } else { "" }
+        let style = if source { "source" } else if !to.is_empty() { "link" } else if bold > 0 { "bold" } else if em > 0 { "em" } else { "" }
         match piece {
             .Text { text: t } | .Html { text: t } => add_span(mut spans, std.text.from_utf8_lossy(t), style, to),
             .Autolink { text: t, .. } => {
@@ -175,8 +177,12 @@ priv fn spans_of(text: [u8], mut inlines: md.Inlines) -> Vec<Span> {
                 add_span(mut spans, address, "link", address)
             },
             .Code { text: t } => add_span(mut spans, std.text.from_utf8_lossy(t), "code", ""),
-            .Link { dest, .. } => to = std.text.from_utf8_lossy(dest),
-            .EndLink => to = "",
+            .Link { dest, title, .. } => {
+                to = std.text.from_utf8_lossy(dest)
+                source = to.starts_with("source:")
+                if source { to = source_address(to, if title is .Some(words) { std.text.from_utf8_lossy(words) } else { "" }) }
+            },
+            .EndLink => { to = ""; source = false },
             .Open { tag } => match tag { .Strong => bold += 1, .Em => em += 1, .Del => {} },
             .Close { tag } => match tag { .Strong => bold -= std.num.min(bold, 1), .Em => em -= std.num.min(em, 1), .Del => {} },
             .Break { kind } => add_span(mut spans, if kind == .Hard { "\n" } else { " " }, style, to),
@@ -192,6 +198,9 @@ priv fn add_span(mut spans: Vec<Span>, text: str, kind: str, to: str) {
     else if !text.is_empty() { spans.push(Span { text: text.clone(), kind: kind.clone(), to: to.clone() }) }
 }
 
+/// A cell is one span, so it is a link only as a whole.
+priv fn cell_span(spans: Vec<Span>) -> Span { if spans.len() == 1 && (spans[0].kind == "link" || spans[0].kind == "source") { spans[0].clone() } else { Span { text: plain_of(spans) } } }
+
 /// The rows of a pipe table.
 priv fn table_rows(table: str, mut inlines: md.Inlines) -> Vec<Vec<Span>> {
     let rows: Vec<Vec<Span>> = []
@@ -202,7 +211,7 @@ priv fn table_rows(table: str, mut inlines: md.Inlines) -> Vec<Vec<Span>> {
         let cells: Vec<md.Span> = []
         let bytes = std.bytes.of_str(lines[i])
         md.split_table_row(bytes.view_of(), mut cells)
-        rows.push([Span { text: plain_of(spans_of(cell.slice(bytes.view_of()), mut inlines)) } for cell in cells])
+        rows.push([cell_span(spans_of(cell.slice(bytes.view_of()), mut inlines)) for cell in cells])
     }
     rows
 }
@@ -271,6 +280,7 @@ pub fn passages(text: str) -> Vec<Passage> {
                 .Code { info, text: span } => {
                     let words = std.text.from_utf8_lossy(info.slice(batch.text)).trim().split(" ")
                     let code = trim_end(std.text.from_utf8_lossy(span.slice(batch.text))).replace("\t", "    ")
+                    if words[0] == "letter" { found.push(letter_of(code)); continue }
                     found.push(Passage { shape: .Code, lines: code_lines(code, words[0]), text: code, mark: words[0].clone() })
                 },
                 .Raw { text: span } => {
@@ -290,6 +300,53 @@ pub fn passages(text: str) -> Vec<Passage> {
     found
 }
 
+/// A mail that the person may send: its words in `text`, the subject in `mark`, and who gets it in the link of its span.
+priv fn letter_of(code: str) -> Passage {
+    let (to, subject) = ("", "")
+    let lines = code.split("\n")
+    let from: u64 = 0
+    while from < lines.len() {
+        let low = std.text.ascii_lower_str(lines[from])
+        if low.starts_with("to:") { to = lines[from][3..lines[from].len()].trim() }
+        else if low.starts_with("subject:") { subject = lines[from][8..lines[from].len()].trim() }
+        else if !low.trim().is_empty() || (to.is_empty() && subject.is_empty()) { break }
+        from += 1
+    }
+    let words = std.text.join(lines.slice(from, lines.len()), "\n").trim()
+    Passage { shape: .Letter, spans: [Span { text: words.clone(), to }], text: words, mark: subject }
+}
+
+/// A link that opens a letter in the person's own mail program, or "" if it is too long for one.
+pub fn mail_link(letter: Passage) -> str {
+    let link = "mailto:${escaped(if letter.spans.is_empty() || !letter.spans[0].to.contains("@") { "" } else { letter.spans[0].to })}?subject=${escaped(letter.mark)}&body=${escaped(letter.text.replace("\n", "\r\n"))}"
+    if link.len() > 1900 { "" } else { link }
+}
+
+priv fn escaped(text: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(text) {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '@' { out.push(std.text.from_utf8_lossy([b])) }
+        else { out.push("%${hex_two(b)}") }
+    }
+    out
+}
+
+priv fn hex_two(b: u8) -> str { std.text.from_utf8_lossy([std.enc.hex_digit_upper((b / 16).to_u64()), std.enc.hex_digit_upper((b % 16).to_u64())]) }
+
+/// The rows of a table as text for other programs. Spreadsheets take tabs from the clipboard, and a file wants commas.
+pub fn table_text(table: Passage, tabs: bool) -> str {
+    let out = if tabs { "" } else { "\u{feff}" }
+    for row in table.lines {
+        for i in 0..row.len() {
+            if i > 0 { out.push(if tabs { "\t" } else { "," }) }
+            let cell = row[i].text.replace("\n", " ")
+            out.push(if tabs { cell.replace("\t", " ") } else if cell.contains(",") || cell.contains("\"") { "\"${cell.replace("\"", "\"\"")}\"" } else { cell })
+        }
+        out.push("\r\n")
+    }
+    out
+}
+
 priv fn trim_end(text: str) -> str {
     let end = text.len()
     while end > 0 && text.byte(end - 1) == '\n' { end -= 1 }
@@ -301,6 +358,7 @@ pub fn tool_title(name: str, running: bool) -> str {
     let (now, past) = match name {
         "run_command" => ("Running", "Ran"),
         "read_file" => ("Reading", "Read"),
+        "read_document" => ("Reading", "Read"),
         "write_file" => ("Writing", "Wrote"),
         "edit_file" => ("Changing", "Changed"),
         "list_files" => ("Looking through", "Looked through"),
@@ -309,6 +367,7 @@ pub fn tool_title(name: str, running: bool) -> str {
         "forget" => ("Forgetting", "Forgot"),
         "read_skill" => ("Reading the skill", "Read the skill"),
         "offer_skill" => ("Offering a skill", "Offered the skill"),
+        "offer_date" => ("Noting the date", "Noted the date"),
         "save_skill" => ("Saving the skill", "Saved the skill"),
         "search_sessions" => ("Searching old sessions", "Searched old sessions"),
         "add_job" => ("Planning", "Planned"),
@@ -560,8 +619,8 @@ priv fn turn_view(entries: Vec<Entry>, start: u64, end: u64, id: str, live: Live
     // What came after the last tool is the answer.
     if !steps.is_empty() && steps[steps.len() - 1].name.is_empty() {
         let last = steps.pop() ?? Step { id: "" }
-        turn.answer_text = plain(last.text)
-        turn.answer = passages(turn.answer_text)
+        turn.answer = passages(plain(last.text))
+        turn.answer_text = without_sources(plain(last.text))
     }
     turn.work = pieces_of(steps, false, [], "")
     turn.learned = learned_in(steps, "")
@@ -580,9 +639,12 @@ priv fn learned_in(steps: Vec<Step>, bot: str) -> Vec<Learned> {
 }
 
 /// Adds what the files of the bot know: the skills that it offers. A note has the words of today, and one that is gone is left out.
-pub fn dress_turns(home: Home, session: str, turns: Vec<TurnView>) -> Vec<TurnView> needs { std.sys.Fs } {
+pub fn dress_turns(home: Home, session: str, turns: Vec<TurnView>) -> Vec<TurnView> needs { std.sys.Fs, std.sys.Clock } {
     let offers = [one.clone() for one in load_offers(home) if one.session == session]
+    let plans = [one.clone() for one in load_plans(home) if one.session == session]
+    let now = local_now()
     let dressed = turns.clone()
+    let files: Vec<str> = []
     let books: Map<str, Vec<Note>> = Map.new()
     for i in 0..dressed.len() {
         let kept: Vec<Learned> = []
@@ -596,6 +658,8 @@ pub fn dress_turns(home: Home, session: str, turns: Vec<TurnView>) -> Vec<TurnVi
         }
         dressed[i].learned = move kept
         let done = dressed[i].state != "live" && dressed[i].state != "asks"
+        for file in dressed[i].files { if !files.contains(file.name) { files.push(file.name.clone()) } }
+        dressed[i].plans = [PlanView { plan: one.clone(), when: one.when(now), files: if one.kind == "reminder" { files.clone() } else { [] } } for one in plans if done && one.turn == dressed[i].at_ms]
         dressed[i].offers = [OfferView { offer: one.clone(), preview: passages(one.body), replaces: !(read_skill(home, one.name) ?? "").is_empty() } for one in offers if done && one.turn == dressed[i].at_ms]
     }
     dressed

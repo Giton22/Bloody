@@ -1,6 +1,6 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ago, agoWords, area, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
-import { S, again, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, editLast, focusWrite, forget, goBot, goPage, goSession, goSettings, info, loadChanges, mate, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, suggest, takeOffer } from "/app.js";
+import { S, again, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, editLast, focusWrite, forget, goBot, goPage, goSession, goSettings, info, loadChanges, mate, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, suggest, takeOffer, openSource, saveAs, shrink, toCalendar, remind, dropPlan } from "/app.js";
 import { newBot, openMenu } from "/menus.js";
 
 // ---------- The field for messages
@@ -48,8 +48,8 @@ function typed(event) {
   if (event.key === "ArrowUp" && !S.text && !S.redo && S.talk?.queue.length) { event.preventDefault(); unqueue(S.talk.queue.at(-1).id, true); }
 }
 
-export const fileChips = (files, open) => files.length > 0 && h("div.files", { key: "files" }, files.map((file, i) => h("div.file", { class: `${open ? "open" : ""} ${file.loading ? "loading" : ""}` },
-  icon(file.picture ? "image" : "file", 14), h("span.cut", { title: file.path }, file.name), open && !file.loading && iconButton("x", `Leave out ${file.name}`, () => { S.files = S.files.filter((_, k) => k !== i); render(); }, 12, "tiny"))));
+export const fileChips = (files, open) => files.length > 0 && h("div.files", { key: "files" }, files.map((file, i) => h("div.file", { class: `${open ? "open" : ""} ${file.loading ? "loading" : ""} ${file.state === "large" || file.state === "unread" ? "off" : ""}` },
+  icon(file.picture ? "image" : "file", 14), h("span.cut", { title: file.path }, file.name), file.about && h("span.about", {}, file.about), open && file.state === "large" && button({ class: "word", onclick: () => shrink(file) }, "Send a smaller copy"), open && !file.loading && iconButton("x", `Leave out ${file.name}`, () => { S.files = S.files.filter((_, k) => k !== i); render(); }, 12, "tiny"))));
 
 function pickFiles() {
   const field = Object.assign(document.createElement("input"), { type: "file", multiple: true });
@@ -147,12 +147,23 @@ const spans = (list) => list.map(({ text, kind, to }) => {
   if (kind === "bold") return h("strong", {}, text);
   if (kind === "em") return h("em", {}, text);
   if (kind === "code") return h("code", {}, text);
+  if (kind === "mark") return h("mark", {}, text);
+  if (kind === "source") return button({ class: "source", title: "Show the place", onclick: () => openSource(to) }, text);
   if (kind === "link") return safe(to) ? h("a", { href: to, target: "_blank", rel: "noopener noreferrer" }, text) : h("u", {}, text);
   return kind ? h("span", { class: kind }, text) : text;
 });
 const codeBox = (name, text, lines) => h("div.code", {}, h("div.code-head", {}, h("span.grow.cut", {}, name || "Code"), iconButton("copy", "Copy the code", () => copyText(text), 14)), h("pre", {}, lines.map((line, i) => [i > 0 && "\n", spans(line)])));
 
-export function passages(all, lead) {
+const cells = (table, by) => table.lines.map((row) => row.map((cell) => { const text = cell.text.replace(/[\n\t]/g, " "); return by === "," && /[",]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text; }).join(by)).join("\r\n");
+const tableActs = (table) => h("div.table-acts", {}, button({ class: "word", onclick: () => copyText(cells(table, "\t")) }, "Copy for Excel"), button({ class: "word", onclick: () => saveAs(`${S.talk?.title || "Table"}.csv`, `\uFEFF${cells(table, ",")}\r\n`, "text/csv") }, "Save as CSV"));
+
+/** A mail that the person may send. */
+function letter(one, acts) {
+  const to = one.spans[0]?.to.includes("@") ? one.spans[0].to : "", link = `mailto:${to}?subject=${encodeURIComponent(one.mark)}&body=${encodeURIComponent(one.text.replaceAll("\n", "\r\n"))}`;
+  return h("section.letter", { "aria-label": "A letter to send" }, (one.mark || to) && h("header", {}, one.mark && h("b", {}, one.mark), to && h("small", {}, `To ${to}`)), h("div.words", {}, one.text), acts && h("div.acts", {}, small("Copy", () => copyText(one.text)), link.length < 1900 && h("a.small", { href: link }, "Open in mail")));
+}
+
+export function passages(all, lead, acts) {
   return all.map((one, i) => {
     switch (one.shape) {
       case "Heading": return h(`h${Math.min(one.depth + 2, 5)}`, {}, spans(one.spans));
@@ -160,17 +171,19 @@ export function passages(all, lead) {
       case "Quote": return h("blockquote", {}, spans(one.spans));
       case "Code": return codeBox(one.mark, one.text, one.lines);
       case "Rule": return h("hr");
+      case "Letter": return letter(one, acts);
       case "Table": {
-        const [head, ...rows] = one.lines.map((line) => line.map((cell) => cell.text));
-        if (one.bars.length) return h("div.bars", {}, rows.map((row, r) => h("div", { class: one.bars[r] === 1000 ? "most" : "" }, h("span.cut", {}, row[0]), h("span.track", {}, h("i", { style: `width: ${Math.max(one.bars[r] / 10, 0.6)}%` })), h("span.value", {}, row[1]))));
-        return h("div.table", {}, h("table", {}, h("thead", {}, h("tr", {}, (head ?? []).map((cell) => h("th", {}, cell)))), h("tbody", {}, rows.map((row) => h("tr", {}, row.map((cell) => h("td", {}, cell)))))));
+        const [head, ...rows] = one.lines;
+        const bar = (row, r) => h("div", { class: one.bars[r] === 1000 ? "most" : "" }, h("span.cut", {}, row[0].text), h("span.track", {}, h("i", { style: `width: ${Math.max(one.bars[r] / 10, 0.6)}%` })), h("span.value", {}, row[1].text));
+        const line = (row) => h("tr", {}, row.map((cell) => h("td", { class: cell.kind === "mark" ? "mark" : "" }, spans([cell]))));
+        return h("div.with-acts", {}, one.bars.length ? h("div.bars", {}, rows.map(bar)) : h("div.table", {}, h("table", {}, h("thead", {}, h("tr", {}, (head ?? []).map((cell) => h("th", {}, cell.text)))), h("tbody", {}, rows.map(line)))), acts && tableActs(one));
       }
       default: return h("p", { class: `${lead && i === 0 && one.text.length < 260 ? "lead" : ""} ${i > 0 && one.spans.length === 1 && one.spans[0].kind === "bold" ? "topic" : ""}` }, spans(one.spans));
     }
   });
 }
 
-const TOOL = { run_command: "term", search_files: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock" };
+const TOOL = { run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock" };
 
 function did(one) {
   const no = one.state === "declined", more = no ? "" : one.output.trim(), there = !more && one.path && S.talk?.changed.some((file) => file.path === one.path), open = more && S.unfolded.has(one.id), live = one.state === "live" || one.state === "asks", bad = one.state === "failed";
@@ -222,7 +235,7 @@ function ending(turn, last) {
   }
   if (turn.state === "stopped" || turn.state === "cut") return h("div.stopped", {}, h("p", {}, turn.state === "cut" ? "Cut short, because Bloody closed" : "Stopped by you"), free && h("div.acts", {}, small("Go on", () => send("Go on.", []), true), undoOf(turn)));
   return [turn.error && h("p.quiet", {}, turn.error), turn.unfinished && free && h("div.acts.go-on", {}, small("Go on", () => send("Go on.", []), true), !phone() && h("kbd", {}, "Ctrl Enter")), !turn.answer_text && !turn.error && h("p.quiet", {}, "Done, without a word"),
-    h("div.after", {}, iconButton("copy", "Copy the answer", () => copyText(turn.answer_text), 15), free && iconButton("retry", "Try again", again, 15), free && iconButton("pen", "Edit your message", editLast, 15), h("small", {}, `${turn.model ? `${modelName(configOf(openBot()), turn.model)}, ` : ""}${turn.spent ? `${turn.spent}, ` : ""}${agoWords(turn.ended_ms)}`))];
+    h("div.after", {}, iconButton("copy", "Copy the answer", () => copyText(turn.answer_text), 15), free && iconButton("retry", "Try again", again, 15), free && iconButton("pen", "Edit your message", editLast, 15), last && !turn.plans.some((one) => one.plan.kind === "reminder") && iconButton("clock", "Follow this up", (event) => openMenu(event, { kind: "later", turn: turn.at_ms }), 15), h("small", {}, `${turn.model ? `${modelName(configOf(openBot()), turn.model)}, ` : ""}${turn.spent ? `${turn.spent}, ` : ""}${agoWords(turn.ended_ms)}`))];
 }
 
 /** What a turn saved to a notebook. */
@@ -233,6 +246,14 @@ function learned(one, turn) {
     return h("form.learned.edits", { key: `learned-${one.text}`, onsubmit: (event) => { event.preventDefault(); put(); } }, icon("note", 15), h("input.field", { value: e.text, "aria-label": "Note", enterkeyhint: "done", ref: focused, oninput: (event) => { e.text = event.target.value; }, onkeydown: (event) => { if (event.key === "Escape") { event.stopPropagation(); shut(); } } }), small("Save", put, true), small("Cancel", shut));
   }
   return h("div.learned", { key: `learned-${one.text}` }, icon("note", 15), h("p", {}, h("span", {}, `Remembered in ${one.place}: `), one.text), button({ class: "word", onclick: () => { S.edit = { kind: "note", at: turn.id, bot, book: one.book, old: one.text, text: one.text }; render(); } }, "Edit"), button({ class: "word", onclick: () => forget(one.book, { text: one.text, day: "" }, bot) }, "Undo"));
+}
+
+/** Something for the calendar, or a reminder. */
+function planned({ plan, when, files }) {
+  const key = `plan-${plan.kind}-${plan.title}-${plan.day}`, more = [when, plan.place].filter(Boolean).join(" · ");
+  if (plan.kind === "event") return h("section.plan", { key, "aria-label": "A date" }, icon("clock", 16), h("div.grow", {}, h("b", {}, plan.title), h("p", {}, more)), small("Add to calendar", () => toCalendar(plan)), iconButton("x", "Leave it out", () => dropPlan(plan), 13));
+  if (plan.job) return h("div.learned", { key }, icon("clock", 15), h("p", {}, h("span", {}, "Comes back to you: "), plan.title, h("span", {}, `, ${when}`)), button({ class: "word", onclick: () => dropPlan(plan) }, "Undo"));
+  return h("section.plan", { key, "aria-label": "A reminder" }, icon("clock", 16), h("div.grow", {}, h("b", {}, "Follow this up?"), h("p", {}, `${plan.title}. ${when}${files.length ? `, with ${files.length === 1 ? files[0] : count(files.length, "file")}` : ""}.`)), small("Remind me", () => remind(plan)), iconButton("x", "Leave it out", () => dropPlan(plan), 13));
 }
 
 /** A skill that the bot would like to keep. Nobody has to answer. */
@@ -254,7 +275,7 @@ function turnView(turn, last) {
       done && turn.took && steps !== "full" && button({ class: "took", "aria-expanded": String(shows), onclick: () => unfold(key) }, turn.took, icon(shows ? "down" : "right", 13)),
       shows && turn.work.length > 0 && h("div.steps", {}, pieces(work)),
       live && !moves && h("div.thinks", {}, turn.work.length ? "Thinks" : `Thinks, ${lasts(S.talk?.began_ms || turn.at_ms)}`),
-      h("div.said", {}, passages(turn.answer, true)), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && ending(turn, last)));
+      h("div.said", {}, passages(turn.answer, true, done)), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.plans.map(planned), done && ending(turn, last)));
 }
 
 // ---------- A question that waits for the person

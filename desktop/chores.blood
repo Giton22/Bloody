@@ -1,9 +1,10 @@
-/// Slow things that the window must not wait for: the dialogs of the system and pictures from the clipboard.
+/// Slow things that the window must not wait for: the dialogs of the system, pictures from the clipboard, and
+/// looking into documents.
 namespace bloody.desktop
 
-pub enum Chore { Files { window: u64 }, Folder { window: u64, bot: bool }, Picture { home: str }, Address { rest: str } }
+pub enum Chore { Files { window: u64 }, Folder { window: u64, bot: bool }, Picture { home: str }, Address { rest: str }, Check { home: bloody.Home, files: Vec<bloody.Attached> }, Shrink { home: bloody.Home, file: bloody.Attached } }
 
-pub enum Done { Files { paths: Vec<str> }, Folder { path: str, bot: bool }, Address { there: str }, Nothing }
+pub enum Done { Files { paths: Vec<str> }, Folder { path: str, bot: bool }, Address { there: str }, Checked { files: Vec<bloody.Attached> }, Smaller { was: str, file: bloody.Attached, problem: str }, Nothing }
 
 /// Runs a script in Windows PowerShell, which needs one thread for a dialog. Returns the lines that it wrote.
 priv fn ask_windows(script: str) -> Vec<str> needs { std.sys.Process } {
@@ -55,7 +56,13 @@ elseif ([System.Windows.Forms.Clipboard]::ContainsImage()) {
 }
 "#
 
-priv fn run_chore(chore: Chore) -> Done needs { std.sys.Process } {
+priv fn run_chore(chore: Chore) -> Done needs { std.sys.Process, std.sys.Fs } {
+    if chore is .Check { home, files } { return .Checked([bloody.check_file(home, file) for file in files]) }
+    if chore is .Shrink { home, file } {
+        let problem = ""
+        let next = bloody.smaller_copy(home, file) catch { bloody.Unread { why } => { problem = "$why."; file.clone() } }
+        return .Smaller { was: file.path.clone(), file: next, problem }
+    }
     if chore is .Address(rest) { let there = bloody.gateway.network_address(); return .Address(if there.is_empty() { "" } else { "http://$there:$rest" }) }
     if !(std.os.target() is .Windows) { return .Nothing }
     match chore {
@@ -64,13 +71,13 @@ priv fn run_chore(chore: Chore) -> Done needs { std.sys.Process } {
             let lines = ask_windows("${owner(window)}$PICK_FOLDER")
             if lines.is_empty() { .Nothing } else { .Folder { path: lines[lines.len() - 1].clone(), bot } }
         },
-        .Address(_) => .Nothing,
+        .Address(_) | .Check { .. } | .Shrink { .. } => .Nothing,
         .Picture(home) => .Files(ask_windows("$$folder = '${home.replace("'", "''")}'\n$PASTE")),
     }
 }
 
 /// Does one thing after the other until the channel closes. Start one.
-pub fn do_chores(chores: std.sync.Channel<Chore>, done: std.sync.Channel<Done>) needs { std.sys.Process } {
+pub fn do_chores(chores: std.sync.Channel<Chore>, done: std.sync.Channel<Done>) needs { std.sys.Process, std.sys.Fs } {
     loop {
         let chore = chores.recv() catch { std.sync.ChannelClosed { .. } => return }
         let _ = done.try_send(run_chore(chore))

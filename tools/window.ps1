@@ -8,7 +8,7 @@
 #   look NAME      saves TRIAL/NAME.png        shot NAME      the same with every pixel of the screen
 #   press X Y      right X Y      double X Y   hover X Y      drag X Y X2 Y2      wheel X Y LINES (minus is down)
 #   type TEXT      key NAME, such as Enter, Escape, Tab, Down, ctrl+k, ctrl+Enter, shift+Left
-#   size W H       wait MILLISECONDS
+#   size W H       wait MILLISECONDS           drop PATH      drops a file on the window
 param([Parameter(Mandatory)][string]$Verb, [Parameter(Mandatory)][string]$Trial, [Parameter(ValueFromRemainingArguments)][string[]]$Actions)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -28,6 +28,12 @@ public static class W {
  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v);
+ [DllImport("kernel32.dll")] public static extern IntPtr GlobalAlloc(uint f, UIntPtr n);
+ [DllImport("kernel32.dll")] public static extern IntPtr GlobalLock(IntPtr m);
+ [DllImport("kernel32.dll")] public static extern bool GlobalUnlock(IntPtr m);
+ public static void Drop(IntPtr h, string path) {
+  var name=System.Text.Encoding.Unicode.GetBytes(path+"\0\0"); var m=GlobalAlloc(0x42,(UIntPtr)(20+name.Length)); var p=GlobalLock(m);
+  Marshal.WriteInt32(p,0,20); Marshal.WriteInt32(p,16,1); Marshal.Copy(name,0,IntPtr.Add(p,20),name.Length); GlobalUnlock(m); PostMessageW(h,0x233,m,IntPtr.Zero); }
  public static void Held(IntPtr h, int[] held, uint m, IntPtr w, IntPtr l) {
   uint a=GetCurrentThreadId(), b=GetWindowThreadProcessId(h,IntPtr.Zero); AttachThreadInput(a,b,true);
   var s=new byte[256]; foreach (var k in held) s[k]=0x80; SetKeyboardState(s);
@@ -59,6 +65,8 @@ if ($Verb -in 'start', 'empty', 'again') {
   if ($Verb -eq 'empty') { $bhome = Join-Path $Trial 'empty'; if (Test-Path $bhome) { Remove-Item -Recurse -Force $bhome }; [void](New-Item -ItemType Directory $bhome) }
   $model = Start-Process node -ArgumentList "`"$repo/tools/fake-model.mjs`"", $port -PassThru -WindowStyle Hidden
   $env:BLOODY_HOME = $bhome
+  # What the window saves must not end up among the files of a person.
+  $env:USERPROFILE = $Trial
   foreach ($k in 'OPENCODE_API_KEY','OPENAI_API_KEY','ANTHROPIC_API_KEY','GEMINI_API_KEY') { Remove-Item "Env:$k" -ErrorAction Ignore }
   $p = Start-Process "$repo/dist/bloody-desktop.exe" -ArgumentList "`"$(Join-Path $Trial 'bloody')`"" -PassThru -RedirectStandardError "$Trial/window.err"
   foreach ($i in 1..100) { Start-Sleep -m 50; $p.Refresh(); if ($p.MainWindowHandle -ne 0 -or $p.HasExited) { break } }
@@ -103,6 +111,7 @@ foreach ($action in $Actions) {
     'wheel' { $r = New-Object W+R; [void][W]::GetWindowRect($h, [ref]$r); Mouse 0x200 0 $a[0] $a[1]; $x = [int]([double]$a[0] * $k) + $r.L; $y = [int]([double]$a[1] * $k) + $r.T
       [void][W]::PostMessageW($h, 0x20A, [IntPtr]([long](([int]$a[2] * 120) -band 0xFFFF) -shl 16), [IntPtr]([long]($x -band 0xFFFF) -bor ([long]($y -band 0xFFFF) -shl 16))); Start-Sleep -m 300 }
     'type' { $n = 0; foreach ($c in $rest.ToCharArray()) { [void][W]::PostMessageW($h, 0x102, [IntPtr][int]$c, 1); if (++$n % 40 -eq 0) { Start-Sleep -m 40 } }; Start-Sleep -m 200 }
+    'drop' { [W]::Drop($h, (Resolve-Path $rest).Path); Start-Sleep -m 300 }
     'size' { [void][W]::SetWindowPos($h, 0, 0, 0, [int]([double]$a[0] * $k), [int]([double]$a[1] * $k), 0x16); Start-Sleep -m 400 }
     'key' {
       $parts = $rest -split '\+'; $last = $parts[-1]; $held = @(foreach ($p in $parts[0..($parts.Count - 2)]) { if ($parts.Count -gt 1) { @{ ctrl = 0x11; shift = 0x10; alt = 0x12 }[$p] } })

@@ -1,0 +1,101 @@
+namespace bloody
+
+/// A small PDF with one line of text after the other on each page. A page without lines holds nothing.
+pub fn sample_pdf(pages: Vec<Vec<str>>) -> Vec<u8> {
+    let parts: Vec<str> = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [${std.text.join(["${4 + i * 2} 0 R" for i in 0..pages.len()], " ")}] /Count ${pages.len()} >>", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    for i in 0..pages.len() {
+        parts.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${5 + i * 2} 0 R >>")
+        let words = std.text.join(["BT /F1 12 Tf 72 ${720 - k * 40} Td (${pages[i][k]}) Tj ET" for k in 0..pages[i].len()], "\n")
+        parts.push("<< /Length ${words.len()} >>\nstream\n$words\nendstream")
+    }
+    let out = "%PDF-1.4\n"
+    let places: Vec<u64> = []
+    for i in 0..parts.len() { places.push(out.len()); out.push("${i + 1} 0 obj\n${parts[i]}\nendobj\n") }
+    let start = out.len()
+    out.push("xref\n0 ${parts.len() + 1}\n0000000000 65535 f \n")
+    for place in places { let n = "$place"; out.push("${"0".repeat(10 - n.len())}$n 00000 n \n") }
+    out.push("trailer\n<< /Size ${parts.len() + 1} /Root 1 0 R >>\nstartxref\n$start\n%%EOF\n")
+    std.bytes.of_str(out)
+}
+
+priv fn lease() -> Vec<u8> { sample_pdf([["The rent is 975 EUR a month.", "It is due on the third day."], [], ["You can leave with three months' notice."]]) }
+
+test "a document is read page by page, and an answer can point into it" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, Watching, NoOthers } {
+        let home = Home { root: "/home/bloody" }
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.write("/work/Lease 2025.pdf", lease())?
+        let desk = Desk { home: home.clone(), workspace: "/work", session: "s-1", base: home.clone() }
+        let call = genai.ToolCall { id: "c", name: "read_document", arguments: r#"{"path":"Lease 2025.pdf"}"# }
+        let result = run_tool(desk, call) catch { Refused { why } => { assert why.is_empty(); return } }
+        let text = (result.get("text") ?? .Null).as_str() ?? ""
+        assert text.contains("[Page 1 of 3]\nThe rent is 975 EUR") && text.contains("[Page 2 of 3]\nThis page is a picture") && text.contains("three months’ notice")
+        let link = (result.get("link_to_a_page") ?? .Null).as_str() ?? ""
+        assert link.starts_with("[Lease 2025 · p. 1](source:")
+        let id = link[link.find("source:")? + 7..link.find("#")?].clone()
+        // An answer with a link to a page and the words that stand there.
+        let said = passages("Leave with **3 months** notice. [Lease · p. 3](source:$id#3 \"three  months' notice\")")
+        let to = said[0].spans[said[0].spans.len() - 1].to
+        assert said[0].spans[said[0].spans.len() - 1].kind == "source"
+        let .Some(source) = open_source(home, to) else { assert false; return }
+        assert source.name == "Lease 2025.pdf" && source.page == 3 && source.count == 3 && source.found && !source.old
+        assert source.passages[0].spans.any({ span => span.kind == "mark" && span.text == "three months’ notice" })
+        // Words that are not there are not passed off as a quote.
+        assert !(open_source(home, "$id#1#two months") ?? source.clone()).found && open_source(home, "$id#1#third DAY.  ") is .Some(_)
+        for wrong in ["", "#", "../../keys#1", "0123456789ab#1"] { assert open_source(home, wrong) is .None }
+        // The source stays when the document goes, and says that it is an old one.
+        std.sys.Fs.remove("/work/Lease 2025.pdf")?
+        let .Some(gone) = open_source(home, "$id#99#") else { assert false; return }
+        assert gone.old && gone.page == 3
+    }
+}
+
+test "every file says what will happen to it" {
+    provide { std.sys.MemFs } {
+        let home = Home { root: "/home/bloody" }
+        std.sys.Fs.make_dir_all("/work/folder")?
+        std.sys.Fs.write("/work/a.pdf", lease())?
+        std.sys.Fs.write("/work/b.pdf", sample_pdf([[]]))?
+        std.sys.Fs.write("/work/c.pdf", [1, 2, 3])?
+        std.sys.Fs.write("/work/d.zip", [80, 75, 0, 4])?
+        std.sys.write_text("/work/e.txt", "Grüße")?
+        std.sys.write_text("/work/f.csv", "Name;Size\nx;2")?
+        std.sys.write_text("/work/g.eml", "Subject: Hi\n\nHello")?
+        std.sys.Fs.write("/work/h.png", [7u8 for _ in 0..9000000])?
+        let states: Vec<(str, str, str)> = [
+            ("a.pdf", "ready", "2 of 3 pages have text"), ("b.pdf", "unread", "Only pictures of pages, without text"), ("c.pdf", "unread", "Damaged, or not a PDF"), ("d.zip", "unread", "Not text"), ("e.txt", "ready", "")
+            ("f.csv", "ready", ""), ("g.eml", "ready", ""), ("h.png", "large", "Too large"), ("folder", "ready", "Folder"), ("missing.txt", "unread", "Cannot be opened")
+        ]
+        for (name, state, about) in states {
+            let file = check_file(home, Attached { path: "/work/$name", name: name.clone(), picture: picture_type(name) })
+            assert file.state == state && file.about == about
+        }
+        // Read once, kept, and read again only when the file is another one.
+        assert read_paper(home, "/work/g.eml")?.pages[0].contains("Hello")
+        std.sys.write_text("/work/g.eml", "Subject: Hi\n\nHello again")?
+        assert read_paper(home, "/work/g.eml")?.pages[0].contains("Hello again")
+    }
+}
+
+test "text that leaves Bloody has no links that only Bloody can open" {
+    assert without_sources("Leave soon [Lease · p. 3](source:ab#3 \"three (3) months\"), or [stay](https://e.com).") == "Leave soon (Lease · p. 3), or [stay](https://e.com)."
+    for broken in ["", "](source:", "[a](source:x", "[a](source:x \"b", "x](source:y) [z](source:q)"] { let _ = without_sources(broken) }
+}
+
+test "a picture that is too large gets a smaller copy, upright" {
+    provide { std.sys.MemFs } {
+        let home = Home { root: "/home/bloody" }
+        // Two pixels next to each other, dark and light, from a camera that was turned to the right.
+        let pixels: Vec<u8> = []
+        for _ in 0..16 { for x in 0..32 { for _ in 0..3 { pixels.push(if x < 16 { 0 } else { 255 }) }; pixels.push(255) } }
+        let plain = image.jpeg_encode(image.Image { w: 32, h: 16, pixels }, 90)?
+        let exif: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xE1, 0, 34, 'E', 'x', 'i', 'f', 0, 0, 'I', 'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]
+        for i in 2..plain.len() { exif.push(plain[i]) }
+        let small = image.decode(shrink(exif)?, image.Caps {})?
+        assert small.w == 16 && small.h == 32 && small.pixels[0] < 60 && small.pixels[small.pixels.len() - 4] > 200
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.write("/work/Meter photo.jpg", exif)?
+        let copy = smaller_copy(home, Attached { path: "/work/Meter photo.jpg", name: "Meter photo.jpg", picture: "image/jpeg" })?
+        assert copy.path == "/home/bloody/files/Meter photo small.jpg" && copy.state == "ready" && copy.name == "Meter photo.jpg"
+    }
+}

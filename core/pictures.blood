@@ -1,0 +1,77 @@
+/// Pictures that are too large for a model, made smaller.
+namespace bloody
+
+/// The longest side of a smaller copy. Models look at no more than this.
+priv const LONGEST: u32 = 2400
+
+/// A copy of a picture that a model accepts, as a JPEG.
+pub fn shrink(bytes: [u8]) -> Vec<u8> fails { image.Error } {
+    let picture = turned(image.decode(bytes, image.Caps { max_pixels: image.MAX_RASTER_PIXELS })?, orientation(bytes))
+    let long = std.num.max(picture.w, picture.h).to_u64()
+    if long > LONGEST.to_u64() {
+        let w = std.num.max((picture.w.to_u64() * LONGEST.to_u64() / long).to_u32(), 1)
+        let h = std.num.max((picture.h.to_u64() * LONGEST.to_u64() / long).to_u32(), 1)
+        picture = image.resize_with_cap(picture, w, h, image.MAX_RASTER_PIXELS)?
+    }
+    image.jpeg_encode(image.flatten_rgba(picture, 0xFFFFFF)?, 85)?
+}
+
+/// How a camera was held, from 1 to 8. 1 is upright.
+priv fn orientation(bytes: [u8]) -> u64 {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 { return 1 }
+    let at: u64 = 2
+    while at + 4 <= bytes.len() && bytes[at] == 0xFF {
+        let size = bytes[at + 2].to_u64() * 256 + bytes[at + 3].to_u64()
+        if bytes[at + 1] == 0xDA || size < 2 { return 1 }
+        let start = at + 10
+        if bytes[at + 1] == 0xE1 && start + 8 <= bytes.len() && bytes[at + 4] == 'E' && bytes[at + 5] == 'x' && bytes[at + 6] == 'i' && bytes[at + 7] == 'f' {
+            let little = bytes[start] == 'I'
+            let list = start + number(bytes, start + 4, 4, little)
+            let count = number(bytes, list, 2, little)
+            for i in 0..std.num.min(count, 200) {
+                let entry = list + 2 + i * 12
+                if number(bytes, entry, 2, little) == 0x0112 { let way = number(bytes, entry + 8, 2, little); return if way >= 1 && way <= 8 { way } else { 1 } }
+            }
+            return 1
+        }
+        at += 2 + size
+    }
+    1
+}
+
+/// A number in the file, or 0 beyond its end.
+priv fn number(bytes: [u8], at: u64, size: u64, little: bool) -> u64 {
+    if at > bytes.len() || at + size > bytes.len() { return 0 }
+    let out: u64 = 0
+    for i in 0..size { out = out * 256 + bytes[if little { at + size - 1 - i } else { at + i }].to_u64() }
+    out
+}
+
+/// Turns and mirrors a picture until it is upright.
+priv fn turned(picture: image.Image, way: u64) -> image.Image {
+    if way == 1 { return picture.clone() }
+    let (w, h) = (picture.w.to_u64(), picture.h.to_u64())
+    let aside = way >= 5
+    let (wide, high) = if aside { (h, w) } else { (w, h) }
+    let pixels: Vec<u8> = Vec.with_capacity(picture.pixels.len())
+    for y in 0..high { for x in 0..wide {
+        let (a, b) = match way { 2 => (w - 1 - x, y), 3 => (w - 1 - x, h - 1 - y), 4 => (x, h - 1 - y), 5 => (y, x), 6 => (y, h - 1 - x), 7 => (w - 1 - y, h - 1 - x), _ => (w - 1 - y, x) }
+        let from = (b * w + a) * 4
+        for i in 0..4 { pixels.push(picture.pixels[from + i]) }
+    } }
+    image.Image { w: wide.to_u32(), h: high.to_u32(), pixels }
+}
+
+/// Saves a smaller copy of a picture that a person sends along, and gives it back in its place.
+pub fn smaller_copy(home: Home, file: Attached) -> Attached needs { std.sys.Fs } fails { Unread } {
+    let bytes = std.sys.Fs.read(file.path) catch { _ => fail Unread { why: "${file.name} cannot be opened" } }
+    let small = shrink(bytes) catch { _ => fail Unread { why: "${file.name} cannot be made smaller" } }
+    let folder = home.files_dir()
+    let path = ""
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        path = free_path(folder, "${title_of(file.path)} small.jpg")?
+        std.sys.Fs.write(path, small)?
+    } catch { std.sys.IoError { .. } => fail Unread { why: "The copy could not be saved" } }
+    check_file(home, Attached { path: path.replace("\\", "/"), name: file.name.clone(), picture: "image/jpeg" })
+}

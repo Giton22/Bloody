@@ -1,8 +1,8 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ago, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, forget, fresh, go, goBot, goPage, goSession, goSettings, hasDraft, hasModel, hasRule, info, jobOf, loadBot, loadHome, makeBot, mate, modelName, moodOf, phone, rename, render, saveBot, saveJob, saveNote, saveRules, setting, showProvider, takeOffer, tell, tryCommand, turnOf, unlock } from "/app.js";
+import { S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, forget, fresh, go, goBot, goPage, goSession, goSettings, hasDraft, hasModel, hasRule, info, jobOf, loadBot, loadHome, makeBot, mate, modelName, moodOf, phone, rename, render, saveBot, saveJob, saveNote, saveRules, setting, showProvider, takeOffer, tell, tryCommand, turnOf, turnPage, unlock } from "/app.js";
 import { DAYS, TABS, chosen, countModels, folderDialog, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
-import { approvalsName, approvalsNote, chip, helps, phoneBotStart, phoneHome, session, start } from "/talk.js";
+import { approvalsName, approvalsNote, chip, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
 
 const search = () => { S.drawer = false; S.palette = { text: "", at: 0, hits: [] }; render(); };
 const enter = (act) => (event) => { if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); act(); } };
@@ -63,7 +63,7 @@ function jobForm() {
     saveJob(jobOf(e));
   };
   return h("div.job-form", { key: "edit" }, area({ class: "field", value: e.job.text, placeholder: "What should it do? For example: Run the tests and tell me only if one fails", "aria-label": "What should it do", ref: focused, oninput: (event) => { e.job.text = event.target.value; render(); } }),
-    h("div.acts", {}, picker(DAYS.find(([id]) => id === e.job.days)?.[1] ?? "Every day", (event) => openMenu(event, { kind: "days" })), h("span", {}, hourly ? "at minute" : "at"), hourly ? field({ class: "clock", type: "number", min: 0, max: 59, value: e.minute, "aria-label": "Minute", oninput: (event) => { e.minute = event.target.value; } }) : field({ class: "clock", type: "time", value: e.clock, "aria-label": "Time", oninput: (event) => { e.clock = event.target.value; } }), h("span.grow"),
+    h("div.acts", {}, picker(e.job.days === "once" ? "Once" : DAYS.find(([id]) => id === e.job.days)?.[1] ?? "Every day", (event) => openMenu(event, { kind: "days" })), h("span", {}, hourly ? "at minute" : "at"), hourly ? field({ class: "clock", type: "number", min: 0, max: 59, value: e.minute, "aria-label": "Minute", oninput: (event) => { e.minute = event.target.value; } }) : field({ class: "clock", type: "time", value: e.clock, "aria-label": "Time", oninput: (event) => { e.clock = event.target.value; } }), h("span.grow"),
       e.job.id && small("Delete", () => deleteJob(e.job)), small("Cancel", () => { S.edit = undefined; render(); }), small("Save", put, true)), e.problem && h("p.bad", {}, e.problem));
 }
 const editJob = (job) => { S.edit = { kind: "job", job: { days: "weekdays", at: 480, on: true, text: "", folder: S.folder, ...job }, clock: clockOf(!job || job.days === "hourly" ? 480 : job.at), minute: job?.days === "hourly" ? String(job.at) : "0" }; S.edit.was = JSON.stringify(jobOf(S.edit)); render(); };
@@ -247,6 +247,19 @@ function skillDialog() {
     d.problem && h("p.bad", {}, d.problem), h("div.acts", {}, h("span.grow"), small("Cancel", shut), small("Save skill", put, true))));
 }
 
+/** The place in a document that an answer points to. */
+function sourceDialog() {
+  const d = S.source;
+  if (!d) return undefined;
+  const shut = () => { S.source = undefined; render(); }, quote = d.words.trim();
+  const note = d.old ? "The file changed or moved since the bot read it. This is what the bot read." : !d.found ? `The bot quotes “${quote}”, which is not word for word on this ${d.paged ? "page" : "part"}.` : "";
+  return h("div.over-all.top", { key: "source" }, h("div.veil.dim", { onclick: shut }), h("div.dialog.source-page", { role: "dialog", "aria-label": d.name },
+    h("header", {}, icon("file", 16), h("h2.cut", { title: d.path }, d.name), h("span.grow"), iconButton("x", "Close", shut)),
+    note && h("p.note", {}, note),
+    h("div.paper.work", { key: `page-${d.page}`, tabindex: 0, ref: focused }, d.passages.length ? passages(d.passages) : h("p.none", {}, "There is no text here")),
+    d.count > 1 && h("footer", {}, h("span", {}, `${d.paged ? "Page" : "Part"} ${d.page} of ${d.count}`), h("span.grow"), iconButton("left", "Previous", () => turnPage(-1), 16, d.page === 1 ? "off" : ""), iconButton("right", "Next", () => turnPage(1), 16, d.page === d.count ? "off" : ""))));
+}
+
 function renameDialog() {
   const e = S.edit;
   if (e?.kind !== "rename" || (S.side && !phone())) return undefined;
@@ -264,7 +277,7 @@ function toast() {
 export function page() {
   if (S.locked) return locked();
   if (!S.home) return h("div.wait", { key: "wait" }, S.away && h("p", {}, "Cannot reach Bloody. Is it still open on your computer?"));
-  const small = phone(), { page: which, id } = S.route, top = [renameDialog(), draft(), skillDialog(), folderDialog(), palette(), menu(), toast(), S.away && h("div.toast.away", { key: "away", role: "status" }, h("i.dot"), "Cannot reach Bloody. Trying again")];
+  const small = phone(), { page: which, id } = S.route, top = [renameDialog(), draft(), skillDialog(), sourceDialog(), folderDialog(), palette(), menu(), toast(), S.away && h("div.toast.away", { key: "away", role: "status" }, h("i.dot"), "Cannot reach Bloody. Trying again")];
   if (!hasModel()) { if (!S.settings || !S.account) import("/app.js").then((app) => { if (!S.asking) { S.asking = true; app.loadSettings().finally(() => { S.asking = false; }); } }); return [h("main.panel.alone", { key: "panel" }, setup()), ...top]; }
   const inner = which === "settings" ? settings() : which === "bot" ? botPage() : which === "home" ? phoneHome() : id ? session() : small ? phoneBotStart() : start();
   return [!small && S.side && sidebar(), small && S.drawer && h("div.drawer", { key: "drawer" }, h("div.veil.dim", { onclick: () => { S.drawer = false; render(); } }), sidebar()), h("main.panel", { key: "panel", class: !small && !S.side ? "alone" : "" }, inner), ...top];

@@ -98,4 +98,29 @@ put(join(work, "core", "home.blood"), "namespace bloody\n\npub struct Home { roo
 put(join(work, "core", "session_tests.blood"), "namespace bloody\n\ntest \"sessions are listed\" {\n    assert true\n}\n");
 put(join(work, "README.md"), "# Bloody\n\nAn agent with a window.\n");
 put(join(work, "dist", "old.txt"), "This can be made again.\n");
+// Two papers to ask about: "What do I have to do, and by when?"
+const pdf = (pages) => {
+  const parts = ["<< /Type /Catalog /Pages 2 0 R >>", `<< /Type /Pages /Kids [${pages.map((_, i) => `${4 + i * 2} 0 R`).join(" ")}] /Count ${pages.length} >>`, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"];
+  pages.forEach((lines, i) => {
+    const words = lines.map((line, k) => `BT /F1 ${k ? 12 : 18} Tf 72 ${720 - k * 36} Td (${line.replace(/[()\\]/g, "\\$&")}) Tj ET`).join("\n");
+    parts.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${5 + i * 2} 0 R >>`, `<< /Length ${words.length} >>\nstream\n${words}\nendstream`);
+  });
+  let out = "%PDF-1.4\n";
+  const places = parts.map((part, i) => { const at = out.length; out += `${i + 1} 0 obj\n${part}\nendobj\n`; return at; }), start = out.length;
+  return `${out}xref\n0 ${parts.length + 1}\n0000000000 65535 f \n${places.map((at) => `${String(at).padStart(10, "0")} 00000 n \n`).join("")}trailer\n<< /Size ${parts.length + 1} /Root 1 0 R >>\nstartxref\n${start}\n%%EOF\n`;
+};
+const due = new Date(now + 19 * day), dueDay = `${due.getDate()} ${due.toLocaleString("en-GB", { month: "long" })}`;
+put(join(work, "papers", "Lease 2025.pdf"), pdf([
+  ["Lease for flat 12", "Between the owner of the house and the tenant.", "The lease begins on 1 March 2025 and has no fixed end."],
+  ["1. The flat", "Three rooms, a kitchen, a bath and a cellar room.", "The tenant gets three keys to the house and two to the flat."],
+  ["2. The rent", "The rent is 975 EUR a month, due on the third working day.", "Heating and water are paid ahead with 120 EUR a month.", "The real cost is worked out once a year."],
+  ["7. Notice", "The tenant can end this lease at the end of any month, with three months notice.", "The notice has to be in writing. A letter or a mail is enough."],
+  ["8. Repairs", "Small repairs up to 80 EUR are paid by the tenant.", "Everything else is paid by the owner."],
+  ["9. The house", "Bicycles go into the cellar, not the hallway."], ["10. Pets", "Small animals are fine. Ask first for a dog."],
+  ["11. Changes", "Changes to this lease have to be in writing."], ["12. Signatures", "Signed by both sides on 20 February 2025."],
+]));
+put(join(work, "papers", "Renewal letter.pdf"), pdf([
+  ["Your lease for flat 12", "We would like you to stay for another two years.", `Please confirm by ${dueDay} ${due.getFullYear()} if you want to stay.`, "A mail to office@example.com is enough."],
+  ["The new rent", "The new rent is 1,014 EUR a month from March, 4% more than now.", "Heating and water stay as they are."],
+]));
 console.log(`BLOODY_HOME=${home}\nfolder ${work}`);

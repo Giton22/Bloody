@@ -9,6 +9,8 @@
 //   remember TEXT           saves a note
 //   offer NAME              offers a skill with this name
 //   fix ...                 works for a while in the project of tools/seed.mjs, and changes two files there
+//   read: FILE & FILE        reads documents and says how each begins, with links to the pages
+//   ... by when ...         reads the two papers of tools/seed.mjs, with sources, a table, dates and a letter
 //   free up space ...       looks around, then wants to delete a folder
 //   endless                 looks around until it has no steps left
 //   slow ...                answers a word at a time
@@ -74,6 +76,20 @@ const building = [
   { say: "It builds, and the tests pass." },
 ];
 
+// "What do I have to do, and by when?", about papers/Lease 2025.pdf and papers/Renewal letter.pdf. 19 days are left.
+const inDays = (days) => new Date(Date.now() + days * 86400000);
+const iso = (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+const long = (date) => `${date.getDate()} ${date.toLocaleString("en-GB", { month: "long" })}`;
+const linkTo = (result, page, words) => { const found = /\[([^\]]+?)( · p\. \d+)?\]\(source:([^#)]+)/.exec(JSON.parse(result).link_to_a_page ?? "") ?? [, "?", , "?"]; return `[${found[1]} · p. ${page}](source:${found[3]}#${page} "${words}")`; };
+const papers = (results) => {
+  const due = inDays(19), [lease, letter] = results;
+  return [
+    { say: "", calls: ["papers/Lease 2025.pdf", "papers/Renewal letter.pdf"].map((path) => call("read_document", { path })) },
+    { say: "", calls: [call("offer_date", { kind: "event", title: "Last day to answer the landlord", day: iso(due) }), call("offer_date", { kind: "reminder", title: "Answer the landlord", day: iso(inDays(15)), at: "09:00" })] },
+    { say: results.length < 2 ? "" : `Three things, and one is soon.\n\n1. **Say if you want to stay by ${long(due)}.** ${linkTo(letter, 1, `Please confirm by ${long(due)}`)}\n2. The rent goes up by **4%**, to 1,014 EUR, from March. ${linkTo(letter, 2, "The new rent is 1,014 EUR")}\n3. You can leave with **three months' notice**, so you don't have to take the increase. ${linkTo(lease, 4, "with three months notice")}\n\n| What | Now | From March | Source |\n|---|---|---|---|\n| Rent | 975 EUR | 1,014 EUR | ${linkTo(letter, 2, "1,014 EUR")} |\n| Heating, paid ahead | 120 EUR | 120 EUR | ${linkTo(lease, 3, "120 EUR")} |\n\nIf you want to stay, you can send this:\n\n\`\`\`letter\nTo: office@example.com\nSubject: Lease renewal, flat 12\n\nHello,\n\nI would like to stay in flat 12 and accept the new rent of 1,014 EUR from March.\n\nKind regards\n\`\`\`` },
+  ];
+};
+
 // The next step for a conversation: { say, calls }.
 const plan = (messages) => {
   const at = messages.findLastIndex((m) => m.role === "user");
@@ -87,6 +103,7 @@ const plan = (messages) => {
   }
   const script = /^fix /i.test(text) ? fixing : /^free up/i.test(text) ? freeing : /^@Scout find out/.test(text) ? together : /read the release notes/.test(text) ? notes : /make the app build$/.test(text) ? building : null;
   if (script) return script[Math.min(done, script.length - 1)];
+  if (/by when\b/i.test(text)) return papers(results)[Math.min(done, 2)];
   if (text === "endless") return { calls: [call("list_files", { path: "." })] };
   if (done === 0) {
     let found;
@@ -95,9 +112,11 @@ const plan = (messages) => {
     if ((found = /^edit: (\S+) (.+?) => (.*)/s.exec(text))) return { calls: [call("edit_file", { path: found[1], old: found[2], new: found[3], why: "You asked for this change." })] };
     if ((found = /^ask: (.+)/s.exec(text))) return { calls: [call("ask_bots", { errands: found[1].split(" & ").map((part) => ({ bot: part.split(" ")[0], task: part.split(" ").slice(1).join(" ") })) })] };
     if ((found = /^every (day|weekday|hour) (.+)/s.exec(text))) return { calls: [call("add_job", { text: found[2], days: { day: "daily", weekday: "weekdays", hour: "hourly" }[found[1]], at: "08:00" })] };
+    if ((found = /^read: (.+)/s.exec(text))) return { calls: found[1].split("\n")[0].split(" & ").map((path) => call("read_document", { path })) };
     if ((found = /^offer (\S+)/.exec(text))) return { calls: [call("offer_skill", { name: found[1], description: "When a release is due.", body: "1. Read `CHANGELOG.md` and the commits since the last tag.\n2. Group them: **New**, **Better**, **Fixed**.\n3. Write one line for each, in plain words.\n4. Leave out what nobody can see.\n5. Show the text before you publish anything.\n6. Wait for a yes.\n7. Publish it." })] };
     if ((found = /^remember (.+)/s.exec(text))) return { calls: [call("remember", { book: "user", text: found[1] })] };
   }
+  if (/^read: /.test(text) && results.length) return { say: results.map((one) => { try { const { text, link_to_a_page } = JSON.parse(one); return `${link_to_a_page ?? ""} begins with: ${text.slice(0, 200).replace(/\s+/g, " ")}`; } catch { return one.slice(0, 300); } }).join("\n\n") };
   if (text === "markdown") return { say: sample };
   if (text === "fail") return { say: "This answer ends in the", fail: true };
   if (results.length) return { say: /declined|instead/i.test(results.at(-1)) ? "Then I leave it as it is." : `Done. ${results.at(-1).slice(0, 300)}` };

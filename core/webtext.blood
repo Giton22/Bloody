@@ -1,0 +1,166 @@
+/// The words of an HTML page or mail, as simple Markdown.
+namespace bloody
+
+/// What a reader does not need: code, menus and forms.
+priv const HIDDEN: [str; 12] = ["script", "style", "noscript", "template", "svg", "nav", "footer", "aside", "form", "button", "select", "iframe"]
+/// Tags that begin a line of their own.
+priv const BLOCKS: [str; 22] = ["p", "div", "section", "article", "main", "header", "ul", "ol", "dl", "dt", "dd", "table", "tr", "blockquote", "figure", "figcaption", "address", "details", "summary", "pre", "tbody", "body"]
+
+/// `base` is the address of the page, to complete the links on it. Without one, only full addresses are kept.
+pub fn page_text(source: str, base: str = "") -> str {
+    let out = ""
+    let at: u64 = 0
+    let code: u64 = 0
+    let link = ""
+    let link_at: u64 = 0
+    while at < source.len() {
+        let open = source.find_from("<", at) ?? source.len()
+        if open > at { add_words(mut out, html.decode_entities(source[at..open].clone()), code > 0) }
+        if open >= source.len() { break }
+        if source[open..source.len()].starts_with("<!--") { at = after(source, "-->", open + 4); continue }
+        let end = tag_end(source, open)
+        let tag = source[open + 1..end].clone()
+        at = std.num.min(end + 1, source.len())
+        let closing = tag.starts_with("/")
+        let name = tag_name(if closing { tag[1..tag.len()].clone() } else { tag.clone() })
+        // A "<" in the text itself.
+        if name.is_empty() { if !tag.starts_with("!") && !tag.starts_with("?") && !closing { add_words(mut out, "<", code > 0); at = open + 1 }; continue }
+        if !closing && (name == "title" || name == "head" || one_of(HIDDEN[..], name)) {
+            // What is in the head says nothing, except for a page without a body.
+            if name == "head" { continue }
+            if !tag.ends_with("/") { at = past(source, name, at) }
+            continue
+        }
+        match name {
+            "br" => out.push("\n"),
+            "hr" => { break_line(mut out, 2); out.push("---"); break_line(mut out, 2) },
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => { break_line(mut out, 2); if !closing { out.push("#".repeat(name.byte(1).to_u64() - 48)); out.push(" ") } },
+            "li" => if !closing { break_line(mut out, 1); out.push("- ") },
+            "td" | "th" => if closing { out.push(" | ") },
+            "a" => {
+                if closing {
+                    let from = std.num.min(link_at, out.len())
+                    let words = out[from..out.len()].trim()
+                    if !link.is_empty() && !words.is_empty() && !words.contains("\n") && !words.contains("]") { out = "${out[0..from]}[$words]($link)" }
+                    link = ""
+                } else { link = full_address(attribute(tag, "href"), base); link_at = out.len() }
+            },
+            _ => if one_of(BLOCKS[..], name) {
+                if name == "pre" { if closing { code -= std.num.min(code, 1); break_line(mut out, 1); out.push("```") } else { break_line(mut out, 2); out.push("```\n"); code += 1 } }
+                break_line(mut out, if name == "tr" || name == "div" || name == "dt" || name == "dd" || name == "tbody" || (name == "pre" && !closing) { 1 } else { 2 })
+            },
+        }
+    }
+    tidy_lines(out)
+}
+
+/// The name in the browser's tab.
+pub fn page_title(source: str) -> str {
+    let open = std.text.find_fold_from(source, "<title", 0) catch { NotFound { .. } => return "" }
+    let from = tag_end(source, open) + 1
+    let end = std.text.find_fold_from(source, "</title", std.num.min(from, source.len())) catch { NotFound { .. } => return "" }
+    one_line(html.decode_entities(source[from..end].clone()), 200)
+}
+
+priv fn after(text: str, mark: str, from: u64) -> u64 { if (try text.find_from(mark, std.num.min(from, text.len()))) is .Ok(at) { at + mark.len() } else { text.len() } }
+
+/// Where a tag ends. A ">" between quotes belongs to a value.
+priv fn tag_end(text: str, open: u64) -> u64 {
+    let quote: u8 = 0
+    let i = open + 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if quote != 0 { if b == quote { quote = 0 } } else if (b == '"' || b == '\'') && text.byte(i - 1) == '=' { quote = b } else if b == '>' { return i }
+        i += 1
+    }
+    text.len()
+}
+
+priv fn tag_name(tag: str) -> str {
+    let end: u64 = 0
+    while end < tag.len() && ((tag.byte(end) >= 'a' && tag.byte(end) <= 'z') || (tag.byte(end) >= 'A' && tag.byte(end) <= 'Z') || (end > 0 && tag.byte(end) >= '0' && tag.byte(end) <= '9')) { end += 1 }
+    std.text.ascii_lower_str(tag[0..end].clone())
+}
+
+/// The place after the end of an element, with those of the same name inside of it.
+priv fn past(text: str, name: str, from: u64) -> u64 {
+    let depth: u64 = 1
+    let at = from
+    while true {
+        let close = std.text.find_fold_from(text, "</$name", at) catch { NotFound { .. } => return text.len() }
+        // Code may hold anything, but no element of its own.
+        if name != "script" && name != "style" {
+            let i = at
+            while (try std.text.find_fold_from(text, "<$name", i)) is .Ok(inner) { if inner > close { break }; if tag_name(text[inner + 1..std.num.min(inner + name.len() + 2, text.len())].clone()) == name { depth += 1 }; i = inner + 1 }
+        }
+        at = std.num.min(tag_end(text, close) + 1, text.len())
+        depth -= 1
+        if depth == 0 { return at }
+    }
+    at
+}
+
+priv fn attribute(tag: str, name: str) -> str {
+    let at = std.text.find_fold_from(tag, "$name=", 0) catch { NotFound { .. } => return "" }
+    let rest = tag[at + name.len() + 1..tag.len()].clone()
+    if rest.is_empty() { return "" }
+    let quote = rest.byte(0)
+    let value = if quote == '"' || quote == '\'' { rest[1..rest.find_from(if quote == '"' { "\"" } else { "'" }, 1) ?? rest.len()].clone() } else { rest.split(" ")[0].clone() }
+    html.decode_entities(value).trim()
+}
+
+/// A link as one that works everywhere, or "" if it leads nowhere.
+pub fn full_address(link: str, base: str) -> str {
+    let clean = link.trim().replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+    if clean.starts_with("http://") || clean.starts_with("https://") { return clean }
+    if clean.is_empty() || clean.starts_with("#") || base.is_empty() { return "" }
+    let start = (base.find("://") ?? 0) + 3
+    let root = base[0..base.find_from("/", start) ?? base.len()].clone()
+    if clean.starts_with("//") { return "${base[0..start - 2]}$clean" }
+    if clean.starts_with("/") { return "$root$clean" }
+    if clean.split("/")[0].contains(":") { return "" }
+    let page = base.split("?")[0].split("#")[0].clone()
+    if clean.starts_with("?") { return "$page$clean" }
+    let folder = if page.len() > root.len() { page[0..(page.rfind("/") ?? page.len() - 1) + 1].clone() } else { "$root/" }
+    while clean.starts_with("../") { clean = clean[3..clean.len()].clone(); if folder.len() > root.len() + 1 { folder = folder[0..folder.len() - 1].clone(); folder = folder[0..(folder.rfind("/") ?? root.len()) + 1].clone() } }
+    while clean.starts_with("./") { clean = clean[2..clean.len()].clone() }
+    "$folder$clean"
+}
+
+/// Adds text the way a browser shows it: many spaces are one.
+priv fn add_words(mut out: str, text: str, exact: bool) {
+    if exact { out.push(text); return }
+    let space = out.is_empty() || out.ends_with(" ") || out.ends_with("\n")
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b != ' ' && b != '\n' && b != '\t' && b != '\r' { continue }
+        if i > from { out.push(text[from..i]); space = false }
+        if !space { out.push(" "); space = true }
+        from = i + 1
+    }
+    if from < text.len() { out.push(text[from..text.len()]) }
+}
+
+priv fn break_line(mut out: str, count: u64) {
+    let end = out.len()
+    let breaks: u64 = 0
+    while end > 0 && (out.byte(end - 1) == ' ' || out.byte(end - 1) == '\n') { if out.byte(end - 1) == '\n' { breaks += 1 }; end -= 1 }
+    if end == 0 { out = ""; return }
+    out = "${out[0..end]}${"\n".repeat(std.num.max(count, breaks))}"
+}
+
+/// No spaces at the ends, and never more than one empty line.
+priv fn tidy_lines(text: str) -> str {
+    let out = ""
+    let empty: u64 = 0
+    for line in text.split("\n") {
+        let clean = line.trim_end()
+        if clean.ends_with("|") { clean = clean[0..clean.len() - 1].trim_end() }
+        if clean.trim().is_empty() || clean.trim() == "-" { empty += 1; continue }
+        if !out.is_empty() { out.push(if empty > 0 { "\n\n" } else { "\n" }) }
+        empty = 0
+        out.push(clean)
+    }
+    out
+}

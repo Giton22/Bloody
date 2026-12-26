@@ -1,0 +1,147 @@
+/// A saved mail (.eml) as text: who, when, what about, and the words of it.
+namespace bloody
+
+priv struct Letter { text: str = "", page: str = "", files: Vec<str> = [] }
+
+/// Mails inside of mails go this deep.
+priv const MAIL_DEPTH: u64 = 8
+
+pub fn mail_text(raw: Vec<u8>) -> str {
+    let bytes: Vec<u8> = [b for b in raw if b != 13]
+    let (head, body) = split_head(bytes)
+    let letter = Letter {}
+    read_part(head, body, mut letter, 0)
+    let out = ""
+    for name in ["From", "To", "Cc", "Date", "Subject"] {
+        let value = decode_header(header(head, name))
+        if !value.is_empty() { out.push("**$name:** $value\\\n") }
+    }
+    if !letter.files.is_empty() { out.push("**Attached, not read:** ${std.text.join(letter.files, ", ")}\\\n") }
+    if out.ends_with("\\\n") { out = "${out[0..out.len() - 2]}\n" }
+    let words = if letter.text.trim().is_empty() { page_text(letter.page) } else { letter.text.trim() }
+    "$out\n$words".trim()
+}
+
+priv fn split_head(bytes: Vec<u8>) -> (str, Vec<u8>) {
+    if !bytes.is_empty() && bytes[0] == '\n' { return ("", bytes.slice(1, bytes.len())) }
+    let end = find_bytes(bytes, "\n\n", 0)
+    if end >= bytes.len() { return (std.text.from_utf8_lossy(bytes), []) }
+    (std.text.from_utf8_lossy(bytes.slice(0, end)), bytes.slice(end + 2, bytes.len()))
+}
+
+priv fn find_bytes(bytes: Vec<u8>, mark: str, from: u64) -> u64 {
+    let i = from
+    while i + mark.len() <= bytes.len() {
+        let k: u64 = 0
+        while k < mark.len() && bytes[i + k] == mark.byte(k) { k += 1 }
+        if k == mark.len() { return i }
+        i += 1
+    }
+    bytes.len()
+}
+
+/// One field, which may go on in the next lines.
+priv fn header(head: str, name: str) -> str {
+    let found = ""
+    let inside = false
+    for line in head.split("\n") {
+        if line.starts_with(" ") || line.starts_with("\t") { if inside { found.push(" ${line.trim()}") }; continue }
+        if inside { return found }
+        if line.len() > name.len() && line.byte(name.len()) == ':' && std.text.ascii_lower_str(line[0..name.len()].clone()) == std.text.ascii_lower_str(name) { inside = true; found = line[name.len() + 1..line.len()].trim() }
+    }
+    found
+}
+
+/// A setting behind a field, such as the charset in `text/plain; charset=utf-8`.
+priv fn setting(field: str, name: str) -> str {
+    let at = std.text.find_fold_from(field, "$name=", 0) catch { NotFound { .. } => return "" }
+    let rest = field[at + name.len() + 1..field.len()].trim()
+    if rest.starts_with("\"") { return rest[1..rest.find_from("\"", 1) ?? rest.len()].clone() }
+    rest.split(";")[0].trim()
+}
+
+priv fn read_part(head: str, body: Vec<u8>, mut letter: Letter, depth: u64) {
+    let kind = header(head, "Content-Type")
+    let low = std.text.ascii_lower_str(kind)
+    if low.starts_with("multipart/") {
+        let mark = "\n--${setting(kind, "boundary")}"
+        if mark.len() < 4 || depth >= MAIL_DEPTH { return }
+        // The first part may begin at once.
+        let all = std.bytes.of_str("\n")
+        for b in body { all.push(b) }
+        let at = find_bytes(all, mark, 0)
+        while at < all.len() {
+            let from = at + mark.len()
+            if from + 1 < all.len() && all[from] == '-' && all[from + 1] == '-' { return }
+            let next = find_bytes(all, mark, from)
+            let line = find_bytes(all, "\n", from)
+            if line < next { let (inner, words) = split_head(all.slice(line + 1, next)); read_part(inner, words, mut letter, depth + 1) }
+            at = next
+        }
+        return
+    }
+    let place = header(head, "Content-Disposition")
+    let name = decode_header(setting(place, "filename"))
+    if name.is_empty() { name = decode_header(setting(kind, "name")) }
+    let words = low.is_empty() || low.starts_with("text/plain") || low.starts_with("text/html")
+    if !words || std.text.ascii_lower_str(place).starts_with("attachment") {
+        if !name.is_empty() { letter.files.push(one_line(plain(name), 120)) }
+        return
+    }
+    let text = to_words(open_body(body, std.text.ascii_lower_str(header(head, "Content-Transfer-Encoding"))), setting(kind, "charset"))
+    if low.starts_with("text/html") { letter.page.push(text) } else { if !letter.text.is_empty() { letter.text.push("\n\n") }; letter.text.push(text) }
+}
+
+/// Undoes how a body was packed for the way.
+priv fn open_body(body: Vec<u8>, how: str) -> Vec<u8> {
+    if how == "base64" {
+        let clean: Vec<u8> = [b for b in body if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '/']
+        return std.enc.base64_decode_vec_with(clean, .Standard, .Lenient) catch { _ => [] }
+    }
+    if how == "quoted-printable" { return unquote(body, false) }
+    body.clone()
+}
+
+priv fn unquote(body: Vec<u8>, header: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < body.len() {
+        let b = body[i]
+        i += 1
+        if header && b == '_' { out.push(' '); continue }
+        if b != '=' { out.push(b); continue }
+        if i < body.len() && body[i] == '\n' { i += 1; continue }
+        if i + 1 < body.len() {
+            if std.enc.hex_nibble(body[i]) is .Some(high) { if std.enc.hex_nibble(body[i + 1]) is .Some(low) { out.push(high * 16 + low); i += 2; continue } }
+        }
+        out.push(b)
+    }
+    out
+}
+
+/// Bytes as text. Old mails use one of the Western sets, and most of those fit in this one.
+priv fn to_words(bytes: Vec<u8>, charset: str) -> str {
+    let set = std.text.ascii_lower_str(charset)
+    if set.starts_with("iso-8859") || set.starts_with("windows-125") { return std.text.from_windows_1252(bytes) }
+    std.text.from_utf8(bytes.clone()) catch { std.Malformed { .. } => if set.starts_with("utf") { std.text.from_utf8_lossy(bytes) } else { std.text.from_windows_1252(bytes) } }
+}
+
+/// Opens words such as `=?utf-8?B?SGk=?=` in a field.
+priv fn decode_header(field: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while true {
+        let open = field.find_from("=?", at) catch { NotFound { .. } => break }
+        let parts = field[open + 2..field.len()].clone().split("?")
+        if parts.len() < 4 || !parts[3].starts_with("=") { out.push(field[at..open + 2]); at = open + 2; continue }
+        let between = field[at..open].clone()
+        // The space between two such words belongs to neither.
+        if !(at > 0 && between.trim().is_empty()) { out.push(between) }
+        let packed = std.bytes.of_str(parts[2])
+        let bytes = if parts[1] == "B" || parts[1] == "b" { open_body(packed, "base64") } else { unquote(packed, true) }
+        out.push(to_words(bytes, parts[0]))
+        at = open + 2 + parts[0].len() + 1 + parts[1].len() + 1 + parts[2].len() + 2
+    }
+    if at < field.len() { out.push(field[at..field.len()]) }
+    one_line(plain(out), 1000)
+}

@@ -1,6 +1,6 @@
 // Menus, the search over everything, and the picker for a folder. On a phone they come up from the lower edge.
 import { ago, face, focused, folderName, h, icon, small } from "/kit.js";
-import { S, act, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, folders, fresh, goBot, goPage, goSession, goSettings, hasModel, info, loadChanges, mate, modelName, openBot, phone, render, sameChoice, saveBot, saveRules, search, setting, turnOf, wantAllModels } from "/app.js";
+import { S, act, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, folders, fresh, goBot, goPage, goSession, goSettings, hasModel, info, loadChanges, mate, modelName, openBot, phone, remind, render, sameChoice, saveBot, saveRules, search, setting, turnOf, wantAllModels } from "/app.js";
 import { approvalsName, approvalsNote, name } from "/talk.js";
 
 export const TABS = [["models", "cpu", "Models"], ["permissions", "shield", "Permissions"], ["memory", "note", "Shared memory"], ["skills", "skill", "Skills"], ["look", "sun", "Look"], ["web", "globe", "Web access"]];
@@ -101,7 +101,8 @@ const ITEMS = {
     const bot = openBot();
     return (S.bot?.skills ?? []).map((skill) => { const on = !bot.skills_off.includes(skill.name); return { title: skill.name, note: skill.description, on, stays: true, act: () => { const { menu } = S; saveBot(bot.id, { skills_off: on ? [...bot.skills_off, skill.name] : bot.skills_off.filter((one) => one !== skill.name) }); S.menu = menu; } }; });
   },
-  days: () => DAYS.map(([id, title]) => ({ title, on: S.edit?.job?.days === id, act: () => { S.edit.job.days = id; } })),
+  days: () => (S.edit?.job?.day ? [["once", "Once"], ...DAYS] : DAYS).map(([id, title]) => ({ title, on: S.edit?.job?.days === id, act: () => { S.edit.job.days = id; } })),
+  later: ({ turn }) => (S.talk?.later ?? []).map((day) => ({ title: day.title, side: day.when, act: () => remind({ session: S.route.id, turn, kind: "reminder", title: S.talk.title, day: day.day }) })),
   "rule-action": ({ index }) => {
     const now = S.settings.rules[index]?.action;
     return [["allow", "Allow", "Runs without a question"], ["ask", "Ask", "Asks every time, whatever the bot may do"], ["never", "Never", "No bot can run it"]].map(([id, title, note]) => ({ title, note, on: now === id, act: () => changeRule(index, { action: id }) }))
@@ -112,8 +113,8 @@ const ITEMS = {
     return [{ title: "Every folder", on: !now, act: () => changeRule(index, { folder: "" }) }, ...folders().map((path) => ({ icon: "folder", title: folderName(path), side: path, on: path === now, act: () => changeRule(index, { folder: path }) }))];
   },
 };
-const WIDTH = { model: 340, mode: 456, folder: 420, always: 480, skills: 420, "rule-action": 360, "rule-folder": 380, mention: 340, days: 180, session: 190, bot: 190 };
-const TITLE = { model: "Model", mode: "Permissions", folder: "Works in", always: "Always allow", skills: "Skills", days: "When", "rule-action": "What happens", "rule-folder": "Where it counts" };
+const WIDTH = { model: 340, mode: 456, folder: 420, always: 480, skills: 420, "rule-action": 360, "rule-folder": 380, mention: 340, later: 300, days: 180, session: 190, bot: 190 };
+const TITLE = { model: "Model", mode: "Permissions", folder: "Works in", always: "Always allow", skills: "Skills", days: "When", later: "Come back to this", "rule-action": "What happens", "rule-folder": "Where it counts" };
 const TALL = new Set(["mode", "skills", "rule-action"]);
 
 const items = () => ITEMS[S.menu.kind]?.(S.menu) ?? [];

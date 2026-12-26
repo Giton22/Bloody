@@ -116,7 +116,7 @@ export const busy = () => Boolean(S.talk?.busy || (S.sent && S.route.id));
  * its own for it. `held` says that we are on such a step, `leaving` that we are on the way off it.
  */
 let held = Boolean(history.state?.over), leaving = 0, after_leaving;
-const over = () => phone() && Boolean((S.menu && S.menu.kind !== "mention") || S.palette || S.ask || S.draft || S.skill || S.drawer || S.edit?.kind === "rename" || (S.showChanges && S.route.id));
+const over = () => phone() && Boolean((S.menu && S.menu.kind !== "mention") || S.palette || S.ask || S.draft || S.skill || S.source || S.drawer || S.edit?.kind === "rename" || (S.showChanges && S.route.id));
 function hold() {
   if (leaving || S.locked) return;
   if (over() && !held) { history.pushState({ over: true }, "", location.hash); held = true; }
@@ -130,7 +130,7 @@ function popped() {
   if (was && !held && over()) { closeTop(); render(); return; }
   S.menu = S.palette = S.ask = undefined;
   if (S.draft) closeDraft();
-  S.skill = undefined;
+  S.skill = S.source = undefined;
   arrive();
 }
 
@@ -366,7 +366,7 @@ function ring(item) {
 
 // ---------- A session
 
-const plain = (files) => files.map(({ path, name, picture }) => ({ path, name, picture }));
+const plain = (files) => files.map(({ path, name, picture, state = "", about = "" }) => ({ path, name, picture, state, about }));
 
 /** Whether the message was taken. */
 export async function send(text = S.text.trim(), files = S.files, again = false, folder = S.folder) {
@@ -477,7 +477,6 @@ export async function attach(list) {
   const { bot } = S.route, key = draftKey();
   for (const file of list) {
     if (file.size > 26214400) { complain(`${file.name} is larger than 25 MB.`); continue; }
-    if (file.type.startsWith("image/") && file.size > 8000000) complain(`${file.name} is larger than 8 MB, so the bot will not see it.`);
     const name = file.name && file.name !== "image.png" ? file.name : `Picture ${new Date().toISOString().slice(0, 19).replace("T", " ").replaceAll(":", "")}.png`;
     const chip = { name, picture: file.type.startsWith("image/") ? file.type : "", loading: true };
     S.files = [...S.files, chip];
@@ -488,6 +487,44 @@ export async function attach(list) {
   }
   if (S.files.filter((file) => file.picture).length > 8) complain("A bot sees 8 pictures at once, so it will not see the last ones.");
   if (!phone()) requestAnimationFrame(() => document.getElementById("write")?.focus());
+}
+
+/** Puts a smaller copy of a picture in its place. */
+export async function shrink(file) {
+  S.files = S.files.map((one) => (one === file ? { ...file, about: "", loading: true } : one));
+  const busy = S.files.find((one) => one.loading && one.path === file.path);
+  render();
+  let next = file;
+  try { [next] = (await call("/api/do/smaller-file", { bot: S.route.bot, files: plain([file]) })).files; } catch (problem) { complain(problem.message); }
+  S.files = S.files.map((one) => (one === busy ? next : one));
+  keepDraft(); render();
+}
+
+/** Opens the place in a document that an answer points to. */
+export async function openSource(to) {
+  try { S.source = (await call("/api/do/source", { bot: S.route.bot, text: to })).source; if (!S.source) complain("This document is no longer kept"); render(); } catch (problem) { complain(problem.message); }
+}
+export async function turnPage(by) {
+  const at = S.source, page = at ? at.page + by : 0;
+  if (page < 1 || page > at.count) return;
+  try { const next = (await call("/api/do/source", { bot: S.route.bot, text: `${at.id}#${page}` })).source; if (S.source === at && next) { S.source = next; render(); } } catch (problem) { complain(problem.message); }
+}
+export function saveAs(name, text, type) {
+  const link = Object.assign(document.createElement("a"), { href: URL.createObjectURL(new Blob([text], { type })), download: name.replace(/[<>:"/\\|?*]+/g, " ").trim() });
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+}
+export async function toCalendar(plan) {
+  try { const done = await call("/api/do/calendar", { bot: S.route.bot, plan }); saveAs(done.id, done.text, "text/calendar"); if (!phone()) tell("Open the file to add it"); } catch (problem) { complain(problem.message); }
+}
+export async function remind(plan) {
+  if (await act("remind", { bot: S.route.bot, session: S.route.id, plan })) loadTalk(S.talk?.from);
+}
+export async function dropPlan(plan) {
+  const { bot } = S.route;
+  if (!(await act("drop-plan", { bot, plan }))) return;
+  loadTalk(S.talk?.from);
+  if (!plan.job) tell("Left out", async () => { await act("put-plan", { bot, plan }); loadTalk(S.talk?.from); });
 }
 
 export async function deleteSession(bot, id) {
@@ -644,6 +681,7 @@ function closeTop() {
   else if (S.palette) S.palette = undefined;
   else if (S.ask) S.ask = undefined;
   else if (S.draft) closeDraft();
+  else if (S.source) S.source = undefined;
   else if (S.skill) S.skill = undefined;
   else if (S.edit) S.edit = undefined;
   else if (S.drawer) S.drawer = false;
@@ -708,14 +746,14 @@ function keys(event) {
   if (key === "escape") { if (back()) event.preventDefault(); return; }
   if (mod && key === "enter") {
     const ask = S.route.page === "talk" && S.talk?.asks[0];
-    if (S.draft) { event.preventDefault(); makeBot(); } else if (S.skill) { event.preventDefault(); takeOffer(S.skill.offer, S.skill); } else if (ask && !S.palette && !S.menu && !S.ask && !S.drawer) { event.preventDefault(); decide(ask.id, S.instead.trim() ? "no" : "once"); }
+    if (S.draft) { event.preventDefault(); makeBot(); } else if (S.skill) { event.preventDefault(); takeOffer(S.skill.offer, S.skill); } else if (ask && !S.palette && !S.menu && !S.ask && !S.source && !S.drawer) { event.preventDefault(); decide(ask.id, S.instead.trim() ? "no" : "once"); }
     else if (S.route.page === "talk" && S.talk?.turns.at(-1)?.unfinished && !busy() && !S.text.trim() && !S.files.length && !S.palette && !S.menu && !S.ask && !S.drawer) { event.preventDefault(); send("Go on.", []); }
     return;
   }
   // With nothing written, Ctrl Z is about what was just deleted.
   if (mod && key === "z" && !event.shiftKey && S.toast?.undo && !document.activeElement?.value) { event.preventDefault(); const { undo } = S.toast; S.toast = undefined; render(); undo(); return; }
   // Typing anywhere goes to the field for messages.
-  if (!mod && !event.altKey && event.key.length === 1 && event.key !== " " && S.route.page === "talk" && !S.menu && !S.palette && !S.draft && !S.skill && !S.ask && !/^(input|textarea|select)$/i.test(document.activeElement?.tagName ?? "")) document.getElementById("write")?.focus();
+  if (!mod && !event.altKey && event.key.length === 1 && event.key !== " " && S.route.page === "talk" && !S.menu && !S.palette && !S.draft && !S.skill && !S.source && !S.ask && !/^(input|textarea|select)$/i.test(document.activeElement?.tagName ?? "")) document.getElementById("write")?.focus();
 }
 
 export function unlock(text) {
