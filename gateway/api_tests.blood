@@ -1,78 +1,137 @@
 namespace bloody.gateway
 
-priv shareable service Sent { fn texts() -> Vec<str> }
+priv shareable service Sent { fn texts() -> Vec<str>; fn keys() -> Vec<str> }
 
-/// Keeps submitted turns instead of running them.
-priv layer Kept(room: bool): Turns, Sent {
-    let turns: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
-    fn submit(move turn: bloody.Turn) -> bool {
-        if room { turns.with { mut t => t.push(turn.text.clone()) } }
-        room
+/// Keeps what would go to the workers.
+priv layer Kept(full: bool): Turns, Sent {
+    let sent: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let tried: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn send(turn: bloody.Turn) -> str {
+        if full { return "Too much is waiting already." }
+        sent.with { mut t => t.push("${turn.bot}: ${turn.text}") }
+        ""
     }
-    fn texts() -> Vec<str> { turns.with { t => t.clone() } }
+    fn look(choice: bloody.Choice) {}
+    fn try_key(choice: bloody.Choice, key: str) -> str { tried.with { mut k => k.push("${choice.provider} $key") }; "" }
+    fn search(query: str) {}
+    fn texts() -> Vec<str> { sent.with { t => t.clone() } }
+    fn keys() -> Vec<str> { tried.with { k => k.clone() } }
 }
 
 priv const TOKEN: str = "0123456789abcdef0123456789abcdef"
 
-priv fn test_site() -> Site {
-    Site { home: bloody.Home { root: "/home/bloody" }, token: TOKEN, workspace: "/work", web: "/web" }
+priv fn test_site() -> Site { Site { home: bloody.Home { root: "/home/bloody" }, token: TOKEN, workspace: "/work", web: "/web" } }
+
+/// The folders and the first bot, as they are after a start.
+priv fn set_up() needs { std.sys.Fs } {
+    test_site().home.prepare() ?? ()
+    std.sys.Fs.make_dir_all("/work") ?? ()
 }
 
 priv fn ask(method: http.Method, path: str, body: str = "", token: str = TOKEN) -> http.Response needs { http.App } {
     http.call(method, path, "Authorization: Bearer $token\r\n", body)
 }
 
-priv fn body_text(r: http.Response) -> str { std.text.from_utf8_lossy(r.body.as_bytes()) }
+priv fn order(what: str, body: str) -> http.Response needs { http.App } { ask(.Post, "/api/do/$what", body) }
 
-test "the API refuses a missing or wrong token" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, bloody.Board.Memory, Kept(true), Api(test_site()) } {
-        test_site().home.prepare()?
+priv fn text_of(r: http.Response) -> str { std.text.from_utf8_lossy(r.body.as_bytes()) }
+
+test "nothing works without the right key" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, bloody.Board.Memory, Kept(false), Api(test_site()) } {
+        set_up()
         for token in ["", "wrong", "0123456789abcdef0123456789abcdeF"] {
-            assert ask(.Get, "/api/sessions", "", token).status == 401
-            assert ask(.Post, "/api/sessions", "{\"text\":\"hi\"}", token).status == 401
+            for path in ["/api/home", "/api/pulse/0", "/api/settings", "/api/found"] { assert ask(.Get, path, "", token).status == 401 }
+            assert ask(.Post, "/api/do/send", "{\"text\":\"hi\"}", token).status == 401
         }
         assert Sent.texts().is_empty()
-        assert ask(.Get, "/api/sessions").status == 200
+        assert ask(.Get, "/api/home").status == 200
     }
 }
 
-test "a message starts one turn and a second one has to wait" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, bloody.Board.Memory, Kept(true), Api(test_site()) } {
-        test_site().home.prepare()?
-        assert ask(.Post, "/api/sessions/s-1/messages", "{\"text\":\" hi \"}").status == 202
-        assert Sent.texts() == ["hi"]
-        assert ask(.Post, "/api/sessions/s-1/messages", "{\"text\":\"again\"}").status == 409
-        assert body_text(ask(.Get, "/api/sessions/s-1")).contains("\"busy\":true")
+test "a message goes to its bot, and an empty or lost one to nobody" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, bloody.Board.Memory, Kept(false), Api(test_site()) } {
+        set_up()
+        let sent = order("send", "{\"text\":\" hi \"}")
+        assert sent.status == 200 && bloody.valid_session_id(std.json.decode<Outcome>(text_of(sent))?.id)
+        assert Sent.texts() == ["${bloody.FIRST_BOT}: hi"]
+        assert order("send", "{\"text\":\"  \"}").status == 400
+        assert order("send", "not json").status == 400
+        assert order("send", "{\"text\":\"hi\",\"bot\":\"nobody\"}").status == 404
+        assert order("send", "{\"text\":\"hi\",\"session\":\"../config\"}").status == 404
+        assert order("send", "{\"text\":\"hi\",\"folder\":\"/nowhere\"}").status == 400
+        assert order("dance", "{}").status == 404
+        assert Sent.texts().len() == 1
     }
 }
 
-test "bad messages and sessions are refused" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, bloody.Board.Memory, Kept(true), Api(test_site()) } {
-        test_site().home.prepare()?
-        assert ask(.Post, "/api/sessions/s-1/messages", "{\"text\":\"  \"}").status == 400
-        assert ask(.Post, "/api/sessions/s-1/messages", "not json").status == 400
-        assert ask(.Get, "/api/sessions/s-9").status == 404
-        assert ask(.Get, "/api/sessions/..%2Fconfig").status == 404
-        assert Sent.texts().is_empty()
+test "when too much waits, the person hears it" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, bloody.Board.Memory, Kept(true), Api(test_site()) } {
+        set_up()
+        let sent = order("send", "{\"text\":\"hi\"}")
+        assert sent.status == 503 && text_of(sent).contains("Too much is waiting")
     }
 }
 
-test "a full queue leaves the session free" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, bloody.Board.Memory, Kept(false), Api(test_site()) } {
-        test_site().home.prepare()?
-        assert ask(.Post, "/api/sessions/s-1/messages", "{\"text\":\"hi\"}").status == 503
-        assert !bloody.Board.view("s-1").busy
+test "a question is answered once" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, bloody.Board.Memory, Kept(false), Api(test_site()) } {
+        set_up()
+        assert bloody.Board.begin(bloody.FIRST_BOT, "s-1", 0)
+        let id = bloody.Board.ask("s-1", bloody.Question { tool: "run_command", kind: "run", title: "Run this command?", detail: "ls" })
+        assert text_of(ask(.Get, "/api/bots/${bloody.FIRST_BOT}/sessions/s-1")).contains("Run this command?")
+        assert order("decide", "{\"session\":\"s-1\",\"number\":$id,\"choice\":\"once\"}").status == 200
+        assert bloody.Board.answered("s-1", id) is .Some(_)
+        assert order("decide", "{\"session\":\"s-1\",\"number\":$id,\"choice\":\"once\"}").status == 409
+        // A session at work stays.
+        assert order("delete-session", "{\"session\":\"s-1\"}").status == 409
     }
 }
 
-test "an approval is answered once over HTTP" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, bloody.Board.Memory, Kept(true), Api(test_site()) } {
-        test_site().home.prepare()?
-        let _ = bloody.Board.begin("s-1")
-        let id = bloody.Board.ask("s-1", "run_command", "ls")
-        assert body_text(ask(.Get, "/api/sessions/s-1")).contains("run_command")
-        assert ask(.Post, "/api/sessions/s-1/approvals", "{\"id\":$id,\"allow\":true}").status == 204
-        assert ask(.Post, "/api/sessions/s-1/approvals", "{\"id\":$id,\"allow\":true}").status == 409
-        assert bloody.Board.answered("s-1", id) == .Some(true)
+test "a key goes in and never comes out" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, bloody.Board.Memory, Kept(false), Api(test_site()) } {
+        set_up()
+        assert order("connect", "{\"provider\":\"opencode-go\",\"key\":\" \"}").status == 400
+        let tried = order("connect", "{\"provider\":\"opencode-go\",\"key\":\"sk-secret-of-mine-9876\"}")
+        assert tried.status == 200 && !text_of(tried).contains("sk-secret")
+        assert Sent.keys() == ["opencode-go sk-secret-of-mine-9876"]
+        bloody.save_key(test_site().home, bloody.Choice { provider: "opencode-go" }, "sk-secret-of-mine-9876")?
+        let page = text_of(ask(.Get, "/api/settings"))
+        assert page.contains("9876") && !page.contains("sk-secret")
+        assert !text_of(ask(.Get, "/api/home")).contains("sk-secret")
+    }
+}
+
+test "a wrong provider, address, model or setting changes nothing" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, bloody.Board.Memory, Kept(false), Api(test_site()) } {
+        set_up()
+        assert order("connect", "{\"provider\":\"nobody\",\"key\":\"k\"}").status == 400
+        assert order("connect", "{\"provider\":\"compatible\",\"base_url\":\"http://example.com/v1\",\"key\":\"k\"}").status == 400
+        assert order("choose-model", "{\"provider\":\"gemini\",\"model\":\" \"}").status == 400
+        assert order("set", "{\"choice\":\"approvals\",\"text\":\"never\"}").status == 400
+        assert order("set", "{\"choice\":\"port\",\"text\":\"1\"}").status == 400
+        assert Sent.keys().is_empty()
+        assert !std.sys.Fs.exists(test_site().home.config_path())? && !std.sys.Fs.exists(test_site().home.keys_path())?
+    }
+}
+
+test "a bot is made, deleted and brought back" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, bloody.Board.Memory, Kept(false), Api(test_site()) } {
+        set_up()
+        assert order("make-bot", "{\"made\":{\"name\":\"Quill\"},\"text\":\"Write short texts. Be kind.\"}").status == 200
+        let home = text_of(ask(.Get, "/api/home"))
+        assert home.contains("\"name\":\"Quill\"") && home.contains("\"job\":\"Write short texts")
+        let gone = std.json.decode<Outcome>(text_of(order("delete-bot", "{\"bot\":\"quill\"}")))?
+        assert !text_of(ask(.Get, "/api/home")).contains("Quill")
+        assert order("restore-bot", "{\"bot\":\"quill\",\"path\":${std.json.encode(gone.id)}}").status == 200
+        assert text_of(ask(.Get, "/api/home")).contains("Quill")
+    }
+}
+
+test "a file that is sent along stays in the folder of its bot" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, bloody.Board.Memory, Kept(false), Api(test_site()) } {
+        set_up()
+        let kept = keep_file(test_site(), bloody.FIRST_BOT, "../../a b:c.txt", std.bytes.of_str("one"))?
+        assert kept.path.starts_with(test_site().home.of(bloody.FIRST_BOT).files_dir()) && !kept.name.contains("/")
+        let twice = keep_file(test_site(), bloody.FIRST_BOT, "../../a b:c.txt", std.bytes.of_str("two"))?
+        assert twice.path != kept.path && std.sys.Fs.read_text(kept.path)? == "one"
     }
 }

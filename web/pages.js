@@ -1,0 +1,260 @@
+// The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
+import { ago, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
+import { S, act, bots, catalogOf, chooseModel, closeDraft, configOf, connect, copyText, deleteJob, disconnect, forget, fresh, go, goBot, goPage, goSession, goSettings, hasModel, info, jobOf, loadBot, loadHome, makeBot, mate, modelName, moodOf, phone, rename, render, saveBot, saveJob, saveNote, saveRules, setting, showProvider, tell, turnOf, unlock } from "/app.js";
+import { DAYS, TABS, chosen, countModels, folderDialog, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
+import { approvalsName, approvalsNote, chip, helps, phoneBotStart, phoneHome, session, start } from "/talk.js";
+
+const search = () => { S.drawer = false; S.palette = { text: "", at: 0, hits: [] }; render(); };
+const enter = (act) => (event) => { if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); act(); } };
+const field = (props) => h("input.field", { autocomplete: "off", spellcheck: "false", ...props });
+
+// ---------- The sidebar
+
+function botRow(row) {
+  const { bot, sessions } = row, on = bot.id === S.route.bot && S.route.page !== "settings", mood = moodOf(row), turn = S.running.find((one) => one.bot === bot.id), more = (event) => openMenu(event, { kind: "bot", id: bot.id });
+  return h("div.row.bot-row", { key: bot.id, class: on ? "on" : "", oncontextmenu: more }, button({ class: "open", "aria-current": on ? "true" : undefined, onclick: () => goBot(bot.id) }, face(bot.shape, 30, mood), h("span.about", {}, h("b.cut", {}, bot.name), bot.job && h("span.cut", {}, bot.job)), h("small", { class: mood === "asks" ? "asks" : "" }, mood === "asks" ? "Asks" : turn ? lasts(turn.began_ms) : sessions[0] && ago(sessions[0].updated_ms))),
+    button({ class: "sign more", "aria-label": `More about ${bot.name}`, title: `More about ${bot.name}`, onclick: more }, icon("dots", 16)));
+}
+
+function sessionRow(one, bot) {
+  if (S.edit?.kind === "rename" && S.edit.id === one.id) return field({ key: `${one.id}-name`, class: "renames", value: S.edit.text, "aria-label": "Name of the session", ref: focused, oninput: (event) => { S.edit.text = event.target.value; }, onkeydown: enter(() => rename(bot, one.id, S.edit.text)), onblur: () => { if (S.edit?.id === one.id) rename(bot, one.id, S.edit.text); } });
+  const on = one.id === S.route.id && S.route.page === "talk", turn = turnOf(one.id), unseen = S.unseen.has(one.id), more = (event) => openMenu(event, { kind: "session", id: one.id, bot });
+  return h("div.row.session-row", { key: one.id, class: `${on ? "on" : ""} ${unseen ? "unseen" : ""}`, oncontextmenu: more }, button({ class: "open", "aria-current": on ? "true" : undefined, onclick: () => goSession(bot, one.id) }, h("span.cut.grow", { title: one.title }, one.title), (turn || unseen) && h("i.dot", { class: turn ? "" : "quiet" }), h("small", { class: turn?.asks ? "asks" : "" }, turn ? (turn.asks ? "Asks" : lasts(turn.began_ms)) : ago(one.updated_ms))),
+    button({ class: "sign more", "aria-label": "Rename or delete", title: "Rename or delete", onclick: more }, icon("dots", 15)));
+}
+
+function sidebar() {
+  const row = mate(S.route.bot);
+  return h("nav.sidebar", { key: "side", "aria-label": "Bots and sessions" },
+    h("div.side-head", {}, phone() ? button({ class: "name", onclick: () => go("/") }, "Bloody") : h("span.name", {}, "Bloody"), h("span.grow"), iconButton("search", "Search, Ctrl K", search), phone() ? iconButton("x", "Close", () => { S.drawer = false; render(); }) : iconButton("side", "Hide the sidebar, Ctrl B", () => { S.side = false; render(); })),
+    h("div.group", {}, h("span.grow", {}, "Bots"), iconButton("plus", "New bot", newBot, 15)),
+    h("div.bots", {}, bots().map(botRow)),
+    h("div.group.second", {}, h("span.cut", {}, `${row.bot.name}’s sessions`)),
+    button({ class: "row-item", onclick: () => { S.drawer = false; fresh(); } }, icon("plus", 16), h("span.grow", {}, "New session"), !phone() && h("kbd", {}, "Alt N")),
+    h("div.sessions", {}, helps(row.bot.id).map(([turn, owner, about]) => h("div.row.session-row", { key: `help-${turn.session}` }, button({ class: "open", title: about, onclick: () => goSession(owner.id, turn.session) }, h("span.cut.grow", {}, `For ${owner.name}`), h("i.dot"), h("small", { class: turn.asks ? "asks" : "" }, turn.asks ? "Asks" : lasts(turn.began_ms))))),
+      row.sessions.length || helps(row.bot.id).length ? row.sessions.map((one) => sessionRow(one, row.bot.id)) : h("p", {}, "Nothing yet")),
+    button({ class: `row-item ${S.route.page === "settings" ? "on" : ""}`, onclick: () => goSettings() }, icon("gear", 16), "Settings"));
+}
+
+// ---------- Parts of the pages with choices
+
+const title = (name, note) => h("header.page-title", {}, h("h1", {}, name), note && h("p", {}, note));
+const label = (name, ...acts) => h("div.group-label", {}, h("h2", {}, name), acts);
+const word = (name, sign, act) => button({ class: "word-button", onclick: act }, icon(sign, 14), name);
+const row = (name, note, control, more = "") => h("div.setting", { class: more }, h("div.about", {}, h("b", {}, name), h("span", {}, note)), control);
+const picker = (text, open, more = "") => button({ class: `picker ${more}`, onclick: open }, h("span.cut", {}, text), icon("down", 13));
+const segments = (name, all, now, choose) => h("div.segments", { role: "radiogroup", "aria-label": name }, all.map(([id, text]) => button({ role: "radio", "aria-checked": String(id === now), onclick: () => choose(id) }, text)));
+const shapes = (now, choose, size) => h("div.shapes", { role: "radiogroup", "aria-label": "Shape", class: size }, SHAPE_NAMES.map((shape) => button({ role: "radio", "aria-checked": String(shape === now), "aria-label": `Shape ${shape}`, onclick: () => choose(shape) }, face(shape, size === "eight" ? 36 : 29, "idle", shape === now ? "" : "dull"))));
+
+function notes(book, list, empty) {
+  const edit = S.edit?.kind === "note" && S.edit.book === book ? S.edit : undefined;
+  const open = (old = "") => { S.edit = { kind: "note", book, old, text: old }; render(); }, shut = () => { S.edit = undefined; render(); };
+  const form = () => h("div.edit-line", { key: "edit" }, area({ class: "plain", value: edit.text, placeholder: "One fact, in one sentence", "aria-label": "Note", ref: focused, oninput: (event) => { edit.text = event.target.value.replaceAll("\n", " "); render(); }, onkeydown: enter(() => saveNote(book, edit.old, edit.text)) }), small("Save", () => saveNote(book, edit.old, edit.text), true), iconButton("x", "Do not save", shut, 14));
+  return { open, card: h("div.card", {}, !list.length && !(edit && !edit.old) && h("p.none", {}, empty),
+    list.map((note) => edit?.old === note.text ? form() : h("div.entry", { key: note.text }, button({ class: "open", onclick: () => open(note.text) }, h("span", {}, note.text), h("small", {}, dayName(note.day))), h("div.on-hover", {}, iconButton("pen", "Change this note", () => open(note.text), 15), iconButton("x", "Forget this", () => forget(book, note), 15)))), edit && !edit.old && form()) };
+}
+
+// ---------- The page of a bot
+
+const clockOf = (at) => `${String(Math.floor(at / 60)).padStart(2, "0")}:${String(at % 60).padStart(2, "0")}`;
+function jobForm() {
+  const e = S.edit, hourly = e.job.days === "hourly", put = () => {
+    if (!e.job.text.trim()) { e.problem = "Say what it should do."; render(); return; }
+    saveJob(jobOf(e));
+  };
+  return h("div.job-form", { key: "edit" }, area({ class: "field", value: e.job.text, placeholder: "What should it do? For example: Run the tests and tell me only if one fails", "aria-label": "What should it do", ref: focused, oninput: (event) => { e.job.text = event.target.value; render(); } }),
+    h("div.acts", {}, picker(DAYS.find(([id]) => id === e.job.days)?.[1] ?? "Every day", (event) => openMenu(event, { kind: "days" })), h("span", {}, hourly ? "at minute" : "at"), hourly ? field({ class: "clock", type: "number", min: 0, max: 59, value: e.minute, "aria-label": "Minute", oninput: (event) => { e.minute = event.target.value; } }) : field({ class: "clock", type: "time", value: e.clock, "aria-label": "Time", oninput: (event) => { e.clock = event.target.value; } }), h("span.grow"),
+      e.job.id && small("Delete", () => deleteJob(e.job)), small("Cancel", () => { S.edit = undefined; render(); }), small("Save", put, true)), e.problem && h("p.bad", {}, e.problem));
+}
+const editJob = (job) => { S.edit = { kind: "job", job: { days: "weekdays", at: 480, on: true, text: "", folder: S.folder, ...job }, clock: clockOf(!job || job.days === "hourly" ? 480 : job.at), minute: job?.days === "hourly" ? String(job.at) : "0" }; S.edit.was = JSON.stringify(jobOf(S.edit)); render(); };
+async function runJob(job) { const { bot } = S.route, done = await act("send", { bot, text: job.text, folder: job.folder || S.folder }); if (done) { await loadHome().catch(() => {}); goSession(bot, done.id); } }
+function jobs() {
+  const list = S.bot.jobs, edit = S.edit?.kind === "job" ? S.edit.job.id ?? "" : undefined;
+  return [h("div.card", {}, !list.length && edit === undefined && h("p.none", {}, "Nothing. Give it something to do every day"),
+    list.map(({ job, when }) => edit === job.id ? jobForm() : h("div.entry.job", { key: job.id, class: job.on ? "" : "off" }, button({ class: "open", onclick: () => editJob(job) }, h("span", {}, job.text), h("small", {}, when)), h("div.on-hover", {}, small("Run now", () => runJob(job))), toggle(job.on ? "On" : "Off", job.on, () => saveJob({ ...job, on: !job.on })))), edit === "" && jobForm()),
+    list.some(({ job }) => job.on) && h("p.hint", {}, "Only while Bloody is open")];
+}
+
+async function saveSoul() { const { bot } = S.route, { text } = S.edit; if (!(await act("save-soul", { bot, text }))) return; S.edit = undefined; await loadBot(); tell("Saved"); }
+function soul() {
+  const edit = S.edit?.kind === "soul" ? S.edit : undefined, open = () => { S.edit = { kind: "soul", text: S.bot.soul, was: S.bot.soul }; render(); }, shut = () => { S.edit = undefined; render(); };
+  return { acts: edit ? [small("Cancel", shut), small("Save", saveSoul, true)] : word("Edit", "pen", open), card: edit ? h("div.card.soul.edits", {}, area({ class: "plain", value: edit.text, placeholder: "Tell it what to do and how, the way you would tell a person", "aria-label": "Instructions", ref: focused, oninput: (event) => { edit.text = event.target.value; render(); }, onkeydown: (event) => { if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.stopPropagation(); saveSoul(); } } })) : button({ class: "card soul", onclick: open }, S.bot.soul || h("span.dim", {}, "None yet. Tell it what to do and how")) };
+}
+
+function name(bot) {
+  const save = () => { const text = S.edit?.text.trim(); S.edit = undefined; if (text && text !== bot.name) saveBot(bot.id, { name: text }); render(); };
+  if (S.edit?.kind === "name") return field({ class: "bot-name", value: S.edit.text, "aria-label": "Its name", maxlength: 40, ref: focused, oninput: (event) => { S.edit.text = event.target.value; }, onkeydown: enter(save), onblur: save });
+  return h("h1", {}, button({ class: `bot-name ${bot.name.length > 9 ? "long" : ""}`, title: "Change its name", onclick: () => { S.edit = { kind: "name", text: bot.name }; render(); } }, h("span.cut", {}, bot.name), icon("pen", 15)));
+}
+
+/** The line below the name. */
+function whatFor(bot) {
+  const save = () => { const text = S.edit?.text.trim(); S.edit = undefined; if (text !== undefined && text !== bot.job) saveBot(bot.id, { job: text }); render(); };
+  if (S.edit?.kind === "job-line") return field({ class: "bot-line", value: S.edit.text, placeholder: "In a word or two, such as Code", "aria-label": "What it is for", maxlength: 60, ref: focused, oninput: (event) => { S.edit.text = event.target.value; }, onkeydown: enter(save), onblur: save });
+  return button({ class: "bot-line", title: "Change what it is for", onclick: () => { S.edit = { kind: "job-line", text: bot.job }; render(); } }, bot.job || "Does anything you ask");
+}
+
+function stateOf(mate) {
+  const { bot } = mate, turn = S.running.find((one) => one.bot === bot.id), mood = moodOf(mate), work = turn && info(turn.session)?.title;
+  const text = work ? `${turn.asks ? "Asks about" : "Works on"} ${work}` : { asks: "Waits for you", live: "Works", sleep: "Asleep", stuck: "Got stuck" }[mood] ?? "Ready";
+  return h(turn ? "button" : "div", { class: `state ${mood}`, type: turn ? "button" : undefined, onclick: turn ? () => goSession(info(turn.session)?.bot ?? bot.id, turn.session) : undefined }, h("i.dot"), h("span.cut", {}, text));
+}
+
+const choices = (bot) => {
+  const config = configOf(bot), all = S.bot.skills, on = all.filter((skill) => !bot.skills_off.includes(skill.name));
+  return [["Model", bot.model ? "Its own, whatever the others use" : "The same as new bots", modelName(config, config.model), { kind: "model", whose: "bot" }], ["Permissions", approvalsNote(config.approvals), approvalsName(config.approvals), { kind: "mode", whose: "bot" }],
+    ["Works in", "Where new sessions start", bot.folder ? folderName(bot.folder) : "The last one", { kind: "folder", whose: "bot" }], ["Skills", !all.length ? "Bots save one when something worked and may come up again" : on.length ? on.map((skill) => skill.name).join(", ") : "It uses none of them", all.length ? `${on.length} of ${all.length}` : "None yet", all.length ? { kind: "skills" } : undefined]];
+};
+const moreAbout = (bot) => button({ class: "small sign-only", "aria-label": `Copy or delete ${bot.name}`, title: `Copy or delete ${bot.name}`, onclick: (event) => openMenu(event, { kind: "bot", id: bot.id }) }, icon("dots", 16));
+
+function botPage() {
+  const all = mate(S.route.bot), { bot } = all;
+  if (S.bot?.id !== bot.id) return h("div.wait");
+  const text = soul(), own = notes("own", S.bot.notes, "Nothing yet. It notes what it learns while it works");
+  if (phone()) return phoneBotPage(all, text, own);
+  return h("div.bot-page", { key: `bot-${bot.id}` }, h("section.who-is", {}, h("div.big-face", {}, face(bot.shape, S.high < 640 ? 96 : 132, moodOf(all))), name(bot), whatFor(bot), stateOf(all), shapes(bot.shape, (shape) => saveBot(bot.id, { shape })), h("span.grow"), h("div.acts", {}, small("New session", fresh, true), moreAbout(bot))),
+    h("div.scroll", {}, h("div.room", {}, label("Instructions", text.acts), text.card,
+      h("div.card.choices", {}, choices(bot).map(([what, note, now, open]) => row(what, note, open ? picker(now, (event) => openMenu(event, open)) : h("span.dim", {}, now)))),
+      label("Its own memory", word("Add", "plus", () => own.open())), own.card, label("Does by itself", word("Add", "plus", () => editJob())), jobs())));
+}
+
+const line = (what, note, open, side) => button({ class: side === undefined ? "choice two" : "choice", onclick: open }, h("span.about", {}, h("b", {}, what), side === undefined && h("span.cut", {}, note)), side !== undefined && h("span.side.cut", {}, side), icon("right", 15));
+const subPage = (name, act, ...inner) => h("div.sub", { key: `sub-${name}` }, h("header.head", {}, iconButton("left", "Back", () => history.back(), 20), h("b.cut", {}, name), h("span.grow"), act), h("div.scroll", {}, inner));
+
+function phoneBotPage(all, text, own) {
+  const { bot } = all, { part } = S.route, list = S.bot.jobs;
+  if (part === "soul") return subPage("Instructions", text.acts, text.card);
+  if (part === "notes") return subPage("Its own memory", word("Add", "plus", () => own.open()), own.card);
+  if (part === "jobs") return subPage("Does by itself", word("Add", "plus", () => editJob()), jobs());
+  if (part === "look") return subPage("Name and shape", undefined, h("div.look", {}, face(bot.shape, 108, "idle"), name(bot), whatFor(bot)), shapes(bot.shape, (shape) => saveBot(bot.id, { shape }), "eight"));
+  return h("div.phone-bot", { key: `bot-${bot.id}` }, h("header.head", {}, iconButton("left", "Back", () => goBot(bot.id), 20), h("span.grow"), iconButton("dots", `Copy or delete ${bot.name}`, (event) => openMenu(event, { kind: "bot", id: bot.id }), 20)),
+    h("div.scroll", {}, button({ class: "looks", "aria-label": "Change its name and shape", onclick: () => goPage(bot.id, "look") }, face(bot.shape, 108, moodOf(all)), h("h1", {}, h("span.cut", {}, bot.name), icon("pen", 16))), h("p.job", {}, bot.job || "Does anything you ask"),
+      h("div.card", {}, line("Instructions", S.bot.soul || "None yet", () => goPage(bot.id, "soul")), line("Its own memory", S.bot.notes.length ? count(S.bot.notes.length, "thing") : "Nothing yet", () => goPage(bot.id, "notes")), line("Does by itself", list.length ? `${list[0].job.text}, ${list[0].when.toLowerCase()}` : "Nothing yet", () => goPage(bot.id, "jobs"))),
+      h("div.card", {}, choices(bot).map(([what, , now, open]) => line(what, "", open && ((event) => openMenu(event, open)), now)))),
+    h("div.foot", {}, button({ class: "huge", onclick: fresh }, "New session")));
+}
+
+// ---------- Settings
+
+const paid = (id) => ({ "opencode-go": "One subscription, many models", compatible: "Ollama, LM Studio, OpenRouter" })[id] ?? "Paid per use";
+const providerTitle = (one) => (one.id === "compatible" ? "Your own server" : one.name);
+function keyForm(one) {
+  const a = S.account, other = one.id === "compatible", problem = a.problem || catalogOf(a.choice ?? { provider: one.id, base_url: other ? a.address : "" }).problem;
+  return h("form.key-form", { key: `form-${one.id}`, onsubmit: (event) => { event.preventDefault(); if (!a.busy) connect(); } },
+    other && field({ value: a.address, placeholder: "Address, such as http://localhost:11434/v1", "aria-label": "Address", inputmode: "url", autocapitalize: "off", oninput: (event) => { a.address = event.target.value; } }),
+    h("div.typed", {}, field({ type: "password", value: a.key, placeholder: other ? "API key, if the server needs one" : "Paste your API key", "aria-label": "API key", autocomplete: "off", ref: !other && (a.chosen || (!hasModel() && !phone())) ? focused : undefined, oninput: (event) => { a.key = event.target.value; } }), h("button.connect", { type: "submit", disabled: a.busy }, a.busy ? "Asking" : "Connect")),
+    problem && !a.busy && h("p.bad", {}, problem),
+    h("div.form-foot", {}, h("span.grow", {}, other ? "A server on that computer needs no key" : "Stays on that computer"), one.keys_page && h("a", { href: one.keys_page, target: "_blank", rel: "noopener noreferrer" }, one.id === "opencode-go" ? "Subscribe or get a key" : "Get a key")));
+}
+
+function models() {
+  const a = S.account, one = S.settings.providers.find((p) => p.id === a.provider) ?? S.settings.providers[0], { key } = one, other = one.id === "compatible", config = S.home.config;
+  const catalog = catalogOf({ provider: one.id, base_url: other ? config.base_url : "" }), has = key.saved || Boolean(key.variable) || (other && catalog.models.length > 0), [small1, small2] = chosen("small");
+  const said = [key.saved ? (key.hint ? `Key ends in ${key.hint}.` : "Key saved.") : key.variable ? `Uses the key in ${key.variable}.` : "", catalog.loading ? "Asking for the models" : catalog.problem ? "It does not work." : catalog.models.length ? `It works, with ${count(catalog.models.length, "model")}.` : ""].filter(Boolean).join(" ");
+  return [title("Models"), h("div.card.account", {}, h("div.line-1", {}, h("div.about", {}, h("b", {}, providerTitle(one)), h("span", { class: has && catalog.problem ? "bad" : "" }, has ? said : one.note)), has && !a.change && [small(key.saved ? "Change key" : "Use another key", () => { a.change = true; render(); }), key.saved && small(S.sure === "key" ? "Really?" : "Disconnect", disconnect)]),
+    !has || a.change ? keyForm(one) : catalog.problem && h("p.trouble-line", {}, catalog.problem), has && catalog.usage.length > 0 && h("div.usage", {}, catalog.usage.map(usageBar))),
+    (countModels() > 0 || hasModel()) && h("div.card.uses", {}, row("New bots use", "Every bot can have its own model", picker(config.model ? modelName(config, config.model) : "Pick a model", (event) => openMenu(event, { kind: "model", whose: "every" }))), row("Short jobs use", "Names of sessions. A small model is enough", picker(small2 ? modelName(small1, small2) : "None", (event) => openMenu(event, { kind: "model", whose: "small" })))),
+    label("Other providers"), h("div.card", {}, S.settings.providers.filter((p) => p.id !== one.id).map((p) => { const known = catalogOf({ provider: p.id, base_url: p.id === "compatible" ? config.base_url : "" }).models.length > 0; return button({ key: p.id, class: "choice provider", onclick: () => showProvider(p.id, true) }, h("b.grow", {}, providerTitle(p)), h("span.side", {}, known ? "Connected" : paid(p.id)), icon(known ? "right" : "plus", 15)); }))];
+}
+
+async function notify() {
+  const on = S.home.config.notify && globalThis.Notification?.permission === "granted";
+  if (on) { setting("notify", "off"); return; }
+  if (!globalThis.Notification) { tell("This browser only allows it over https"); return; }
+  if ((await Notification.requestPermission()) !== "granted") { tell("Your browser does not allow it"); return; }
+  setting("notify", "on");
+}
+const goodRule = (rule) => ({ allow: "Allow", ask: "Ask", never: "Never" })[rule.action];
+function permissions() {
+  const { rules } = S.settings, now = S.home.config.approvals, edit = S.edit?.kind === "rule" ? S.edit : undefined, put = () => { if (edit.text.trim()) saveRules([...rules, { text: edit.text.trim(), action: "allow", folder: "" }]); };
+  return [title("Permissions", "What bots may do without asking you first. A bot can have its own answer, on its page."),
+    h("div.modes", { role: "radiogroup", "aria-label": "Permissions" }, ["ask", "edits", "auto"].map((mode) => button({ role: "radio", "aria-checked": String(mode === now), onclick: () => setting("approvals", mode) }, h("b", {}, approvalsName(mode)), h("span", {}, approvalsNote(mode))))),
+    label("Your own rules", small("Add a rule", () => { S.edit = { kind: "rule", text: "" }; render(); })),
+    h("div.card", {}, edit ? h("div.edit-line", { key: "new" }, h("input.plain.mono", { value: edit.text, placeholder: "The words a command starts with, such as git push", "aria-label": "Command", autocapitalize: "off", spellcheck: "false", ref: focused, oninput: (event) => { edit.text = event.target.value; }, onkeydown: enter(put) }), small("Add", put, true), iconButton("x", "Do not add it", () => { S.edit = undefined; render(); }, 14)) : !rules.length && h("p.none", {}, "None. “Always allow” in a question makes one too"),
+      rules.map((rule, index) => h("div.rule", { key: `${index}-${rule.text}` }, h("code.cut", { title: rule.text }, rule.text), picker(rule.folder ? folderName(rule.folder) : "Every folder", (event) => openMenu(event, { kind: "rule-folder", index }), "quiet"), picker(goodRule(rule), (event) => openMenu(event, { kind: "rule-action", index }), "short")))),
+    h("div.card.alone", {}, row("Tell me when a bot waits or is done", globalThis.Notification ? "A notification, if this page is not in front" : "This browser only allows it over https", toggle("Notifications", S.home.config.notify && globalThis.Notification?.permission === "granted", notify)))];
+}
+
+function memory() {
+  const user = notes("user", S.settings.user_notes, "Nothing yet. For example: Prefers short answers"), work = notes("work", S.settings.work_notes, "Nothing yet. For example: The app uses PostgreSQL 18");
+  return [title("Shared memory", "What every bot knows about you. Each bot also has its own memory, on its page."), label("About you", word("Add", "plus", () => user.open())), user.card, label("About your work", word("Add", "plus", () => work.open())), work.card, h("p.hint", {}, `Plain text in ${S.settings.home}/memory`)];
+}
+const skills = () => [title("Skills", "Ways to do something that worked before. A bot reads one when a task fits, and saves new ones itself."),
+  h("div.card", {}, S.settings.skills.length ? S.settings.skills.map((skill) => h("div.setting", { key: skill.name }, h("div.about", {}, h("b", {}, skill.name), h("span", {}, skill.description)))) : h("p.none", {}, "None yet. Ask a bot to save how it did something")), h("p.hint", {}, `A folder with a SKILL.md in ${S.settings.home}/skills is a skill`)];
+
+const FALLS = '<path d="M0 0V10H4V22a6 6 0 0 0 12 0V10H24V34a6 6 0 0 0 12 0V10H44V18a6 6 0 0 0 12 0V10H64V42a6 6 0 0 0 12 0V10H84V28a6 6 0 0 0 12 0V10H104V36a6 6 0 0 0 12 0V10H120V0Z"/>';
+const mini = (theme) => h("div.mini", { "data-theme": theme }, h("div.mini-side", {}, h("svg", { width: 12, height: 12, viewBox: "0 0 24 24", html: '<path d="M9 0h6v9.2a7.5 7.5 0 1 1-6 0z"/>' }), h("i"), h("i"), h("i")), h("div.mini-page", {}, h("svg", { viewBox: "0 0 120 50", preserveAspectRatio: "none", html: FALLS }), h("i")));
+function look() {
+  const { theme, text_size: size, steps, motion } = S.home.config;
+  return [title("Look"), h("div.themes", { role: "radiogroup", "aria-label": "Theme" }, [["dark", "Dark"], ["light", "Light"], ["system", "As the system"]].map(([id, text]) => button({ role: "radio", "aria-checked": String(id === theme), onclick: () => setting("theme", id) }, h("div.frame", {}, mini(id === "light" ? "light" : "dark"), id === "system" && mini("light")), text))),
+    h("div.card.sizes", {}, row("Text size", "In sessions", segments("Text size", [["small", "Small"], ["normal", "Normal"], ["large", "Large"]], size, (id) => setting("text_size", id))), row("Steps", "How much of the work you see", segments("Steps", [["hidden", "Hidden"], ["short", "Short"], ["full", "Full"]], steps, (id) => setting("steps", id))), row("Motion", "Off as well if your system asks for less", segments("Motion", [["off", "Off"], ["on", "On"]], motion ? "on" : "off", (id) => setting("motion", id)))), h("p.hint", {}, "The window on your computer looks the same")];
+}
+const web = () => [title("Web access", "You use Bloody in a browser right now, with the same bots and sessions as on your computer."),
+  h("div.card", {}, row("Use another device too", "The address holds the key, so treat it like a password", small("Copy the address", () => copyText(`${location.origin}/#${S.token}`), true)), row("Forget this browser", "It then needs the address with the key again", small(S.sure === "leave" ? "Really?" : "Forget it", () => { if (S.sure !== "leave") { S.sure = "leave"; render(); return; } localStorage.removeItem("bloody.token"); location.reload(); }))), h("p.hint", {}, "You turn web access off in the window on your computer")];
+
+const PAGES = { models, permissions, memory, skills, look, web };
+function settings() {
+  const { tab } = S.route, ready = S.settings && S.account, inner = ready && tab ? (PAGES[tab] ?? models)() : undefined;
+  if (phone()) {
+    if (tab) return subPage(TABS.find(([id]) => id === tab)?.[2] ?? "Settings", undefined, h("div.settings-inner", { key: tab }, inner));
+    return h("div.sub", { key: "settings" }, h("header.head", {}, iconButton("left", "Back", () => go("/"), 20), h("b", {}, "Settings")), h("div.scroll", {}, h("div.card", {}, TABS.map(([id, sign, text]) => button({ class: "choice", onclick: () => goSettings(id) }, icon(sign, 18), h("b.grow", {}, text), icon("right", 15))))));
+  }
+  return h("div.settings", { key: "settings" }, h("nav", { "aria-label": "Settings" }, h("h1", {}, "Settings"), TABS.map(([id, sign, text]) => button({ class: id === tab ? "on" : "", "aria-current": id === tab ? "page" : undefined, onclick: () => goSettings(id) }, icon(sign, 16), text))), h("div.scroll", { key: tab }, h("div.settings-inner", {}, inner)));
+}
+
+// ---------- The first start, and a page without its key
+
+const sleepy = Array.from({ length: 34 }, (_, i) => 30 + ((i * 37) % 23) + (i === 21 ? 46 : 0));
+function setup() {
+  if (!S.settings || !S.account) return h("div.wait");
+  const a = S.account, wide = S.wide - 16, deep = Math.min(Math.max(118 + (S.high - 820) * 0.3, 80), 150), catalog = catalogOf(a.choice ?? { provider: a.provider, base_url: a.provider === "compatible" ? a.address : "" }), choose = catalog.models.length > 0 && !a.change;
+  const found = catalog.models.filter((one) => `${one.name} ${one.id}`.toLowerCase().includes((a.find ?? "").trim().toLowerCase()));
+  return h("div.setup", { key: "setup" }, drips(phone() ? S.wide : wide, deep, phone() ? sleepy.slice(12, 25) : sleepy, { shape: "drop", mood: choose ? "idle" : "sleep", size: 88, key: "drips" }), h("div.inner", { style: `padding-top: ${deep + 66}px` },
+    h("h1", {}, choose ? "Pick a model" : "Bring a model"), h("p", {}, choose ? "Bloody is awake. This is what every new bot thinks with, and you can change it at any time." : "Bloody lives on your computer and sleeps until it has a model to think with. Every bot you add later can have its own."),
+    choose ? [h("div.card.pad", {}, h("label.find", {}, icon("search", 16), h("input", { value: a.find ?? "", placeholder: `Search ${catalog.models.length} models`, "aria-label": "Search models", ref: phone() ? undefined : focused, oninput: (event) => { a.find = event.target.value; render(); }, onkeydown: (event) => { if (event.key === "Enter" && a.find?.trim()) { event.preventDefault(); chooseModel("every", catalog.choice, found[0]?.id ?? a.find.trim()); } } })), h("div.list", {}, found.map((one, i) => button({ key: one.id, class: `item strong ${i === 0 && a.find?.trim() ? "lit" : ""}`, onclick: () => chooseModel("every", catalog.choice, one.id) }, h("span.title.cut", {}, one.name), h("span.grow"), h("span.side", {}, one.context))), !found.length && button({ class: "item strong", onclick: () => chooseModel("every", catalog.choice, a.find.trim()) }, `Use the model ID “${a.find.trim()}”`))), word("Another provider or key", "undo", () => { a.change = true; render(); })]
+      : h("div.card.pad", {}, S.settings.providers.map((one) => one.id === a.provider ? h("div.opened", { key: one.id }, h("div.line-1", {}, h("b.grow", {}, providerTitle(one)), h("span", {}, a.busy ? "Asking for the models" : paid(one.id))), keyForm(one)) : button({ key: one.id, class: "choice", onclick: () => showProvider(one.id, true) }, h("b.grow", {}, providerTitle(one)), h("span.side", {}, paid(one.id)), icon("right", 14))))));
+}
+
+function locked() {
+  const put = (event) => { event.preventDefault(); if (!unlock(event.target.elements[0].value)) { S.badKey = true; render(); } };
+  return h("div.setup.locked", { key: "locked" }, drips(S.wide, 96, phone() ? sleepy.slice(12, 25) : sleepy, { shape: "drop", mood: "sleep", size: 88, key: "drips" }), h("div.inner", { style: "padding-top: 162px" }, h("h1", {}, "It needs the key"), h("p", {}, "In Bloody on your computer, open Settings, then Web access, and copy the address. The key is the part after #."),
+    h("form.typed", { onsubmit: put }, field({ placeholder: "Paste the whole address", "aria-label": "Address with the key", autocapitalize: "off", ref: focused }), h("button.connect", { type: "submit" }, "Open")), S.badKey && h("p.bad", {}, "That has no key in it. Copy the whole address.")));
+}
+
+// ---------- A new bot, and what else lies on top
+
+function draft() {
+  const d = S.draft;
+  if (!d) return undefined;
+  const text = d.name.trim(), shut = closeDraft, config = configOf(d);
+  return h("div.over-all.top", { key: "draft" }, h("div.veil.dim", { onclick: shut }), h("div.dialog.new-bot", { role: "dialog", "aria-label": "New bot" },
+    h("div.top-line", {}, face(d.shape, phone() ? 80 : 104, "idle"), h("label", {}, h("span", {}, "New bot"), h("input", { value: d.name, placeholder: "Its name", maxlength: 40, autocomplete: "off", ref: focused, oninput: (event) => { d.name = event.target.value; render(); }, onkeydown: enter(makeBot) })), iconButton("x", "Close", shut, 16)),
+    shapes(d.shape, (shape) => { d.shape = shape; render(); }, "eight"), h("h2", {}, "What is it for?"),
+    area({ class: "field", value: d.soul, placeholder: "Tell it what to do and how, the way you would tell a person", "aria-label": "What is it for", oninput: (event) => { d.soul = event.target.value; render(); } }),
+    h("div.from", {}, h("span", {}, "Or start with"), (S.settings?.templates ?? []).map((one) => button({ class: "pill", onclick: () => { const { soul, job, shape, name } = d; if (soul.trim() && !S.settings.templates.some((other) => other.soul === soul)) tell("Replaced what you wrote", () => { Object.assign(d, { soul, job, shape, name }); render(); }); Object.assign(d, { name: d.name.trim() && !S.settings.templates.some((other) => other.name === d.name) ? d.name : one.name, shape: one.shape, job: one.job, soul: one.soul }); render(); } }, one.title))),
+    d.problem && h("p.bad", {}, d.problem),
+    h("div.dialog-foot", {}, chip("cpu", modelName(config, config.model), (event) => openMenu(event, { kind: "model", whose: "draft" }), true, "model"), chip("shield", approvalsName(config.approvals), (event) => openMenu(event, { kind: "mode", whose: "draft" })), h("span.grow"), button({ class: "create", disabled: !text || d.busy, onclick: makeBot }, h("span.cut", {}, text ? `Create ${text}` : "Create it")))));
+}
+
+function renameDialog() {
+  const e = S.edit;
+  if (e?.kind !== "rename" || (S.side && !phone())) return undefined;
+  const put = () => rename(e.bot, e.id, e.text), shut = () => { S.edit = undefined; render(); };
+  return h("div.over-all.top", { key: "rename" }, h("div.veil.dim", { onclick: shut }), h("div.dialog", { role: "dialog", "aria-label": "Rename" }, h("h2", {}, "Name of the session"), field({ value: e.text, "aria-label": "Name of the session", ref: focused, oninput: (event) => { e.text = event.target.value; }, onkeydown: enter(put) }), h("div.acts", {}, h("span.grow"), small("Cancel", shut), small("Rename", put, true))));
+}
+
+function toast() {
+  const t = S.toast;
+  if (!t) return undefined;
+  const shut = () => { S.toast = undefined; render(); };
+  return h("div.toast", { key: "toast", role: t.bad ? "alert" : "status", class: t.bad ? "bad" : "" }, t.bot ? face(mate(t.bot).bot.shape, 24, t.mood) : t.bad && icon("x", 16, { heavy: true }), h("span.words", { class: t.title ? "two" : "" }, t.title && h("b.cut", {}, t.title), t.title ? h("span.cut", {}, t.text) : t.text), t.undo && small("Undo", () => { shut(); t.undo(); }), t.open && small("Open", () => { shut(); t.open(); }), iconButton("x", "Close this message", shut, 14));
+}
+
+export function page() {
+  if (S.locked) return locked();
+  if (!S.home) return h("div.wait", { key: "wait" }, S.away && h("p", {}, "Cannot reach Bloody. Is it still open on your computer?"));
+  const small = phone(), { page: which, id } = S.route, top = [renameDialog(), draft(), folderDialog(), palette(), menu(), toast(), S.away && h("div.toast.away", { key: "away", role: "status" }, h("i.dot"), "Cannot reach Bloody. Trying again")];
+  if (!hasModel()) { if (!S.settings || !S.account) import("/app.js").then((app) => { if (!S.asking) { S.asking = true; app.loadSettings().finally(() => { S.asking = false; }); } }); return [h("main.panel.alone", { key: "panel" }, setup()), ...top]; }
+  const inner = which === "settings" ? settings() : which === "bot" ? botPage() : which === "home" ? phoneHome() : id ? session() : small ? phoneBotStart() : start();
+  return [!small && S.side && sidebar(), small && S.drawer && h("div.drawer", { key: "drawer" }, h("div.veil.dim", { onclick: () => { S.drawer = false; render(); } }), sidebar()), h("main.panel", { key: "panel", class: !small && !S.side ? "alone" : "" }, inner), ...top];
+}

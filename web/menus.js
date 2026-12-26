@@ -1,0 +1,256 @@
+// Menus, the search over everything, and the picker for a folder. On a phone they come up from the lower edge.
+import { ago, face, focused, folderName, h, icon, small } from "/kit.js";
+import { S, act, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, folders, fresh, goBot, goPage, goSession, goSettings, hasModel, info, loadChanges, mate, modelName, openBot, phone, render, sameChoice, saveBot, saveRules, search, setting, turnOf, wantAllModels } from "/app.js";
+import { approvalsName, approvalsNote, name } from "/talk.js";
+
+export const TABS = [["models", "cpu", "Models"], ["permissions", "shield", "Permissions"], ["memory", "note", "Shared memory"], ["skills", "skill", "Skills"], ["look", "sun", "Look"], ["web", "globe", "Web access"]];
+export const DAYS = [["daily", "Every day"], ["weekdays", "Weekdays"], ["hourly", "Every hour"], ["mon", "Mondays"], ["tue", "Tuesdays"], ["wed", "Wednesdays"], ["thu", "Thursdays"], ["fri", "Fridays"], ["sat", "Saturdays"], ["sun", "Sundays"]];
+
+const words = (text) => text.toLowerCase().split(/\s+/).filter(Boolean);
+const matches = (text, query) => { const low = text.toLowerCase(); return words(query).every((word) => low.includes(word)); };
+
+export function openMenu(event, menu) {
+  event.stopPropagation();
+  event.preventDefault();
+  const anchor = event.currentTarget;
+  if (S.menu?.anchor === anchor) { close(); return; }
+  S.menu = { at: -1, search: "", ...menu, anchor };
+  if (menu.kind === "model") wantAllModels();
+  // The arrow keys go on from what is chosen now.
+  if (!phone()) S.menu.at = items().findIndex((item) => item.on);
+  render();
+}
+function close() {
+  const { anchor, kind } = S.menu ?? {};
+  S.menu = undefined;
+  render();
+  if (kind !== "mention" && anchor?.isConnected) requestAnimationFrame(() => { if (!S.menu && document.activeElement === document.body) anchor.focus({ preventScroll: true }); });
+}
+/** Does what an item says, and closes the menu unless the item needs it. */
+const take = (item) => { if (!item.stays) S.menu = undefined; item.act(); render(); };
+
+// ---------- What the menus offer
+
+const providerName = (choice) => (choice.provider === "compatible" ? choice.base_url.replace(/^https?:\/\//, "") : S.settings?.providers.find((one) => one.id === choice.provider)?.name ?? { "opencode-go": "OpenCode Go", openai: "OpenAI", responses: "OpenAI", anthropic: "Anthropic", gemini: "Gemini" }[choice.provider] ?? choice.provider);
+const ready = () => (S.home?.catalogs ?? []).filter((one) => one.models.length);
+export const countModels = () => ready().reduce((all, one) => all + one.models.length, 0);
+
+/** The model that somebody uses: [where from, its ID]. */
+export function chosen(whose) {
+  const every = S.home.config;
+  if (whose === "small") return [{ provider: every.small_provider, base_url: every.small_provider === "compatible" ? every.base_url : "" }, every.small_model];
+  const own = whose === "bot" ? openBot() : whose === "draft" ? S.draft : every;
+  return [{ provider: own.provider, base_url: own.base_url }, own.model];
+}
+
+function modelItems({ whose, search: text }) {
+  const [choice, model] = chosen(whose), query = text.trim(), list = [], every = S.home.config;
+  if (!query && every.model) {
+    if (whose === "bot" || whose === "draft") list.push({ title: "The same as new bots", side: modelName(every, every.model), on: !model, act: () => chooseModel(whose, {}, "") });
+    if (whose === "small") list.push({ title: "None", side: "Titles are the first line", on: !model, act: () => chooseModel(whose, {}, "") });
+  }
+  let exact = false;
+  for (const from of ready()) {
+    const group = providerName(from.choice), here = from.models.filter((one) => { exact ||= one.id === query; return matches(`${one.name} ${one.id}`, query); });
+    const mine = (one) => one.id === model && sameChoice(from.choice, choice);
+    // The one in use comes first, so that it is easy to find.
+    for (const one of [...here.filter(mine), ...here.filter((other) => !mine(other))]) list.push({ group, title: one.name, side: one.context, on: mine(one), act: () => chooseModel(whose, from.choice, one.id) });
+  }
+  if (query && !exact && !/\s/.test(query)) for (const from of ready()) list.push({ group: "Use this ID", title: query, side: providerName(from.choice), act: () => chooseModel(whose, from.choice, query) });
+  list.push({ group: " ", icon: "gear", title: "Providers and keys", act: () => goSettings("models") });
+  return list;
+}
+
+const setMode = (whose, mode) => { if (whose === "every") setting("approvals", mode); else if (whose === "draft") S.draft.approvals = mode; else saveBot(openBot().id, { approvals: mode }); };
+function modeItems({ whose }) {
+  const own = whose === "bot" ? openBot().approvals : whose === "draft" ? S.draft.approvals : S.home.config.approvals;
+  const list = ["ask", "edits", "auto"].map((mode) => ({ title: approvalsName(mode), note: approvalsNote(mode), on: mode === own, act: () => setMode(whose, mode) }));
+  if (whose !== "every") list.push({ title: "The same as every bot", note: `Now: ${approvalsName(S.home.config.approvals)}`, on: !own, act: () => setMode(whose, "") });
+  return list;
+}
+
+const setFolder = (whose, path) => { if (whose === "bot") saveBot(openBot().id, { folder: path }); else { S.folder = path; render(); } };
+function folderItems({ whose }) {
+  const now = (whose === "bot" ? openBot().folder : S.folder).replaceAll("\\", "/"), list = [];
+  if (whose === "bot") list.push({ title: "The last one", side: "Whatever you used before", on: !now, act: () => setFolder(whose, "") });
+  for (const path of folders()) list.push({ icon: "folder", title: folderName(path), side: path, on: path.toLowerCase() === now.toLowerCase(), act: () => setFolder(whose, path) });
+  list.push({ group: " ", icon: "plus", title: "Another folder", act: () => askFolder(now || S.folder, (path) => setFolder(whose, path)) });
+  return list;
+}
+
+function alwaysItems({ ask }) {
+  const q = ask.question, until = "Until you close Bloody";
+  if (q.kind === "change") return [{ title: "Every change, in this session", side: until, act: () => decide(ask.id, "changes") }];
+  const list = [{ title: "This command, in this session", act: () => decide(ask.id, "command") }], like = S.talk?.asks[0]?.id === ask.id ? S.talk.like : "";
+  if (like) list.push({ title: `Commands like this, in ${folderName(q.folder)}`, side: `${like} …`, act: () => decide(ask.id, "like") });
+  list.push({ title: "Every command, in this session", side: until, act: () => decide(ask.id, "commands") });
+  return list;
+}
+
+function changeRule(at, change) { saveRules(S.settings.rules.map((rule, i) => (i === at ? { ...rule, ...change } : rule))); }
+
+const ITEMS = {
+  model: modelItems, mode: modeItems, folder: folderItems, always: alwaysItems,
+  mention: ({ list }) => list.map(({ bot }) => ({ title: bot.name, note: bot.job, shape: bot.shape, aside: true, act: () => name(bot) })),
+  session: ({ id, bot }) => [
+    phone() && S.route.id === id && { icon: "cpu", title: "Model", side: modelName(configOf(openBot()), configOf(openBot()).model), stays: true, act: () => { S.menu = { ...S.menu, kind: "model", whose: "bot", at: -1, search: "" }; wantAllModels(); } },
+    phone() && S.route.id === id && { icon: "shield", title: "Permissions", side: approvalsName(configOf(openBot()).approvals), stays: true, act: () => { S.menu = { ...S.menu, kind: "mode", whose: "bot", at: -1 }; } },
+    { icon: "pen", title: "Rename", act: () => { S.edit = { kind: "rename", id, bot, text: info(id)?.title ?? "" }; S.drawer = phone() ? false : S.drawer; } }, { icon: "bin", title: "Delete", act: () => deleteSession(bot, id) }].filter(Boolean),
+  bot: ({ id }) => [!(S.route.page === "bot" && S.route.bot === id) && { icon: "gear", title: "Open its page", act: () => goPage(id) }, { icon: "copy", title: "Copy", act: () => copyBot(id) }, id !== "bloody" && { icon: "bin", title: "Delete", act: () => deleteBot(id) }].filter(Boolean),
+  skills: () => {
+    const bot = openBot();
+    return (S.bot?.skills ?? []).map((skill) => { const on = !bot.skills_off.includes(skill.name); return { title: skill.name, note: skill.description, on, stays: true, act: () => { const { menu } = S; saveBot(bot.id, { skills_off: on ? [...bot.skills_off, skill.name] : bot.skills_off.filter((one) => one !== skill.name) }); S.menu = menu; } }; });
+  },
+  days: () => DAYS.map(([id, title]) => ({ title, on: S.edit?.job?.days === id, act: () => { S.edit.job.days = id; } })),
+  "rule-action": ({ index }) => {
+    const now = S.settings.rules[index]?.action;
+    return [["allow", "Allow", "Runs without a question"], ["ask", "Ask", "Asks every time, whatever the bot may do"], ["never", "Never", "No bot can run it"]].map(([id, title, note]) => ({ title, note, on: now === id, act: () => changeRule(index, { action: id }) }))
+      .concat({ group: " ", icon: "bin", title: "Delete this rule", act: () => saveRules(S.settings.rules.filter((_, i) => i !== index)) });
+  },
+  "rule-folder": ({ index }) => {
+    const now = S.settings.rules[index]?.folder ?? "";
+    return [{ title: "Every folder", on: !now, act: () => changeRule(index, { folder: "" }) }, ...folders().map((path) => ({ icon: "folder", title: folderName(path), side: path, on: path === now, act: () => changeRule(index, { folder: path }) }))];
+  },
+};
+const WIDTH = { model: 340, mode: 456, folder: 420, always: 480, skills: 420, "rule-action": 360, "rule-folder": 380, mention: 340, days: 180, session: 190, bot: 190 };
+const TITLE = { model: "Model", mode: "Permissions", folder: "Works in", always: "Always allow", skills: "Skills", days: "When", "rule-action": "What happens", "rule-folder": "Where it counts" };
+const TALL = new Set(["mode", "skills", "rule-action"]);
+
+const items = () => ITEMS[S.menu.kind]?.(S.menu) ?? [];
+
+// ---------- How they look
+
+/** The part that was searched for stands out. */
+function marked(text, query) {
+  const at = query ? text.toLowerCase().indexOf(query.toLowerCase()) : -1;
+  return at < 0 ? text : [text.slice(0, at), h("strong", {}, text.slice(at, at + query.length)), text.slice(at + query.length)];
+}
+
+function itemList(list, at, query, tall, choose) {
+  let group = "";
+  return list.map((item, i) => {
+    const title = item.group && item.group !== group ? (item.group === " " ? h("hr", { key: "cut" }) : h("div.group", { key: `g-${item.group}` }, item.group)) : undefined;
+    group = item.group ?? group;
+    const high = (tall && !item.icon) || (phone() && S.menu?.kind === "always" && item.side);
+    return [title, h("button", { key: `${item.group ?? ""}-${item.id ?? item.title}-${item.side ?? ""}`, type: "button", class: `item ${i === at ? "lit" : ""} ${high ? "tall" : ""} ${item.group === " " ? "last" : ""} ${item.icon ? "" : "strong"} ${item.wide ? "wide" : ""}`, "aria-current": item.on ? "true" : undefined, tabindex: "-1", ref: i === at ? (node) => { if (node.wasLit !== at) { node.wasLit = at; node.scrollIntoView({ block: "nearest" }); } } : (node) => { node.wasLit = undefined; }, onpointermove: () => { const open = S.menu ?? S.palette; if (open && open.at !== i) { open.at = i; render(); } }, onmousedown: (event) => event.preventDefault(), onclick: () => choose(item) },
+      item.shape ? face(item.shape, 22) : item.icon && icon(item.icon, 16),
+      high ? h("span.both", {}, h("span.title", {}, item.title), h("span.note", {}, item.note ?? item.side)) : [h("span.title.cut", {}, marked(item.title, query)), item.note ? h("span.note.cut", {}, item.note) : h("span.grow"), item.side && h("span.side.cut", {}, item.side)],
+      item.on && icon("check", 15))];
+  });
+}
+
+/** Puts a menu next to what opened it, inside the window. */
+function place(node) {
+  const { anchor, kind } = S.menu ?? {};
+  if (!anchor || phone() && kind !== "mention") { node.style.cssText = ""; return; }
+  const box = anchor.isConnected ? anchor.getBoundingClientRect() : node.last;
+  if (!box) return;
+  node.last = box;
+  const wide = Math.min(WIDTH[kind] ?? 300, S.wide - 24), above = box.top - 20, below = S.high - box.bottom - 20;
+  node.style.width = `${wide}px`;
+  node.style.maxHeight = "520px";
+  const want = Math.min(node.scrollHeight + [...node.children].reduce((n, kid) => n + kid.scrollHeight - kid.clientHeight, 0), 520);
+  const up = (below < Math.min(want, 420) && above > below) || (kind === "mention" && S.route.id && above > want);
+  let left = box.left + wide > S.wide - 12 || kind === "always" ? box.right - wide : box.left;
+  left = Math.min(Math.max(left, 12), S.wide - wide - 12);
+  node.style.maxHeight = `${Math.min(520, up ? above : below)}px`;
+  node.style.left = `${left}px`;
+  node.style.top = up ? "auto" : `${box.bottom + 8}px`;
+  node.style.bottom = up ? `${S.high - box.top + 8}px` : "auto";
+  node.dataset.up = up;
+}
+
+export function menu() {
+  if (!S.menu) return undefined;
+  const { kind } = S.menu, list = items(), sheet = phone() && kind !== "mention";
+  if (!list.length) return undefined;
+  const usage = kind === "model" ? catalogOf(configOf(openBot())).usage : [];
+  return h("div.over-all", { key: "menu", class: `${sheet ? "sheet" : ""} ${kind === "mention" ? "through" : ""}` },
+    kind !== "mention" && h("div.veil", { class: sheet ? "dim" : "", onclick: close, oncontextmenu: (event) => { event.preventDefault(); close(); } }),
+    h("div.menu", { key: `menu-${kind}`, role: "menu", "aria-label": TITLE[kind] ?? "Menu", ref: (node) => { place(node); requestAnimationFrame(() => { if (node.isConnected && S.menu) place(node); }); } },
+      sheet && h("div.grip", {}, h("b", {}, TITLE[kind] ?? (kind === "bot" ? bots().find((row) => row.bot.id === S.menu.id)?.bot.name : info(S.menu.id)?.title) ?? "")),
+      kind === "model" && h("label.find", {}, icon("search", 16), h("input", { value: S.menu.search, placeholder: `Search ${countModels()} models`, "aria-label": "Search models", autocomplete: "off", ref: phone() ? undefined : focused, oninput: (event) => { S.menu.search = event.target.value; S.menu.at = event.target.value ? 0 : -1; render(); } })),
+      h("div.list", {}, itemList(list, S.menu.at, kind === "model" ? S.menu.search.trim() : "", TALL.has(kind), take)),
+      usage.length > 0 && h("div.usage", {}, usage.map(usageBar))));
+}
+
+export const usageBar = (bar) => h("div.usage-bar", {}, h("div", {}, h("span.grow.cut", {}, bar.label), h("b", {}, `${bar.percent}%`)), h("span.track", {}, h("i", { class: bar.percent >= 90 ? "full" : "", style: `width: ${Math.max(Math.min(bar.percent, 100), 2)}%` })), bar.resets && h("small", {}, bar.resets));
+
+// ---------- The search over everything
+
+function paletteItems() {
+  const query = S.palette.text.trim(), list = [], bot = openBot(), dark = document.documentElement.dataset.theme === "dark";
+  const found = bots().flatMap((row) => row.sessions.filter((one) => matches(one.title, query)).map((one) => ({ one, bot: row.bot }))).sort((a, b) => b.one.updated_ms - a.one.updated_ms);
+  for (const { one, bot: whose } of found.slice(0, 6)) { const turn = turnOf(one.id); list.push({ group: query ? "Sessions" : "Recent", id: one.id, icon: "note", title: one.title, note: whose.name, side: turn ? (turn.asks ? "Asks" : "Running") : ago(one.updated_ms), act: () => goSession(whose.id, one.id) }); }
+  if (query) for (const { bot: one } of bots()) if (matches(`${one.name} ${one.job}`, query)) list.push({ group: "Bots", id: one.id, shape: one.shape, title: one.name, note: one.job, act: () => goBot(one.id) });
+  if (query.length > 1) {
+    const seen = new Set();
+    // One line per session is enough to find it.
+    for (const hit of S.palette.hits) if (!seen.has(hit.session) && seen.size < 5) { seen.add(hit.session); list.push({ group: "In your sessions", id: hit.session, icon: "search", title: `“${hit.text.replace(/\*\*|`|---|\s?\|\s?|## /g, " ").replace(/\s+/g, " ").trim()}”`, note: `${info(hit.session)?.title ?? hit.title}, ${mate(hit.bot).bot.name}`, side: info(hit.session) && ago(info(hit.session).updated_ms), wide: true, act: () => goSession(hit.bot, hit.session) }); }
+  }
+  const mode = hasModel() && S.home ? configOf(bot).approvals : "ask", todo = [
+    { icon: "plus", title: "New session", side: phone() ? "" : "Alt N", act: fresh }, { icon: "plus", title: "New bot", act: newBot },
+    S.route.id && S.talk?.changed.length && { icon: "file", title: "See this session’s changes", act: () => { S.showChanges = true; loadChanges(); } },
+    mode !== "auto" && { icon: "shield", title: `Never ask in ${bot.name}’s sessions`, act: () => setMode("bot", "auto") }, mode !== "ask" && { icon: "shield", title: `Ask first in ${bot.name}’s sessions`, act: () => setMode("bot", "ask") },
+    { icon: "sun", title: dark ? "Use the light look" : "Use the dark look", act: () => setting("theme", dark ? "light" : "dark") },
+    ...TABS.map(([tab, sign, title]) => ({ icon: sign, title: `Settings, ${title.toLowerCase()}`, act: () => goSettings(tab) })),
+  ];
+  let shown = 0;
+  for (const item of todo) if (item && matches(item.title, query) && (query || shown < 4)) { list.push({ group: "Do", ...item }); shown++; }
+  return list;
+}
+export function newBot() { S.drawer = false; S.palette = S.menu = undefined; S.draft = S.putBy ?? { name: "", shape: "twin", soul: "", job: "", provider: "", base_url: "", model: "", approvals: "" }; if (!S.settings) wantAllModels(); render(); }
+
+const pick = (item) => { S.palette = undefined; S.drawer = false; item.act(); render(); };
+export function palette() {
+  if (!S.palette) return undefined;
+  const list = paletteItems(), query = S.palette.text.trim();
+  return h("div.over-all.top", { key: "palette" }, h("div.veil.dim", { onclick: () => { S.palette = undefined; render(); } }),
+    h("div.palette", { role: "dialog", "aria-label": "Search" },
+      h("label.find", {}, icon("search", 18), h("input", { value: S.palette.text, placeholder: "Search sessions, bots and commands", "aria-label": "Search", autocomplete: "off", ref: focused, oninput: (event) => search(event.target.value) }), phone() ? small("Close", () => { S.palette = undefined; render(); }) : h("kbd", {}, "Esc")),
+      h("hr"), list.length ? h("div.list", {}, itemList(list, S.palette.at, query, false, pick)) : h("p.none", {}, `Nothing found for “${query}”`)));
+}
+
+// ---------- Choosing a folder on the computer that Bloody runs on
+
+export function askFolder(path, done) { S.ask = { path: path || "", names: [], done }; look(S.ask.path); }
+async function look(path) {
+  const open = S.ask;
+  open.path = path; open.names = []; open.typed = false; open.loading = true; open.problem = "";
+  render();
+  const found = await act("folders", { text: path });
+  if (S.ask !== open) return;
+  open.loading = false;
+  if (found) { open.path = found.text || path; open.names = found.left; } else { open.problem = "That folder cannot be read."; S.toast = undefined; }
+  render();
+  // The end of the path says where one is.
+  requestAnimationFrame(() => { const input = document.querySelector(".folders .field"); if (input && !open.typed) { input.scrollLeft = input.scrollWidth; if (document.activeElement === input) input.setSelectionRange(open.path.length, open.path.length); } });
+}
+const within = (path, more) => `${path.replace(/\/+$/, "")}/${more}`;
+export function folderDialog() {
+  const open = S.ask;
+  if (!open) return undefined;
+  const up = open.path.replace(/\/+$/, "").split("/").slice(0, -1).join("/"), shut = () => { S.ask = undefined; render(); };
+  return h("div.over-all.top", { key: "folders" }, h("div.veil.dim", { onclick: shut }),
+    h("div.dialog.folders", { role: "dialog", "aria-label": "Choose a folder" }, h("h2", {}, "Work in this folder"),
+      h("form", { onsubmit: (event) => { event.preventDefault(); look(open.path.trim().replaceAll("\\", "/")); } }, h("input.field", { value: open.path, "aria-label": "Folder", spellcheck: "false", autocomplete: "off", autocapitalize: "off", ref: phone() ? undefined : focused, oninput: (event) => { open.path = event.target.value; open.names = []; open.typed = true; render(); } })),
+      h("div.list", {}, open.loading ? h("p.none", {}, "Looking") : open.problem ? h("p.none.bad", {}, open.problem) : [
+        up && h("button.item", { key: "..", type: "button", onclick: () => look(up.includes("/") ? up : `${up}/`) }, icon("up", 16), h("span.title", {}, "The folder above")),
+        open.names.map((one) => h("button.item", { key: one, type: "button", onclick: () => look(within(open.path, one)) }, icon("folder", 16), h("span.title.cut", {}, one), h("span.grow"), icon("right", 14))),
+        !open.names.length && h("p.none", {}, open.typed ? "Press Enter to look into it" : "No folders in here")]),
+      h("div.acts", {}, h("span.grow"), small("Cancel", shut), small(`Use ${folderName(open.path) || "it"}`, () => { const { done } = open, path = open.path.trim().replaceAll("\\", "/").replace(/(?<!:)\/+$/, ""); S.ask = undefined; done(path); render(); }, true))));
+}
+
+// ---------- The keyboard works in every list
+
+document.addEventListener("keydown", (event) => {
+  if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
+  const open = S.palette ?? (S.menu && S.menu.kind !== "mention" ? S.menu : undefined);
+  if (!open) return;
+  const list = S.palette ? paletteItems() : items(), n = list.length;
+  if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Tab") { event.preventDefault(); open.at = (event.key === "ArrowUp" || event.shiftKey ? (open.at < 0 ? n : open.at) + n - 1 : open.at + 1) % n; }
+  else if (event.key === "Enter" && (list[open.at] || S.menu?.search)) { event.preventDefault(); event.stopPropagation(); (S.palette ? pick : take)(list[Math.max(open.at, 0)]); return; }
+  else return;
+  event.stopPropagation();
+  render();
+}, true);

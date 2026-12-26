@@ -1,90 +1,92 @@
+/// `bloody-gateway [--network] [folder]`: the web client without a window, for a computer that nobody sits at.
 namespace bloody.gateway
 
-/// Turns that wait while four other sessions are working.
-priv const WAITING: u64 = 32
+priv const HELP: str = "Usage: bloody-gateway [--network] [folder]
 
-priv struct Stop { message: str }
-
-/// The token that lets a browser use the API. It is made once and kept.
-priv fn read_token(home: bloody.Home) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, std.Malformed } {
-    let path = home.token_path()
-    if std.sys.Fs.exists(path)? {
-        let saved = std.sys.Fs.read_text(path)?.trim()
-        if saved.len() >= 32 { return saved }
-        std.sys.Fs.remove(path)?
-    }
-    let token = std.text.to_hex(std.sys.Random.bytes(32)?)
-    // Readable by the owner only. Windows takes this from the user folder instead.
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, token)?
-    token
-}
-
-/// `$BLOODY_WEB`, or the `web` folder next to the program or above it.
-priv fn find_web() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if std.sys.Env.var_non_empty("BLOODY_WEB") is .Some(folder) { return folder.clone() }
-    let folder = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
-    for place in ["$folder/web", "$folder/../web"] {
-        if std.sys.Fs.exists("$place/index.html") ?? false { return place.clone() }
-    }
-    "web"
-}
-
-priv struct Plan { site: Site, config: bloody.Config, key: str }
-
-priv fn prepare() -> Plan needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Stop } {
-    try {
-        let home = bloody.Home.locate()?
-        home.prepare()?
-        let config = bloody.Config.load(home)?
-        let key = config.key(home)?
-        let site = Site { home, token: read_token(home)?, workspace: std.path.resolve(".")?, web: find_web() }
-        Plan { site, config, key }
-    } catch {
-        bloody.NoHome { .. } => fail Stop { message: "Set BLOODY_HOME to a folder." },
-        std.sys.IoError { path, .. } => fail Stop { message: "Could not use $path." },
-        std.os.Errno { .. } | std.Malformed { .. } => fail Stop { message: "Could not create the gateway token." },
-        e => fail Stop { message: e.explain() },
-    }
-}
-
-priv fn serve(plan: Plan, queue: std.sync.Channel<bloody.Turn>)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, bloody.Board }
-    fails { std.sys.IoError, http.RouteConflict }
-{
-    let listener = http.listen(plan.config.port)?
-    defer { std.sys.Net.close(move listener) ?? () }
-    let signals = std.sys.Signals.open([.Int, .Term])?
-    defer signals.close() ?? ()
-    std.sys.Stdio.write_out("Bloody is at http://127.0.0.1:${plan.config.port}/#${plan.site.token}\nWorkspace: ${plan.site.workspace}\nKeep that address private. It gives access to this computer.\n")?
-    provide { Turns.Queue(queue), Api(plan.site) } {
-        http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
-    }
-}
+Serves the web client on this computer. The folder is where sessions start.
+  --network   Let other devices in your network reach it too.
+"
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, bloody.Board.Memory } {
-        let plan = prepare() catch { Stop { message } => { std.sys.Stdio.eprintln(message); return 1 } }
-        let queue = std.sync.Channel.new<bloody.Turn>(WAITING)
-        let failure = ""
-        scope {
-            let first = fork { bloody.work(queue, plan.site.home, plan.config, plan.key) }
-            let second = fork { bloody.work(queue, plan.site.home, plan.config, plan.key) }
-            let third = fork { bloody.work(queue, plan.site.home, plan.config, plan.key) }
-            let fourth = fork { bloody.work(queue, plan.site.home, plan.config, plan.key) }
-            failure = try { serve(plan, queue)?; "" } catch {
-                std.sys.IoError { .. } => "Could not listen on port ${plan.config.port}. Is a gateway already running?",
-                _ => "Two routes conflict.",
-            }
-            bloody.Board.close()
-            queue.close()
-            first.join_ok()
-            second.join_ok()
-            third.join_ok()
-            fourth.join_ok()
+    provide { std.sys.Host, std.tasks.PoolTasks, bloody.Board.Memory, Porch.Memory } {
+        // The workers read the environment too, so it has to be a copy that cannot change.
+        provide { std.sys.Env.Snapshot } { run() }
+    }
+}
+
+priv fn fail_with(why: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(why); 1 }
+
+priv fn run() -> u8
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals
+        std.tasks.Tasks, bloody.Board, Porch
+    }
+{
+    let folder = "."
+    let wide = false
+    for arg in std.os.args() {
+        match arg {
+            "--network" => wide = true,
+            "help" | "--help" | "-h" => { let _ = try std.sys.Stdio.write_out(HELP); return 0 },
+            _ => folder = arg.clone(),
         }
-        std.sync.Channel.release(move queue)
-        if failure.is_empty() { 0 } else { std.sys.Stdio.eprintln(failure); 1 }
+    }
+    let home = bloody.Home.locate() catch { bloody.NoHome { .. } => return fail_with("Set BLOODY_HOME to a folder.") }
+    try { home.prepare()? } catch { std.sys.IoError { path, .. } => return fail_with("Could not create $path.") }
+    let config = bloody.Config.load(home) catch { e => return fail_with(e.explain()) }
+    let workspace = std.path.resolve(folder) catch { std.sys.IoError { .. } => return fail_with("There is no folder $folder.") }
+    let queue = std.sync.Channel.new<bloody.Turn>(32)
+    let looks = std.sync.Channel.new<bloody.Look>(16)
+    let problem = ""
+    scope {
+        let one = fork { bloody.work(queue, home) }
+        let two = fork { bloody.work(queue, home) }
+        let three = fork { bloody.work(queue, home) }
+        let four = fork { bloody.look_up(looks, home) }
+        let helper_a = fork { bloody.help_out() }
+        let helper_b = fork { bloody.help_out() }
+        let helper_c = fork { bloody.help_out() }
+        let porch = fork { keep_porch(home, workspace, queue, looks) }
+        Porch.set(true, wide, config.port)
+        problem = watch(home, workspace, wide, queue)
+        bloody.Board.close()
+        queue.close()
+        looks.close()
+        porch.join_ok()
+        one.join_ok()
+        two.join_ok()
+        three.join_ok()
+        four.join_ok()
+        helper_a.join_ok()
+        helper_b.join_ok()
+        helper_c.join_ok()
+    }
+    std.sync.Channel.release(move queue)
+    std.sync.Channel.release(move looks)
+    if problem.is_empty() { 0 } else { fail_with(problem) }
+}
+
+/// Says where the door is, starts the jobs that are due, and returns when somebody stops the program.
+priv fn watch(home: bloody.Home, workspace: str, wide: bool, queue: std.sync.Channel<bloody.Turn>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, bloody.Board, Porch }
+{
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => return "Could not listen for Ctrl C." }
+    defer signals.close() ?? ()
+    let told = false
+    let turns: u64 = 0
+    loop {
+        let door = Porch.door()
+        if !door.problem.is_empty() { return door.problem }
+        if door.open && !told {
+            told = true
+            let token = read_token(home) catch { _ => return "Could not read the key for the address." }
+            let there = if wide { network_address() } else { "" }
+            let more = if there.is_empty() { "" } else { "In your network: http://$there:${door.port}/#$token\n" }
+            let _ = try std.sys.Stdio.write_out("Bloody is at http://127.0.0.1:${door.port}/#$token\n${more}Sessions start in $workspace\nKeep the address private. It gives access to this computer.\n")
+        }
+        if turns % 100 == 0 && told { bloody.start_jobs(queue, home, workspace) }
+        turns += 1
+        if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { return "" }
+        std.sys.Clock.sleep(std.time.millis(200))
     }
 }

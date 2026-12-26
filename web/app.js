@@ -1,140 +1,706 @@
-// The token arrives in the address that bloody-gateway prints. It stays in this tab.
-if (location.hash.length > 1) {
-  sessionStorage.setItem("token", location.hash.slice(1));
-  history.replaceState(null, "", "/");
-}
+// What the page knows, how it talks to Bloody, and what a person can do. The other files only draw.
+import { draw } from "/kit.js";
+import { page } from "/pages.js";
 
-const $ = (id) => document.getElementById(id);
-let current = null;
-let question = null;
-let shown = "";
-let timer = 0;
-let round = 0;
+const read = (name, or) => { try { return JSON.parse(localStorage.getItem(`bloody.${name}`)) ?? or; } catch { return or; } };
+const write = (name, value) => { try { localStorage.setItem(`bloody.${name}`, JSON.stringify(value)); } catch { /* a private window may refuse */ } };
 
-async function api(path, body) {
-  const response = await fetch(`/api/${path}`, {
-    method: body === undefined ? "GET" : "POST",
-    headers: { authorization: `Bearer ${sessionStorage.getItem("token") ?? ""}`, "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  }).catch(() => { throw new Error("The gateway is not running."); });
-  const text = await response.text();
-  if (response.ok) return text ? JSON.parse(text) : null;
-  let message = `The gateway answered with HTTP ${response.status}.`;
-  try { message = JSON.parse(text).message ?? JSON.parse(text).error?.message ?? message; } catch {}
-  throw new Error(message);
-}
-
-function problem(text) {
-  $("problem").textContent = text;
-  $("problem").hidden = !text;
-}
-
-function line(kind, text) {
-  const node = document.createElement("div");
-  node.className = kind;
-  node.textContent = text;
-  return node;
-}
-
-function label(call) {
-  try {
-    const input = JSON.parse(call.arguments);
-    return input.command ?? input.path ?? input.name ?? input.query ?? input.text ?? "";
-  } catch { return ""; }
-}
-
-function render(page) {
-  const key = JSON.stringify(page);
-  if (key === shown) return;
-  shown = key;
-  const nodes = [];
-  for (const entry of page.entries) {
-    if (entry.text) nodes.push(line(entry.speaker === "User" ? "message user" : "message", entry.text));
-    for (const call of entry.calls) nodes.push(line("tool", `${call.name} ${label(call)}`));
-  }
-  for (const step of page.live.progress) {
-    if (step.Text !== undefined) nodes.push(line("message", step.Text.text ?? step.Text));
-    if (step.Tool) nodes.push(line("tool", `${step.Tool.name} ${step.Tool.label}`));
-  }
-  if (!nodes.length) nodes.push(line("empty", "Send a message to start. The agent asks before it runs commands or changes files."));
-  const log = $("log");
-  const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-  log.replaceChildren(...nodes);
-  if (atEnd) log.scrollTop = log.scrollHeight;
-
-  question = page.live.approval ?? null;
-  $("question").hidden = !question;
-  if (question) {
-    $("question-title").textContent = `Allow ${question.name}?`;
-    $("question-text").textContent = question.summary;
-  }
-  $("send").disabled = page.live.busy;
-  $("stop").hidden = !page.live.busy;
-  problem(page.live.error);
-}
-
-const blank = { entries: [], live: { busy: false, progress: [], approval: null, error: "" } };
-
-async function refresh() {
-  clearTimeout(timer);
-  const mine = ++round;
-  let wait = 3000;
-  try {
-    const [rows, page] = await Promise.all([api("sessions"), current ? api(`sessions/${current}`) : blank]);
-    // A newer refresh is on its way, so this answer may be for another session.
-    if (mine !== round) return;
-    $("sessions").replaceChildren(...rows.map((row) => {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = row.busy ? `${row.title} (working)` : row.title;
-      button.setAttribute("aria-current", String(row.id === current));
-      button.onclick = () => open(row.id);
-      return button;
-    }));
-    render(page);
-    if (page.live.busy) wait = 400;
-  } catch (error) {
-    if (mine !== round) return;
-    shown = "";
-    problem(error.message);
-  }
-  timer = setTimeout(refresh, wait);
-}
-
-function open(id) {
-  current = id;
-  shown = "";
-  refresh();
-}
-
-async function act(path, body) {
-  try { return await api(path, body); } catch (error) { problem(error.message); return undefined; } finally { shown = ""; }
-}
-
-$("composer").onsubmit = async (event) => {
-  event.preventDefault();
-  const text = $("text").value.trim();
-  if (!text || $("send").disabled) return;
-  $("send").disabled = true;
-  const started = await act(current ? `sessions/${current}/messages` : "sessions", { text });
-  $("send").disabled = false;
-  if (!started) return;
-  $("text").value = "";
-  open(started.id);
+/** Everything that the page shows. */
+export const S = {
+  token: "", locked: false, away: false,
+  home: undefined, running: [], news: 0, unseen: new Set(read("unseen", [])),
+  route: { page: "talk", bot: "", id: "" },
+  /** The open session, its turns from `from` on. */
+  talk: undefined, sent: undefined, follow: true, atEnd: true, unfolded: new Set(),
+  text: "", files: [], folder: "", instead: "",
+  /** A message that is being changed: `waited` if it was in the queue, and what stood in the field before. */
+  redo: undefined,
+  /** Somebody was writing when the question came, so the field stays. */
+  typing: false,
+  /** What this server is called, and how often something was changed in it. */
+  began: 0, touches: undefined,
+  changes: undefined, showChanges: false, openedChanges: false, file: "",
+  bot: undefined, settings: undefined,
+  menu: undefined, palette: undefined, draft: undefined, putBy: undefined, ask: undefined, drawer: false, side: read("side", true), sure: "", toast: undefined,
+  edit: undefined, account: undefined,
+  wide: innerWidth, high: innerHeight,
 };
-$("text").onkeydown = (event) => {
-  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
-    event.preventDefault();
-    $("composer").requestSubmit();
-  }
-};
-async function decide(allow) {
-  if (!question) return;
-  await act(`sessions/${current}/approvals`, { id: question.id, allow });
-  refresh();
+/** For trying the page out. */
+globalThis.bloody = S;
+
+export const phone = () => S.wide < 720;
+/** Whether the changes fit next to the session. If not, they cover it. */
+export const roomy = () => !phone() && S.wide - (S.side ? 264 : 16) >= 808;
+
+let planned = false;
+export function render() {
+  if (planned) return;
+  planned = true;
+  const go = () => { if (!planned) return; planned = false; draw(document.getElementById("app"), page()); after(); };
+  if (document.hidden) setTimeout(go, 50); else requestAnimationFrame(go);
 }
-$("allow").onclick = () => decide(true);
-$("decline").onclick = () => decide(false);
-$("stop").onclick = async () => { await act(`sessions/${current}/stop`, {}); refresh(); };
-$("new").onclick = () => { open(null); $("text").focus(); };
-refresh();
+
+// ---------- Talking to Bloody
+
+class Refusal extends Error { constructor(text, status = 0) { super(text); this.status = status; } }
+
+async function call(path, body, raw) {
+  let answer;
+  try {
+    answer = await fetch(path, { method: body === undefined ? "GET" : "POST", headers: { authorization: `Bearer ${S.token}` }, body: body === undefined ? undefined : raw ? body : JSON.stringify(body) });
+  } catch {
+    if (!S.away) { S.away = true; render(); }
+    throw new Refusal("Cannot reach Bloody. Is it still open on your computer?");
+  }
+  if (S.away) { S.away = false; render(); refresh(); }
+  if (answer.status === 401) { S.locked = true; render(); throw new Refusal("The key in this address is an old one."); }
+  const text = await answer.text();
+  let value;
+  try { value = text ? JSON.parse(text) : {}; } catch { value = {}; }
+  if (!answer.ok) throw new Refusal(value.message ?? value.error?.message ?? "That did not work.", answer.status);
+  return value;
+}
+
+/** Does something, and says so if it did not work. */
+export async function act(what, order = {}) {
+  try { return await call(`/api/do/${what}`, order); } catch (problem) { complain(problem.message); return undefined; }
+}
+
+export function tell(text, undo) { toast({ text, undo, until: Date.now() + (undo ? 8000 : 2500) }); }
+export function complain(text) { toast({ text, bad: true, until: Date.now() + 8000 }); }
+function toast(next) { S.toast = next; render(); setTimeout(() => { if (S.toast === next) { S.toast = undefined; render(); } }, next.until - Date.now()); }
+
+// ---------- What is where
+
+export const bots = () => S.home?.bots ?? [];
+export const mate = (id) => bots().find((row) => row.bot.id === id) ?? { bot: { id, name: "Bloody", shape: "drop", job: "", skills_off: [] }, sessions: [], days: [] };
+export const openBot = () => mate(S.route.bot).bot;
+export const turnOf = (id) => S.running.find((turn) => turn.session === id);
+export const info = (id) => { for (const row of bots()) for (const one of row.sessions) if (one.id === id) return { ...one, bot: row.bot.id }; return undefined; };
+export const hasModel = () => !S.home || Boolean(S.home.config.model || openBot().model);
+/** The model and permissions that count for a bot. */
+export function configOf(bot) {
+  const every = S.home.config;
+  return { model: bot.model || every.model, provider: bot.model ? bot.provider : every.provider, base_url: bot.model ? bot.base_url : every.base_url, approvals: bot.approvals || every.approvals };
+}
+export const sameChoice = (a, b) => a.provider === b.provider && (a.provider !== "compatible" || a.base_url === b.base_url);
+export function modelName(choice, id) {
+  for (const catalog of S.home?.catalogs ?? []) if (sameChoice(catalog.choice, choice)) for (const model of catalog.models) if (model.id === id) return model.name;
+  return (id ?? "").split("/").pop();
+}
+export function moodOf(row) {
+  const turns = S.running.filter((turn) => turn.bot === row.bot.id);
+  if (turns.some((turn) => turn.asks)) return "asks";
+  if (turns.length) return "live";
+  if (!row.sessions.length) return row.bot.id === S.route.bot ? "idle" : "sleep";
+  const fresh = row.sessions.find((one) => S.unseen.has(one.id));
+  if (fresh) return fresh.state === "failed" ? "stuck" : "done";
+  return Date.now() - row.sessions[0].updated_ms > 259200000 && row.bot.id !== S.route.bot ? "sleep" : "idle";
+}
+export const folders = () => {
+  const known = [];
+  const add = (path) => { const clean = (path ?? "").replaceAll("\\", "/"); if (clean && !known.some((one) => one.toLowerCase() === clean.toLowerCase())) known.push(clean); };
+  add(S.folder);
+  for (const one of bots().flatMap((row) => row.sessions).sort((a, b) => b.updated_ms - a.updated_ms)) if (known.length < 8) add(one.folder);
+  for (const row of bots()) add(row.bot.folder);
+  add(S.home?.workspace);
+  return known;
+};
+export const busy = () => Boolean(S.talk?.busy || (S.sent && S.route.id));
+
+// ---------- Going places. The address after # says where, so that "back" works.
+
+/**
+ * On a phone, "back" closes what lies on top. So that there is something to go back from, the history gets a step of
+ * its own for it. `held` says that we are on such a step, `leaving` that we are on the way off it.
+ */
+let held = Boolean(history.state?.over), leaving = 0, after_leaving;
+const over = () => phone() && Boolean((S.menu && S.menu.kind !== "mention") || S.palette || S.ask || S.draft || S.drawer || S.edit?.kind === "rename" || (S.showChanges && S.route.id));
+function hold() {
+  if (leaving || S.locked) return;
+  if (over() && !held) { history.pushState({ over: true }, "", location.hash); held = true; }
+  else if (!over() && held) { held = false; leaving = setTimeout(left, 600); history.back(); }
+}
+function left() { clearTimeout(leaving); leaving = 0; const next = after_leaving; after_leaving = undefined; if (next) go(...next); else render(); }
+function popped() {
+  const was = held;
+  held = Boolean(history.state?.over);
+  if (leaving) { left(); return; }
+  if (was && !held && over()) { closeTop(); render(); return; }
+  S.menu = S.palette = S.ask = undefined;
+  if (S.draft) closeDraft();
+  arrive();
+}
+
+export function go(path, replace) {
+  if (leaving) { after_leaving = [path, replace]; return; }
+  if (location.hash !== `#${path}`) history[replace || held ? "replaceState" : "pushState"](null, "", `#${path}`);
+  else if (held) history.replaceState(null, "", `#${path}`);
+  held = false;
+  arrive();
+}
+export const goBot = (id) => go(`/${id}`);
+export const goSession = (bot, id) => go(`/${bot}/s/${id}`);
+export const goPage = (id, part = "") => go(`/${id}/page${part ? `/${part}` : ""}`);
+export const goSettings = (tab = phone() ? "" : "models") => go(`/settings${tab ? `/${tab}` : ""}`);
+export const fresh = () => go(`/${S.route.bot || "bloody"}`);
+
+const draftKey = (r = S.route) => `${r.bot}/${r.id}`;
+function keepDraft() {
+  const drafts = read("drafts", {});
+  if (S.text.trim()) drafts[draftKey()] = S.text; else delete drafts[draftKey()];
+  write("drafts", drafts);
+}
+
+function arrive() {
+  const parts = location.hash.slice(1).split("/").filter(Boolean), was = S.route;
+  if (was.page === "talk") keepDraft();
+  let next = { page: "home", bot: was.bot || read("bot", "bloody"), id: "" };
+  if (parts[0] === "settings") next = { ...next, page: "settings", tab: parts[1] ?? (phone() ? "" : "models") };
+  else if (parts[0]) {
+    next.bot = parts[0];
+    next.page = parts[1] === "page" ? "bot" : "talk";
+    if (parts[1] === "s") next.id = parts[2] ?? "";
+    if (parts[1] === "page") next.part = parts[2] ?? "";
+  }
+  // Only a phone has a page with every bot. On a wide window the sidebar shows them.
+  if (next.page === "home" && !phone()) next.page = "talk";
+  const moved = next.bot !== was.bot || next.id !== was.id || next.page !== was.page || next.part !== was.part || next.tab !== was.tab;
+  finish(was);
+  if (moved && was.id && S.redo) { redos.set(was.id, { redo: S.redo, text: S.text, files: S.files }); const drafts = read("drafts", {}); if (S.redo.text.trim()) drafts[draftKey(was)] = S.redo.text; else delete drafts[draftKey(was)]; write("drafts", drafts); }
+  S.route = next;
+  S.menu = S.palette = S.edit = undefined;
+  S.drawer = false;
+  S.sure = "";
+  if (next.page !== "settings") write("bot", next.bot);
+  if (next.page === "talk" || next.page === "home") {
+    if (moved) {
+      // What was typed while the first message was on its way belongs to the session that it began.
+      const typed = !was.id && next.id && S.sent?.id === next.id ? { text: S.text, files: S.files } : {};
+      if (typed.text) { const drafts = read("drafts", {}); delete drafts[draftKey(was)]; write("drafts", drafts); }
+      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: "", changes: undefined, showChanges: false, file: "", files: [], text: read("drafts", {})[draftKey(next)] ?? "", redo: undefined, typing: false, ...typed, ...redos.get(next.id) });
+      redos.delete(next.id);
+      S.unfolded.clear();
+      S.folder = pickFolder();
+    }
+    if (next.id) { see(next.id); loadTalk(); }
+  }
+  if (next.page === "bot") loadBot();
+  if (next.page === "settings") loadSettings();
+  if (S.home && !bots().some((row) => row.bot.id === next.bot)) { go("/bloody", true); return; }
+  render();
+  // Only after the drawing is there a field to type in.
+  if (next.page === "talk" && !phone()) requestAnimationFrame(() => document.getElementById("write")?.focus());
+}
+
+/** Messages that were being changed when their session was left. */
+const redos = new Map();
+
+/** What was being written on a page is too much work to lose with one click elsewhere. */
+function finish({ bot }) {
+  const edit = S.edit;
+  if (!edit) return;
+  S.edit = undefined;
+  const text = edit.text?.trim();
+  if (edit.kind === "soul" && edit.text !== edit.was) act("save-soul", { bot, text: edit.text }).then((done) => done && tell("Instructions saved"));
+  if (edit.kind === "note" && text && text !== edit.old) act("save-note", { bot, choice: edit.book, old: edit.old, text }).then((done) => done && tell("Note saved"));
+  if (edit.kind === "rule" && text) act("save-rules", { rules: [...S.settings.rules, { text, action: "allow", folder: "" }] }).then((done) => done && tell("Rule saved"));
+  if (edit.kind === "job" && edit.job.text.trim() && JSON.stringify(jobOf(edit)) !== edit.was) act("save-job", { bot, job: jobOf(edit) }).then((done) => done && tell("Job saved"));
+  if (edit.kind === "name" && text && text !== mate(bot).bot.name) saveBot(bot, { name: text });
+  if (edit.kind === "job-line" && text !== mate(bot).bot.job) saveBot(bot, { job: text });
+}
+/** The job that a form describes. */
+export function jobOf({ job, clock, minute }) {
+  const [hour, late] = clock.split(":").map(Number);
+  return { ...job, text: job.text.trim(), at: job.days === "hourly" ? Math.min(Math.max(Number(minute) || 0, 0), 59) : (hour || 0) * 60 + (late || 0) };
+}
+
+const pickFolder = () => {
+  const own = openBot().folder, open = S.route.id && info(S.route.id)?.folder;
+  const latest = bots().flatMap((row) => row.sessions).sort((a, b) => b.updated_ms - a.updated_ms)[0]?.folder;
+  return (open || own || read("folder", "") || latest || S.home?.workspace || "").replaceAll("\\", "/");
+};
+function see(id) { if (S.unseen.delete(id)) write("unseen", [...S.unseen]); }
+
+// ---------- Keeping up
+
+export async function loadHome() {
+  S.home = await call("/api/home");
+  S.running = S.home.running;
+  look();
+  if (!S.folder) S.folder = pickFolder();
+  if (!bots().some((row) => row.bot.id === S.route.bot)) {
+    if (begun && S.route.page !== "settings" && S.route.page !== "home") go(phone() ? "/" : "/bloody", true); else S.route.bot = "bloody";
+  }
+  render();
+}
+export async function loadBot() { const { bot } = S.route; try { const page = await call(`/api/bots/${bot}`); if (S.route.bot === bot) { S.bot = { id: bot, ...page }; if (S.edit?.kind === "soul" && S.edit.text === S.edit.was) S.edit.text = S.edit.was = page.soul; render(); } } catch (problem) { complain(problem.message); } }
+export async function loadSettings() {
+  try {
+    S.settings = await call("/api/settings");
+    if (!S.account) showProvider(S.home?.config.provider ?? "opencode-go");
+    for (const one of S.settings.providers) if (one.key.saved || one.key.variable) wantModels({ provider: one.id, base_url: one.id === "compatible" ? S.home.config.base_url : "" });
+    render();
+  } catch (problem) { complain(problem.message); }
+}
+export const catalogOf = (choice) => S.home?.catalogs.find((one) => sameChoice(one.choice, choice)) ?? { choice, models: [], usage: [], problem: "", loading: false };
+
+/** Asks for the models of a provider, unless they are known. */
+export async function wantModels(choice, again) {
+  const known = catalogOf(choice);
+  if (!again && (known.loading || known.models.length)) return;
+  try { await call("/api/do/look", choice); } catch { return; }
+  for (let i = 0; i < 60; i++) { await new Promise((done) => setTimeout(done, 300)); await loadHome().catch(() => {}); if (!catalogOf(choice).loading) return; }
+}
+/** Every provider with a key gets its list, so that a model is one click away. */
+export async function wantAllModels() {
+  if (!S.settings) { try { S.settings = await call("/api/settings"); } catch { return; } }
+  for (const one of S.settings.providers) if (one.key.saved || one.key.variable || (one.id === "compatible" && S.home.config.provider === "compatible" && S.home.config.model)) wantModels({ provider: one.id, base_url: one.id === "compatible" ? S.home.config.base_url : "" });
+}
+
+let loading = false, missed = false;
+export async function loadTalk(from) {
+  const { bot, id } = S.route;
+  if (!id) return;
+  if (loading === id) { missed = true; return; }
+  loading = id; missed = false;
+  try {
+    const next = await call(`/api/bots/${bot}/sessions/${id}${from === undefined ? "" : `/from/${from}`}`);
+    if (S.route.id !== id) return;
+    const old = S.talk?.id === id && from !== undefined ? S.talk : undefined;
+    if (old && next.from > old.from) { next.turns = [...old.turns.slice(0, next.from - old.from), ...next.turns]; next.from = old.from; }
+    const known = S.talk?.id === id, asked = known ? S.talk.asks[0]?.id : undefined, ask = next.asks[0], field = document.activeElement;
+    S.talk = next;
+    if (S.sent && next.turns.some((turn) => turn.at_ms >= S.sent.at_ms - 5000 && turn.text === S.sent.text)) S.sent = undefined;
+    if (ask && ask.id !== asked) {
+      S.instead = "";
+      navigator.vibrate?.(30);
+      if (ask.question.diff.lines.length && roomy()) { S.openedChanges ||= !S.showChanges; S.showChanges = true; S.file = ""; }
+      // Who writes a message right now goes on with it. Everybody else can answer in words at once.
+      S.typing ||= known && !phone() && field?.id === "write" && Boolean(S.text.trim());
+      if (!phone() && !S.typing && !S.palette && !S.menu && (field === document.body || field?.id === "write")) requestAnimationFrame(() => requestAnimationFrame(() => document.getElementById("instead")?.focus({ preventScroll: true })));
+    }
+    if (!ask && S.typing) S.typing = false;
+    if (S.openedChanges && !next.busy) S.openedChanges = S.showChanges = false;
+    if (S.showChanges) loadChanges();
+    if (!next.changed.length && !ask) S.showChanges = false;
+    render();
+  } catch (problem) {
+    if (S.sent) return;
+    if (problem.status === 404) gone(bot, id);
+    else if (!S.away && !S.locked) { complain(problem.message); go(`/${bot}`, true); }
+  } finally { loading = false; if (missed) { missed = false; loadTalk(S.talk?.from); } }
+}
+/** The open session was deleted on another device. What was being written stays. */
+function gone(bot, id, { text, files } = S) {
+  if (S.route.id !== id) return;
+  S.redo = undefined;
+  S.text = "";
+  if (text.trim()) { const drafts = read("drafts", {}); drafts[`${bot}/`] = text; write("drafts", drafts); }
+  go(`/${bot}`, true);
+  if (files.length) S.files = files;
+  loadHome().catch(() => {});
+  tell("This session was deleted on another device", async () => { if (await act("restore-session", { bot, session: id })) { await loadHome(); goSession(bot, id); } });
+}
+export async function loadChanges() { const { bot, id } = S.route; try { const next = await call(`/api/bots/${bot}/sessions/${id}/changes`); if (S.route.id === id) { S.changes = next; render(); } } catch { /* the next look tries again */ } }
+
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+let since = 0;
+async function pulse() {
+  if (S.locked || !S.token) return;
+  const next = await call(`/api/pulse/${S.news}`);
+  // Another start of Bloody counts its news from the beginning, and knows no models yet.
+  if (S.began && next.began !== S.began) { Object.assign(S, { news: 0, began: next.began, touches: next.touches }); await sync(); wantAllModels(); return; }
+  const touched = S.touches !== undefined && next.touches !== S.touches;
+  S.began = next.began; S.touches = next.touches;
+  const first = !since;
+  since = Date.now();
+  let stale = next.running.length !== S.running.length || next.running.some((turn) => !info(turn.session));
+  if (!same(next.running, S.running)) { S.running = next.running; render(); }
+  for (const item of next.news) {
+    S.news = Math.max(S.news, item.id);
+    stale = true;
+    if (first || item.kind === "named") continue;
+    const here = !document.hidden && S.route.page === "talk" && S.route.id === item.session;
+    if (here) continue;
+    if (item.kind !== "asks") { S.unseen.add(item.session); write("unseen", [...S.unseen]); }
+    ring(item);
+  }
+  if (touched) await sync(); else if (stale) await loadHome();
+  const open = S.route.page === "talk" && S.route.id;
+  if (open && (turnOf(open) || S.talk?.busy || S.sent)) await loadTalk(S.talk ? Math.max(S.talk.count - 1, S.talk.from) : undefined);
+}
+/** Looks again at everything that is on the page, because it may have changed on another device. */
+async function sync() {
+  await loadHome();
+  if (S.route.page === "bot") await loadBot();
+  if (S.route.page === "settings") await loadSettings();
+  if (S.route.id) await loadTalk(S.talk?.from);
+}
+function refresh() { loadHome().catch(() => {}); if (S.route.id) loadTalk(); }
+
+async function keepUp() {
+  for (;;) {
+    try { await pulse(); } catch { /* the page says that it cannot reach Bloody */ }
+    const near = S.route.page === "talk" && S.route.id && (turnOf(S.route.id) || S.talk?.busy || S.sent);
+    await new Promise((done) => setTimeout(done, S.away ? 2000 : near ? 250 : document.hidden ? 3000 : 1000));
+  }
+}
+
+function ring(item) {
+  const { name } = mate(item.bot).bot, title = item.kind === "asks" ? `${name} asks` : item.kind === "failed" ? `${name} got stuck` : `${name} is done`;
+  const open = () => { focus(); goSession(item.bot, item.session); };
+  if (document.hidden && S.home?.config.notify && globalThis.Notification?.permission === "granted") {
+    try { const note = new Notification(title, { body: item.text, tag: item.session, icon: "/assets/icon-192.png" }); note.onclick = () => { open(); note.close(); }; return; } catch { /* some phones only allow this from a service worker */ }
+  }
+  toast({ title, text: item.text, open, bot: item.bot, mood: item.kind === "asks" ? "asks" : item.kind === "failed" ? "stuck" : "done", until: Date.now() + 9000 });
+}
+
+// ---------- A session
+
+const plain = (files) => files.map(({ path, name, picture }) => ({ path, name, picture }));
+
+export async function send(text = S.text.trim(), files = S.files, again = false) {
+  if (files.some((file) => file.loading)) { tell("A file is still on its way"); return; }
+  if (!text && !files.length) return;
+  if (!hasModel()) return;
+  const own = text === S.text.trim(), { bot, id } = S.route, waits = busy(), redo = own ? S.redo : undefined, { talk } = S;
+  again ||= Boolean(redo && !redo.waited);
+  if (own) { S.text = redo?.text ?? ""; S.files = redo?.files ?? []; S.redo = undefined; keepDraft(); }
+  // The last message and what came of it make room for the new one.
+  if (again && talk && !waits) S.talk = { ...talk, turns: talk.turns.slice(0, -1) };
+  if (!waits) S.sent = { id, text: text || `Look at ${files.length === 1 ? "this file" : "these files"}.`, files, at_ms: Date.now() };
+  S.follow = true;
+  render();
+  let done;
+  try { done = await call("/api/do/send", { bot, session: id, text, files: plain(files), folder: S.folder, number: redo?.waited ?? 0, again }); }
+  catch (problem) {
+    S.sent = undefined;
+    if (S.route.id !== id || S.route.bot !== bot) { complain(problem.message); return; }
+    if (again && talk) S.talk = talk;
+    if (own) { S.text = text; S.files = files; S.redo = redo; }
+    if (problem.status === 410) gone(bot, id, { text, files }); else complain(problem.message);
+    render();
+    return;
+  }
+  write("folder", S.folder);
+  if (S.sent) S.sent.id = done.id;
+  if (!id && S.route.bot === bot && !S.route.id) go(`/${bot}/s/${done.id}`); else loadTalk();
+  loadHome().catch(() => {});
+}
+export const stop = async () => { await act("stop", { session: S.route.id }); loadTalk(); };
+export async function decide(id, choice) {
+  const text = choice === "no" ? S.instead.trim() : "";
+  S.menu = undefined;
+  if (S.talk) S.talk = { ...S.talk, asks: S.talk.asks.filter((ask) => ask.id !== id) };
+  S.instead = "";
+  S.follow = true;
+  const typing = S.typing || !phone();
+  const more = S.talk?.asks.length;
+  if (!more) S.typing = false;
+  if (S.showChanges && !roomy()) S.showChanges = false;
+  if (typing) focusWrite(); else render();
+  if (more && !phone()) requestAnimationFrame(() => requestAnimationFrame(() => S.typing || document.getElementById("instead")?.focus()));
+  await act("decide", { session: S.route.id, number: id, choice, text });
+  loadTalk();
+}
+export async function unqueue(id, edit) {
+  if (edit && S.redo) await cancelRedo();
+  const message = await act("unqueue", { session: S.route.id, number: id });
+  if (message && edit) change(message.text, message.files, { waited: id, message });
+  loadTalk();
+}
+/** Puts a message into the field again. What stood there comes back afterwards. */
+function change(text, files, more) { S.redo = { text: S.text, files: S.files, ...more }; S.text = text; S.files = files; if (S.talk?.asks.length) S.typing = true; focusWrite(); }
+export async function cancelRedo() {
+  const { redo } = S;
+  if (!redo) return;
+  S.text = redo.text; S.files = redo.files; S.redo = undefined;
+  if (S.typing && !S.text.trim()) S.typing = false;
+  if (!phone() && !S.talk?.asks.length) focusWrite(); else render();
+  if (redo.waited) { await act("put-back", { session: S.route.id, number: redo.waited, text: redo.message.text, files: plain(redo.message.files) }); loadTalk(); }
+}
+/** Sends a message that still waits after a stop. */
+export async function sendWaiting(id) {
+  const message = await act("unqueue", { session: S.route.id, number: id });
+  if (message) send(message.text, message.files);
+}
+export const focusWrite = () => { render(); requestAnimationFrame(() => { const node = document.getElementById("write"); node?.focus(); node?.setSelectionRange(node.value.length, node.value.length); }); };
+export const again = () => { const last = S.talk?.turns.at(-1); if (last && !busy()) send(last.text, last.files, true); };
+export const editLast = () => { const last = S.talk?.turns.at(-1); if (last && !S.redo) change(last.text, last.files, {}); };
+export const earlier = async () => { const log = document.getElementById("log"), below = log.scrollHeight - log.scrollTop; await loadTalk(Math.max(0, S.talk.from - 30)); requestAnimationFrame(() => requestAnimationFrame(() => (log.scrollTop = log.scrollHeight - below))); };
+export function unfold(id) { if (!S.unfolded.delete(id)) S.unfolded.add(id); S.follow = false; S.atEnd = false; render(); }
+
+export async function undo(path = "") {
+  if (!path && S.sure !== "undo") { S.sure = "undo"; render(); return; }
+  const count = S.talk.changed.length;
+  S.sure = "";
+  const done = await act("undo", { bot: S.route.bot, session: S.route.id, path });
+  if (!done) return;
+  await loadTalk();
+  loadChanges();
+  if (done.left.length) complain(path ? "That file was changed since, so it stays as it is." : `${done.left.length === 1 ? "One file was" : `${done.left.length} files were`} changed since and stay as they are.`);
+  else tell(path ? `Put back ${path.replaceAll("\\", "/").split("/").pop()}` : `Put back ${count} ${count === 1 ? "file" : "files"}`);
+}
+
+export async function attach(list) {
+  const { bot } = S.route;
+  for (const file of list) {
+    if (file.size > 26214400) { complain(`${file.name} is larger than 25 MB.`); continue; }
+    const name = file.name && file.name !== "image.png" ? file.name : `Picture ${new Date().toISOString().slice(0, 19).replace("T", " ").replaceAll(":", "")}.png`;
+    const chip = { name, picture: file.type.startsWith("image/") ? file.type : "", loading: true };
+    S.files = [...S.files, chip];
+    render();
+    try { const kept = await call(`/api/bots/${bot}/files/${encodeURIComponent(name)}`, file, true); S.files = S.files.map((one) => (one === chip ? kept : one)); }
+    catch (problem) { S.files = S.files.filter((one) => one !== chip); complain(problem.message); }
+    render();
+  }
+  if (!phone()) requestAnimationFrame(() => document.getElementById("write")?.focus());
+}
+
+export async function deleteSession(bot, id) {
+  S.menu = undefined;
+  if (!(await act("delete-session", { bot, session: id }))) return;
+  if (S.route.id === id) go(`/${bot}`, true);
+  await loadHome();
+  tell("Session deleted", async () => { await act("restore-session", { bot, session: id }); await loadHome(); goSession(bot, id); });
+}
+export async function rename(bot, id, text) { S.edit = undefined; render(); if (text.trim() && (await act("rename-session", { bot, session: id, text }))) { await loadHome(); if (S.route.id === id) loadTalk(); } }
+
+export async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); }
+  catch {
+    // A page without encryption, such as one in the home network, has no clipboard of its own.
+    const field = Object.assign(document.createElement("textarea"), { value: text });
+    document.body.append(field); field.select(); document.execCommand("copy"); field.remove();
+  }
+  tell("Copied");
+}
+
+// ---------- Bots and settings
+
+/** Changes some settings of a bot. */
+export async function saveBot(id, change) {
+  const { bot } = mate(id);
+  Object.assign(bot, change);
+  S.menu = undefined;
+  render();
+  await act("save-bot", { bot: id, made: bot });
+  await loadHome();
+}
+export async function makeBot() {
+  const d = S.draft;
+  if (!d.name.trim() || d.busy) return;
+  d.busy = true; d.problem = ""; render();
+  try {
+    // The line below its name comes with an example, as long as that is still what it does.
+    const from = S.settings?.templates.find((one) => one.job === d.job), job = from && d.soul.includes(from.soul.split(/(?<=[.!?])\s/)[0]) ? d.job : "";
+    const made = await call("/api/do/make-bot", { text: d.soul, made: { name: d.name, shape: d.shape, job, provider: d.provider, base_url: d.base_url, model: d.model, approvals: d.approvals } });
+    S.draft = S.putBy = undefined;
+    await loadHome();
+    goBot(made.id);
+  } catch (problem) { d.busy = false; d.problem = problem.message; render(); }
+}
+/** What was written about a new bot is there again the next time. */
+export function closeDraft() { const d = S.draft; S.putBy = d && (d.name.trim() || d.soul.trim()) ? { ...d, problem: "", busy: false } : undefined; S.draft = undefined; render(); }
+export async function copyBot(id) { S.menu = undefined; const made = await act("copy-bot", { bot: id }); if (made) { await loadHome(); goPage(made.id); tell(`Made ${mate(made.id).bot.name}`); } }
+export async function deleteBot(id) {
+  S.menu = undefined;
+  const { name } = mate(id).bot, gone = await act("delete-bot", { bot: id });
+  if (!gone) return;
+  S.edit = undefined;
+  if (S.route.bot === id) go(phone() ? "/" : "/bloody", true);
+  await loadHome();
+  tell(`${name} is deleted`, async () => { await act("restore-bot", { bot: id, path: gone.id }); await loadHome(); goBot(id); });
+}
+export async function setting(choice, text) { S.home.config[choice] = choice === "motion" || choice === "notify" ? text === "on" : text; S.menu = undefined; render(); await act("set", { choice, text }); await loadHome(); }
+export const reloadNotes = () => (S.route.page === "settings" ? loadSettings() : loadBot());
+export async function saveNote(book, old, text) {
+  if (text.trim() && text.trim() !== old && !(await act("save-note", { bot: S.route.bot, choice: book, old, text }))) return;
+  S.edit = undefined;
+  await reloadNotes(); render();
+}
+export async function forget(book, note) {
+  const { bot } = S.route;
+  if (!(await act("save-note", { bot, choice: book, old: note.text, text: "" }))) return;
+  await reloadNotes();
+  tell("Forgotten", async () => { await act("save-note", { bot, choice: book, text: note.text, day: note.day }); reloadNotes(); });
+}
+export async function saveRules(rules) { S.settings.rules = rules; S.menu = S.edit = undefined; render(); await act("save-rules", { rules }); loadSettings(); }
+export async function saveJob(job) {
+  const { bot } = S.route;
+  try { await call("/api/do/save-job", { bot, job }); S.edit = undefined; await loadBot(); } catch (problem) { if (S.edit) { S.edit.problem = problem.message; render(); } else complain(problem.message); }
+}
+export async function deleteJob(job) { const { bot } = S.route; S.edit = undefined; await act("delete-job", { bot, job }); await loadBot(); tell("Job deleted", async () => { await act("save-job", { bot, job }); loadBot(); }); }
+
+export function showProvider(id, chosen) {
+  S.account = { chosen, provider: id, address: S.home?.config.base_url ?? "", key: "", problem: "", change: false, busy: false };
+  render();
+}
+export async function connect() {
+  const a = S.account, choice = { provider: a.provider, base_url: a.provider === "compatible" ? a.address.trim() : "" };
+  a.busy = true; a.problem = ""; render();
+  try {
+    await call("/api/do/connect", { ...choice, key: a.key });
+    for (let i = 0; i < 100; i++) { await new Promise((done) => setTimeout(done, 250)); await loadHome(); if (!catalogOf(choice).loading) break; }
+    a.problem = catalogOf(choice).refused || catalogOf(choice).problem;
+    a.change = true;
+    if (!a.problem) { a.key = ""; a.change = false; a.choice = choice; }
+    await loadSettings();
+  } catch (problem) { a.problem = problem.message; }
+  a.busy = false;
+  render();
+}
+export async function disconnect() {
+  if (S.sure !== "key") { S.sure = "key"; render(); return; }
+  S.sure = "";
+  await act("disconnect", { provider: S.account.provider, base_url: S.account.address });
+  await loadHome(); await loadSettings(); showProvider(S.account.provider);
+}
+export async function chooseModel(whose, choice, model) {
+  S.menu = undefined;
+  if (whose === "bot") return saveBot(S.route.bot, { provider: model ? choice.provider : "", base_url: model ? choice.base_url : "", model });
+  if (whose === "draft") { Object.assign(S.draft, { provider: model ? choice.provider : "", base_url: model ? choice.base_url : "", model }); render(); return; }
+  const first = !hasModel();
+  await act("choose-model", { choice: whose, provider: choice.provider, base_url: choice.base_url, model });
+  await loadHome();
+  if (first && hasModel() && !phone()) focusWrite();
+}
+
+let asked = 0;
+export function search(text) {
+  const p = S.palette;
+  p.text = text; p.at = 0;
+  if (text.trim().length < 2) p.hits = [];
+  render();
+  clearTimeout(asked);
+  asked = setTimeout(async () => {
+    const query = text.trim();
+    if (query.length < 2 || S.palette !== p) return;
+    try {
+      await call("/api/do/search", { text: query });
+      for (let i = 0; i < 40 && S.palette === p && p.text.trim() === query; i++) { const found = await call("/api/found"); if (!found.loading && found.query === query) { p.hits = found.hits; render(); return; } await new Promise((done) => setTimeout(done, 120)); }
+    } catch { /* the rest of the list is still there */ }
+  }, 160);
+}
+
+/** Closes the uppermost thing that lies over the page. Returns false if there was nothing. */
+function closeTop() {
+  if (S.menu) S.menu = undefined;
+  else if (S.palette) S.palette = undefined;
+  else if (S.ask) S.ask = undefined;
+  else if (S.draft) closeDraft();
+  else if (S.edit) S.edit = undefined;
+  else if (S.drawer) S.drawer = false;
+  else if (S.showChanges && S.route.id && !roomy()) S.showChanges = S.openedChanges = false;
+  else return false;
+  return true;
+}
+/** What Escape does, one thing at a time. Returns false if there was nothing. */
+export function back() {
+  if (closeTop()) { /* one thing at a time */ }
+  else if (S.account?.change) S.account.change = false;
+  else if (S.route.page === "bot" || S.route.page === "settings") { history.length > 1 ? history.back() : fresh(); return true; }
+  else if (S.talk?.asks.length) decide(S.talk.asks[0].id, "no");
+  else if (S.redo) { cancelRedo(); return true; }
+  else if (busy()) stop();
+  else if (S.showChanges) S.showChanges = false;
+  else return false;
+  render();
+  if (S.route.page === "talk" && !phone()) (document.getElementById("instead") ?? document.getElementById("write"))?.focus();
+  return true;
+}
+
+// ---------- The page itself
+
+let title = "";
+function look() {
+  const { theme, text_size: size, motion } = S.home.config, night = matchMedia("(prefers-color-scheme: dark)").matches;
+  const dark = theme === "dark" || (theme === "system" && night), root = document.documentElement;
+  root.dataset.theme = dark ? "dark" : "light";
+  root.dataset.motion = motion ? "on" : "off";
+  root.style.setProperty("--zoom", { small: 0.92, large: 1.14 }[size] ?? 1);
+  document.querySelector("meta[name=theme-color]").content = dark ? "#121214" : "#ffffff";
+}
+
+/** Runs after each drawing: keeps the end of a session in view, and names the tab. */
+function after() {
+  hold();
+  const log = document.getElementById("log");
+  if (log) {
+    const most = log.scrollHeight - log.clientHeight;
+    if (S.follow || (S.atEnd && busy())) { if (Math.abs(most - log.scrollTop) > 1) log.scrollTop = most; S.follow = false; S.atEnd = true; }
+    else if (!S.atEnd && most - log.scrollTop < 40) { S.atEnd = true; render(); }
+  }
+  const asks = S.running.some((turn) => turn.asks), name = S.route.id && (S.talk?.title || info(S.route.id)?.title);
+  const next = `${asks ? "● " : ""}${name ? `${name}, ` : ""}${S.route.page === "settings" ? "Settings, " : ""}${name || S.route.page === "settings" ? "Bloody" : openBot().name || "Bloody"}`;
+  if (next !== title) document.title = title = next;
+}
+export function scrolled(log) {
+  const end = log.scrollHeight - log.clientHeight - log.scrollTop < 40;
+  if (end !== S.atEnd) { S.atEnd = end; render(); }
+}
+
+function keys(event) {
+  const mod = event.ctrlKey || event.metaKey, key = event.key.toLowerCase();
+  if (S.locked || event.isComposing) return;
+  if (mod && key === "k") { event.preventDefault(); S.menu = undefined; S.palette = S.palette ? undefined : { text: "", at: 0, hits: [] }; render(); return; }
+  if (mod && key === "b" && !phone()) { event.preventDefault(); S.side = !S.side; write("side", S.side); render(); return; }
+  if (event.altKey && key === "n") { event.preventDefault(); fresh(); return; }
+  if (key === "escape") { if (back()) event.preventDefault(); return; }
+  if (mod && key === "enter") {
+    const ask = S.route.page === "talk" && S.talk?.asks[0];
+    if (S.draft) { event.preventDefault(); makeBot(); } else if (ask && !S.palette) { event.preventDefault(); decide(ask.id, "once"); }
+    return;
+  }
+  // With nothing written, Ctrl Z is about what was just deleted.
+  if (mod && key === "z" && !event.shiftKey && S.toast?.undo && !document.activeElement?.value) { event.preventDefault(); const { undo } = S.toast; S.toast = undefined; render(); undo(); return; }
+  // Typing anywhere goes to the field for messages.
+  if (!mod && !event.altKey && event.key.length === 1 && event.key !== " " && S.route.page === "talk" && !S.menu && !S.palette && !S.draft && !S.ask && !/^(input|textarea|select)$/i.test(document.activeElement?.tagName ?? "")) document.getElementById("write")?.focus();
+}
+
+export function unlock(text) {
+  const token = /([0-9a-f]{64})\s*$/.exec(text.trim())?.[1];
+  if (!token) return false;
+  S.token = token; S.locked = false;
+  write("token", token);
+  begin();
+  return true;
+}
+
+let begun = false;
+async function begin() {
+  render();
+  try { await loadHome(); } catch { if (!S.locked) setTimeout(begin, 2000); return; }
+  arrive();
+  if (!begun) { begun = true; keepUp(); if (hasModel()) wantAllModels(); }
+}
+
+const token = /^#([0-9a-f]{64})$/.exec(location.hash)?.[1];
+// The key leaves the address at once, so that it is not in a picture of the screen or a copied link.
+if (token) { write("token", token); history.replaceState(null, "", "#/"); held = false; }
+S.token = token ?? read("token", "");
+S.locked = !S.token;
+addEventListener("popstate", popped);
+// A message that was taken from the queue to change it goes back there when the page closes.
+addEventListener("pagehide", () => {
+  const open = [...redos].map(([session, { redo }]) => ({ session, redo }));
+  if (S.redo) open.push({ session: S.route.id, redo: S.redo });
+  for (const { session, redo } of open) if (redo.waited) fetch("/api/do/put-back", { method: "POST", keepalive: true, headers: { authorization: `Bearer ${S.token}` }, body: JSON.stringify({ session, number: redo.waited, text: redo.message.text, files: plain(redo.message.files) }) });
+  redos.clear();
+  if (S.redo) { S.text = S.redo.text; S.files = S.redo.files; S.redo = undefined; }
+  if (S.route.page === "talk") keepDraft();
+});
+addEventListener("hashchange", () => { const key = /^#([0-9a-f]{64})$/.exec(location.hash)?.[1]; if (key) { history.replaceState(null, "", "#/"); unlock(key); } });
+addEventListener("keydown", keys);
+addEventListener("resize", () => { const was = phone(); S.wide = innerWidth; S.high = innerHeight; if (was !== phone()) arrive(); render(); });
+addEventListener("focus", () => { if (S.route.id) see(S.route.id); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden && S.home) { if (S.route.id) see(S.route.id); refresh(); } });
+document.addEventListener("paste", (event) => { const files = [...(event.clipboardData?.files ?? [])]; if (files.length && S.route.page !== "settings" && S.route.page !== "bot") { event.preventDefault(); attach(files); } });
+document.addEventListener("dragover", (event) => event.preventDefault());
+document.addEventListener("drop", (event) => { event.preventDefault(); if (S.route.page === "talk" || S.route.page === "home") attach([...event.dataTransfer.files]); });
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (S.home) { look(); render(); } });
+// The times on the page go on by themselves.
+setInterval(() => { if (S.running.length && !document.hidden) render(); }, 1000);
+setInterval(render, 30000);
+if (S.locked) render(); else begin();

@@ -1,0 +1,199 @@
+/// What a person can do from a browser. Every order is one POST with an `Order`.
+namespace bloody.gateway
+
+/// Why an order was not carried out, in one sentence.
+pub struct Refused { pub why: str, pub status: u16 = 400 }
+
+/// Hands work to the workers of this process.
+pub shareable service Turns {
+    /// Starts a turn or lets it wait. Returns one sentence if neither works.
+    fn send(turn: bloody.Turn) -> str
+    /// Asks a provider for its models in the background.
+    fn look(choice: bloody.Choice)
+    /// Tries a key and saves it if it works. Returns one sentence if it cannot be right.
+    fn try_key(choice: bloody.Choice, key: str) -> str
+    /// Searches every session in the background. The board has the answer.
+    fn search(query: str)
+}
+
+pub layer Turns.Queue(queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>, home: bloody.Home): Turns needs { bloody.Board, std.sys.Fs, std.sys.Clock } {
+    fn send(turn: bloody.Turn) -> str { bloody.send(queue, home, turn) }
+    fn look(choice: bloody.Choice) { bloody.want_catalog(looks, choice) }
+    fn try_key(choice: bloody.Choice, key: str) -> str { bloody.want_try(looks, choice, key) }
+    fn search(query: str) { bloody.want_search(looks, query) }
+}
+
+priv const MESSAGE_LIMIT: u64 = 200000
+
+pub fn config_of(site: Site) -> bloody.Config needs { std.sys.Fs } fails { Refused } {
+    bloody.Config.load(site.home) catch { bloody.ConfigError.NoModel => fail Refused { why: "Choose a model first.", status: 409 }, e => fail Refused { why: e.explain(), status: 409 } }
+}
+
+priv fn notebook(name: str) -> bloody.Notebook { match name { "user" => .User, "work" => .Work, _ => .Own } }
+
+priv fn choice_of(site: Site, order: Order) -> bloody.Choice fails { Refused } {
+    if bloody.find_provider(order.provider) is .None { fail Refused { why: "There is no such provider." } }
+    if order.provider != "compatible" { return bloody.Choice { provider: order.provider.clone() } }
+    let address = order.base_url.trim()
+    let wrong = bloody.address_problem(address)
+    if !wrong.is_empty() { fail Refused { why: wrong } }
+    let _ = site
+    bloody.Choice { provider: order.provider.clone(), base_url: address }
+}
+
+priv fn start(site: Site, order: Order) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board, Turns } fails { Refused } {
+    let text = order.text.trim()
+    if text.is_empty() && !order.files.is_empty() { text = "Look at ${if order.files.len() == 1 { "this file" } else { "these files" }}." }
+    if text.is_empty() { fail Refused { why: "The message is empty." } }
+    if text.len() > MESSAGE_LIMIT { fail Refused { why: "The message is too long.", status: 413 } }
+    let folder = if order.folder.trim().is_empty() { site.workspace.clone() } else { order.folder.trim() }
+    if !(std.sys.Fs.exists(folder) ?? false) { fail Refused { why: "There is no folder $folder on that computer." } }
+    // Another device may have deleted it. A reply must not begin it anew without its past.
+    if !order.session.is_empty() && !bloody.Board.view(order.session).busy && (bloody.load_entries(site.home.of(order.bot), order.session) ?? []).is_empty() { fail Refused { why: "This session was deleted.", status: 410 } }
+    let session = if order.session.is_empty() { bloody.new_session_id() } else { order.session.clone() }
+    let wrong = Turns.send(bloody.Turn { bot: order.bot.clone(), session: session.clone(), text, files: order.files.clone(), workspace: folder, place: order.number, again: order.again })
+    if !wrong.is_empty() { fail Refused { why: wrong, status: 503 } }
+    Outcome { id: session }
+}
+
+/// Changes one setting that every bot shares.
+priv fn set(site: Site, name: str, value: str) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let config = config_of(site)?
+    let known = match name {
+        "approvals" => { config.approvals = value.clone(); bloody.valid_approvals(value) },
+        "theme" => { config.theme = value.clone(); value == "dark" || value == "light" || value == "system" },
+        "text_size" => { config.text_size = value.clone(); value == "small" || value == "normal" || value == "large" },
+        "steps" => { config.steps = value.clone(); value == "hidden" || value == "short" || value == "full" },
+        "motion" => { config.motion = value == "on"; true },
+        "notify" => { config.notify = value == "on"; true },
+        _ => false,
+    }
+    if !known { fail Refused { why: "There is no such setting." } }
+    config.save(site.home)?
+}
+
+/// Orders about the bots themselves. `.None` for any other.
+priv fn arrange_bots(site: Site, what: str, order: Order) -> Option<Outcome> needs { std.sys.Fs, std.sys.Clock, bloody.Board } fails { bloody.BotError } {
+    match what {
+        "make-bot" => {
+            let job = if order.made.job.is_empty() { bloody.first_sentence(order.text.trim()) } else { order.made.job.clone() }
+            let made = bloody.make_bot(site.home, bloody.Bot { job, name: order.made.name.trim(), ..order.made.clone() }, order.text.trim(), now_ms())?
+            .Some(Outcome { id: made.id.clone() })
+        },
+        "save-bot" => { bloody.save_bot(site.home, order.made)?; .Some(Outcome {}) },
+        "copy-bot" => .Some(Outcome { id: bloody.copy_bot(site.home, order.bot, now_ms())?.id.clone() }),
+        "delete-bot" => {
+            if bloody.Board.running().any({ turn => turn.bot == order.bot }) { fail bloody.BotError.Bad("Stop its sessions first.") }
+            .Some(Outcome { id: bloody.delete_bot(site.home, order.bot, now_ms())? })
+        },
+        "restore-bot" => { bloody.restore_bot(site.home, order.bot, order.path)?; .Some(Outcome {}) },
+        _ => .None,
+    }
+}
+
+/// Writes, changes or removes a note.
+priv fn save_note(site: Site, order: Order) needs { std.sys.Fs, std.sys.Clock } fails { bloody.MemoryError } {
+    let book = notebook(order.choice)
+    let home = if book is .Own { site.home.of(order.bot) } else { site.home.clone() }
+    let day = if order.day.is_empty() { bloody.today() } else { order.day.clone() }
+    if order.old.is_empty() { bloody.remember(home, book, order.text.trim(), day)? } else { bloody.change_note(home, book, order.old, order.text.trim(), day)? }
+}
+
+priv fn choose(site: Site, order: Order) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    if order.choice == "small" {
+        let config = config_of(site)?
+        config.small_provider = if order.model.is_empty() { "" } else { order.provider.clone() }
+        config.small_model = order.model.clone()
+        config.save(site.home)?
+        return
+    }
+    if order.model.trim().is_empty() || order.model.len() > 200 { fail Refused { why: "Choose a model." } }
+    let choice = choice_of(site, order)?
+    let _ = config_of(site)?
+    let _ = bloody.choose_model(site.home, choice, order.model) catch { std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }, _ => fail Refused { why: "That model cannot be used." } }
+}
+
+/// The folders inside one, for a browser that cannot open the dialog of that computer.
+priv fn look_into(text: str) -> Outcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = text.trim().replace("\\", "/")
+    let names = [entry.name.clone() for entry in std.sys.Fs.list(path)? if entry.kind == .Dir && !entry.hidden && !entry.name.starts_with(".")]
+    names.sort_by { a, b => std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b)) }
+    Outcome { text: path, left: names }
+}
+
+/// Does what `what` names.
+pub fn carry_out(site: Site, what: str, order: Order) -> Outcome
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, bloody.Board, Turns }
+    fails { Refused, std.sys.IoError }
+{
+    let arranged = arrange_bots(site, what, order) catch { e => fail Refused { why: e.explain(), status: 409 } }
+    if arranged is .Some(outcome) { return outcome.clone() }
+    let own = site.home.of(order.bot)
+    match what {
+        "send" => return start(site, order)?,
+        "stop" => bloody.Board.stop(order.session),
+        "decide" => if !bloody.decide(site.home, order.session, order.number, order.choice, order.text)? { fail Refused { why: "That question is no longer open.", status: 409 } },
+        "unqueue" => {
+            let .Some(message) = bloody.Board.unqueue(order.session, order.number) else { fail Refused { why: "That message is on its way already.", status: 409 } }
+            return Outcome { text: message.text.clone(), files: message.files.clone() }
+        },
+        "put-back" => bloody.Board.put_back(order.session, bloody.Waiting { id: order.number, text: order.text.clone(), files: order.files.clone() }),
+        "undo" => return Outcome { left: bloody.undo_changes(own, order.session, order.path)? },
+        "rename-session" => if !order.text.trim().is_empty() { bloody.rename_session(own, order.session, order.text.trim())? },
+        "delete-session" => {
+            if bloody.Board.view(order.session).busy { fail Refused { why: "Stop the session first.", status: 409 } }
+            bloody.delete_session(own, order.session)?
+        },
+        "restore-session" => bloody.restore_session(own, order.session)?,
+
+        "save-soul" => bloody.save_soul(own, order.text.trim())?,
+
+        "save-note" => save_note(site, order) catch { e => fail Refused { why: e.explain(), status: 409 } },
+        "save-job" => {
+            let wrong = bloody.job_problem(order.job)
+            if !wrong.is_empty() { fail Refused { why: wrong } }
+            bloody.save_job(own, order.job, bloody.local_now(), bloody.new_session_id())?
+        },
+        "delete-job" => bloody.delete_job(own, order.job.id)?,
+
+        "save-rules" => bloody.save_rules(site.home, order.rules)?,
+        "set" => set(site, order.choice, order.text)?,
+        "connect" => {
+            let choice = choice_of(site, order)?
+            if choice.provider != "compatible" && order.key.trim().is_empty() { fail Refused { why: "Paste a key first." } }
+            if order.key.trim().is_empty() { Turns.look(choice) } else {
+                let wrong = Turns.try_key(choice, order.key)
+                if !wrong.is_empty() { fail Refused { why: wrong } }
+            }
+        },
+        "disconnect" => bloody.forget_key(site.home, choice_of(site, order)?)?,
+        "folders" => return look_into(order.text)?,
+        "look" => Turns.look(choice_of(site, order)?),
+        "choose-model" => choose(site, order)?,
+        "search" => Turns.search(order.text.trim()),
+        _ => fail Refused { why: "There is no such order.", status: 404 },
+    }
+    Outcome {}
+}
+
+/// Keeps a file that a person sends along, under a name that is free.
+pub fn keep_file(site: Site, bot: str, name: str, bytes: [u8]) -> bloody.Attached needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = site.home.of(bot).files_dir()
+    std.sys.Fs.make_dir_all(folder)?
+    let clean = ""
+    for c in name.chars() {
+        // Letters, digits and what people put between them.
+        let plain = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 32 || c == 45 || c == 95 || c == 46 || c > 160
+        if plain { std.text.push_char(mut clean, c) } else { clean.push("_") }
+    }
+    while clean.starts_with(".") || clean.starts_with(" ") { clean = clean[1..clean.len()].clone() }
+    if clean.is_empty() { clean = "File" }
+    let dot = clean.len()
+    for i in 0..clean.len() { if clean.byte(i) == '.' { dot = i } }
+    let path = "$folder/$clean"
+    let count: u64 = 2
+    while std.sys.Fs.exists(path)? { path = "$folder/${clean[0..dot]} $count${clean[dot..clean.len()]}"; count += 1 }
+    std.sys.Fs.write(path, bytes.to_vec())?
+    path = path.replace("\\", "/")
+    bloody.Attached { path: path.clone(), name: clean, picture: bloody.picture_type(path) }
+}

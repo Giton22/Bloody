@@ -1,0 +1,96 @@
+/// The door to the web client. A program opens it and closes it while it runs.
+namespace bloody.gateway
+
+/// How the door stands now.
+@derive(Eq)
+pub struct Door {
+    /// Somebody wants it open.
+    pub wanted: bool = false,
+    /// Other devices in the same network may knock too.
+    pub wide: bool = false,
+    pub open: bool = false,
+    pub port: u16 = 0,
+    pub problem: str = "",
+}
+
+pub shareable service Porch {
+    fn set(wanted: bool, wide: bool, port: u16)
+    fn door() -> Door
+    /// Says what became of the wish.
+    fn mark(open: bool, problem: str)
+}
+
+pub layer Porch.Memory: Porch {
+    let state: std.sync.Mutex<Door> = std.sync.Mutex.new(Door {})
+    fn set(wanted: bool, wide: bool, port: u16) { state.with { mut door => door = Door { wanted, wide, port, open: door.open } } }
+    fn door() -> Door { state.with { door => door.clone() } }
+    fn mark(open: bool, problem: str) { state.with { mut door => door.open = open; door.problem = problem.clone(); if !problem.is_empty() { door.wanted = false } } }
+}
+
+/// The token that lets a browser use the API. It is made once and kept.
+pub fn read_token(home: bloody.Home) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    let path = home.token_path()
+    if std.sys.Fs.exists(path)? {
+        let saved = std.sys.Fs.read_text(path)?.trim()
+        if saved.len() >= 32 { return saved }
+        std.sys.Fs.remove(path)?
+    }
+    let token = std.text.to_hex(std.sys.Random.bytes(32)?)
+    // Readable by the owner only. Windows takes this from the user folder instead.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, token)?
+    token
+}
+
+/// The address of this computer in its own network, or "" without one.
+pub fn network_address() -> str needs { std.sys.Process } {
+    // The route to everywhere names the network card, whatever language Windows speaks.
+    let command = std.sys.command(if std.os.target() is .Windows { "route" } else { "ip" })
+    command.args = if std.os.target() is .Windows { ["print", "-4", "0.0.0.0"] } else { ["-4", "route", "get", "1.1.1.1"] }
+    let out = std.sys.run_bytes(command, 65536) catch { _ => return "" }
+    for line in std.text.from_utf8_lossy(out.stdout.view_of()).replace("\r", "").split("\n") {
+        let words = [word.clone() for word in line.trim().split(" ") if !word.is_empty()]
+        if words.len() >= 5 && words[0] == "0.0.0.0" && words[1] == "0.0.0.0" { return words[3].clone() }
+        for i in 1..words.len() { if words[i - 1] == "src" { return words[i].clone() } }
+    }
+    ""
+}
+
+priv const TICK_MS: i64 = 150
+
+/// Serves until the door is no longer wanted the way it is.
+priv fn serve(site: Site, door: Door, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, bloody.Board, Porch }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    let listener = http.listen_on(if door.wide { http.ANY_ADDR } else { http.LOOPBACK }, door.port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    Porch.mark(true, "")
+    provide { Turns.Queue(queue, looks, site.home), Api(site) } {
+        http.serve_on(listener, http.ServeOptions { config: http.Config { max_body: FILE_LIMIT }, tick_ms: .Some(150), drain_ms: 400 }) { _ =>
+            let now = Porch.door()
+            if bloody.Board.closing() || !now.wanted || now.wide != door.wide || now.port != door.port { .Stop } else { .Continue }
+        }?
+    }
+}
+
+/// Opens and closes the door as `Porch` says, until the board closes. Start one.
+pub fn keep_porch(home: bloody.Home, workspace: str, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, bloody.Board, Porch }
+{
+    while !bloody.Board.closing() {
+        let door = Porch.door()
+        if !door.wanted { std.sys.Clock.sleep(std.time.millis(TICK_MS)); continue }
+        let problem = try {
+            serve(Site { home: home.clone(), token: read_token(home)?, workspace: workspace.clone(), web: bloody.find_web(), began: std.sys.Clock.wall().ns / 1000000 }, door, queue, looks)?
+            ""
+        } catch {
+            std.sys.IoError { path, .. } => if path.is_empty() || path == "bind" || path == "listen" { "Something else already uses port ${door.port}. Is another Bloody running?" } else { "Could not use $path." },
+            std.os.Errno { .. } | std.Malformed { .. } => "Could not make the key for the address.",
+            _ => "Two routes conflict.",
+        }
+        Porch.mark(false, problem)
+    }
+    Porch.mark(false, "")
+}
