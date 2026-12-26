@@ -1,7 +1,7 @@
 # Bloody
 
 Bots that work on your computer. Each one has its own instructions, memory, model and permissions, and asks before it changes something.
-The agent and the window are written in [Blood](https://github.com/anomalyco/blood). Models come through [genai-blood](https://github.com/Giton22/genai-blood).
+The agent and the window are written in [Blood](https://github.com/anomalyco/blood). The window is drawn with Blood's own UI library, without a WebView. Models come through [genai-blood](https://github.com/Giton22/genai-blood).
 
 ![The window with a start page](docs/window.png)
 
