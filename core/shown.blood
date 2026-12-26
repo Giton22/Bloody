@@ -1,0 +1,127 @@
+/// Pictures for the person: the ones that they sent, and the ones that a bot made or names in its answer.
+namespace bloody
+
+/// The longest side of a picture in a session, and of one that is opened large.
+pub const TILE: u32 = 1200
+pub const LARGE: u32 = 2400
+priv const SHOWN_AT_ONCE: u64 = 12
+priv const KEPT_LOOKS: u64 = 300
+/// Larger files are not opened only to look at them.
+priv const LOOK_LIMIT: u64 = 60000000
+
+/// A picture for the screen, upright and no larger than needed. It is made once and kept.
+pub fn picture_for(home: Home, path: str, longest: u32) -> Sight needs { std.sys.Fs } fails { Unread } {
+    if picture_type(path).is_empty() { fail Unread { why: "${name_of(path)} is not a picture" } }
+    let stat = std.sys.Fs.stat(path) catch { _ => fail Unread { why: "${name_of(path)} is gone" } }
+    if stat.len > LOOK_LIMIT { fail Unread { why: "${name_of(path)} is too large to show" } }
+    let folder = "${home.own()}/looks"
+    let kept = "$folder/${std.enc.hex_32(std.hash.blake3(std.bytes.of_str("${fold_path(path)} ${stat.len} ${stat.modified.ns} $longest $WAY")))[0..32]}"
+    if (try std.sys.Fs.read(kept)) is .Ok(data) { return Sight { media_type: kind_of(data), data } }
+    let bytes = std.sys.Fs.read(path) catch { _ => fail Unread { why: "${name_of(path)} cannot be opened" } }
+    let data = try {
+        let picture = fitted(turned(image.decode(bytes, image.Caps { max_pixels: image.MAX_RASTER_PIXELS })?, held(bytes)), longest)?
+        // Drawings and screenshots stay sharp, and what can be seen through stays so.
+        if begins(bytes, 0, b"\xFF\xD8") { image.jpeg_encode(picture, 88)? } else { image.png_encode(picture)? }
+    } catch { _ => fail Unread { why: "${name_of(path)} cannot be shown" } }
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write(kept, data)?
+        drop_oldest(folder, KEPT_LOOKS)?
+    } catch { std.sys.IoError { .. } => {} }
+    Sight { media_type: kind_of(data), data }
+}
+
+priv fn kind_of(data: [u8]) -> str { if begins(data, 1, "PNG") { "image/png" } else { "image/jpeg" } }
+
+/// The same picture, no larger than this.
+priv fn fitted(picture: image.Image, longest: u32) -> image.Image fails { image.Error } {
+    let long = std.num.max(picture.w, picture.h).to_u64()
+    if long <= longest.to_u64() { return picture.clone() }
+    let w = std.num.max((picture.w.to_u64() * longest.to_u64() / long).to_u32(), 1)
+    let h = std.num.max((picture.h.to_u64() * longest.to_u64() / long).to_u32(), 1)
+    image.resize_with_cap(picture, w, h, image.MAX_RASTER_PIXELS)?
+}
+
+/// Whether a front end may open a picture for the person who looks at this session: only what stands in it,
+/// or what they just added to a message.
+pub fn may_show(home: Home, session: str, path: str) -> bool needs { std.sys.Fs } {
+    if picture_type(path).is_empty() { return false }
+    if inside(home.files_dir(), path) { return true }
+    let want = fold_path(path)
+    for turn in turn_views(load_entries(home, session) ?? [], LiveView {}) {
+        if turn.files.any({ file => fold_path(file.path) == want }) || turn.pictures.any({ file => fold_path(file.path) == want }) { return true }
+    }
+    false
+}
+
+/// Takes pictures such as `![Chart](out/chart.png)` out of an answer, since they are shown below it, and finds
+/// the others that it names. `state` is "shown" for the first kind, and "named" for one that only counts if it is new.
+priv fn take_pictures(text: str, folder: str) -> (str, Vec<Attached>) {
+    let found: Vec<Attached> = []
+    let kept: Vec<str> = []
+    let code = false
+    for line in text.split("\n") {
+        if line.trim().starts_with("```") { code = !code; kept.push(line.clone()); continue }
+        if code { kept.push(line.clone()); continue }
+        let left = line.clone()
+        let from: u64 = 0
+        loop {
+            let open = left.find_from("![", from) catch { NotFound { .. } => break }
+            let turn = left.find_from("](", open) catch { NotFound { .. } => break }
+            let end = left.find_from(")", turn) catch { NotFound { .. } => break }
+            let path = local_path(left[turn + 2..end], folder)
+            if path.is_empty() { from = end; continue }
+            let name = left[open + 2..turn].trim()
+            add_picture(mut found, path, name, "shown")
+            left = "${left[0..open]}${left[end + 1..left.len()]}"
+            from = open
+        }
+        if left.trim().is_empty() && !line.trim().is_empty() { continue }
+        name_pictures(left, folder, mut found)
+        kept.push(left)
+    }
+    (std.text.join(kept, "\n"), found)
+}
+
+/// Files in links and between backticks.
+priv fn name_pictures(line: str, folder: str, mut found: Vec<Attached>) {
+    let ticks = line.split("`")
+    for i in 0..ticks.len() { if i % 2 == 1 { let path = local_path(ticks[i], folder); if !path.is_empty() { add_picture(mut found, path, "", "named") } } }
+    let links = line.split("](")
+    for i in 1..links.len() {
+        let end = links[i].find(")") catch { NotFound { .. } => continue }
+        let path = local_path(links[i][0..end], folder)
+        if !path.is_empty() { add_picture(mut found, path, "", "named") }
+    }
+}
+
+priv fn add_picture(mut found: Vec<Attached>, path: str, name: str, state: str) {
+    for i in 0..found.len() { if fold_path(found[i].path) == fold_path(path) { if state == "shown" { found[i].state = "shown" }; return } }
+    found.push(Attached { path: path.clone(), name: if name.is_empty() { name_of(path) } else { one_line(name, 120) }, picture: picture_type(path), state: state.clone() })
+}
+
+/// The full path of a picture on this computer, or "". One from the net is never loaded, because its address could
+/// carry off what the bot knows.
+priv fn local_path(target: str, folder: str) -> str {
+    let path = target.trim()
+    if path.starts_with("<") && path.ends_with(">") { path = path[1..path.len() - 1].clone() }
+    let cut: u64 = if std.os.target() is .Windows { 8 } else { 7 }
+    if std.text.ascii_lower_str(path).starts_with("file:///") { path = path[cut..path.len()].clone() }
+    if path.contains("://") || path.starts_with("data:") || path.contains("*") || path.contains("\n") || path.len() > 1000 || picture_type(path).is_empty() { return "" }
+    path = path.replace("%20", " ")
+    // Windows asks other computers for paths like this one.
+    if path.starts_with("\\\\") || path.starts_with("//") { return "" }
+    std.path.normalize(if is_full(path) { path } else { std.path.join(folder, path) }).replace("\\", "/")
+}
+
+/// The pictures of an answer that are really there. One that is only named counts if it was made in this turn.
+priv fn seen_pictures(turn: TurnView) -> Vec<Attached> needs { std.sys.Fs } {
+    let there: Vec<Attached> = []
+    for one in turn.pictures {
+        if there.len() == SHOWN_AT_ONCE { break }
+        let stat = std.sys.Fs.stat(one.path) catch { _ => continue }
+        if stat.kind != .File || (one.state == "named" && stat.modified.ns / 1000000 < turn.at_ms) { continue }
+        there.push(Attached { state: "ready", ..one.clone() })
+    }
+    there
+}

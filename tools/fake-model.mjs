@@ -15,6 +15,7 @@
 //   read: FILE & FILE        reads documents and says how each begins, with links to the pages
 //   ... by when ...         reads the two papers of tools/seed.mjs, with sources, a table, dates and a letter
 //   free up space ...       looks around, then wants to delete three folders
+//   show: FILE & FILE       shows pictures in its answer
 //   Look ...                says which pictures came along, and how large they are
 //   where: FILE & FILE      asks for the time and the place of photos
 //   endless                 looks around until it has no steps left
@@ -137,6 +138,7 @@ const plan = (messages) => {
   if (/^read: /.test(text) && results.length) return { say: results.map((one) => { try { const { text, link_to_a_page } = JSON.parse(one); return `${link_to_a_page ?? ""} begins with: ${text.slice(0, 200).replace(/\s+/g, " ")}`; } catch { return one.slice(0, 300); } }).join("\n\n") };
   if (text === "markdown") return { say: sample };
   if (/^which /i.test(text)) return { say: "The 27 inch shows more code at once, and the 24 inch has the better colours.\n\nDo you want it for coding only, or also for photos?" };
+  if (text.startsWith("show: ")) return { say: "Here you are. The bars say that Thursday was the busiest day.\n\n" + text.slice(6).split(" & ").map((path) => `![${path.includes("chart") ? "Visitors by day" : path.split("/").pop()}](${path})`).join("\n") };
   if (text.startsWith("Look") && Array.isArray(content)) return { say: content.filter((p) => p.image_url).map((p) => p.image_url.url).map((url) => `${url.slice(5, url.indexOf(";"))}, ${Math.round(url.length * 0.75 / 1000)} KB${/RXhpZ|V4aW|FeGlm/.test(url) ? ", with camera notes" : ""}`).join("\n") || "I see no picture." };
   if (text === "fail" || text.startsWith("break: ")) return { say: "This answer ends in the", fail: true };
   if (results.length) return { say: /declined|instead/i.test(results.at(-1)) ? "Then I leave it as it is." : `Done. ${results.at(-1).slice(0, 300)}` };

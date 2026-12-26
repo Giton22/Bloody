@@ -1,0 +1,50 @@
+// Pictures: the ones that a person sends, and the ones that an answer shows. A click opens one large.
+import { button, h, icon, iconButton } from "/kit.js";
+import { S, complain, peek, render, saveBlob } from "/app.js";
+
+/** The picture of a file as soon as it is here. `stamp` changes when the file may have. */
+function source(file, large, stamp) {
+  const key = `${S.route.bot} ${file.path} ${large} ${stamp}`, known = S.looks.get(key);
+  if (known) return known;
+  const next = { busy: true };
+  S.looks.set(key, next);
+  // Old ones go, so that a long day of pictures does not fill the browser.
+  for (const [old, one] of S.looks) { if (S.looks.size <= 160 || old === key) break; if (one.url) URL.revokeObjectURL(one.url); S.looks.delete(old); }
+  peek(file.path, large ? "large" : "tile").then(async (blob) => {
+    // Its size is known before it is drawn, so that nothing jumps.
+    const url = URL.createObjectURL(blob), image = Object.assign(new Image(), { src: url });
+    await image.decode();
+    Object.assign(next, { url, wide: image.naturalWidth, high: image.naturalHeight });
+  }).catch(() => { next.gone = true; }).finally(() => { next.busy = false; render(); });
+  return next;
+}
+
+export const isShown = (file) => Boolean(file.picture && file.path && !file.loading);
+
+/** One picture among `all`, which the arrows go through once it is open. */
+export function shot(file, all, stamp = "", more = "") {
+  const from = source(file, false, stamp);
+  if (from.gone) return h("div.file.off", { key: file.path, title: file.path }, icon("image", 14), h("span.cut", {}, file.name), h("span.about", {}, "Not there any more"));
+  return button({ key: file.path, class: `shot ${more} ${from.url ? "" : "waits"}`, title: file.name, "aria-label": `Look at ${file.name}`, onclick: () => { S.shown = { all, at: all.indexOf(file), stamp }; render(); } }, from.url ? h("img", { src: from.url, width: from.wide, height: from.high, alt: file.name, draggable: "false" }) : icon("image", 18));
+}
+
+/** What an answer shows. */
+export const shots = (files, stamp) => files.length > 0 && h("div.shots", { key: "shots", class: files.length === 1 ? "one" : "" }, files.map((file) => shot(file, files, stamp)), files.length === 1 && files[0].name !== files[0].path.split("/").pop() && h("small", {}, files[0].name));
+
+export const step = (by) => { const s = S.shown; if (s && s.all[s.at + by]) { s.at += by; render(); } };
+export const shut = () => { S.shown = undefined; render(); };
+
+async function save(file) {
+  try { saveBlob(file.path.split("/").pop(), await peek(file.path, "whole")); } catch (problem) { complain(problem.message); }
+}
+
+export function shownDialog() {
+  const s = S.shown;
+  if (!s) return undefined;
+  const file = s.all[s.at], from = source(file, true, s.stamp), before = source(file, false, s.stamp), url = from.url ?? before.url;
+  return h("div.over-all.top.gallery", { key: "gallery" }, h("div.veil.dim", { onclick: shut }), h("div.dialog.shown-page", { role: "dialog", "aria-label": file.name },
+    h("header", {}, icon("image", 16), h("h2.cut", { title: file.path }, file.name), s.all.length > 1 && h("small", {}, `${s.at + 1} of ${s.all.length}`), h("span.grow"),
+      s.all.length > 1 && [iconButton("left", "Previous", () => step(-1), 16, s.at === 0 ? "off" : ""), iconButton("right", "Next", () => step(1), 16, s.at === s.all.length - 1 ? "off" : "")],
+      button({ class: "word", onclick: () => save(file) }, "Save"), iconButton("x", "Close", shut)),
+    h("div.sheet", { tabindex: 0, ref: (node, fresh) => { if (fresh) requestAnimationFrame(() => node.focus()); } }, url ? h("img", { src: url, alt: file.name }) : h("p.none", {}, from.gone ? "This picture is not there any more" : ""))));
+}

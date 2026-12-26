@@ -16,6 +16,7 @@
 9. `core/papers.blood` turns documents into pages of Markdown, once per file and change, and keeps them in `papers/`. `check_file` says what will happen to a file before it is sent. An answer names its place with a link such as `[Lease · p. 4](source:ID#4 "words")`, which `open_source` finds again. Text that leaves Bloody goes through `without_sources`.
    `core/words.blood` opens text files, also old ones that are not in UTF-8, and says in `charset` which letters it took. Such text is for reading only: `read_to_change` in `core/tools.blood` takes nothing but UTF-8, so that no letter is lost.
    `core/photos.blood` sends pictures without place and camera: only the parts of the file that draw it go out, and what it does not know makes it draw the picture again. If that fails, the picture stays here. `photo_details` tells a bot the day of a photo, and the place after a yes.
+   `core/shown.blood` has pictures for the person. An answer names one as `![What it is](path)`, and it shows below the words. A new picture that an answer only names shows too. One from the net is never loaded, only linked. `may_show` lets a browser open the pictures of its session and nothing else.
 10. `offer_date` keeps an event or a reminder in `plans.json` until the person decides. A reminder is a job with the days "once" that goes on `into` its session.
 11. `core/inbox.blood` makes the list of what waits for the person. A turn leaves a file in `ended/` when it begins, which says that it was cut short, and its end takes the place of that. `see` removes the file when somebody looks, so every front end agrees on what is new. `Turn.once` gives one turn another model than the settings say. A failed turn that already changed files or ran commands is never sent again: `retry_turn` goes on from there, and `TurnView.happened` says what was done.
 
@@ -43,7 +44,7 @@
 
 ## The browser
 
-- `app.js` holds the state and talks to the gateway, `talk.js`, `inbox.js`, `menus.js` and `pages.js` draw, and `kit.js` has the small parts. There is no build step.
+- `app.js` holds the state and talks to the gateway, `talk.js`, `inbox.js`, `shown.js`, `menus.js` and `pages.js` draw, and `kit.js` has the small parts. There is no build step.
 - The page asks for `/api/pulse` all the time. `touches` says that something changed, `began` that Bloody was started again.
 - Under 720 wide it is a phone: menus come from below, Enter makes a new line, and `hold` gives the back button something to close.
 

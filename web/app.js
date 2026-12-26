@@ -1,6 +1,7 @@
 // What the page knows, how it talks to Bloody, and what a person can do. The other files only draw.
 import { draw } from "/kit.js";
 import { page } from "/pages.js";
+import { step as showNext } from "/shown.js";
 
 const read = (name, or) => { try { return JSON.parse(localStorage.getItem(`bloody.${name}`)) ?? or; } catch { return or; } };
 const write = (name, value) => { try { localStorage.setItem(`bloody.${name}`, JSON.stringify(value)); } catch { /* a private window may refuse */ } };
@@ -9,6 +10,8 @@ const write = (name, value) => { try { localStorage.setItem(`bloody.${name}`, JS
 export const S = {
   token: "", locked: false, away: false,
   home: undefined, running: [], news: 0,
+  /** Pictures that were fetched, and the one that is open. */
+  looks: new Map(), shown: undefined,
   route: { page: "talk", bot: "", id: "" },
   /** The open session, its turns from `from` on. */
   talk: undefined, sent: undefined, follow: true, atEnd: true, unfolded: new Set(),
@@ -122,7 +125,7 @@ export const busy = () => Boolean(S.talk?.busy || (S.sent && S.route.id));
  * its own for it. `held` says that we are on such a step, `leaving` that we are on the way off it.
  */
 let held = Boolean(history.state?.over), leaving = 0, after_leaving;
-const over = () => phone() && Boolean((S.menu && S.menu.kind !== "mention") || S.palette || S.ask || S.draft || S.skill || S.source || S.rewind || S.drawer || S.edit?.kind === "rename" || (S.showChanges && S.route.id));
+const over = () => phone() && Boolean((S.menu && S.menu.kind !== "mention") || S.palette || S.ask || S.draft || S.skill || S.source || S.shown || S.rewind || S.drawer || S.edit?.kind === "rename" || (S.showChanges && S.route.id));
 function hold() {
   if (leaving || S.locked) return;
   if (over() && !held) { history.pushState({ over: true }, "", location.hash); held = true; }
@@ -136,7 +139,7 @@ function popped() {
   if (was && !held && over()) { closeTop(); render(); return; }
   S.menu = S.palette = S.ask = undefined;
   if (S.draft) closeDraft();
-  S.skill = S.source = S.rewind = undefined;
+  S.skill = S.source = S.shown = S.rewind = undefined;
   arrive();
 }
 
@@ -638,8 +641,15 @@ export async function turnPage(by) {
   if (page < 1 || page > at.count) return;
   try { const next = (await call("/api/do/source", { bot: S.route.bot, text: `${at.id}#${page}` })).source; if (S.source === at && next) { S.source = next; render(); } } catch (problem) { complain(problem.message); }
 }
-export function saveAs(name, text, type) {
-  const link = Object.assign(document.createElement("a"), { href: URL.createObjectURL(new Blob([text], { type })), download: name.replace(/[<>:"/\\|?*]+/g, " ").trim() });
+/** A picture of the open session: "tile", "large", or "whole" for the file as it is. */
+export async function peek(path, choice) {
+  const answer = await fetch(`/api/bots/${S.route.bot}/look`, { method: "POST", headers: { authorization: `Bearer ${S.token}` }, body: JSON.stringify({ session: S.route.id ?? "", path, choice }) });
+  if (!answer.ok) throw new Refusal("This picture is not there any more.", answer.status);
+  return answer.blob();
+}
+export const saveAs = (name, text, type) => saveBlob(name, new Blob([text], { type }));
+export function saveBlob(name, blob) {
+  const link = Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: name.replace(/[<>:"/\\|?*]+/g, " ").trim() });
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 10000);
 }
@@ -810,6 +820,7 @@ function closeTop() {
   else if (S.palette) S.palette = undefined;
   else if (S.ask) S.ask = undefined;
   else if (S.draft) closeDraft();
+  else if (S.shown) S.shown = undefined;
   else if (S.source) S.source = undefined;
   else if (S.rewind) S.rewind = undefined;
   else if (S.skill) S.skill = undefined;
@@ -876,7 +887,9 @@ function keys(event) {
   if (mod && key === "b" && !phone()) { event.preventDefault(); S.side = !S.side; write("side", S.side); render(); return; }
   if (event.altKey && key === "n") { event.preventDefault(); fresh(); return; }
   if (key === "escape") { if (back()) event.preventDefault(); return; }
+  if (S.shown && !mod && !event.altKey && (key === "arrowleft" || key === "arrowright")) { event.preventDefault(); showNext(key === "arrowleft" ? -1 : 1); return; }
   if (mod && key === "enter") {
+    if (S.shown) return;
     const ask = S.route.page === "talk" && S.talk?.asks[0];
     if (S.route.page === "waiting" && !S.palette && !S.menu && !S.ask && !S.drawer && !S.draft) {
       const one = matters().find((item) => item.ask);
@@ -893,7 +906,7 @@ function keys(event) {
   // With nothing written, Ctrl Z is about what was just deleted.
   if (mod && key === "z" && !event.shiftKey && S.toast?.undo && !document.activeElement?.value) { event.preventDefault(); const { undo } = S.toast; S.toast = undefined; render(); undo(); return; }
   // Typing anywhere goes to the field for messages.
-  if (!mod && !event.altKey && event.key.length === 1 && event.key !== " " && S.route.page === "talk" && !S.menu && !S.palette && !S.draft && !S.skill && !S.source && !S.rewind && !S.ask && !/^(input|textarea|select)$/i.test(document.activeElement?.tagName ?? "")) document.getElementById("write")?.focus();
+  if (!mod && !event.altKey && event.key.length === 1 && event.key !== " " && S.route.page === "talk" && !S.menu && !S.palette && !S.draft && !S.skill && !S.source && !S.shown && !S.rewind && !S.ask && !/^(input|textarea|select)$/i.test(document.activeElement?.tagName ?? "")) document.getElementById("write")?.focus();
 }
 
 export function unlock(text) {

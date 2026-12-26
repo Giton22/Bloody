@@ -7,7 +7,7 @@ priv const STYLE: u32 = 2
 priv const MANIFEST: u32 = 3
 /// The other scripts: `SCRIPTS[i]` has the route `PARTS + i`.
 priv const PARTS: u32 = 4
-priv const SCRIPTS: [str; 5] = ["kit.js", "talk.js", "pages.js", "menus.js", "inbox.js"]
+priv const SCRIPTS: [str; 6] = ["kit.js", "talk.js", "pages.js", "menus.js", "inbox.js", "shown.js"]
 priv const HOME: u32 = 10
 priv const PULSE: u32 = 11
 priv const FOUND: u32 = 12
@@ -18,6 +18,7 @@ priv const TALK_FROM: u32 = 16
 priv const CHANGES: u32 = 17
 priv const DO: u32 = 18
 priv const FILE: u32 = 19
+priv const LOOK: u32 = 20
 /// Asset `i` has the route `ASSET + i`.
 priv const ASSET: u32 = 100
 
@@ -66,6 +67,15 @@ priv fn read_order(req: http.Request) -> Option<Order> {
 /// A bot that exists, or "" for one that does not.
 priv fn bot_of(site: Site, id: str) -> str needs { std.sys.Fs } { if bloody.list_bots(site.home).any({ bot => bot.id == id }) { id.clone() } else { "" } }
 
+/// A picture that stands in a session: "tile", "large", or "whole" for the file itself.
+priv fn picture(own: bloody.Home, order: Order) -> http.Response needs { std.sys.Fs } fails { Refused } {
+    if !(order.session.is_empty() || bloody.valid_session_id(order.session)) || !bloody.may_show(own, order.session, order.path) { fail Refused { why: "There is no such picture.", status: 404 } }
+    let sight = if order.choice == "whole" { bloody.Sight { media_type: bloody.picture_type(order.path), data: std.sys.Fs.read(order.path) catch { _ => fail Refused { why: "There is no such picture.", status: 404 } } } }
+        else { bloody.picture_for(own, order.path, if order.choice == "large" { bloody.LARGE } else { bloody.TILE }) catch { bloody.Unread { why } => fail Refused { why: "$why.", status: 404 } } }
+    let kind = sight.media_type.clone()
+    http.Response.bytes(200, sight.data.clone()).with_content_type(kind).with_header("X-Content-Type-Options", "nosniff").with_header("Cache-Control", "no-store")
+}
+
 priv fn answer(site: Site, req: http.Request) -> http.Response
     needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, bloody.Board, Turns }
     fails { Refused, std.sys.IoError }
@@ -93,6 +103,10 @@ priv fn answer(site: Site, req: http.Request) -> http.Response
     if bot.is_empty() { fail Refused { why: "There is no such bot.", status: 404 } }
     if req.route_id == BOT { return http.Response.json(200, bot_page(site, bot)?) }
     if req.route_id == FILE { return http.Response.json(200, keep_file(site, bot, req.param(1) ?? "", req.body_bytes())?) }
+    if req.route_id == LOOK {
+        let .Some(order) = read_order(req) else { fail Refused { why: "Send a JSON object." } }
+        return picture(site.home.of(bot), order)?
+    }
     let id = req.param(1) ?? ""
     if !bloody.valid_session_id(id) { fail Refused { why: "There is no such session.", status: 404 } }
     match req.route_id {
@@ -124,6 +138,7 @@ pub layer Api(site: Site): http.App needs { std.sys.Fs, std.sys.Process, std.sys
         b.add(.Get, "/api/bots/{bot}/sessions/{id}/changes", CHANGES)?
         b.add(.Post, "/api/do/{what}", DO)?
         b.add(.Post, "/api/bots/{bot}/files/{name}", FILE)?
+        b.add(.Post, "/api/bots/{bot}/look", LOOK)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {

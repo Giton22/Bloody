@@ -3,6 +3,7 @@ import { ago, agoWords, area, button, count, drips, face, focused, folderName, h
 import { S, again, edit, fork, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, suggest, takeOffer, openSource, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
+import { isShown, shot, shots } from "/shown.js";
 
 // ---------- The field for messages
 
@@ -50,7 +51,7 @@ function typed(event) {
 }
 
 export const fileChips = (files, open) => files.length > 0 && h("div.files", { key: "files" }, files.map((file, i) => h("div.file", { class: `${open ? "open" : ""} ${file.loading ? "loading" : ""} ${file.state === "large" || file.state === "unread" ? "off" : ""}` },
-  icon(file.picture ? "image" : "file", 14), h("span.cut", { title: file.path }, file.name), file.about && (open && file.charset && file.charset !== "utf-8" ? button({ class: "letters", "aria-label": `${file.about}. Pick other letters`, onclick: async (event) => { const { currentTarget } = event, list = await readings(file).catch(() => []); if (list.length) openMenu({ currentTarget, stopPropagation() {}, preventDefault() {} }, { kind: "letters", file, list }); } }, file.about, icon("down", 11)) : h("span.about", {}, file.about)), open && file.state === "large" && button({ class: "word", onclick: () => shrink(file) }, "Send a smaller copy"), open && !file.loading && iconButton("x", `Leave out ${file.name}`, () => { S.files = S.files.filter((_, k) => k !== i); render(); }, 12, "tiny"))));
+  open && isShown(file) ? shot(file, files.filter(isShown), "", "tiny") : icon(file.picture ? "image" : "file", 14), h("span.cut", { title: file.path }, file.name), file.about && (open && file.charset && file.charset !== "utf-8" ? button({ class: "letters", "aria-label": `${file.about}. Pick other letters`, onclick: async (event) => { const { currentTarget } = event, list = await readings(file).catch(() => []); if (list.length) openMenu({ currentTarget, stopPropagation() {}, preventDefault() {} }, { kind: "letters", file, list }); } }, file.about, icon("down", 11)) : h("span.about", {}, file.about)), open && file.state === "large" && button({ class: "word", onclick: () => shrink(file) }, "Send a smaller copy"), open && !file.loading && iconButton("x", `Leave out ${file.name}`, () => { S.files = S.files.filter((_, k) => k !== i); render(); }, 12, "tiny"))));
 
 function pickFiles() {
   const field = Object.assign(document.createElement("input"), { type: "file", multiple: true });
@@ -224,12 +225,14 @@ function named(text) {
   return parts.map((part) => { const bot = part.startsWith("@") && names.find((one) => `@${one.name}`.toLowerCase() === part.toLowerCase()); return bot ? h("span.at", {}, face(bot.shape, 15), bot.name) : part; });
 }
 
+const sentShots = (files) => files.length > 0 && h("div.sent-shots", { key: "sent", class: files.length === 1 ? "one" : "" }, files.map((file) => shot(file, files)));
+
 function mine(turn) {
   const long = turn.text.length > 900 || turn.text.split("\n").length > 14, open = S.unfolded.has(turn.id);
   const free = !busy(), tool = (name, text, does) => button({ class: "tool", onclick: () => { S.tapped = ""; does(turn); } }, icon(name, 14), text);
   // A mouse finds these by moving over the message, a finger by a tap on it.
   const tools = turn.at_ms > 0 && (free || !S.sent) && h("div.tools-of", { role: "group", "aria-label": "This message" }, free && tool("pen", "Edit", edit), free && tool("undo", "Rewind to here", (one) => rewind(one)), tool("fork", "Fork from here", fork));
-  return h("div.mine", { class: S.tapped === turn.id ? "tapped" : "", onclick: (event) => { if (matchMedia("(hover: none)").matches && !event.target.closest("button, a")) { S.tapped = S.tapped === turn.id ? "" : turn.id; render(); } } }, turn.by_itself && h("small", {}, "Did this by itself"), fileChips(turn.files), h("div.bubble", {}, h("div", { class: long && !open ? "folded" : "" }, named(turn.text)), long && !open && button({ class: "word", onclick: () => unfold(turn.id) }, "Show all of it")), tools);
+  return h("div.mine", { class: S.tapped === turn.id ? "tapped" : "", onclick: (event) => { if (matchMedia("(hover: none)").matches && !event.target.closest("button, a")) { S.tapped = S.tapped === turn.id ? "" : turn.id; render(); } } }, turn.by_itself && h("small", {}, "Did this by itself"), sentShots(turn.files.filter(isShown)), fileChips(turn.files.filter((file) => !isShown(file))), h("div.bubble", {}, h("div", { class: long && !open ? "folded" : "" }, named(turn.text)), long && !open && button({ class: "word", onclick: () => unfold(turn.id) }, "Show all of it")), tools);
 }
 
 /** The way back from what one turn changed, if it changed something. */
@@ -288,7 +291,7 @@ function turnView(turn, last) {
       done && turn.took && steps !== "full" && button({ class: "took", "aria-expanded": String(shows), onclick: () => unfold(key) }, turn.took, icon(shows ? "down" : "right", 13)),
       shows && turn.work.length > 0 && h("div.steps", {}, pieces(work)),
       live && !moves && h("div.thinks", {}, turn.work.length ? "Thinks" : `Thinks, ${lasts(S.talk?.began_ms || turn.at_ms)}`),
-      h("div.said", {}, passages(turn.answer, true, done)), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.plans.map(planned), done && ending(turn, last)));
+      h("div.said", {}, passages(turn.answer, true, done)), done && shots(turn.pictures, turn.ended_ms), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.plans.map(planned), done && ending(turn, last)));
 }
 
 // ---------- A question that waits for the person
