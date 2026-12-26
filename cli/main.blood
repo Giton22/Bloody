@@ -1,17 +1,26 @@
+/// `bloody`: the bots in a terminal. They run in this process and share everything with the window.
 namespace bloody.cli
 
-priv const HELP: str = "Usage: bloody [command]
+priv const USAGE: str = "Usage: bloody [command]
 
-  chat              Talk in the terminal. This is the default.
-  chat --continue   Continue the latest session.
-  chat SESSION      Continue one session.
-  ask TEXT          Answer once and exit.
-  sessions          List sessions, newest first.
-  init              Write a config file to fill in.
-  help              Show this text.
+  chat [@BOT]              Talk to a bot. This is the default.
+  chat [@BOT] --continue   Go on with its latest session.
+  chat [@BOT] SESSION      Go on with one session.
+  ask [@BOT] TEXT          Answer once and exit.
+  bots                     List the bots.
+  sessions [@BOT]          List the sessions of a bot, newest first.
+  setup                    Choose a provider and a model, and save a key.
+  help                     Show this text.
 
-The current folder is the workspace. Settings and sessions are in ~/.bloody,
-or in the folder that BLOODY_HOME names.
+The current folder is where the bot works, unless it has a folder of its own.
+Everything is kept in ~/.bloody, or in the folder that BLOODY_HOME names.
+"
+
+priv const IN_CHAT: str = "  /new         Start a new session.
+  /bots        List the bots.
+  /bot NAME    Talk to another bot.
+  /quit        Leave.
+Ctrl C stops the bot while it works.
 "
 
 priv struct Stop { message: str }
@@ -22,94 +31,220 @@ priv fn read_home() -> bloody.Home needs { std.sys.Env, std.sys.Fs } fails { Sto
     home
 }
 
-priv struct Setup { config: bloody.Config, model: genai.Model, workspace: str }
-
-priv fn read_setup(home: bloody.Home) -> Setup needs { std.sys.Env, std.sys.Fs } fails { Stop } {
-    let workspace = std.path.resolve(".") catch { std.sys.IoError { .. } => fail Stop { message: "Could not read the current folder." } }
-    try {
-        let config = bloody.Config.load(home)?
-        let model = config.model(home)?
-        Setup { config, model, workspace }
-    } catch { e => fail Stop { message: e.explain() } }
+priv fn bot_named(home: bloody.Home, name: str) -> bloody.Bot needs { std.sys.Fs } fails { Stop } {
+    let bots = bloody.list_bots(home)
+    let .Some(bot) = bloody.find_bot(bots, name) else { fail Stop { message: "There is no bot named $name. There ${if bots.len() == 1 { "is" } else { "are" }} ${std.text.join([b.name.clone() for b in bots], ", ")}." } }
+    bot
 }
 
-priv fn run_one(home: bloody.Home, setup: Setup, session: str, text: str) -> bool
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Console }
-{
-    let turn = bloody.Turn { session: session.clone(), text: text.clone(), workspace: setup.workspace.clone() }
+/// The bot that the first word names with an "@", or the first bot, and the words after it.
+priv fn whom(home: bloody.Home, args: Vec<str>) -> (bloody.Bot, Vec<str>) needs { std.sys.Fs } fails { Stop } {
+    if !args.is_empty() && args[0].starts_with("@") { return (bot_named(home, args[0][1..args[0].len()].clone())?, args.slice(1, args.len())) }
+    (bot_named(home, bloody.FIRST_BOT.clone())?, args.clone())
+}
+
+priv fn folder_of(bot: bloody.Bot) -> str needs { std.sys.Fs } fails { Stop } {
+    if !bot.folder.is_empty() { return bot.folder.clone() }
+    std.path.resolve(".") catch { std.sys.IoError { .. } => fail Stop { message: "Could not read the current folder." } }
+}
+
+/// Fails if this bot has nothing to think with.
+priv fn check_model(home: bloody.Home, bot: bloody.Bot) -> str needs { std.sys.Fs, std.sys.Env } fails { Stop } {
     try {
-        let answer = provide { TerminalFront } { bloody.run_streaming(home, setup.config, setup.model, turn)? }
-        say(if answer.out_of_steps { "\n\nStopped after ${setup.config.max_steps} steps. Say continue to go on.\n" } else { "\n" })
-        true
-    } catch {
-        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("\nCould not use $path."); false },
-        e => { std.sys.Stdio.eprintln("\n${bloody.explain_error(e)}"); false },
+        let config = bloody.bot_config(home.of(bot.id))?
+        let _ = config.model(home.of(bot.id))?
+        config.model
+    } catch { e => fail Stop { message: "${e.explain()} Run bloody setup." } }
+}
+
+/// Hands one message to the workers and follows it to its end.
+priv fn say_to(queue: std.sync.Channel<bloody.Turn>, home: bloody.Home, bot: bloody.Bot, session: str, text: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals, bloody.Board, Console } fails { Stop }
+{
+    let turn = bloody.Turn { bot: bot.id.clone(), session: session.clone(), text: text.clone(), workspace: folder_of(bot)? }
+    let problem = bloody.send(queue, home, turn)
+    if !problem.is_empty() { fail Stop { message: problem } }
+    follow(home.of(bot.id), session)
+}
+
+priv fn sessions_of(home: bloody.Home) -> Vec<bloody.SessionInfo> needs { std.sys.Fs } fails { Stop } {
+    bloody.list_sessions(home) catch { std.sys.IoError { path, .. } => fail Stop { message: "Could not read $path." } }
+}
+
+priv fn pick_session(home: bloody.Home, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Stop } {
+    if args.is_empty() { return bloody.new_session_id() }
+    let found = sessions_of(home)?
+    if args[0] == "--continue" { return if found.is_empty() { bloody.new_session_id() } else { found[0].id.clone() } }
+    if !found.any({ info => info.id == args[0] }) { fail Stop { message: "There is no session ${args[0]}. See bloody sessions." } }
+    args[0].clone()
+}
+
+priv fn list_bots(home: bloody.Home) needs { std.sys.Fs, std.sys.Stdio } {
+    let bots = bloody.list_bots(home)
+    let wide: u64 = 0
+    for bot in bots { wide = std.num.max(wide, bot.name.len()) }
+    for bot in bots {
+        let gap = ""
+        for _ in bot.name.len()..wide { gap.push(" ") }
+        say("  ${bot.name}$gap  ${bot.job}\n")
     }
 }
 
-priv fn pick_session(home: bloody.Home, args: Vec<str>) -> str
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Stop }
-{
-    if args.len() < 2 { return bloody.new_session_id() }
-    let found = bloody.list_sessions(home) catch { std.sys.IoError { path, .. } => fail Stop { message: "Could not read $path." } }
-    if args[1] == "--continue" { return if found.is_empty() { bloody.new_session_id() } else { found[0].id.clone() } }
-    if !found.any({ info => info.id == args[1] }) { fail Stop { message: "There is no session ${args[1]}. See bloody sessions." } }
-    args[1].clone()
-}
-
-priv fn chat(home: bloody.Home, args: Vec<str>)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Console }
+priv fn chat(queue: std.sync.Channel<bloody.Turn>, home: bloody.Home, args: Vec<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, bloody.Board, Console }
     fails { Stop }
 {
-    let setup = read_setup(home)?
-    let session = pick_session(home, args)?
-    say("Session $session with ${setup.model.id}. Type /quit to leave.\n")
+    let (bot, rest) = whom(home, args)?
+    let model = check_model(home, bot)?
+    let session = pick_session(home.of(bot.id), rest)?
+    say("${bot.name} with $model. /help shows what you can do here.\n")
     loop {
-        say("\n> ")
+        say("\n${bot.name}> ")
         let .Some(line) = Console.read_line() else { return }
         let text = line.trim()
         if text.is_empty() { continue }
-        if text == "/quit" || text == "/exit" { return }
-        let _ = run_one(home, setup, session, text)
+        if !text.starts_with("/") {
+            let _ = say_to(queue, home, bot, session, text) catch { Stop { message } => { std.sys.Stdio.eprintln(message); false } }
+            continue
+        }
+        let words = text.split(" ")
+        match words[0] {
+            "/quit" | "/exit" => return,
+            "/new" => { session = bloody.new_session_id(); say("A new session.\n") },
+            "/bots" => list_bots(home),
+            "/bot" => {
+                let name = text[4..text.len()].trim()
+                if name.starts_with("@") { name = name[1..name.len()].clone() }
+                try {
+                    let next = bot_named(home, name)?
+                    let thinks = check_model(home, next)?
+                    bot = next.clone()
+                    session = bloody.new_session_id()
+                    say("${bot.name} with $thinks.\n")
+                } catch { Stop { message } => std.sys.Stdio.eprintln(message) }
+            },
+            _ => say(IN_CHAT),
+        }
     }
 }
 
-priv fn show_sessions(home: bloody.Home) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
-    let found = bloody.list_sessions(home) catch { std.sys.IoError { path, .. } => fail Stop { message: "Could not read $path." } }
-    if found.is_empty() { say("No sessions yet.\n") }
-    for info in found { say("${info.id}  ${info.title}\n") }
+priv fn show_sessions(home: bloody.Home, args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    let (bot, _) = whom(home, args)?
+    let found = sessions_of(home.of(bot.id))?
+    if found.is_empty() { say("${bot.name} has no sessions yet.\n") }
+    let now = std.sys.Clock.wall().ns / 1000000
+    for info in found { say("${info.id}  ${info.title}, ${bloody.ago(now, info.updated_ms, bloody.zone_ms())}\n") }
 }
 
-priv fn init(home: bloody.Home) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
-    let path = home.config_path()
-    if std.sys.Fs.exists(path) ?? false { say("$path already exists.\n"); return }
-    bloody.Config {}.save(home) catch { std.sys.IoError { .. } => fail Stop { message: "Could not write $path." } }
-    say("Wrote $path. Set `provider` and `model` in it.\n")
+priv fn question(text: str) -> str needs { Console, std.sys.Stdio } fails { Stop } {
+    say(text)
+    let .Some(line) = Console.read_line() else { fail Stop { message: "Nothing was changed." } }
+    line.trim()
 }
 
-priv fn run(args: Vec<str>) -> bool
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Console }
+/// Picks from a numbered list. Anything but a number on the list is returned as it is.
+pub fn picked(answer: str, ids: Vec<str>) -> str {
+    let number = std.num.parse_u64(answer) ?? 0
+    if number >= 1 && number <= ids.len() { ids[number - 1].clone() } else { answer.clone() }
+}
+
+priv fn setup(home: bloody.Home)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, Console } fails { Stop }
+{
+    try {
+        let config = bloody.Config.load(home) catch { bloody.ConfigError.NoModel => bloody.Config {}, e => fail Stop { message: e.explain() } }
+        let list = bloody.providers()
+        for i in 0..list.len() { say("${i + 1}  ${list[i].name}. ${list[i].note}\n") }
+        let provider = picked(question("\nProvider: ")?, [p.id.clone() for p in list])
+        let .Some(info) = bloody.find_provider(provider) else { fail Stop { message: "There is no provider $provider." } }
+        let choice = bloody.Choice { provider: info.id.clone() }
+        if info.id == "compatible" {
+            let address = question("Address [${config.base_url}]: ")?
+            choice.base_url = if address.is_empty() { config.base_url.clone() } else { address }
+            let wrong = bloody.address_problem(choice.base_url)
+            if !wrong.is_empty() { fail Stop { message: wrong } }
+        }
+        let known = bloody.key_state(home, config, choice)?
+        if !info.keys_page.is_empty() { say("Get a key at ${info.keys_page}\n") }
+        let hint = if known.present() { "API key [keep the one you have]: " } else if info.id == "compatible" { "API key [none]: " } else { "API key: " }
+        let typed = question(hint)?
+        let key = if typed.is_empty() { bloody.find_key(home, config, choice)? } else { typed.clone() }
+        if key.is_empty() && info.id != "compatible" { fail Stop { message: "${info.name} needs a key." } }
+        let found = provide { genai.Curl } { bloody.read_catalog(choice, key) }
+        // A key that does not work must not replace one that does.
+        if !found.refused.is_empty() { fail Stop { message: found.refused.clone() } }
+        if !typed.is_empty() {
+            let wrong = bloody.save_key(home, choice, typed)?
+            if !wrong.is_empty() { fail Stop { message: wrong } }
+        }
+        if !found.problem.is_empty() { say("${found.problem}\n") }
+        for bar in found.usage { say("${bar.label}: ${bar.percent}% used\n") }
+        for i in 0..found.models.len() { say("${i + 1}  ${found.models[i].name}  ${found.models[i].context}\n") }
+        let model = picked(question("\nModel, as a number or an ID: ")?, [m.id.clone() for m in found.models])
+        if model.is_empty() { fail Stop { message: "No model was chosen." } }
+        let _ = bloody.choose_model(home, choice, model)?
+        say("Every new bot now uses $model.\n")
+    } catch {
+        std.sys.IoError { path, .. } => fail Stop { message: "Could not use $path." },
+        Stop { message } => fail Stop { message },
+        e => fail Stop { message: e.explain() },
+    }
+}
+
+priv fn run(queue: std.sync.Channel<bloody.Turn>, home: bloody.Home, args: Vec<str>) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, bloody.Board, Console }
     fails { Stop }
 {
     let command = if args.is_empty() { "chat" } else { args[0].clone() }
+    let rest = if args.is_empty() { args.clone() } else { args.slice(1, args.len()) }
     match command {
-        "chat" => chat(read_home()?, args)?,
+        "chat" => chat(queue, home, rest)?,
         "ask" => {
-            if args.len() != 2 { fail Stop { message: "Write the question in quotes: bloody ask \"...\"" } }
-            let home = read_home()?
-            return run_one(home, read_setup(home)?, bloody.new_session_id(), args[1])
+            let (bot, words) = whom(home, rest)?
+            let text = std.text.join(words, " ").trim()
+            if text.is_empty() { fail Stop { message: "Write the question too, such as: bloody ask \"What is in this folder?\"" } }
+            let _ = check_model(home, bot)?
+            return say_to(queue, home, bot, bloody.new_session_id(), text)?
         },
-        "sessions" => show_sessions(read_home()?)?,
-        "init" => init(read_home()?)?,
-        "help" | "--help" | "-h" => say(HELP),
-        _ => fail Stop { message: "Unknown command $command. See bloody help." },
+        "bots" => list_bots(home),
+        "sessions" => show_sessions(home, rest)?,
+        "setup" => setup(home)?,
+        _ => fail Stop { message: "There is no command $command. See bloody help." },
     }
     true
 }
 
+priv fn start(home: bloody.Home, args: Vec<str>) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, bloody.Board, Console }
+{
+    let queue = std.sync.Channel.new<bloody.Turn>(4)
+    let ok = false
+    scope {
+        // One may still think of a name for a session while the next message is on its way.
+        let one = fork { bloody.work(queue, home) }
+        let two = fork { bloody.work(queue, home) }
+        let helper_a = fork { bloody.help_out() }
+        let helper_b = fork { bloody.help_out() }
+        ok = run(queue, home, args) catch { Stop { message } => { std.sys.Stdio.eprintln(message); false } }
+        queue.close()
+        one.join_ok()
+        two.join_ok()
+        bloody.Board.close()
+        helper_a.join_ok()
+        helper_b.join_ok()
+    }
+    std.sync.Channel.release(move queue)
+    ok
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, Console.Stdin } {
-        let ok = run(std.os.args()) catch { Stop { message } => { std.sys.Stdio.eprintln(message); false } }
-        if ok { 0 } else { 1 }
+    provide { std.sys.Host, std.tasks.PoolTasks, bloody.Board.Memory, Console.Stdin } {
+        // The workers read the environment too, so it has to be a copy that cannot change.
+        provide { std.sys.Env.Snapshot } {
+            let args = std.os.args()
+            if !args.is_empty() && (args[0] == "help" || args[0] == "--help" || args[0] == "-h") { say(USAGE); return 0 }
+            let home = read_home() catch { Stop { message } => { std.sys.Stdio.eprintln(message); return 1 } }
+            if start(home, args) { 0 } else { 1 }
+        }
     }
 }

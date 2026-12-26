@@ -1,0 +1,95 @@
+/// Shows a turn in the terminal while it runs, and asks what it wants to know.
+namespace bloody.cli
+
+/// How much of a turn is on the screen already.
+pub struct Shown {
+    /// Steps that are there completely.
+    pub steps: u64 = 0,
+    /// Letters of the text after them.
+    pub letters: u64 = 0,
+}
+
+priv const DIFF_LINES: u64 = 40
+
+/// One line about a tool that is done, such as "  Read core/home.blood  0.1s".
+pub fn tool_line(step: bloody.Step) -> str {
+    if bloody.declined(step) is .Some(_) { return "  ${bloody.declined_title(step.name)} ${bloody.one_line(step.label, 100)}" }
+    let what = if step.name == bloody.HELP { "${bloody.capital(step.bot)}: ${bloody.one_line(step.label, 100)}" } else { "${bloody.tool_title(step.name, false)} ${bloody.one_line(step.label, 100)}" }
+    let count = if step.added + step.removed > 0 { "+${step.added} -${step.removed}" } else { bloody.short_ms(step.ms) }
+    "  ${if step.failed { "! " } else { "" }}${what.trim()}  $count"
+}
+
+/// What is new since `shown`, ready to print. A tool shows up once it is done, so nothing has to be taken back.
+pub fn news(steps: Vec<bloody.Step>, mut shown: Shown, over: bool) -> str {
+    let out = ""
+    while shown.steps < steps.len() {
+        let step = steps[shown.steps]
+        if step.name.is_empty() {
+            if step.text.len() > shown.letters { out.push(step.text[shown.letters..step.text.len()]) }
+            shown.letters = step.text.len()
+            if !step.over && !over { return out }
+            if !step.text.is_empty() && !step.text.ends_with("\n") { out.push("\n") }
+        } else {
+            if !step.over && !over { return out }
+            out.push("${tool_line(step)}\n")
+        }
+        shown.steps += 1
+        shown.letters = 0
+    }
+    out
+}
+
+/// The question with everything that is needed to answer it.
+pub fn question_text(question: bloody.Question) -> str {
+    let out = "\n${if question.bot.is_empty() { "" } else { "${question.bot}: " }}${question.title}\n"
+    if !question.why.is_empty() { out.push("${question.why}\n") }
+    if question.diff.lines.is_empty() { if !question.detail.is_empty() { out.push("\n  ${question.detail.replace("\n", "\n  ")}\n") } }
+    else {
+        out.push("\n")
+        for i in 0..std.num.min(question.diff.lines.len(), DIFF_LINES) { out.push("  ${if question.diff.lines[i].mark.is_empty() { " " } else { question.diff.lines[i].mark.clone() }} ${question.diff.lines[i].text}\n") }
+        if question.diff.lines.len() > DIFF_LINES { out.push("  … ${question.diff.lines.len() - DIFF_LINES} more lines\n") }
+    }
+    let same = match question.kind { "run" => if question.strict { "" } else { ", a always in this session" }, "change" => if question.strict { "" } else { ", a every change in this session" }, _ => "" }
+    out.push("\ny yes$same, n no, or say what to do instead: ")
+    out
+}
+
+/// What an answer in the terminal means, as a choice and what to do instead.
+pub fn meaning(answer: str, question: bloody.Question) -> (str, str) {
+    match std.text.ascii_lower_str(answer) {
+        "y" | "yes" => ("once", ""),
+        "a" | "always" => if question.strict { ("once", "") } else { match question.kind { "run" => ("command", ""), "change" => ("changes", ""), _ => ("once", "") } },
+        "" | "n" | "no" => ("no", ""),
+        _ => ("no", answer.clone()),
+    }
+}
+
+/// Follows the turn of `session` until it is over. Ctrl C stops the turn, not the program. False if it failed.
+pub fn follow(home: bloody.Home, session: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals, bloody.Board, Console }
+{
+    let signals = std.sys.Signals.open([.Int]) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Could not listen for Ctrl C."); return false } }
+    defer signals.close() ?? ()
+    let shown = Shown {}
+    loop {
+        let live = bloody.Board.view(session)
+        if !live.busy { break }
+        say(news(live.steps, mut shown, false))
+        if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { bloody.Board.stop(session) }
+        else if !live.asks.is_empty() {
+            let ask = live.asks[0].clone()
+            say(question_text(ask.question))
+            let (choice, instead) = meaning((Console.read_line() ?? "").trim(), ask.question)
+            let _ = try bloody.decide(home, session, ask.id, choice, instead)
+        }
+        std.sys.Clock.sleep(std.time.millis(60))
+    }
+    // The end of a turn is on record only, not on the board.
+    let entries = bloody.load_entries(home, session) ?? []
+    if entries.is_empty() { return false }
+    let .Some(end) = entries[entries.len() - 1].end else { return true }
+    say(news(end.steps, mut shown, true))
+    if end.state == "stopped" { say("Stopped.\n") }
+    if !end.error.is_empty() { std.sys.Stdio.eprintln(end.error) }
+    end.state != "failed"
+}
