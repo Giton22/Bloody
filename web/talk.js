@@ -1,6 +1,6 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ago, agoWords, area, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
-import { S, again, edit, fork, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, suggest, takeOffer, openSource, saveAs, shrink, toCalendar, remind, dropPlan } from "/app.js";
+import { S, again, edit, fork, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, suggest, takeOffer, openSource, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
 
@@ -50,7 +50,7 @@ function typed(event) {
 }
 
 export const fileChips = (files, open) => files.length > 0 && h("div.files", { key: "files" }, files.map((file, i) => h("div.file", { class: `${open ? "open" : ""} ${file.loading ? "loading" : ""} ${file.state === "large" || file.state === "unread" ? "off" : ""}` },
-  icon(file.picture ? "image" : "file", 14), h("span.cut", { title: file.path }, file.name), file.about && h("span.about", {}, file.about), open && file.state === "large" && button({ class: "word", onclick: () => shrink(file) }, "Send a smaller copy"), open && !file.loading && iconButton("x", `Leave out ${file.name}`, () => { S.files = S.files.filter((_, k) => k !== i); render(); }, 12, "tiny"))));
+  icon(file.picture ? "image" : "file", 14), h("span.cut", { title: file.path }, file.name), file.about && (open && file.charset && file.charset !== "utf-8" ? button({ class: "letters", "aria-label": `${file.about}. Pick other letters`, onclick: async (event) => { const { currentTarget } = event, list = await readings(file).catch(() => []); if (list.length) openMenu({ currentTarget, stopPropagation() {}, preventDefault() {} }, { kind: "letters", file, list }); } }, file.about, icon("down", 11)) : h("span.about", {}, file.about)), open && file.state === "large" && button({ class: "word", onclick: () => shrink(file) }, "Send a smaller copy"), open && !file.loading && iconButton("x", `Leave out ${file.name}`, () => { S.files = S.files.filter((_, k) => k !== i); render(); }, 12, "tiny"))));
 
 function pickFiles() {
   const field = Object.assign(document.createElement("input"), { type: "file", multiple: true });

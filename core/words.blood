@@ -1,0 +1,160 @@
+/// Text files as text, also old ones that are not in UTF-8. Nothing in such a file says how its letters are
+/// kept, so Bloody says which way it took, and the person or the bot can take another one.
+namespace bloody
+
+/// What stands in a text file.
+@derive(Eq)
+pub struct Words {
+    pub text: str,
+    /// The label of an old character set, such as "windows-1250", or "" for a file that needs no such guess.
+    pub charset: str = "",
+}
+
+/// A larger file is not opened as a whole.
+pub const TEXT_LIMIT: u64 = 20000000
+
+/// The languages that a character set is for, as a person would say it.
+pub fn letters_of(charset: str) -> str { if textcodec.from_label(charset) is .Some(set) { set.languages() } else { charset.clone() } }
+
+/// How the letters of a file were read, in a few words. "" where there was nothing to choose.
+pub fn read_as(charset: str) -> str { if charset.is_empty() { "" } else if charset == "utf-8" { "Some letters in it are damaged" } else { "Read as ${letters_of(charset)}" } }
+
+/// Bytes in a character set that a mail or a person named, or `.None` if Bloody does not have it.
+pub fn decode_as(bytes: [u8], charset: str) -> Option<str> {
+    let name = std.text.ascii_lower_str(charset.trim())
+    // Three sets that differ from their neighbour in a few letters only.
+    if name == "koi8-u" || name == "koi8-ru" {
+        let text = textcodec.decode(bytes, .Koi8R).text
+        for (was, now) in [("╓", "є"), ("╕", "і"), ("╖", "ї"), ("╜", "ґ"), ("╢", "Є"), ("╤", "І"), ("╥", "Ї"), ("╧", "Ґ")] { text = text.replace(was, now) }
+        return .Some(text)
+    }
+    if name == "iso-8859-7" || name == "greek" { return .Some(textcodec.decode(bytes, .Windows1253).text.replace("Ά", "’").replace("΅", "‘").replace("¶", "Ά").replace("µ", "΅")) }
+    if name == "iso-8859-5" || name == "cyrillic" {
+        let out = std.bytes.Bytes.new()
+        for b in bytes { let _ = out.push_scalar(if b <= 0xa0 || b == 0xad { b.to_u32() } else if b == 0xf0 { 0x2116 } else if b == 0xfd { 0xa7 } else { 0x360 + b.to_u32() }) }
+        return .Some(out.into_str_lossy())
+    }
+    let .Some(set) = textcodec.from_label(name) else { return .None }
+    .Some(textcodec.decode(bytes, set).text)
+}
+
+/// Whether a text has so many control characters that it must be something else.
+priv fn is_noise(text: str) -> bool {
+    let odd: u64 = 0
+    let all: u64 = 0
+    for c in text.chars() {
+        all += 1
+        if (c < 32 && !(c >= 9 && c <= 13) && c != 27) || (c >= 127 && c < 160) { odd += 1 }
+    }
+    odd * 50 > all
+}
+
+/// A file with a mark at its start, or in UTF-8. `.None` for any other text.
+priv fn sure_words(bytes: [u8]) -> Option<Words> fails { Unread } {
+    if textcodec.looks_binary(bytes) { fail Unread { why: "Not text" } }
+    let set = textcodec.detect(bytes)
+    if set is .Windows1252 {
+        // One cut or broken letter does not make another file of it.
+        let whole = textcodec.decode(bytes, .Utf8 { bom: false })
+        let odd: u64 = 0
+        for b in bytes { if b >= 0xc2 { odd += 1 } }
+        if odd >= whole.errors * 20 && !is_noise(whole.text) { return .Some(Words { text: whole.text, charset: "utf-8" }) }
+        return .None
+    }
+    let read = textcodec.decode(bytes, set)
+    if read.had_errors() && !(set is .Utf8 { .. }) { fail Unread { why: "Not text" } }
+    // A file without any letters beyond ASCII can still be something else.
+    if is_noise(read.text) { fail Unread { why: "Not text" } }
+    .Some(Words { text: read.text, charset: if read.had_errors() { "utf-8" } else { "" } })
+}
+
+/// Old text in the set that somebody named.
+priv fn old_words(bytes: [u8], charset: str) -> Words fails { Unread } {
+    let .Some(set) = textcodec.from_label(charset) else { fail Unread { why: "Bloody does not have the character set $charset" } }
+    let read = textcodec.decode(bytes, set)
+    if read.had_errors() || is_noise(read.text) { fail Unread { why: "It is not text in ${letters_of(charset)} letters, $charset" } }
+    Words { text: read.text, charset: std.text.ascii_lower_str(set.name()) }
+}
+
+/// The set that this computer uses for programs without Unicode, which most old files were written with.
+pub fn own_charset() -> str needs { std.sys.Process } {
+    if !(std.os.target() is .Windows) { return "windows-1252" }
+    let cmd = std.sys.command("C:\\Windows\\System32\\reg.exe")
+    cmd.args = ["query", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage", "/v", "ACP"]
+    cmd.timeout_ns = 5000000000
+    let done = std.sys.run_bytes(cmd, 10000) catch { std.sys.IoError { .. } => return "windows-1252" }
+    charset_of_page(std.text.from_utf8_lossy(done.stdout).trim())
+}
+
+/// The set of a line such as "ACP    REG_SZ    1250".
+priv fn charset_of_page(said: str) -> str {
+    let words = [word.clone() for word in said.replace("\t", " ").split(" ") if !word.is_empty()]
+    let page = if words.is_empty() { "" } else { words[words.len() - 1].clone() }
+    match page { "932" => "shift_jis", "936" => "gbk", "949" => "euc-kr", "950" => "big5", "874" => "windows-874", _ => if page.starts_with("125") && textcodec.from_label("windows-$page") is .Some(_) { "windows-$page" } else { "windows-1252" } }
+}
+
+/// Reads a text file for a person or a bot. `charset` names a set that they chose, or is "".
+/// Never write such text back unless `charset` came out empty: the letters would not be kept the same way.
+pub fn read_words(path: str, charset: str) -> Words needs { std.sys.Fs, std.sys.Process } fails { Unread } {
+    let stat = std.sys.Fs.stat(path) catch { _ => fail Unread { why: "Cannot be opened" } }
+    if stat.len > TEXT_LIMIT { fail Unread { why: "Too large, over ${TEXT_LIMIT / 1000000} MB" } }
+    let bytes = std.sys.Fs.read(path) catch { _ => fail Unread { why: "Cannot be opened" } }
+    if !charset.is_empty() { return old_words(bytes.view_of(), charset)? }
+    if sure_words(bytes.view_of())? is .Some(words) { return Words { ..words } }
+    let own = own_charset()
+    old_words(bytes.view_of(), own) catch { Unread { .. } => if own == "windows-1252" { fail Unread { why: "Not text" } } else { old_words(bytes.view_of(), "windows-1252") catch { Unread { .. } => fail Unread { why: "Not text" } } } }
+}
+
+/// One way to read an old file, with a line of it as it looks then.
+@derive(std.Json, Eq)
+pub struct Reading {
+    pub charset: str,
+    /// Such as "Central European".
+    pub letters: str,
+    pub sample: str,
+}
+
+/// The ways to read an old file, each with the line that shows the difference best. The person knows the right one.
+pub fn readings(path: str) -> Vec<Reading> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return [] }
+    let start = std.bytes.Bytes.new()
+    let count = std.sys.Fs.read_at(fd, 0, 200000, mut start) catch { std.sys.IoError { .. } => 0 }
+    let _ = try std.sys.Fs.close(move fd)
+    readings_of(start.view_of()[0..count])
+}
+
+pub fn readings_of(bytes: [u8]) -> Vec<Reading> {
+    // The line with the most letters that the sets do not agree on, from the first one of them.
+    let odd: u64 = 0
+    let most: u64 = 0
+    let first: u64 = 0
+    let count: u64 = 0
+    for i in 0..bytes.len {
+        if bytes[i] == '\n' { count = 0 }
+        else if bytes[i] >= 128 {
+            if count == 0 || i - first > 60 { first = i; count = 0 }
+            count += 1
+            if count > most { most = count; odd = first }
+        }
+    }
+    if most == 0 { return [] }
+    let from = odd
+    while from > 0 && bytes[from - 1] != '\n' && odd - from < 24 { from -= 1 }
+    // Not from the middle of a word.
+    if from > 0 && bytes[from - 1] != '\n' { while from < odd && bytes[from] != ' ' { from += 1 } }
+    let to = odd
+    while to < bytes.len && bytes[to] != '\n' && bytes[to] != '\r' && to - from < 90 { to += 1 }
+    let found: Vec<Reading> = []
+    for set in textcodec.choices() {
+        if set is .Utf8 { .. } { continue }
+        if set is .Utf16Le { .. } { continue }
+        if set is .Utf16Be { .. } { continue }
+        let read = textcodec.decode(bytes[from..to], set)
+        // A letter of two bytes may be cut at the end.
+        if read.errors > 1 || (read.errors == 1 && to - from < 90) || is_noise(read.text) { continue }
+        let sample = one_line(read.text.replace("\u{fffd}", ""), 44)
+        if found.any({ one => one.sample == sample }) { continue }
+        found.push(Reading { charset: std.text.ascii_lower_str(set.name()), letters: set.languages(), sample })
+    }
+    found
+}

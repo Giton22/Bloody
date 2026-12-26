@@ -400,7 +400,7 @@ function ring(item) {
 
 // ---------- A session
 
-const plain = (files) => files.map(({ path, name, picture, state = "", about = "" }) => ({ path, name, picture, state, about }));
+const plain = (files) => files.map(({ path, name, picture, state = "", about = "", charset = "" }) => ({ path, name, picture, state, about, charset }));
 
 /** Whether the message was taken. */
 export async function send(text = S.text.trim(), files = S.files, again = false, folder = S.folder) {
@@ -622,6 +622,12 @@ export async function shrink(file) {
   S.files = S.files.map((one) => (one === busy ? next : one));
   keepDraft(); render();
 }
+
+/** Reads an old text file with other letters. */
+export async function readAs(file, charset) {
+  try { const [next] = (await call("/api/do/read-as", { bot: S.route.bot, files: plain([{ ...file, charset }]) })).files; S.files = S.files.map((one) => (one.path === file.path ? next : one)); keepDraft(); render(); } catch (problem) { complain(problem.message); }
+}
+export const readings = async (file) => (await call("/api/do/readings", { bot: S.route.bot, files: plain([file]) })).readings;
 
 /** Opens the place in a document that an answer points to. */
 export async function openSource(to) {

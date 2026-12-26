@@ -1,0 +1,82 @@
+namespace bloody
+
+// "Árvíztűrő tükörfúrógép" in windows-1250.
+priv fn flood_proof() -> Vec<u8> { [0xC1, 'r', 'v', 0xED, 'z', 't', 0xFB, 'r', 0xF5, ' ', 't', 0xFC, 'k', 0xF6, 'r', 'f', 0xFA, 'r', 0xF3, 'g', 0xE9, 'p'] }
+
+test "a mail is read with the letters that it names" {
+    // The same two letters are other ones in every set.
+    for (charset, expected) in [("iso-8859-2", "tűzi"), ("windows-1251", "tыzi"), ("KOI8-R", "tШzi"), ("koi8-u", "tШzi"), ("iso-8859-5", "tћzi"), ("iso-8859-7", "tϋzi"), ("windows-1252", "tûzi"), ("ISO-8859-1", "tûzi"), ("no-such-set", "tûzi")] {
+        let raw = std.bytes.of_str("From: a@example.com\r\nSubject: x\r\nContent-Type: text/plain; charset=$charset\r\n\r\nt")
+        for b in [251u8, 122, 105] { raw.push(b) }
+        assert mail_text(raw).contains(expected)
+    }
+    assert mail_text(std.bytes.of_str("From: a@example.com\r\nSubject: =?iso-8859-2?Q?=E1rv=EDzt=FBr=F5?=\r\n\r\nx")).contains("árvíztűrő")
+    // Ukrainian and Greek letters where the sets next to theirs have something else.
+    assert decode_as([0xa4, 0xa6, 0xa7, 0xad, 0xb7], "koi8-u") == .Some("єіїґЇ")
+    assert decode_as([0xb6, 0xb5, 0xa2], "iso-8859-7") == .Some("Ά΅’")
+}
+
+test "an old text file says which letters it was read with" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.write("/work/old.txt", flood_proof())?
+        assert read_words("/work/old.txt", "windows-1250")? == Words { text: "Árvíztűrő tükörfúrógép", charset: "windows-1250" }
+        // Nothing says which computer it is from, so the most common set is taken.
+        assert read_words("/work/old.txt", "")? == Words { text: "Árvíztûrõ tükörfúrógép", charset: "windows-1252" }
+        assert read_as("windows-1250") == "Read as Central European" && read_as("").is_empty()
+        std.sys.write_text("/work/new.txt", "Árvíztűrő")?
+        assert read_words("/work/new.txt", "")? == Words { text: "Árvíztűrő" }
+        // UTF-16, as the old Notepad called Unicode.
+        std.sys.Fs.write("/work/wide.txt", [0xff, 0xfe, 'H', 0, 0x71, 1])?
+        assert read_words("/work/wide.txt", "")? == Words { text: "Hű" }
+        // One broken letter in a long text does not turn all the others into something else.
+        let cut = std.bytes.of_str("ű és ő, mindenhol és újra, ahogy kell: árvíztűrő tükörfúrógép, árvíztűrő tükörfúrógép, árvíztűrő")
+        cut.push(0xc5)
+        cut.push(' ')
+        std.sys.Fs.write("/work/cut.txt", cut)?
+        let broken = read_words("/work/cut.txt", "")?
+        assert broken.charset == "utf-8" && broken.text.starts_with("ű és ő")
+        // Neither a program nor noise without a zero is text.
+        std.sys.Fs.write("/work/a.bin", [0, 1, 2, 3])?
+        std.sys.Fs.write("/work/b.bin", [(i * 37 % 255 + 1).to_u8() for i in 0..2000])?
+        for name in ["a.bin", "b.bin"] { assert (try read_words("/work/$name", "")) is .Err(_) }
+        assert (try read_words("/work/old.txt", "klingon")) is .Err(_) && (try read_words("/work/none.txt", "")) is .Err(_)
+    }
+}
+
+test "the person sees a line of the file for every way to read it" {
+    let ways = readings_of(flood_proof().view_of())
+    let right = [one.clone() for one in ways if one.sample == "Árvíztűrő tükörfúrógép"]
+    assert right.len() == 1 && right[0].letters == "Central European"
+    for i in 0..ways.len() { for j in 0..i { assert ways[i].sample != ways[j].sample } }
+    let letter = std.bytes.of_str("\r\n\r\nThe line is: ")
+    for b in flood_proof() { letter.push(b) }
+    assert readings_of(letter.view_of()).any({ one => one.sample == "The line is: Árvíztűrő tükörfúrógép" })
+    assert readings_of(std.bytes.of_str("only plain letters").view_of()).is_empty()
+}
+
+test "the character set of a computer comes from its settings" {
+    assert charset_of_page("\r\nHKEY_LOCAL_MACHINE\\SYSTEM\r\n    ACP    REG_SZ    1250") == "windows-1250"
+    assert charset_of_page("ACP REG_SZ 932") == "shift_jis" && charset_of_page("ACP REG_SZ 65001") == "windows-1252" && charset_of_page("") == "windows-1252"
+}
+
+test "a bot reads and finds old text, and cannot spoil it" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.write("/work/old.txt", flood_proof())?
+        let seen = use_tool("read_file", r#"{"path":"old.txt"}"#)
+        assert seen.contains("windows-1252") && seen.contains("another charset")
+        assert use_tool("read_file", r#"{"path":"old.txt","charset":"windows-1250"}"#).contains("tűrő tükör")
+        assert use_tool("search_files", r#"{"text":"TÜKÖR","path":"."}"#).contains("old.txt:1") || use_tool("search_files", r#"{"text":"rf","path":"."}"#).contains("old.txt:1")
+        for call in [("write_file", r#"{"path":"old.txt","content":"x"}"#), ("edit_file", r#"{"path":"old.txt","old":"rv","new":"x"}"#)] { assert use_tool(call.0, call.1).contains("not text in UTF-8") }
+        assert std.sys.Fs.read("/work/old.txt")? == flood_proof()
+        // A table with the same letters.
+        let table = std.bytes.of_str("Name;Price\n")
+        for b in flood_proof() { table.push(b) }
+        for b in std.bytes.of_str(";2\n") { table.push(b) }
+        std.sys.Fs.write("/work/old.csv", table)?
+        assert use_tool("read_document", r#"{"path":"old.csv","charset":"windows-1250"}"#).contains("Árvíztűrő") && use_tool("read_document", r#"{"path":"old.csv"}"#).contains("Árvíztûrõ")
+        let file = check_file(test_home(), Attached { path: "/work/old.csv", name: "old.csv" })
+        assert file.state == "ready" && file.charset == "windows-1252" && file.about == "Read as Western"
+    }
+}

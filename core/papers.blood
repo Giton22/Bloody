@@ -13,6 +13,8 @@ pub struct Paper {
     /// The text of each page as Markdown. A document without pages is cut into parts.
     pub pages: Vec<str> = [],
     pub paged: bool = false,
+    /// The old character set that a table was read with, or "".
+    pub charset: str = "",
     /// Pages without text, counted from 1. They are pictures.
     pub blank: Vec<u64> = [],
 }
@@ -51,16 +53,18 @@ priv fn kept_paper(home: Home, id: str) -> Option<Paper> needs { std.sys.Fs } {
 
 /// The text of a document. It is kept in the home of the bot, so a second look costs nothing, and a source
 /// can be opened when the document itself is gone.
-pub fn read_paper(home: Home, path: str) -> Paper needs { std.sys.Fs } fails { Unread } {
+pub fn read_paper(home: Home, path: str, charset: str) -> Paper needs { std.sys.Fs, std.sys.Process } fails { Unread } {
     let kind = paper_kind(path)
     if kind.is_empty() { fail Unread { why: "This is no document" } }
     let stat = std.sys.Fs.stat(path) catch { _ => fail Unread { why: "It is gone" } }
     if stat.len > PAPER_LIMIT { fail Unread { why: "Too large, over ${PAPER_LIMIT / 1000000} MB" } }
     let id = paper_id(path)
-    let stamp = "${stat.len}-${stat.modified.ns}"
+    let stamp = "${stat.len}-${stat.modified.ns}${if charset.is_empty() { "" } else { "-$charset" }}"
     if kept_paper(home, id) is .Some(old) { if old.stamp == stamp { return old.clone() } }
     let bytes = std.sys.Fs.read(path) catch { _ => fail Unread { why: "Cannot be opened" } }
     let paper = Paper { id: id.clone(), path: path.replace("\\", "/"), kind, stamp }
+    // The other kinds say themselves how their letters are kept.
+    if paper.kind == "Table" { let words = read_words(path, charset)?; paper.charset = words.charset.clone(); bytes = std.bytes.of_str(words.text) }
     match paper.kind {
         "PDF" => {
             let found = match pdf_inspector.extract_pages_markdown_mem(bytes.view_of(), .None) {
@@ -126,33 +130,26 @@ priv fn parts_of(text: str) -> Vec<str> {
 pub fn count_of(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
 
 /// Finds out what will happen to a file that a person sends along, and says it in a few words.
-pub fn check_file(home: Home, file: Attached) -> Attached needs { std.sys.Fs } {
+pub fn check_file(home: Home, file: Attached) -> Attached needs { std.sys.Fs, std.sys.Process } {
+    let charset = file.charset.clone()
     let (state, about) = try {
         let stat = std.sys.Fs.stat(file.path)?
         if !file.picture.is_empty() { if stat.len > PICTURE_LIMIT { ("large", "Too large") } else { ("ready", "") } }
         else if stat.kind == .Dir { ("ready", "Folder") }
         else if !paper_kind(file.path).is_empty() {
-            let paper = read_paper(home, file.path)?
-            ("ready", if !paper.paged { "" } else if paper.blank.is_empty() { count_of(paper.pages.len(), "page", "pages") } else { "${paper.pages.len() - paper.blank.len()} of ${paper.pages.len()} pages have text" })
-        } else if is_text(file.path)? { ("ready", "") } else { ("unread", "Not text") }
+            let paper = read_paper(home, file.path, file.charset)?
+            charset = paper.charset.clone()
+            ("ready", if !paper.paged { read_as(charset) } else if paper.blank.is_empty() { count_of(paper.pages.len(), "page", "pages") } else { "${paper.pages.len() - paper.blank.len()} of ${paper.pages.len()} pages have text" })
+        } else {
+            let words = read_words(file.path, file.charset)?
+            charset = words.charset.clone()
+            ("ready", read_as(charset))
+        }
     } catch {
         std.sys.IoError { .. } => ("unread", "Cannot be opened"),
         Unread { why } => ("unread", why),
     }
-    Attached { state, about, ..file.clone() }
-}
-
-/// Looks at the start of a file only.
-priv fn is_text(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .Read)?
-    let start = std.bytes.Bytes.new()
-    let count = std.sys.Fs.read_at(fd, 0, 8000, mut start) catch { problem => { std.sys.Fs.close(move fd)?; fail problem } }
-    std.sys.Fs.close(move fd)?
-    let bytes = start.view_of()
-    for i in 0..count { if bytes[i] == 0 { return false } }
-    // A character may be cut in half at the end.
-    for less in 0..std.num.min(count + 1, 4) { if (try std.bytes.validate_utf8(bytes[0..count - less])) is .Ok(_) { return true } }
-    count == 0
+    Attached { state, about, charset, ..file.clone() }
 }
 
 /// A place in a document that an answer points to.
