@@ -1,15 +1,48 @@
 # Working on Bloody
 
-`core` holds all behaviour. `cli`, `gateway` and `desktop` only show it and collect input. Put new behaviour in `core` with a test.
+`core` holds all behaviour. `cli`, `gateway`, `desktop` and `web` only show it and collect input. Put new behaviour in `core` with a test.
 
 ## How a turn runs
 
-1. A front end makes a `Turn`. The CLI calls `run_streaming`. The gateway and the desktop put it on a channel, and `work` runs it through `run_on_board`.
-2. `run_with` builds the messages from the session file, the memory notes and the list of skills, then calls `genai.stream_agent`.
-3. `DeskTools` runs the tools. `Front.approve` is asked inside `run_tool`, so no front end can skip it.
-4. `Board` holds the live state that the gateway and the desktop read: progress, the open question and errors.
+1. A front end makes a `Turn` and hands it to `send`, which claims the session or puts the message in its queue. Three `work` loops run the claimed ones, so three sessions work side by side.
+2. `run_with` in `core/turn.blood` builds the messages from the bot's instructions, its session, the notes and the list of skills, then calls `genai.stream_agent`.
+3. `DeskTools` in `core/tools.blood` runs the tools. `Front.approve` is asked inside `run_tool`, so no front end can skip it. `judge` in `core/rules.blood` answers first where a rule fits. A rule with "never" always wins.
+4. `Board` holds what is live: steps, open questions, queues, news and helpers. The front ends read it several times a second.
+5. `core/view.blood` turns saved entries and live steps into what a person sees: Markdown, names of tools, times. The window, the browser and the terminal draw the same, so change wording there.
+6. `note_change` keeps the old text of a file before a tool changes it. `undo_changes` puts it back, unless somebody else changed the file since.
 
-Files under `BLOODY_HOME`: `config.json`, `sessions/*.jsonl`, `memory/*.md`, `skills/*/SKILL.md`, `gateway.token`.
+`core/bots.blood` has the bots, `core/jobs.blood` what they do by themselves. A `Home` opened with `of(bot)` points at the files of that bot.
+
+## Models and keys
+
+- `core/providers.blood` lists the providers and keeps the keys. `core/catalog.blood` reads a provider's models and usage and checks the key.
+- A saved key comes before the environment variable. For another server the key belongs to its address, so it never goes to a different one.
+- Never send a key to a front end. `KeyState` holds its last four characters at most.
+- `work` reads the settings and the key for each turn, so a change needs no restart.
+- OpenCode Go refuses a request without `x-opencode-session`. `provider_headers` adds it.
+- `stream_retries` in `core/turn.blood` is set because genai-blood keeps a model's thoughts only then. DeepSeek and others refuse a conversation whose thoughts are missing.
+
+## The window
+
+- `state.blood` holds the state and the messages, `actions.blood` answers them, and the other files only draw. Slow things go through `chores.blood`.
+- `items.blood` says what the menus and the search offer. The keyboard and the pointer use the same list.
+- `frame.blood` holds the Windows calls. Bloody draws its own title bar, and what takes clicks at the top has to be told to `keep_clear`. Other systems keep their bar.
+- `bloody-desktop` has no terminal, so printed text is lost. Show a start-up error with `report`.
+- `porch.blood` runs the gateway inside the window while Web access is on. After a change in the window call `touch`, so that browsers hear of it.
+
+## The browser
+
+- `app.js` holds the state and talks to the gateway, `talk.js`, `menus.js` and `pages.js` draw, and `kit.js` has the small parts. There is no build step.
+- The page asks for `/api/pulse` all the time. `touches` says that something changed, `began` that Bloody was started again.
+- Under 720 wide it is a phone: menus come from below, Enter makes a new line, and `hold` gives the back button something to close.
+
+## Look
+
+- Red is for the drips, for a bot that works or waits, and for the button that says yes. Everything else is grey.
+- The start page shows 28 days as drips, with the bot at the end of today's. A bot is one flat shape with two eyes: the shape says who, the colour says busy or not, the eyes say what.
+- The colours are in `desktop/theme.blood` and at the top of `web/style.css`, with the same values. Do not add others, and no gradients.
+- `tools/fonts.py` makes the typefaces, the icons and the bots of the window. A new icon goes there and into `web/kit.js`.
+- Words on screen are short and plain, without a full stop at the end of a label. Whatever can be undone gets an Undo instead of a question.
 
 ## Checks
 
@@ -17,19 +50,26 @@ Files under `BLOODY_HOME`: `config.json`, `sessions/*.jsonl`, `memory/*.md`, `sk
 blood test core/turn_tests.blood     # while you work
 blood check core cli gateway desktop
 blood lint
-blood test core/*_tests.blood cli/*_tests.blood gateway/*_tests.blood desktop/*_tests.blood
+blood test core/*_tests.blood cli/*_tests.blood gateway/*_tests.blood
 node tools/smoke.mjs dist/bloody-gateway.exe
 ```
 
-Name the test files as above. A bare `blood test` also runs genai-blood's own suite.
-`tools/fake-model.mjs` is a free stand-in for a model. Point `base_url` at it to try any front end.
+`tools/fake-model.mjs` stands in for a model, and its first lines say what it understands. Try a change where a person would see it:
+
+- `pwsh tools/window.ps1` uses the window without a mouse, off the screen, and takes pictures of it.
+- `node tools/browser.mjs` does the same for the browser, wide or as a phone.
+- `node tools/seed.mjs FOLDER` fills a folder with bots and sessions. Never try things out in `~/.bloody`.
 
 ## Traps
 
-- genai-blood is a Git submodule and a workspace member, because it does not compile as a Git dependency yet. See [docs/genai-blood-issues.md](docs/genai-blood-issues.md), and add new library problems there.
-- After an edit, run one `blood` command before you start several at once. Parallel builds of changed source stop each other.
-- A `genai.Model` cannot cross threads. Pass the config and the key, and build the model in the worker.
+- The front ends run their workers inside `std.sys.Env.Snapshot`, because a worker cannot use an environment that may change.
+- A `genai.Model` cannot cross threads. Pass the settings and the key, and build the model in the worker.
+- The package `ui.desktop` does not link on Windows with Blood 0.0.23. `browse` in `desktop/frame.blood` opens a web page instead.
+- The toolkit's text field has one line only. `desktop/area.blood` is the one for several, and `desktop/flow.blood` draws text with bold words and links.
+- `std.path.parent` only knows `/`. Replace the backslashes in a Windows path first.
+- An icon has no name for a screen reader. Put it over a `button_box` whose label has font size 0, as `control` in `desktop/sidebar.blood` does.
+- Copy what you need from the state before you change it. A view into it must not be alive then.
+- Run one `blood` command at a time. Parallel builds of changed source stop each other, and a program that runs cannot be built over.
 - `std.sys.Env.arg(0)` is the first argument, not the program.
 - Windows commands run in Windows PowerShell 5.1. `shell` in `core/tools.blood` sets UTF-8 for output and for `>`.
-- `Cmds.animate` with `.Scroll` does not move a `v.scroll`. `follow` in `desktop/window.blood` moves it through the scene.
-- The lint reports many findings in `http`, `tls` and `ui`. Only those in this repository's own folders are ours.
+- The lint reports many findings in `http`, `tls` and `ui`. Only those in this repository's own folders are ours. Do not keep notes about library problems here.

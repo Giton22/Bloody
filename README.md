@@ -1,76 +1,91 @@
 # Bloody
 
-A personal AI agent that runs on your computer, written in [Blood](https://github.com/anomalyco/blood).
-It is an alternative to Hermes Agent: it keeps sessions, remembers notes, learns skills and works with your files and shell.
-Models come through [genai-blood](https://github.com/Giton22/genai-blood).
+Bots that work on your computer. Each one has its own instructions, memory, model and permissions, and asks before it changes something.
+The agent and the window are written in [Blood](https://github.com/anomalyco/blood). Models come through [genai-blood](https://github.com/Giton22/genai-blood).
 
-Bloody is an early version. It has been run on Windows 11 only.
+![The window with a start page](docs/window.png)
 
-| Part | Folder | Written in |
-| --- | --- | --- |
-| Agent, tools, memory, skills, sessions | `core/` | Blood |
-| Terminal program | `cli/` | Blood |
-| HTTP gateway | `gateway/` | Blood |
-| Desktop window | `desktop/` | Blood |
-| Web client, served by the gateway | `web/` | HTML, CSS, JavaScript |
+Bloody is young, and has been run on Windows 11 only.
+
+## What it does
+
+- **Bots.** Say what a bot is for, and it works that way. It notes what it learns, and you can read and change every note.
+- **Questions.** A bot asks before a command or a change, and shows the change line by line. Answer in words if you want something else. Rules such as "always allow `git status`" save the next question.
+- **Undo.** Every file that a session changed is listed, with a way back for one or for all.
+- **Together.** Write `@Scout` in a message, and Scout helps with it in the same session.
+- **By itself.** Give a bot a job for every hour, every day or some weekdays. It runs while Bloody is open.
+- **Everywhere.** The window, a browser, a phone and the terminal show the same bots and sessions.
 
 ## Build
 
-You need Blood 0.0.22 and Clang 16 or newer. On Windows, see Blood's own notes on Visual C++ and the Windows SDK.
+You need Blood 0.0.23 and Clang 16 or newer. On Windows, see Blood's own notes on Visual C++ and the Windows SDK.
 
 ```sh
-git clone --recurse-submodules <this repository>
-cd Bloody
 blood pkg fetch
-blood build bloody.cli.main -o dist/bloody.exe
-blood build bloody.gateway.main -o dist/bloody-gateway.exe
 blood build bloody.desktop.main -o dist/bloody-desktop.exe
+blood build bloody.gateway.main -o dist/bloody-gateway.exe
+blood build bloody.cli.main -o dist/bloody.exe
 ```
 
-Leave out `.exe` on macOS and Linux. The model requests go through `curl`, which has to be on your `PATH`.
+The window and the gateway need the `web` folder, which has the typefaces and the web client. They look for it next to the program, one folder above it, and in `BLOODY_WEB`.
+Leave out `.exe` on macOS and Linux. The requests to a model go through `curl`, which has to be on your `PATH`.
 
-## Set up
+## Bring a model
 
-`bloody init` writes `~/.bloody/config.json`. Set `provider` and `model` there:
+The first start asks for a provider and a key. In a terminal, run `bloody setup`. Later, the settings change both, and every bot can use a model of its own.
 
-| `provider` | API key read from |
+| Provider | Variable read when no key is saved |
 | --- | --- |
-| `openai`, `responses` | `OPENAI_API_KEY` |
-| `anthropic` | `ANTHROPIC_API_KEY` |
-| `gemini` | `GEMINI_API_KEY` |
-| `compatible` | no key, unless `api_key_env` names a variable |
+| OpenCode Go, a subscription | `OPENCODE_API_KEY` |
+| OpenAI | `OPENAI_API_KEY` |
+| Anthropic | `ANTHROPIC_API_KEY` |
+| Gemini | `GEMINI_API_KEY` |
+| Your own server, such as Ollama, LM Studio or OpenRouter | |
 
-`compatible` talks to any OpenAI-compatible server at `base_url`, such as Ollama or OpenRouter.
-Bloody never writes a key to disk. `api_key_env` holds the name of a variable, not the key.
-
-Set `BLOODY_HOME` to keep everything in another folder than `~/.bloody`.
+For OpenCode Go, subscribe and make a key in the [OpenCode console](https://opencode.ai/console/go).
 
 ## Use
 
 ```sh
-bloody                      # chat in the terminal
-bloody ask "What is here?"  # one question
-bloody sessions             # earlier sessions
-bloody-desktop [folder]     # the window, working in that folder
-bloody-gateway              # prints the address of the web client
+bloody-desktop [folder]                # the window
+bloody                                 # talk to a bot in the terminal
+bloody ask @Scout "What is new here?"  # one answer
+bloody bots                            # who there is
+bloody-gateway [--network] [folder]    # the browser version without a window
+bloody help
 ```
 
-The folder you start in is the workspace. File tools cannot leave it.
+| Keys | In the window |
+| --- | --- |
+| Enter, Shift Enter | Send, or begin a new line |
+| Ctrl Enter, Esc | Say yes or no to a question. Esc also stops the work |
+| Ctrl K | Search sessions, bots and commands |
+| Ctrl N, Ctrl B | New session, or hide the sidebar. In a browser a new session is Alt N |
+| `@` | Name another bot |
+
+**On a phone:** open Settings, then Web access, turn on both switches and scan the code. The phone has to be in the same network.
+
+## What it keeps
+
+Everything is in `~/.bloody`, or in the folder that `BLOODY_HOME` names. Bots, notes and skills are plain files that you can read.
+
+| File | Holds |
+| --- | --- |
+| `config.json`, `rules.json`, `keys.json` | Settings, your rules and your keys |
+| `SOUL.md`, `memory/`, `sessions/`, `jobs.json` | The first bot |
+| `bots/NAME/` | The same for every other bot |
+| `skills/NAME/SKILL.md` | Ways to do something, for all bots |
+| `trash/` | Deleted bots and sessions |
 
 ## Safety
 
-- Bloody asks before it runs a command, writes a file or changes a skill. Set `approvals` to `auto` to turn that off.
-- A command you allow has all of your own rights. The workspace limit applies to file tools, not to commands.
-- The gateway listens on 127.0.0.1 only, and the API needs the token in the address it prints. Anyone with that address can use the agent.
-- Blood's cryptography and TLS are unaudited. Do not put the gateway on a network.
-
-## Not there yet
-
-- Messaging apps, scheduled jobs, subagents and MCP servers.
-- A mobile app. The web client fits a phone screen, but the gateway does not accept connections from other devices.
-- When you stop a turn or it fails, the text and tool calls of that turn are not saved.
-- Context compression. Older messages are left out once a session passes `history_chars`.
+- A command that you allow has all of your rights. The folder of a session limits the file tools, not the commands. "Never asks" is for folders that you can lose.
+- Keys are saved without encryption, and only your user can read the file on macOS and Linux. On Windows it has the rights of your user folder. The file tools cannot open it, but a command that you allow can.
+- Web access is off at first. The first switch opens it for this computer only, the second for your network. The address holds the key, and whoever has it can use your bots, so treat it like a password.
+- The connection in your network is not encrypted, and Blood's cryptography is unaudited. Do not put Bloody on the internet.
 
 ## Work on it
 
-[AGENTS.md](AGENTS.md) describes the layout, the checks and the traps.
+[AGENTS.md](AGENTS.md) describes how it is built, the checks and the traps.
+
+The typefaces are [Host Grotesk](https://github.com/Element-Type/HostGrotesk) and [Geist Mono](https://github.com/vercel/geist-font), both under the SIL Open Font License. Its text is next to the fonts in `web/assets`.
