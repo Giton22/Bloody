@@ -1,0 +1,116 @@
+namespace bloody
+
+priv fn plain_span(text: str) -> Vec<Span> { [Span { text: text.clone() }] }
+
+test "Markdown becomes passages without its marks" {
+    let found = passages("## Plan\n\nUse **two** `git` steps, see [docs](https://a.b).\n\n1. first\n2. second\n   - deeper\n\n> note\n\n---\n\n```sh\ngit status\n\ngit log\n```")
+    assert found.len() == 8
+    assert found[0] == Passage { shape: .Heading, text: "Plan", spans: plain_span("Plan"), depth: 2 }
+    assert found[1].text == "Use two git steps, see docs."
+    assert found[1].spans == [
+        Span { text: "Use " }, Span { text: "two", kind: "bold" }, Span { text: " " }, Span { text: "git", kind: "code" }
+        Span { text: " steps, see " }, Span { text: "docs", kind: "link", to: "https://a.b" }, Span { text: "." }
+    ]
+    assert found[2].mark == "1." && found[3].mark == "2." && found[4].depth == 1 && found[4].mark == "•"
+    assert found[5].shape == .Quote && found[6].shape == .Rule
+    assert found[7].shape == .Code && found[7].mark == "sh" && found[7].lines.len() == 3 && found[7].text == "git status\n\ngit log"
+}
+
+test "code knows its words and comments" {
+    let line = code_lines("let x = 1 // one", "a.blood")[0]
+    assert line[0] == Span { text: "let", kind: "key" } && line[line.len() - 1] == Span { text: "// one", kind: "dim" }
+    assert plain_of(code_lines("no language", "")[0]) == "no language"
+}
+
+test "a table keeps its cells" {
+    let found = passages("| a | long |\n|---|---|\n| wide | b |")
+    assert found[0].shape == .Table && found[0].lines == [[Span { text: "a" }, Span { text: "long" }], [Span { text: "wide" }, Span { text: "b" }]]
+}
+
+test "an unfinished code block already shows while it streams" {
+    let found = passages("```py\nprint(1")
+    assert found.len() == 1 && found[0].shape == .Code && found[0].text == "print(1"
+}
+
+test "a turn splits into work and answer" {
+    let steps: Vec<Step> = [
+        Step { id: "a", name: "read_file", label: "a.txt", over: true, ms: 100 }
+        Step { id: "b", name: "read_file", label: "b.txt", over: true, ms: 100 }
+        Step { id: "t", text: "Now I write.", over: true }
+        Step { id: "c", name: "edit_file", label: "a.txt", over: true, added: 3, removed: 1 }
+        Step { id: "u", text: "All **done**.", over: true }
+    ]
+    let turns = turn_views([Entry { speaker: .User, text: "go" }, Entry { speaker: .Note, end: .Some(TurnEnd { ms: 48000, model: "m", steps }) }], LiveView {})
+    assert turns.len() == 1 && turns[0].text == "go" && turns[0].took == "Worked for 48s, 3 steps" && turns[0].answer_text == "All **done**."
+    assert turns[0].work.len() == 3 && turns[0].work[0] == .Do { did: Did { id: "a", tool: "read_file", title: "Read 2 files", label: "a.txt, b.txt", time: "0.2s" } }
+    assert turns[0].work[2] is .Do(did) && did.title == "Changed" && did.added == 3
+}
+
+test "an old session shows its calls with their output" {
+    let turns = turn_views([
+        Entry { speaker: .User, text: "go" },
+        Entry { speaker: .Agent, calls: [SavedCall { id: "b", name: "run_command", arguments: "{\"command\":\"nope\"}" }] },
+        Entry { speaker: .User, results: [SavedResult { id: "b", name: "run_command", json: "{\"exit_code\":2,\"stdout\":\"\",\"stderr\":\"bad\"}" }] },
+        Entry { speaker: .Agent, text: "It failed." },
+    ], LiveView {})
+    assert turns[0].work[0] is .Do(did) && did.title == "Ran" && did.label == "nope" && did.output == "bad\nExit code 2" && did.state == "failed"
+    assert turns[0].answer_text == "It failed."
+}
+
+test "a running turn shows what runs, and a question replaces its step" {
+    let live = LiveView { busy: true, steps: [Step { id: "a", name: "list_files", label: "src", over: true }, Step { id: "b", name: "run_command", label: "ls" }] }
+    let entries: Vec<Entry> = [Entry { speaker: .User, text: "go" }]
+    let turn = turn_views(entries, live)[0].clone()
+    assert turn.state == "live" && turn.work.len() == 2 && turn.work[1] is .Do(did) && did.title == "Running" && did.state == "live"
+    live.asks = [Approval { id: 1, question: Question { tool: "run_command", title: "Run this command?" } }]
+    let asking = turn_views(entries, live)[0].clone()
+    assert asking.state == "asks" && asking.work.len() == 1
+}
+
+test "a bot that helps is a branch with its own pieces" {
+    let steps: Vec<Step> = []
+    add_step(mut steps, "", Step { id: "h", name: HELP.clone(), bot: "scout", label: "find out" }, 0)
+    add_text(mut steps, "h", "Looking", 1)
+    add_step(mut steps, "h", Step { id: "x", name: "read_file", label: "a" }, 2)
+    add_step(mut steps, "h", Step { id: "x", name: "read_file", label: "a", over: true, ms: 5 }, 7)
+    add_step(mut steps, "", Step { id: "h", name: HELP.clone(), bot: "scout", label: "find out", over: true, ms: 41000 }, 41000)
+    let pieces = pieces_of(steps, true, [], "")
+    assert pieces.len() == 1 && pieces[0] is .Help { bot, time, state, pieces: inner, .. } && bot == "scout" && time == "41s" && state == "done" && inner.len() == 2
+}
+
+test "durations are short" {
+    assert short_ms(240) == "0.2s" && short_ms(1400) == "1.4s" && short_ms(12000) == "12s" && short_ms(72000) == "1m 12s"
+}
+
+test "times are short" {
+    assert ago(1000, 0, 0) == "now" && ago(120000, 0, 0) == "2m" && ago(7200000, 0, 0) == "2h"
+    // The first of January 1970 was a Thursday.
+    assert ago(172800000, 0, 0) == "Thu" && ago(1209600000, 0, 0) == "1 Jan" && ago(259200000, 86400000, 0) == "Fri" && ago(259200000, 86400000, -3600000) == "Thu"
+    assert ago_words(7200000, 0, 0) == "2h ago" && ago_words(172800000, 0, 0) == "on Thu" && ago_words(0, 0, 0) == "just now"
+}
+
+test "a table of amounts is drawn as bars" {
+    let found = passages("| Step | Time |\n|---|---|\n| Read | 500 ms |\n| Sort | 1 s |")
+    assert found[0].bars == [500, 1000]
+    assert passages("| Name | Made |\n|---|---|\n| One | 2024 |\n| Two | 2025 |")[0].bars.is_empty()
+    assert passages("| Name | Is |\n|---|---|\n| One | red |\n| Two | 5 ms |")[0].bars.is_empty()
+}
+
+test "the time that a question waits is not work" {
+    let steps: Vec<Step> = []
+    let command = Step { id: "a", name: "run_command", at_ms: 1000 }
+    add_step(mut steps, "", command, 1000)
+    resume_steps(mut steps, "", 61000)
+    command.over = true
+    command.ms = 62000
+    add_step(mut steps, "", command, 63000)
+    assert steps[0].ms == 2000 && steps[0].at_ms == 61000
+}
+
+test "a no is not a failure" {
+    let step = Step { id: "a", name: "run_command", label: "Get-Date", output: "$DECLINED and said: use the clock", failed: true, over: true, ms: 100 }
+    let said: Vec<Entry> = [Entry { speaker: .User, at_ms: 1, text: "What time is it?" }, Entry { speaker: .Note, at_ms: 2, end: .Some(TurnEnd { state: "done", steps: [step.clone()] }) }]
+    let .Do(did) = turn_views(said, LiveView {})[0].work[0] else { assert false; return }
+    assert did.state == "declined" && did.title == "You said no to" && did.label == "Get-Date" && did.instead == "use the clock"
+    assert declined_title("edit_file") == "You said no to changing"
+}

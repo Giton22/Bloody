@@ -1,13 +1,61 @@
 namespace bloody
 
-/// What a front end does for a running turn. Each front end has its own layer.
+/// Something that a person decides before it happens.
+@derive(std.Json, Eq)
+pub struct Question {
+    pub tool: str,
+    /// "run" for a command, "change" for a file in the folder, "outside" for one that is not, "other" for the rest.
+    pub kind: str = "other",
+    /// The question itself, such as "Run this command?".
+    pub title: str,
+    /// Why the model wants it, in its own words. May be "".
+    pub why: str = "",
+    /// What will happen, exactly.
+    pub detail: str = "",
+    pub path: str = "",
+    pub folder: str = "",
+    /// How long a command may take, or 0.
+    pub timeout_s: u64 = 0,
+    pub diff: Diff = Diff {},
+    /// The bot that asks, if it helps another one.
+    pub bot: str = "",
+    /// A rule wants to be asked every time, so an earlier "always" does not count.
+    pub strict: bool = false,
+}
+
+@derive(std.Json, Eq)
+pub struct Verdict {
+    pub allow: bool,
+    /// What to do instead, in the person's words.
+    pub instead: str = "",
+}
+
+/// What a front end does for a running turn. `branch` is the step of a bot that helps, or "".
 pub shareable service Front {
-    /// Asks the person before something with side effects. `summary` says exactly what will happen.
-    fn approve(name: str, summary: str) -> bool
+    /// Asks the person before something with side effects.
+    fn approve(question: Question) -> Verdict
     /// The next piece of the answer.
-    fn on_text(_delta: str) {}
-    fn on_tool(_name: str, _summary: str) {}
+    fn on_text(_branch: str, _delta: str) {}
+    /// A step that begins, or the same step once it is over.
+    fn on_step(_branch: str, _step: Step) {}
     fn cancelled() -> bool { false }
+}
+
+/// Work that one bot gives another.
+@derive(std.Json, Eq)
+pub struct Errand {
+    pub bot: str,
+    pub task: str,
+}
+
+/// Lets other bots work. Its real layer runs them, and a bot that helps gets one that refuses.
+pub shareable service Others {
+    /// What each bot answered, in the order of the errands.
+    fn help(desk: Desk, call: str, errands: Vec<Errand>) -> Vec<str>
+}
+
+pub layer NoOthers: Others {
+    fn help(_desk: Desk, _call: str, errands: Vec<Errand>) -> Vec<str> { ["You are helping another bot already, so do this yourself." for _ in errands] }
 }
 
 /// Fixed facts about one turn.
@@ -15,39 +63,62 @@ pub struct Desk {
     pub home: Home,
     /// Relative paths and commands start here.
     pub workspace: str,
-    pub ask: bool = true,
+    /// Like `Config.approvals`.
+    pub mode: str = "ask",
+    pub rules: Vec<Rule> = [],
+    /// Files outside the workspace that the person sent along.
+    pub given: Vec<str> = [],
+    /// The session that the changes belong to, and the home of the bot it was opened with.
+    pub session: str = "",
+    pub base: Home = Home { root: "" },
+    pub branch: str = "",
+    /// The bot that asks, if it helps another one.
+    pub helper: str = "",
 }
 
 priv const READ_LIMIT: u64 = 60000
 priv const OUTPUT_LIMIT: u64 = 30000
 
 @derive(std.Json)
-priv struct PathInput { path: str }
+priv struct PathInput { path: str = "." }
 @derive(std.Json)
 priv struct ReadInput { path: str, offset: u64 = 0 }
 @derive(std.Json)
-priv struct WriteInput { path: str, content: str }
+priv struct FindInput { text: str, path: str = "." }
 @derive(std.Json)
-priv struct EditInput { path: str, old: str, new: str }
+priv struct WriteInput { path: str, content: str, why: str = "" }
 @derive(std.Json)
-priv struct CommandInput { command: str, timeout_seconds: u64 = 120 }
+priv struct EditInput { path: str, old: str, new: str, why: str = "" }
 @derive(std.Json)
-priv struct NoteInput { book: str = "memory", text: str }
+priv struct CommandInput { command: str, timeout_seconds: u64 = 120, why: str = "" }
+@derive(std.Json)
+priv struct NoteInput { book: str = "own", text: str }
 @derive(std.Json)
 priv struct NameInput { name: str }
 @derive(std.Json)
 priv struct SkillInput { name: str, description: str, body: str }
 @derive(std.Json)
 priv struct SearchInput { query: str }
+@derive(std.Json)
+priv struct JobInput { text: str, days: str = "daily", at: str = "08:00" }
+@derive(std.Json)
+priv struct HelpInput { errands: Vec<Errand> }
 
 /// A tool failure the model can read and recover from.
 priv struct Refused { why: str }
 
-pub fn tool_list() -> Vec<genai.Tool> {
-    [
+priv const WHY: str = r#""why":{"type":"string","description":"One short sentence for the person: why, and what cannot be undone"}"#
+
+/// The tools of a bot. Only the bot that a person talks to can ask others for help.
+pub fn tool_list(others: bool) -> Vec<genai.Tool> {
+    let tools: Vec<genai.Tool> = [
         genai.Tool {
             name: "list_files", description: "List a folder. Folder names end with a slash.",
             schema: r#"{"type":"object","properties":{"path":{"type":"string","description":"Use . for the workspace"}},"required":["path"],"additionalProperties":false}"#,
+        },
+        genai.Tool {
+            name: "search_files", description: "Find the lines that contain a text in all text files below a folder. Upper and lower case count as the same. Folders that Git usually ignores are left out.",
+            schema: r#"{"type":"object","properties":{"text":{"type":"string","minLength":2},"path":{"type":"string","description":"Use . for the workspace"}},"required":["text"],"additionalProperties":false}"#,
         },
         genai.Tool {
             name: "read_file", description: "Read a text file. For a long file, pass the offset from the previous result to continue.",
@@ -55,23 +126,23 @@ pub fn tool_list() -> Vec<genai.Tool> {
         },
         genai.Tool {
             name: "write_file", description: "Create a file or replace all of it. Missing folders are created.",
-            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}"#,
+            schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},$WHY},\"required\":[\"path\",\"content\"],\"additionalProperties\":false}",
         },
         genai.Tool {
             name: "edit_file", description: "Replace one piece of a file. The old text must appear exactly once.",
-            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string","minLength":1},"new":{"type":"string"}},"required":["path","old","new"],"additionalProperties":false}"#,
+            schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\",\"minLength\":1},\"new\":{\"type\":\"string\"},$WHY},\"required\":[\"path\",\"old\",\"new\"],\"additionalProperties\":false}",
         },
         genai.Tool {
             name: "run_command", description: "Run a shell command in the workspace and return its output. PowerShell on Windows, sh elsewhere.",
-            schema: r#"{"type":"object","properties":{"command":{"type":"string","minLength":1},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600}},"required":["command"],"additionalProperties":false}"#,
+            schema: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"minLength\":1},\"timeout_seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":600},$WHY},\"required\":[\"command\"],\"additionalProperties\":false}",
         },
         genai.Tool {
-            name: "remember", description: "Save one short, lasting fact. Use the user book for facts about the person and memory for everything else.",
-            schema: r#"{"type":"object","properties":{"book":{"type":"string","enum":["memory","user"]},"text":{"type":"string","minLength":1,"maxLength":500}},"required":["book","text"],"additionalProperties":false}"#,
+            name: "remember", description: "Save one short, lasting fact. Use the user book for facts about the person, the work book for facts about their work that every bot should know, and your own book for what only you need.",
+            schema: r#"{"type":"object","properties":{"book":{"type":"string","enum":["own","user","work"]},"text":{"type":"string","minLength":1,"maxLength":500}},"required":["book","text"],"additionalProperties":false}"#,
         },
         genai.Tool {
             name: "forget", description: "Remove every saved note that contains this text.",
-            schema: r#"{"type":"object","properties":{"book":{"type":"string","enum":["memory","user"]},"text":{"type":"string","minLength":1}},"required":["book","text"],"additionalProperties":false}"#,
+            schema: r#"{"type":"object","properties":{"book":{"type":"string","enum":["own","user","work"]},"text":{"type":"string","minLength":1}},"required":["book","text"],"additionalProperties":false}"#,
         },
         genai.Tool {
             name: "read_skill", description: "Read the full instructions of a skill before you do a task that it covers.",
@@ -82,10 +153,21 @@ pub fn tool_list() -> Vec<genai.Tool> {
             schema: r#"{"type":"object","properties":{"name":{"type":"string","description":"Lowercase words joined by hyphens"},"description":{"type":"string","description":"When to use it"},"body":{"type":"string","description":"Steps in Markdown"}},"required":["name","description","body"],"additionalProperties":false}"#,
         },
         genai.Tool {
-            name: "search_sessions", description: "Search earlier conversations for messages that contain every word of the query.",
+            name: "search_sessions", description: "Search your earlier conversations for messages that contain every word of the query.",
             schema: r#"{"type":"object","properties":{"query":{"type":"string","minLength":1}},"required":["query"],"additionalProperties":false}"#,
         },
     ]
+    if others {
+        tools.push(genai.Tool {
+            name: "add_job", description: "Do something by yourself at set times from now on. Use it when the person wants something done regularly.",
+            schema: r#"{"type":"object","properties":{"text":{"type":"string","minLength":1,"description":"What to do, as a message to yourself"},"days":{"type":"string","enum":["daily","weekdays","hourly","mon","tue","wed","thu","fri","sat","sun"]},"at":{"type":"string","description":"The local time, such as 08:00. For hourly, 00:15 means a quarter past every hour."}},"required":["text","days","at"],"additionalProperties":false}"#,
+        })
+        tools.push(genai.Tool {
+            name: "ask_bots", description: "Give work to other bots and get their answers. Errands in one call run at the same time, so put work that needs an earlier answer in a later call. A bot sees only its task, so say everything it needs to know.",
+            schema: r#"{"type":"object","properties":{"errands":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","properties":{"bot":{"type":"string","description":"The name of the bot"},"task":{"type":"string","minLength":1}},"required":["bot","task"],"additionalProperties":false}}},"required":["errands"],"additionalProperties":false}"#,
+        })
+    }
+    tools
 }
 
 priv fn fold_path(path: str) -> str {
@@ -120,15 +202,52 @@ priv fn Desk.full(desk: Desk, path: str) -> str {
     std.path.normalize(if std.path.is_abs(path) { path.clone() } else { std.path.join(desk.workspace, path) })
 }
 
-priv fn Desk.owns(desk: Desk, path: str) -> bool needs { std.sys.Fs } {
-    inside(real_path(desk.workspace), real_path(path))
+priv fn Desk.owns(desk: Desk, path: str) -> bool needs { std.sys.Fs } { inside(real_path(desk.workspace), real_path(path)) }
+
+priv fn Desk.was_given(desk: Desk, path: str) -> bool needs { std.sys.Fs } {
+    let real = real_path(path)
+    desk.given.any({ file => inside(real_path(file), real) })
 }
 
-priv fn permit(desk: Desk, name: str, summary: str) needs { Front } fails { Refused } {
-    if desk.ask && !Front.approve(name, summary) {
-        fail Refused { why: "The person declined this. Ask what they would like instead." }
+/// Nobody gets the keys, not even with a yes. Everything else that Bloody keeps about itself is `mine`.
+priv fn Desk.guard(desk: Desk, path: str) -> bool needs { std.sys.Fs } fails { Refused } {
+    let real = real_path(path)
+    for secret in [desk.home.keys_path(), "${desk.home.keys_path()}.new", desk.home.token_path()] {
+        if inside(real_path(secret), real) { fail Refused { why: "This file holds the person's keys. No bot may use it." } }
     }
+    inside(real_path(desk.home.root), real)
 }
+
+/// How the answer to a bot begins after a "no".
+pub const DECLINED: str = "The person declined this"
+
+/// Asks if the rules and the mode of the bot want it, and fails if the person says no.
+priv fn permit(desk: Desk, move question: Question) needs { Front } fails { Refused } {
+    let ruling = if question.kind == "run" { judge(desk.rules, question.detail, desk.workspace) } else { Ruling.Open }
+    match ruling {
+        .Never => fail Refused { why: "The person's rules never allow this command. Do not look for a way around it." },
+        .Allow => return,
+        .Ask => question.strict = true,
+        .Open => {},
+    }
+    if !question.strict && (desk.mode == "auto" || (desk.mode == "edits" && question.kind == "change")) { return }
+    question.folder = desk.workspace.clone()
+    question.bot = desk.helper.clone()
+    let verdict = Front.approve(question)
+    if verdict.allow { return }
+    let instead = verdict.instead.trim()
+    fail Refused { why: if instead.is_empty() { "$DECLINED. Ask what they would like instead." } else { "$DECLINED and said: $instead" } }
+}
+
+/// Reads are free in the workspace and for files that the person sent along.
+priv fn permit_read(desk: Desk, tool: str, path: str) needs { std.sys.Fs, Front } fails { Refused } {
+    let mine = desk.guard(path)?
+    if desk.owns(path) || desk.was_given(path) { return }
+    let what = if tool == "read_file" { "Read ${name_of(path)}?" } else { "Look into ${name_of(path)}?" }
+    permit(desk, Question { tool: tool.clone(), kind: "outside", title: what, detail: path.clone(), path: path.clone(), strict: mine, why: "It is not in the folder of this session." })?
+}
+
+priv fn name_of(path: str) -> str { std.path.file_name(path.replace("\\", "/")) ?? path.clone() }
 
 priv fn io_reason(kind: std.sys.IoKind, path: str) -> str {
     match kind {
@@ -147,14 +266,34 @@ priv fn read_for_model(path: str) -> str needs { std.sys.Fs } fails { Refused } 
     }
 }
 
-priv fn write_for_model(path: str, text: str) needs { std.sys.Fs } fails { Refused } {
+/// Asks for a change with its comparison, makes it, and remembers what was there before.
+priv fn change_file(desk: Desk, tool: str, path: str, text: str, why: str) -> std.json.Value needs { std.sys.Fs, Front } fails { Refused } {
+    let mine = desk.guard(path)?
+    let there = std.sys.Fs.exists(path) ?? false
+    let before: Option<str> = if there { .Some(read_for_model(path)?) } else { .None }
+    let old = before ?? ""
+    let diff = compare(old, text)
+    if before is .Some(_) && old == text { return changed(0, 0) }
+    let owned = desk.owns(path)
+    permit(desk, Question {
+        tool: tool.clone(), kind: if owned { "change" } else { "outside" }, title: "${if there { "Change" } else { "Create" }} ${name_of(path)}?"
+        why: why.clone(), detail: path.clone(), path: path.clone(), diff: diff.clone(), strict: mine
+    })?
     try {
         let folder = std.path.parent(path) ?? ""
         if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+        if !desk.session.is_empty() { note_change(desk.base, desk.session, path, before, text)? }
         std.sys.Fs.write_atomic(path, text)?
-    } catch {
-        std.sys.IoError { kind, .. } => fail Refused { why: io_reason(kind, path) },
-    }
+    } catch { std.sys.IoError { kind, path: at } => fail Refused { why: io_reason(kind, at) } }
+    changed(diff.added, diff.removed)
+}
+
+priv fn changed(added: u64, removed: u64) -> std.json.Value {
+    let out = std.json.object()
+    out.push("ok", .Bool(true))
+    out.push("lines_added", count_value(added))
+    out.push("lines_removed", count_value(removed))
+    out.finish()
 }
 
 /// The start and end of long output, which usually hold what matters.
@@ -177,7 +316,7 @@ priv fn shell(command: str, workspace: str, timeout_seconds: u64) -> std.sys.Com
         shell
     }
     cmd.cwd = workspace.clone()
-    cmd.timeout_ns = std.num.clamp(timeout_seconds, 1, 600) * 1000000000
+    cmd.timeout_ns = timeout_seconds * 1000000000
     cmd
 }
 
@@ -187,9 +326,10 @@ priv fn count_value(n: u64) -> std.json.Value { .Number(std.json.Number { text: 
 priv fn run_command(desk: Desk, input: CommandInput) -> std.json.Value
     needs { std.sys.Process, Front } fails { Refused }
 {
-    permit(desk, "run_command", input.command)?
-    let done = std.sys.run_bytes(shell(input.command, desk.workspace, input.timeout_seconds), 4000000) catch {
-        std.sys.IoError { .. } => fail Refused { why: "The shell did not start." },
+    let timeout = std.num.clamp(input.timeout_seconds, 1, 600)
+    permit(desk, Question { tool: "run_command", kind: "run", title: "Run this command?", why: input.why.clone(), detail: input.command.clone(), timeout_s: timeout })?
+    let done = std.sys.run_bytes(shell(input.command, desk.workspace, timeout), 4000000) catch {
+        std.sys.IoError { .. } => fail Refused { why: "The shell did not start. Check that ${desk.workspace} still exists." },
     }
     let out = std.json.object()
     if done.status is .Code(code) { out.push("exit_code", count_value(code.to_u64())) }
@@ -202,7 +342,7 @@ priv fn run_command(desk: Desk, input: CommandInput) -> std.json.Value
 
 priv fn read_file(desk: Desk, input: ReadInput) -> std.json.Value needs { std.sys.Fs, Front } fails { Refused } {
     let path = desk.full(input.path)
-    if !desk.owns(path) { permit(desk, "read_file", "Read $path")? }
+    permit_read(desk, "read_file", path)?
     let text = read_for_model(path)?
     let start = text.floor_char_boundary(std.num.min(input.offset, text.len()))
     let end = text.floor_char_boundary(std.num.min(start + READ_LIMIT, text.len()))
@@ -214,7 +354,7 @@ priv fn read_file(desk: Desk, input: ReadInput) -> std.json.Value needs { std.sy
 
 priv fn list_files(desk: Desk, input: PathInput) -> std.json.Value needs { std.sys.Fs, Front } fails { Refused } {
     let path = desk.full(input.path)
-    if !desk.owns(path) { permit(desk, "list_files", "List $path")? }
+    permit_read(desk, "list_files", path)?
     let found = std.sys.Fs.list(path) catch {
         std.sys.IoError { kind, .. } => fail Refused { why: io_reason(kind, path) },
     }
@@ -227,17 +367,63 @@ priv fn list_files(desk: Desk, input: PathInput) -> std.json.Value needs { std.s
     out.finish()
 }
 
+/// Folders that hold what programs made, not what people wrote.
+priv const SKIPPED: [str; 11] = [".git", ".hg", ".blood", "node_modules", "target", "dist", "build", "out", ".next", ".venv", "__pycache__"]
+
+priv fn search_files(desk: Desk, input: FindInput) -> std.json.Value needs { std.sys.Fs, Front } fails { Refused } {
+    let root = desk.full(input.path)
+    permit_read(desk, "search_files", root)?
+    let wanted = std.text.ascii_lower_str(input.text)
+    if wanted.trim().is_empty() { fail Refused { why: "Say which text to find." } }
+    let hits: Vec<str> = []
+    let left: Vec<str> = [root.clone()]
+    let files: u64 = 0
+    let full = false
+    while !full {
+        let folder = left.pop() catch { NotFound { .. } => break }
+        for entry in std.sys.Fs.list(folder) ?? [] {
+            let path = std.path.join(folder, entry.name)
+            if entry.kind == .Dir {
+                if !one_of(SKIPPED[..], entry.name) { left.push(move path) }
+                continue
+            }
+            if entry.kind != .File || files >= 20000 { continue }
+            files += 1
+            let stat = std.sys.Fs.stat(path) catch { _ => continue }
+            if stat.len > 1000000 { continue }
+            // The files that hold keys, and those that are not text, are passed over in silence.
+            let _ = desk.guard(path) catch { Refused { .. } => continue }
+            let text = std.sys.Fs.read_text(path) catch { _ => continue }
+            if !std.text.ascii_lower_str(text).contains(wanted) { continue }
+            let lines = text.lines()
+            for i in 0..lines.len() {
+                if !std.text.ascii_lower_str(lines[i]).contains(wanted) { continue }
+                if hits.len() == 200 { full = true; break }
+                hits.push("${short_path(root, path)}:${i + 1}: ${one_line(lines[i], 200)}")
+            }
+            if full { break }
+        }
+    }
+    let out = std.json.object()
+    out.push("matches", count_value(hits.len()))
+    out.push("text", text_value(std.text.join(hits, "\n")))
+    if full || files >= 20000 { out.push("truncated", .Bool(true)) }
+    out.finish()
+}
+
 priv fn edit_file(desk: Desk, input: EditInput) -> std.json.Value needs { std.sys.Fs, Front } fails { Refused } {
     let path = desk.full(input.path)
-    if !desk.owns(path) { permit(desk, "edit_file", "Read $path")? }
+    permit_read(desk, "edit_file", path)?
     let text = read_for_model(path)?
-    let at = text.find(input.old) catch { NotFound { .. } => fail Refused { why: "The old text is not in $path." } }
-    if (try text.find_from(input.old, at + 1)) is .Ok(_) {
+    // Models write \n even for a file with Windows line ends.
+    let crlf = text.contains("\r\n") && !input.old.contains("\r\n")
+    let (old, new) = if crlf { (input.old.replace("\n", "\r\n"), input.new.replace("\n", "\r\n")) } else { (input.old.clone(), input.new.clone()) }
+    if old.is_empty() { fail Refused { why: "Say which text to replace." } }
+    let at = text.find(old) catch { NotFound { .. } => fail Refused { why: "The old text is not in $path." } }
+    if (try text.find_from(old, at + 1)) is .Ok(_) {
         fail Refused { why: "The old text appears more than once in $path. Include more of the lines around it." }
     }
-    permit(desk, "edit_file", "Edit $path\n\n- ${input.old}\n+ ${input.new}")?
-    write_for_model(path, "${text[0..at]}${input.new}${text[at + input.old.len()..text.len()]}")?
-    done()
+    change_file(desk, "edit_file", path, "${text[0..at]}$new${text[at + old.len()..text.len()]}", input.why)?
 }
 
 priv fn done() -> std.json.Value {
@@ -246,44 +432,76 @@ priv fn done() -> std.json.Value {
     out.finish()
 }
 
-priv fn note_reason(e: MemoryError) -> str {
-    match e {
-        .Full(limit) => "This book holds $limit bytes and is full. Forget something first.",
-        .NoMatch => "No note contains that text.",
-        .Io(path) => "Could not use $path.",
-    }
-}
-
-priv fn notebook(name: str) -> Notebook { if name == "user" { .User } else { .Memory } }
+priv fn notebook(name: str) -> Notebook { match name { "user" => .User, "work" => .Work, _ => .Own } }
 
 priv fn read_input<T: std.Json>(call: genai.ToolCall) -> T fails { Refused } {
     std.json.decode<T>(call.arguments) catch { bad => fail Refused { why: "Invalid arguments. Check `${bad.field ?? "the JSON"}`." } }
 }
 
+/// The time on the wall here.
+pub fn local_now() -> std.time.DateTime needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    std.time.local(now) ?? std.time.utc(now)
+}
+
+/// How far the clock on the wall is ahead of UTC, to the minute.
+pub fn zone_ms() -> i64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let here = std.time.local(now) ?? std.time.utc(now)
+    (minutes_of(here) - minutes_of(std.time.utc(now))) * 60000
+}
+
+priv fn minutes_of(at: std.time.DateTime) -> i64 {
+    std.time.days_from_civil(at.date) * 1440 + at.time.hour.to_u64().to_i64() * 60 + at.time.minute.to_u64().to_i64()
+}
+
+/// Today's date where the person is, such as "2026-12-26".
+pub fn today() -> str needs { std.sys.Clock } { std.time.format_date(local_now().date) }
+
+priv fn add_job(desk: Desk, input: JobInput) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, Front } fails { Refused } {
+    let .Some(at) = parse_clock(input.at) else { fail Refused { why: "Write the time like 08:00." } }
+    let now = std.sys.Clock.wall()
+    let job = Job { text: input.text.clone(), days: input.days.clone(), at: if input.days == "hourly" { at % 60 } else { at }, folder: desk.workspace.clone() }
+    let wrong = job_problem(job)
+    if !wrong.is_empty() { fail Refused { why: wrong } }
+    permit(desk, Question { tool: "add_job", title: "Do this by itself?", detail: "${job_when(job)}: ${job.text}", why: "You can change or stop it on the page of the bot." })?
+    save_job(desk.home, job, local_now(), "job-${now.ns / 1000000}") catch { std.sys.IoError { path, .. } => fail Refused { why: "Could not write $path." } }
+    done()
+}
+
+priv fn ask_bots(desk: Desk, call: genai.ToolCall) -> std.json.Value needs { Others } fails { Refused } {
+    let input = read_input<HelpInput>(call)?
+    if input.errands.is_empty() { fail Refused { why: "Name a bot and its task." } }
+    let answers = Others.help(desk, call.id, input.errands)
+    let out = std.json.object()
+    for i in 0..answers.len() { out.push("${i + 1}. ${input.errands[i].bot}", text_value(answers[i])) }
+    out.finish()
+}
+
 /// Runs one call. Every expected problem becomes a `Refused` that the model sees.
 pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
-    needs { std.sys.Fs, std.sys.Process, Front } fails { Refused }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, Others } fails { Refused }
 {
     match call.name {
         "list_files" => list_files(desk, read_input<PathInput>(call)?)?,
+        "search_files" => search_files(desk, read_input<FindInput>(call)?)?,
         "read_file" => read_file(desk, read_input<ReadInput>(call)?)?,
         "write_file" => {
             let input = read_input<WriteInput>(call)?
-            let path = desk.full(input.path)
-            permit(desk, "write_file", "Write $path (${input.content.len()} bytes)\n\n${clip(input.content, 4000)}")?
-            write_for_model(path, input.content)?
-            done()
+            change_file(desk, "write_file", desk.full(input.path), input.content, input.why)?
         },
         "edit_file" => edit_file(desk, read_input<EditInput>(call)?)?,
         "run_command" => run_command(desk, read_input<CommandInput>(call)?)?,
+        "add_job" => add_job(desk, read_input<JobInput>(call)?)?,
+        "ask_bots" => ask_bots(desk, call)?,
         "remember" => {
             let input = read_input<NoteInput>(call)?
-            remember(desk.home, notebook(input.book), input.text) catch { e => fail Refused { why: note_reason(e) } }
+            remember(desk.home, notebook(input.book), input.text, today()) catch { e => fail Refused { why: e.explain() } }
             done()
         },
         "forget" => {
             let input = read_input<NoteInput>(call)?
-            let removed = forget(desk.home, notebook(input.book), input.text) catch { e => fail Refused { why: note_reason(e) } }
+            let removed = forget(desk.home, notebook(input.book), input.text) catch { e => fail Refused { why: e.explain() } }
             let out = std.json.object()
             out.push("removed", count_value(removed))
             out.finish()
@@ -297,7 +515,7 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
         "save_skill" => {
             let input = read_input<SkillInput>(call)?
             if !valid_skill_name(input.name) { fail Refused { why: "Use lowercase letters, digits and hyphens in a skill name." } }
-            permit(desk, "save_skill", "Save skill ${input.name}: ${input.description}\n\n${clip(input.body, 4000)}")?
+            permit(desk, Question { tool: "save_skill", title: "Save the skill ${input.name}?", why: input.description.clone(), detail: clip(input.body, 4000) })?
             save_skill(desk.home, input.name, input.description, input.body) catch {
                 std.sys.IoError { path, .. } => fail Refused { why: "Could not write $path." },
             }
@@ -308,25 +526,35 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
             let hits = search_sessions(desk.home, input.query, 20) catch {
                 std.sys.IoError { path, .. } => fail Refused { why: "Could not read $path." },
             }
-            text_value(std.text.join(["[${hit.session}] ${hit.text}" for hit in hits], "\n"))
+            text_value(std.text.join(["[${hit.title}] ${hit.text}" for hit in hits], "\n"))
         },
         _ => fail Refused { why: "There is no tool named ${call.name}." },
     }
 }
 
-/// A short label for progress lines, such as the command or the path.
-pub fn call_label(call: genai.ToolCall) -> str {
+/// A short label for a step, such as the command, or the path below the workspace.
+pub fn call_label(call: genai.ToolCall, workspace: str) -> str {
     let input = std.json.Value.parse(call.arguments) catch { std.json.Bad { .. } => return "" }
     for key in ["command", "path", "name", "query", "text"] {
-        if input.get_view(key) is .Some(value) { return one_line(value.as_str() ?? "", 120) }
+        let .Some(value) = input.get_view(key) else { continue }
+        // Where a search looked says less than what it looked for.
+        if key == "path" && call.name == "search_files" { continue }
+        let text = plain(value.as_str() ?? "")
+        if key == "path" && std.path.is_abs(text) { text = short_path(workspace, text) }
+        if key == "path" && (text == "." || text == "./" || text.is_empty()) { let parts = workspace.replace("\\", "/").split("/"); text = parts[parts.len() - 1].clone() }
+        return one_line(text, 160)
     }
     ""
 }
 
-pub layer DeskTools(desk: Desk): genai.Tools needs { std.sys.Fs, std.sys.Process, Front } {
+pub layer DeskTools(desk: Desk): genai.Tools needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, Others } {
     fn execute(call: genai.ToolCall) -> str fails { genai.Error } {
         if Front.cancelled() { fail .Cancelled }
-        Front.on_tool(call.name, call_label(call))
+        let start = std.sys.Clock.wall().ns / 1000000
+        // The bots that help have steps of their own.
+        let quiet = call.name == "ask_bots"
+        let step = Step { id: call.id.clone(), name: call.name.clone(), label: call_label(call, desk.workspace), at_ms: start }
+        if !quiet { Front.on_step(desk.branch, step) }
         let value = run_tool(desk, call) catch {
             Refused { why } => {
                 let out = std.json.object()
@@ -334,6 +562,16 @@ pub layer DeskTools(desk: Desk): genai.Tools needs { std.sys.Fs, std.sys.Process
                 out.finish()
             },
         }
-        value.encode()
+        let json = value.encode()
+        if quiet { return json }
+        let (output, failed) = output_of(json)
+        step.output = move output
+        step.failed = failed
+        step.over = true
+        step.ms = std.num.max(std.sys.Clock.wall().ns / 1000000 - start, 0).to_u64()
+        step.added = (value.get("lines_added") ?? .Null).as_u64() ?? 0
+        step.removed = (value.get("lines_removed") ?? .Null).as_u64() ?? 0
+        Front.on_step(desk.branch, step)
+        json
     }
 }

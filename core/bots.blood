@@ -1,0 +1,247 @@
+namespace bloody
+
+/// The bot that is always there. It keeps its files in the home folder itself.
+pub const FIRST_BOT: str = "bloody"
+
+/// Every shape a bot can have. The front ends draw them.
+pub const SHAPES: [str; 8] = ["drop", "legs", "splat", "puddle", "cell", "pill", "tile", "twin"]
+
+priv const NAME_LIMIT: u64 = 24
+
+priv fn one_of(words: [str], word: str) -> bool {
+    for known in words { if known == word { return true } }
+    false
+}
+
+/// One bot. Its instructions, memory, sessions and jobs are files next to this one.
+@derive(std.Json, Eq)
+pub struct Bot {
+    pub id: str = "",
+    pub name: str = "",
+    pub shape: str = "drop",
+    /// What it is for, in a few words.
+    pub job: str = "",
+    /// Its own model. All three are "" when it uses the one that every bot has.
+    pub provider: str = "",
+    pub base_url: str = "",
+    pub model: str = "",
+    /// Like `Config.approvals`, or "" to do what every bot does.
+    pub approvals: str = "",
+    /// Where its new sessions start, or "".
+    pub folder: str = "",
+    /// Skills that it does not get.
+    pub skills_off: Vec<str> = [],
+    pub made_ms: i64 = 0,
+}
+
+pub enum BotError {
+    /// What is wrong with a name or a choice, in one sentence.
+    Bad { why: str },
+    Io { path: str },
+}
+
+pub fn BotError.explain(e: BotError) -> str {
+    match e {
+        .Bad(why) => why.clone(),
+        .Io(path) => "Could not use $path.",
+    }
+}
+
+/// A start for a new bot.
+pub struct Template {
+    pub title: str,
+    pub name: str,
+    pub shape: str,
+    pub job: str,
+    pub soul: str,
+}
+
+pub fn templates() -> Vec<Template> {
+    [
+        Template {
+            title: "Coder", name: "Patch", shape: "legs", job: "Writes and fixes code"
+            soul: "Read the code around a change before you touch it. Write the test first, then the fix. Keep changes small and in the style that is already there. Never commit unless I ask. If a test fails twice for the same reason, stop and tell me."
+        }
+        Template {
+            title: "Reviewer", name: "Echo", shape: "twin", job: "Reads what I wrote"
+            soul: "Read what I wrote as a stranger would, and tell me what is unclear or wrong. Name the place and say why it matters. Do not rewrite it, and do not praise it."
+        }
+        Template {
+            title: "Researcher", name: "Scout", shape: "cell", job: "Finds things out"
+            soul: "Find out before you answer. Look at more than one source, say where each fact comes from, and separate what you found from what you think. Start with the answer in one sentence."
+        }
+        Template {
+            title: "Night watch", name: "Vesper", shape: "puddle", job: "Checks while I am away"
+            soul: "Check what I ask and touch nothing. Tell me only what changed or broke, in a few lines. If all is well, say so in one sentence."
+        }
+    ]
+}
+
+/// The ID that a name gives: lowercase letters and digits joined by hyphens.
+pub fn bot_id_of(name: str) -> str {
+    let id = ""
+    let lower = std.text.ascii_lower_str(name)
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { id.push(lower[i..i + 1]) }
+        else if !id.is_empty() && !id.ends_with("-") { id.push("-") }
+    }
+    if id.ends_with("-") { id[0..id.len() - 1].clone() } else { id }
+}
+
+pub fn valid_bot_id(id: str) -> bool { valid_skill_name(id) }
+
+priv fn save_json<T: std.Json>(path: str, value: T) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode(value)
+    std.sys.Fs.write_atomic(path, "${std.json.format_pretty(text) ?? text}\n")?
+}
+
+/// The open bot of this home. The first bot exists even without a file.
+pub fn load_bot(home: Home) -> Option<Bot> needs { std.sys.Fs } {
+    let text = read_or_empty(home.bot_path()) ?? ""
+    let bot = std.json.decode<Bot>(text) catch {
+        _ => if home.bot.is_empty() { Bot { name: "Bloody", job: "Anything" } } else { return .None },
+    }
+    bot.id = home.bot_id()
+    if bot.name.is_empty() { bot.name = bot.id.clone() }
+    if !one_of(SHAPES[..], bot.shape) { bot.shape = "drop" }
+    .Some(move bot)
+}
+
+/// Every bot, the first one first and then by age.
+pub fn list_bots(home: Home) -> Vec<Bot> needs { std.sys.Fs } {
+    let rest: Vec<Bot> = []
+    for entry in std.sys.Fs.list("${home.root}/bots") ?? [] {
+        if entry.kind != .Dir || entry.name == FIRST_BOT || !valid_bot_id(entry.name) { continue }
+        if load_bot(home.of(entry.name)) is .Some(bot) { rest.push(bot.clone()) }
+    }
+    rest.sort_by { a, b => a.made_ms.cmp(b.made_ms) }
+    let all: Vec<Bot> = []
+    if load_bot(home.of(FIRST_BOT)) is .Some(first) { all.push(first.clone()) }
+    for bot in rest { all.push(bot.clone()) }
+    all
+}
+
+/// The bot that a person or a model calls by its name or ID.
+pub fn find_bot(bots: Vec<Bot>, name: str) -> Option<Bot> {
+    let wanted = std.text.ascii_lower_str(name.trim())
+    if wanted.starts_with("@") { wanted = wanted[1..wanted.len()].clone() }
+    for bot in bots { if bot.id == wanted || std.text.ascii_lower_str(bot.name) == wanted { return .Some(bot.clone()) } }
+    .None
+}
+
+/// One sentence if a bot cannot have this name, else "".
+pub fn name_problem(bots: Vec<Bot>, id: str, name: str) -> str {
+    let clean = name.trim()
+    if clean.is_empty() { return "Give it a name." }
+    if clean.len() > NAME_LIMIT { return "Keep the name under $NAME_LIMIT letters." }
+    let key = bot_id_of(clean)
+    if key.is_empty() { return "Use at least one letter from a to z, or a digit." }
+    for bot in bots {
+        if bot.id != id && (bot.id == key || bot_id_of(bot.name) == key) { return "There is already a bot named ${bot.name}." }
+    }
+    ""
+}
+
+/// Checks and saves the settings of a bot that exists.
+pub fn save_bot(home: Home, bot: Bot) needs { std.sys.Fs } fails { BotError } {
+    let wrong = name_problem(list_bots(home), bot.id, bot.name)
+    if !wrong.is_empty() { fail .Bad(wrong) }
+    if !one_of(SHAPES[..], bot.shape) { fail .Bad("There is no shape ${bot.shape}.") }
+    if !bot.approvals.is_empty() && !valid_approvals(bot.approvals) { fail .Bad("There is no permission ${bot.approvals}.") }
+    let next = Bot { name: bot.name.trim(), job: one_line(bot.job, 80), ..bot.clone() }
+    save_json(home.of(bot.id).bot_path(), next) catch { std.sys.IoError { path, .. } => fail .Io(path.clone()) }
+}
+
+/// Makes a new bot from these settings and instructions, and returns it with its ID.
+pub fn make_bot(home: Home, bot: Bot, soul: str, now_ms: i64) -> Bot needs { std.sys.Fs } fails { BotError } {
+    let wrong = name_problem(list_bots(home), "", bot.name)
+    if !wrong.is_empty() { fail .Bad(wrong) }
+    let made = Bot { id: bot_id_of(bot.name), made_ms: now_ms, ..bot.clone() }
+    let own = home.of(made.id)
+    try {
+        own.prepare()?
+        std.sys.Fs.write_atomic(own.soul_path(), "${soul.trim()}\n")?
+    } catch { std.sys.IoError { path, .. } => fail .Io(path.clone()) }
+    save_bot(home, made)?
+    made
+}
+
+/// A second bot with the same settings, instructions and memory, but no sessions.
+pub fn copy_bot(home: Home, id: str, now_ms: i64) -> Bot needs { std.sys.Fs } fails { BotError } {
+    let from = home.of(id)
+    let .Some(bot) = load_bot(from) else { fail .Bad("There is no bot $id.") }
+    let bots = list_bots(home)
+    let name = ""
+    for n in 2..100u64 {
+        name = "${bot.name} $n"
+        if name_problem(bots, "", name).is_empty() { break }
+    }
+    try {
+        let made = make_bot(home, Bot { name, ..bot.clone() }, soul_text(from)?, now_ms)?
+        std.sys.Fs.write_atomic(Notebook.Own.path(home.of(made.id)), read_notebook(from, .Own)?)?
+        made
+    } catch { std.sys.IoError { path, .. } => fail .Io(path.clone()), e => fail e }
+}
+
+/// Moves a bot with all its files to the trash, and returns the name of that folder.
+pub fn delete_bot(home: Home, id: str, now_ms: i64) -> str needs { std.sys.Fs } fails { BotError } {
+    if id == FIRST_BOT { fail .Bad("Bloody is always there. You can change everything about it.") }
+    if !valid_bot_id(id) { fail .Bad("There is no bot $id.") }
+    let place = "bot-$id-$now_ms"
+    try {
+        std.sys.Fs.make_dir_all(home.trash_dir())?
+        std.sys.Fs.rename(home.of(id).own(), "${home.trash_dir()}/$place")?
+    } catch { std.sys.IoError { path, .. } => fail .Io(path.clone()) }
+    place
+}
+
+/// Brings a deleted bot back, unless a new one has taken its place.
+pub fn restore_bot(home: Home, id: str, place: str) needs { std.sys.Fs } fails { BotError } {
+    if !valid_bot_id(id) || !place.starts_with("bot-$id-") || !valid_skill_name(place) { fail .Bad("There is no deleted bot $id.") }
+    if load_bot(home.of(id)) is .Some(_) { fail .Bad("There is a new bot with this name.") }
+    std.sys.Fs.rename("${home.trash_dir()}/$place", home.of(id).own()) catch { std.sys.IoError { path, .. } => fail .Io(path.clone()) }
+}
+
+pub const DEFAULT_SOUL: str = "Be direct and brief. Use tools to find out instead of guessing, and say plainly what you did and what failed."
+
+/// The instructions of the open bot.
+pub fn soul_text(home: Home) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = read_or_empty(home.soul_path())?.trim()
+    if text.is_empty() && home.bot.is_empty() { DEFAULT_SOUL.clone() } else { text }
+}
+
+pub fn save_soul(home: Home, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(home.soul_path(), "${text.trim()}\n")?
+}
+
+/// The settings that count for one bot: its own where it has any, else those of every bot.
+pub fn Config.for_bot(config: Config, bot: Bot) -> Config {
+    let own = config.clone()
+    if !bot.model.is_empty() {
+        if bot.provider != config.provider { own.api_key_env = "" }
+        own.provider = bot.provider.clone()
+        own.model = bot.model.clone()
+        if bot.provider == "compatible" && !bot.base_url.is_empty() { own.base_url = bot.base_url.clone() }
+    }
+    if !bot.approvals.is_empty() { own.approvals = bot.approvals.clone() }
+    own
+}
+
+/// Reads the settings for the open bot of this home.
+pub fn bot_config(home: Home) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    Config.load(home)?.for_bot(load_bot(home) ?? Bot {})
+}
+
+/// The short name of a permission mode.
+pub fn approvals_name(mode: str) -> str {
+    match mode { "edits" => "Edits freely", "auto" => "Never asks", _ => "Asks first" }
+}
+
+pub fn approvals_note(mode: str) -> str {
+    match mode {
+        "edits" => "Changes files in its folder. Asks before commands.",
+        "auto" => "Does everything with your rights. For folders you can lose.",
+        _ => "Reads freely. Asks before every change and command.",
+    }
+}

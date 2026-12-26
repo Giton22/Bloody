@@ -1,7 +1,12 @@
 namespace bloody
 
 @derive(std.Json, Copy, Eq)
-pub enum Speaker { User, Agent }
+pub enum Speaker {
+    User,
+    Agent,
+    /// A line about the session itself. The model never sees it as it is.
+    Note,
+}
 
 /// One tool call that the model made.
 @derive(std.Json, Eq)
@@ -20,20 +25,80 @@ pub struct SavedResult {
     pub json: str,
 }
 
+/// A file that a person sent along.
+@derive(std.Json, Eq)
+pub struct Attached {
+    pub path: str,
+    pub name: str,
+    /// The media type of a picture that the model gets to see, or "" for a file that it reads with a tool.
+    pub picture: str = "",
+}
+
+/// The media type of a picture that models can see, or "" for any other file.
+pub fn picture_type(path: str) -> str {
+    let parts = std.text.ascii_lower_str(path).split(".")
+    match parts[parts.len() - 1] { "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "webp" => "image/webp", "gif" => "image/gif", _ => "" }
+}
+
+/// The first sentence of a text, without its period, short enough for one line.
+pub fn first_sentence(text: str) -> str {
+    let line = one_line(text, 80)
+    let end = line.find(". ") ?? line.len()
+    let first = line[0..end].clone()
+    if first.ends_with(".") { first[0..first.len() - 1].clone() } else { first }
+}
+
+/// How a turn ended, with everything it did.
+@derive(std.Json, Eq)
+pub struct TurnEnd {
+    /// "done", "stopped" or "failed".
+    pub state: str = "done",
+    pub error: str = "",
+    pub ms: u64 = 0,
+    pub model: str = "",
+    pub steps: Vec<Step> = [],
+}
+
 /// One line of a session file.
 @derive(std.Json, Eq)
 pub struct Entry {
     pub speaker: Speaker,
     pub at_ms: i64 = 0,
     pub text: str = "",
+    /// What the model thought before it answered. DeepSeek and Kimi want it back with the calls.
+    pub thought: str = "",
     pub calls: Vec<SavedCall> = [],
     pub results: Vec<SavedResult> = [],
+    pub files: Vec<Attached> = [],
+    /// The folder that this message was about.
+    pub folder: str = "",
+    /// True if a job sent the message.
+    pub by_itself: bool = false,
+    /// A name for the session, in a note.
+    pub title: str = "",
+    /// The end of the turn before it, in a note.
+    pub end: Option<TurnEnd> = .None,
 }
 
+/// How many steps a session took on one day, counted from 1970.
+@derive(std.Json, Eq)
+pub struct DayCount { pub day: i64, pub steps: u64 }
+
+@derive(std.Json, Eq)
 pub struct SessionInfo {
     pub id: str,
     pub title: str,
     pub updated_ms: i64,
+    pub folder: str = "",
+    /// The start of the last answer, or why there is none.
+    pub last: str = "",
+    /// How the last turn ended, like `TurnEnd.state`.
+    pub state: str = "",
+    pub by_itself: bool = false,
+    pub days: Vec<DayCount> = [],
+    /// The size and time of the file that this was read from.
+    pub size: u64 = 0,
+    pub modified: i64 = 0,
 }
 
 /// What a person typed, as opposed to tool results sent in the user role.
@@ -76,7 +141,10 @@ pub fn append_entries(home: Home, id: str, entries: Vec<Entry>) needs { std.sys.
         lines.push(std.json.encode(entry))
         lines.push("\n")
     }
-    let fd = std.sys.Fs.open(session_path(home, id)?, .Append)?
+    let path = session_path(home, id)?
+    // The first session of a bot makes the folder.
+    std.sys.Fs.make_dir_all(home.sessions_dir())?
+    let fd = std.sys.Fs.open(path, .Append)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, lines)?
 }
@@ -98,53 +166,192 @@ pub fn one_line(text: str, limit: u64) -> str {
     "${flat[0..flat.floor_char_boundary(limit)]}…"
 }
 
-/// Every session, newest first.
+/// What a list shows about a session.
+pub fn describe(id: str, entries: Vec<Entry>) -> SessionInfo {
+    let info = SessionInfo { id: id.clone(), title: "", updated_ms: 0 }
+    let named = ""
+    let days: Map<i64, u64> = Map.new()
+    for entry in entries {
+        if entry.at_ms > info.updated_ms { info.updated_ms = entry.at_ms }
+        if entry.is_prompt() {
+            if info.title.is_empty() {
+                info.title = one_line(if entry.text.trim().is_empty() && !entry.files.is_empty() { entry.files[0].name.clone() } else { capital(entry.text.trim()) }, 60)
+                info.by_itself = entry.by_itself
+            }
+            if !entry.folder.is_empty() { info.folder = entry.folder.clone() }
+            info.last = ""
+            info.state = ""
+        }
+        if !entry.title.is_empty() { named = entry.title.clone() }
+        if entry.speaker == .Agent && !entry.text.is_empty() { info.last = first_words(entry.text) }
+        let steps: u64 = 0
+        if entry.end is .Some(end) {
+            info.state = end.state.clone()
+            if end.state == "failed" { info.last = one_line(end.error, 100) } else if end.state == "stopped" { info.last = "Stopped" }
+            steps = count_steps(end.steps)
+        }
+        if steps > 0 {
+            let day = entry.at_ms / 86400000
+            days.insert(day, (days.lookup(day) ?? 0) + steps)
+        }
+    }
+    if !named.is_empty() { info.title = named }
+    if info.title.is_empty() { info.title = "Untitled" }
+    days.for_each { day, steps => info.days.push(DayCount { day, steps }) }
+    info
+}
+
+/// The first line of an answer that says something, without Markdown.
+priv fn first_words(text: str) -> str {
+    for passage in passages(clip(text, 1200)) { if passage.shape != .Code && passage.shape != .Table { return one_line(passage.text, 100) } }
+    one_line(text, 100)
+}
+
+priv fn index_path(home: Home) -> str { "${home.sessions_dir()}/index.json" }
+
+/// Every session of the open bot, newest first. Only files that changed since the last time are read.
 pub fn list_sessions(home: Home) -> Vec<SessionInfo> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let known: Map<str, SessionInfo> = Map.new()
+    let old = std.json.decode<Vec<SessionInfo>>(read_or_empty(index_path(home))?) ?? []
+    for info in old { known.insert(info.id.clone(), info.clone()) }
     let found: Vec<SessionInfo> = []
+    let fresh = false
+    let empty: u64 = 0
     for file in std.sys.Fs.list(home.sessions_dir())? {
         if !file.name.ends_with(".jsonl") { continue }
         let id = file.name[0..file.name.len() - 6].clone()
         if !valid_session_id(id) { continue }
-        let entries = load_entries(home, id)?
-        if entries.is_empty() { continue }
-        let title = "Untitled"
-        for entry in entries {
-            if entry.is_prompt() { title = one_line(entry.text, 60); break }
+        let stat = std.sys.Fs.stat(session_path(home, id)?)?
+        if known.lookup(id) is .Some(info) && info.size == stat.len && info.modified == stat.modified.ns {
+            found.push(info.clone())
+            continue
         }
-        found.push(SessionInfo { id, title, updated_ms: entries[entries.len() - 1].at_ms })
+        let entries = load_entries(home, id)?
+        if entries.is_empty() { empty += 1; continue }
+        found.push(SessionInfo { size: stat.len, modified: stat.modified.ns, ..describe(id, entries) })
+        fresh = true
     }
     found.sort_by { a, b => b.updated_ms.cmp(a.updated_ms) }
+    // The list only saves time, so it does not matter if it cannot be kept.
+    if fresh || found.len() != old.len() { let _ = try std.sys.Fs.write_atomic(index_path(home), std.json.encode(found)) }
     found
 }
 
-pub struct Hit {
-    pub session: str,
-    pub text: str,
+/// The text with a capital letter at the start.
+pub fn capital(text: str) -> str { if !text.is_empty() && text.byte(0) >= 97 && text.byte(0) <= 122 { let first = std.text.ascii_upper_str(text[0..1].clone()); "$first${text[1..text.len()]}" } else { text.clone() } }
+
+/// Gives a session another name.
+pub fn rename_session(home: Home, id: str, title: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let clean = one_line(plain(title), 80)
+    if clean.is_empty() || load_entries(home, id)?.is_empty() { return }
+    append_entries(home, id, [Entry { speaker: .Note, title: clean }])?
 }
 
-/// Finds past messages that contain every word of the query, newest session first.
-pub fn search_sessions(home: Home, query: str, limit: u64) -> Vec<Hit> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let words = [word.clone() for word in std.text.ascii_lower_str(query).split(" ") if !word.is_empty()]
+/// Moves a session to the trash.
+pub fn delete_session(home: Home, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = session_path(home, id)?
+    std.sys.Fs.make_dir_all(home.trash_dir())?
+    std.sys.Fs.rename(path, "${home.trash_dir()}/$id.jsonl")?
+}
+
+pub fn restore_session(home: Home, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = session_path(home, id)?
+    let old = "${home.trash_dir()}/$id.jsonl"
+    // Whatever was said in the meantime comes after it.
+    let more = if std.sys.Fs.exists(path)? { std.sys.Fs.read(path)? } else { [] }
+    if !more.is_empty() {
+        let all = std.sys.Fs.read(old)?
+        for byte in more { all.push(byte) }
+        std.sys.Fs.write(old, all)?
+    }
+    std.sys.Fs.rename(old, path)?
+}
+
+/// Takes the last message away, with everything that came of it. Files stay as they are.
+pub fn rewind_session(home: Home, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = load_entries(home, id)?
+    let last = entries.len()
+    for i in 0..entries.len() { if entries[i].is_prompt() { last = i } }
+    if last == entries.len() { return }
+    let text = ""
+    for i in 0..entries.len() {
+        // The name of the session stays, unless this was its only message.
+        if i < last || (!entries[i].title.is_empty() && count_turns(entries) > 1) { text.push("${std.json.encode(Entry { end: if i < last { entries[i].end.clone() } else { .None }, ..entries[i].clone() })}\n") }
+    }
+    std.sys.Fs.write_atomic(session_path(home, id)?, text)?
+}
+
+/// The steps of each of the last `count` days, the newest day last.
+pub fn activity(sessions: Vec<SessionInfo>, now_ms: i64, count: u64) -> Vec<u64> {
+    let today = now_ms / 86400000
+    let days: Vec<u64> = [0 for _ in 0..count]
+    for info in sessions {
+        for day in info.days {
+            let age = today - day.day
+            if age >= 0 && age < count.to_i64() { days[count - 1 - age.to_u64()] += day.steps }
+        }
+    }
+    days
+}
+
+@derive(std.Json, Eq)
+pub struct Hit {
+    pub bot: str = "",
+    pub session: str,
+    /// The name of the session.
+    pub title: str = "",
+    /// The words around what was found.
+    pub text: str,
+    pub updated_ms: i64 = 0,
+}
+
+/// The words of a query in lowercase.
+pub fn query_words(query: str) -> Vec<str> { [word.clone() for word in std.text.ascii_lower_str(query).split(" ") if !word.is_empty()] }
+
+/// Finds past messages of the open bot that contain every word of the query, newest session first.
+pub fn search_sessions(home: Home, query: str, limit: u64, width: u64 = 400) -> Vec<Hit> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let words = query_words(query)
     let hits: Vec<Hit> = []
     if words.is_empty() { return hits }
     for info in list_sessions(home)? {
         for entry in load_entries(home, info.id)? {
             if hits.len() >= limit { return hits }
-            if entry.text.is_empty() { continue }
+            if entry.text.is_empty() || entry.speaker == .Note { continue }
             let text = std.text.ascii_lower_str(entry.text)
             if words.all({ word => text.contains(word) }) {
-                hits.push(Hit { session: info.id.clone(), text: one_line(entry.text, 400) })
+                hits.push(Hit { bot: home.bot_id(), session: info.id.clone(), title: info.title.clone(), text: around(entry.text, text.find(words[0]) ?? 0, width), updated_ms: info.updated_ms })
             }
         }
     }
     hits
 }
 
+/// A piece of `text` with the byte at `at` near its start.
+priv fn around(text: str, at: u64, width: u64) -> str {
+    if text.len() <= width { return one_line(text, width) }
+    let start = text.floor_char_boundary(if at > width / 3 { at - width / 3 } else { 0 })
+    // It starts with a whole word if there is one soon.
+    if start > 0 { if (try text.find_from(" ", start)) is .Ok(space) && space < at { start = space + 1 } }
+    let piece = one_line(text[start..text.len()], width)
+    if start > 0 { "…$piece" } else { piece }
+}
+
 priv fn Entry.size(entry: Entry) -> u64 {
-    let size = entry.text.len()
+    let size = entry.text.len() + entry.thought.len()
     for call in entry.calls { size += call.arguments.len() }
     for result in entry.results { size += result.json.len() }
     size
+}
+
+/// What the model is told about a turn that did not finish.
+priv fn TurnEnd.report(end: TurnEnd) -> str {
+    let parts: Vec<str> = []
+    for step in end.steps {
+        if step.name.is_empty() { if !step.text.trim().is_empty() { parts.push(step.text.trim()) } }
+        else { parts.push("[${tool_title(step.name, false)} ${step.label}${if step.failed { ", which failed" } else { "" }}]") }
+    }
+    parts.push(if end.state == "stopped" { "[The person stopped this turn here.]" } else { "[This turn ended here with an error.]" })
+    std.text.join(parts, "\n\n")
 }
 
 /// The newest entries that fit in `limit` characters. It starts at something the
@@ -162,9 +369,21 @@ pub fn recent_entries(entries: Vec<Entry>, limit: u64) -> Vec<Entry> {
     [entries[k].clone() for k in start..entries.len()]
 }
 
-pub fn to_messages(entries: Vec<Entry>) -> Vec<genai.Message> {
+/// A message with the paths of the files that came with it. Pictures go along on their own.
+priv fn with_files(entry: Entry) -> str {
+    let paths = ["- ${file.path}" for file in entry.files if file.picture.is_empty()]
+    if paths.is_empty() { return entry.text.clone() }
+    "${entry.text}\n\nAttached files. You may read them without asking:\n${std.text.join(paths, "\n")}"
+}
+
+/// `thoughts` is for a provider that can take them back.
+pub fn to_messages(entries: Vec<Entry>, thoughts: bool) -> Vec<genai.Message> {
     let messages: Vec<genai.Message> = []
     for entry in entries {
+        if entry.speaker == .Note {
+            if entry.end is .Some(end) && end.state != "done" { messages.push(genai.Message { role: .Assistant, text: end.report() }) }
+            continue
+        }
         let calls = [genai.ToolCall {
             id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
             thought_signature: call.signature.clone(),
@@ -172,9 +391,14 @@ pub fn to_messages(entries: Vec<Entry>) -> Vec<genai.Message> {
         let results = [genai.ToolResult {
             id: result.id.clone(), name: result.name.clone(), json: result.json.clone(),
         } for result in entry.results]
+        let response_text: Vec<genai.ResponseText> = []
+        if thoughts && !entry.thought.is_empty() {
+            response_text.push(genai.ResponseText { text: entry.thought.clone(), reasoning_provider: .Some("compatible"), after_calls: 0 })
+            if !entry.text.is_empty() { response_text.push(genai.ResponseText { text: entry.text.clone(), after_calls: 0 }) }
+        }
         messages.push(genai.Message {
             role: if entry.speaker == .User { genai.Role.User } else { genai.Role.Assistant },
-            text: entry.text.clone(), calls, results,
+            text: with_files(entry), calls, results, response_text,
         })
     }
     messages
@@ -190,9 +414,11 @@ pub fn from_messages(messages: Vec<genai.Message>, from: u64, at_ms: i64) -> Vec
         let results = [SavedResult {
             id: result.id.clone(), name: result.name.clone(), json: result.json.clone(),
         } for result in messages[i].results]
+        let thought = ""
+        for item in messages[i].response_text { if item.reasoning_provider == .Some("compatible") { thought.push(item.text) } }
         entries.push(Entry {
             speaker: if messages[i].role == .User { Speaker.User } else { Speaker.Agent },
-            at_ms, text: messages[i].text.clone(), calls, results,
+            at_ms, text: messages[i].text.clone(), thought, calls, results,
         })
     }
     entries

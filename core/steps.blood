@@ -1,0 +1,115 @@
+/// What a turn does, piece by piece. A running turn collects these, and a finished one keeps them.
+namespace bloody
+
+/// A piece of text or one tool call.
+@derive(std.Json, Eq)
+pub struct Step {
+    pub id: str,
+    /// The tool, or "" for text.
+    pub name: str = "",
+    pub text: str = "",
+    /// What the tool worked on, such as a path or a command.
+    pub label: str = "",
+    /// What came out, for a person to read.
+    pub output: str = "",
+    pub failed: bool = false,
+    pub over: bool = false,
+    pub at_ms: i64 = 0,
+    pub ms: u64 = 0,
+    /// Lines that a change added and removed.
+    pub added: u64 = 0,
+    pub removed: u64 = 0,
+    /// The bot that was asked for help, and what it did.
+    pub bot: str = "",
+    pub inner: Vec<Step> = [],
+}
+
+/// The tool that hands work to another bot.
+pub const HELP: str = "ask_bot"
+
+pub fn count_steps(steps: Vec<Step>) -> u64 {
+    let n: u64 = 0
+    for step in steps { if !step.name.is_empty() { n += 1 + count_steps(step.inner) } }
+    n
+}
+
+priv fn close_text(mut steps: Vec<Step>, now_ms: i64) {
+    let last = steps.len()
+    if last > 0 && steps[last - 1].name.is_empty() && !steps[last - 1].over {
+        steps[last - 1].over = true
+        steps[last - 1].ms = std.num.max(now_ms - steps[last - 1].at_ms, 0).to_u64()
+    }
+}
+
+priv fn push_text(mut steps: Vec<Step>, delta: str, now_ms: i64) {
+    let last = steps.len()
+    if last > 0 && steps[last - 1].name.is_empty() && !steps[last - 1].over { steps[last - 1].text.push(delta) }
+    else { steps.push(Step { id: "t$last", text: delta.clone(), at_ms: now_ms }) }
+}
+
+priv fn put_step(mut steps: Vec<Step>, step: Step, now_ms: i64) {
+    for i in 0..steps.len() {
+        if steps[i].id == step.id && !step.id.is_empty() {
+            let inner = std.mem.take(mut steps[i].inner)
+            let began = steps[i].at_ms
+            steps[i] = step.clone()
+            // The work began when the person allowed it, see `resume_steps`.
+            if began > step.at_ms {
+                steps[i].at_ms = began
+                if step.over { steps[i].ms = std.num.max(now_ms - began, 0).to_u64() }
+            }
+            if steps[i].inner.is_empty() { steps[i].inner = move inner }
+            return
+        }
+    }
+    close_text(mut steps, now_ms)
+    steps.push(step.clone())
+}
+
+priv fn find_step(steps: Vec<Step>, id: str) -> Option<u64> {
+    for i in 0..steps.len() { if steps[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Adds text to a turn. `branch` is the step of the bot that wrote it, or "".
+pub fn add_text(mut steps: Vec<Step>, branch: str, delta: str, now_ms: i64) {
+    if branch.is_empty() { push_text(mut steps, delta, now_ms) }
+    else if find_step(steps, branch) is .Some(i) { push_text(mut steps[i].inner, delta, now_ms) }
+}
+
+/// Adds a step, or replaces the one with the same ID.
+pub fn add_step(mut steps: Vec<Step>, branch: str, step: Step, now_ms: i64) {
+    if branch.is_empty() { put_step(mut steps, step, now_ms) }
+    else if find_step(steps, branch) is .Some(i) { put_step(mut steps[i].inner, step, now_ms) }
+}
+
+/// Starts the clock of what `bot` does now once more, so the time that a question waited does not
+/// count as work. `bot` is "" for the bot of the turn.
+pub fn resume_steps(mut steps: Vec<Step>, bot: str, now_ms: i64) {
+    for i in 0..steps.len() {
+        if steps[i].over || steps[i].name.is_empty() { continue }
+        if bot.is_empty() && steps[i].name != HELP { steps[i].at_ms = now_ms }
+        else if !bot.is_empty() && steps[i].bot == bot { resume_steps(mut steps[i].inner, "", now_ms) }
+    }
+}
+
+/// Marks everything that still ran as over, for a turn that ends early.
+pub fn end_steps(mut steps: Vec<Step>, now_ms: i64) {
+    for i in 0..steps.len() {
+        if steps[i].over { continue }
+        steps[i].over = true
+        steps[i].ms = std.num.max(now_ms - steps[i].at_ms, 0).to_u64()
+        if !steps[i].name.is_empty() { steps[i].failed = true; steps[i].output = "Stopped" }
+        end_steps(mut steps[i].inner, now_ms)
+    }
+}
+
+/// A duration, as short as it can be: "0.2s", "8s", "12s", "1m 12s".
+pub fn short_ms(ms: u64) -> str {
+    if ms < 100 { "0.1s" }
+    else if ms < 9950 && ms >= 1000 && ms % 1000 < 100 { "${ms / 1000}s" }
+    else if ms < 9950 { "${ms / 1000}.${(ms % 1000) / 100}s" }
+    else if ms < 60000 { "${(ms + 500) / 1000}s" }
+    else if ms < 3600000 { "${ms / 60000}m ${ms % 60000 / 1000}s" }
+    else { "${ms / 3600000}h ${ms % 3600000 / 60000}m" }
+}

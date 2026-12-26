@@ -1,23 +1,38 @@
 namespace bloody
 
-/// The contents of `config.json`. The API key itself is never stored here,
-/// only the name of the environment variable that holds it.
+/// The contents of `config.json`. A key that a person saves is in `keys.json`, not here.
 @derive(std.Json, Eq)
 pub struct Config {
-    /// openai, responses, anthropic, gemini or compatible.
-    pub provider: str = "compatible",
+    /// opencode-go, openai, responses, anthropic, gemini or compatible.
+    pub provider: str = "opencode-go",
     pub model: str = "",
     /// Used by the compatible provider only.
     pub base_url: str = "http://127.0.0.1:11434/v1",
-    /// Leave empty to use the provider's usual variable.
+    /// The environment variable with the key. Leave it empty to use the provider's usual one.
     pub api_key_env: str = "",
-    /// "ask" confirms commands and writes. "auto" runs them without asking.
+    /// "ask" confirms commands and changes, "edits" only commands, "auto" nothing. A bot can have its own.
     pub approvals: str = "ask",
     pub max_steps: u64 = 24,
-    pub max_tokens: u64 = 4096,
+    pub max_tokens: u64 = 16384,
     /// How many characters of earlier conversation go into each request.
     pub history_chars: u64 = 120000,
     pub port: u16 = 7717,
+    /// The model for titles, or "" to use the first line of a session as its title.
+    pub small_provider: str = "",
+    pub small_model: str = "",
+    /// Tell the person when a bot waits or is done and the window is not in front.
+    pub notify: bool = true,
+    /// "dark", "light" or "system".
+    pub theme: str = "dark",
+    /// "small", "normal" or "large".
+    pub text_size: str = "normal",
+    /// How much of the work shows once it is done: "hidden", "short" or "full".
+    pub steps: str = "short",
+    pub motion: bool = true,
+    /// Serve the web client while the window is open.
+    pub web: bool = false,
+    /// Let other devices in the same network use it too.
+    pub web_wide: bool = false,
 }
 
 @derive(Show)
@@ -26,8 +41,8 @@ pub enum ConfigError {
     Invalid { path: str, field: str },
     UnknownProvider { name: str },
     UnknownApprovals { value: str },
-    NoModel { path: str },
-    NoKey { variable: str },
+    NoModel,
+    NoKey { name: str },
 }
 
 /// One sentence that says what to change.
@@ -35,12 +50,14 @@ pub fn ConfigError.explain(e: ConfigError) -> str {
     match e {
         .Unreadable(path) => "Could not read $path.",
         .Invalid { path, field } => "$path is not valid JSON for a config. Check `$field`.",
-        .UnknownProvider(name) => "Unknown provider `$name`. Use openai, responses, anthropic, gemini or compatible.",
-        .UnknownApprovals(value) => "Unknown approvals setting `$value`. Use ask or auto.",
-        .NoModel(path) => "No model is set. Put a model ID in the `model` field of $path.",
-        .NoKey(variable) => "Set $variable to your API key.",
+        .UnknownProvider(name) => "Unknown provider `$name`. Use opencode-go, openai, responses, anthropic, gemini or compatible.",
+        .UnknownApprovals(value) => "Unknown approvals setting `$value`. Use ask, edits or auto.",
+        .NoModel => "No model is chosen yet.",
+        .NoKey(name) => "There is no API key for $name yet.",
     }
 }
+
+pub fn valid_approvals(mode: str) -> bool { mode == "ask" || mode == "edits" || mode == "auto" }
 
 /// Reads the config. A missing file gives the defaults.
 pub fn Config.load(home: Home) -> Config needs { std.sys.Fs } fails { ConfigError } {
@@ -50,9 +67,7 @@ pub fn Config.load(home: Home) -> Config needs { std.sys.Fs } fails { ConfigErro
     let config = std.json.decode<Config>(text) catch {
         bad => fail .Invalid { path: path.clone(), field: bad.field ?? "the whole file" },
     }
-    if config.approvals != "ask" && config.approvals != "auto" {
-        fail .UnknownApprovals(config.approvals.clone())
-    }
+    if !valid_approvals(config.approvals) { fail .UnknownApprovals(config.approvals.clone()) }
     config
 }
 
@@ -61,34 +76,31 @@ pub fn Config.save(config: Config, home: Home) needs { std.sys.Fs } fails { std.
     std.sys.Fs.write_atomic(home.config_path(), "$text\n")?
 }
 
-priv fn default_key_variable(provider: str) -> str {
-    match provider {
-        "openai" | "responses" => "OPENAI_API_KEY",
-        "anthropic" => "ANTHROPIC_API_KEY",
-        "gemini" => "GEMINI_API_KEY",
-        _ => "",
-    }
-}
-
-/// The genai model for this config, with its key from the environment.
-pub fn Config.model(config: Config, home: Home) -> genai.Model needs { std.sys.Env } fails { ConfigError } {
+/// The genai model for this config, with its key.
+pub fn Config.model(config: Config, home: Home) -> genai.Model needs { std.sys.Fs, std.sys.Env } fails { ConfigError } {
     config.model_with_key(config.key(home)?)?
 }
 
-/// Checks the provider and model, then reads the key. A local server needs no
-/// key, so "" is fine unless the config or the provider names a variable.
-pub fn Config.key(config: Config, home: Home) -> str needs { std.sys.Env } fails { ConfigError } {
+pub fn Config.choice(config: Config) -> Choice {
+    Choice { provider: config.provider.clone(), base_url: if config.provider == "compatible" { config.base_url.clone() } else { "" } }
+}
+
+/// Checks the provider and the model, then finds the key. Another server may not need
+/// one, so "" is fine there unless the config names a variable.
+pub fn Config.key(config: Config, home: Home) -> str needs { std.sys.Fs, std.sys.Env } fails { ConfigError } {
     let _ = config.model_with_key("")?
-    if config.model.is_empty() { fail .NoModel(home.config_path()) }
-    let variable = if config.api_key_env.is_empty() { default_key_variable(config.provider) } else { config.api_key_env.clone() }
-    if variable.is_empty() { return "" }
-    let .Some(key) = std.sys.Env.var_non_empty(variable) else { fail .NoKey(variable.clone()) }
-    key.clone()
+    if config.model.is_empty() { fail .NoModel }
+    let key = find_key(home, config, config.choice()) catch { std.sys.IoError { path, .. } => fail .Unreadable(path.clone()) }
+    if key.is_empty() && (config.provider != "compatible" || !config.api_key_env.is_empty()) {
+        fail .NoKey(if find_provider(config.provider) is .Some(provider) { provider.name.clone() } else { "the provider" })
+    }
+    key
 }
 
 /// A Model cannot cross threads, so each worker builds its own.
 pub fn Config.model_with_key(config: Config, key: str) -> genai.Model fails { ConfigError } {
     let provider: genai.Provider = match config.provider {
+        "opencode-go" => .Compatible("$GO/openai/v1"),
         "openai" => .OpenAI,
         "responses" => .Responses,
         "anthropic" => .Anthropic,

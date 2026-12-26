@@ -1,0 +1,86 @@
+namespace bloody
+
+/// What to do with a command that begins with some words. A person writes these.
+@derive(std.Json, Eq)
+pub struct Rule {
+    /// The words a command starts with, such as "git push".
+    pub text: str,
+    /// "allow", "ask" or "never".
+    pub action: str = "allow",
+    /// The folder it counts in, or "" for every folder.
+    pub folder: str = "",
+}
+
+@derive(Copy, Eq, Show)
+pub enum Ruling {
+    /// No rule covers the command.
+    Open,
+    Allow,
+    Ask,
+    Never,
+}
+
+pub fn load_rules(home: Home) -> Vec<Rule> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = read_or_empty(home.rules_path())?
+    if text.trim().is_empty() { return [] }
+    std.json.decode<Vec<Rule>>(text) catch { std.json.Bad { .. } => fail std.sys.IoError { kind: .Invalid, path: home.rules_path() } }
+}
+
+/// Keeps the rules that say something.
+pub fn save_rules(home: Home, rules: Vec<Rule>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kept: Vec<Rule> = []
+    for rule in rules {
+        let next = Rule { text: squeeze(rule.text), folder: rule.folder.trim(), action: rule.action.clone() }
+        let known = next.action == "allow" || next.action == "ask" || next.action == "never"
+        if !next.text.is_empty() && known && !kept.any({ old => old.text == next.text && old.folder == next.folder && old.action == next.action }) { kept.push(move next) }
+    }
+    save_json(home.rules_path(), kept)?
+}
+
+priv fn squeeze(text: str) -> str {
+    std.text.join([word.clone() for word in text.replace("\n", " ").replace("\t", " ").split(" ") if !word.is_empty()], " ")
+}
+
+/// The single commands in a line. Quotes are not understood, so this may cut too often, but never too rarely.
+priv fn pieces(command: str) -> Vec<str> {
+    let flat = command.replace("\r", "\n").replace(";", "\n").replace("|", "\n").replace("&", "\n")
+    [squeeze(line) for line in flat.split("\n") if !squeeze(line).is_empty()]
+}
+
+/// A line that can run something else than the words show, such as `$(...)`.
+priv fn hides_more(command: str) -> bool {
+    for mark in ["$$", "`", "(", "{", "<", ">", "%"] { if command.contains(mark) { return true } }
+    false
+}
+
+priv fn starts_with_words(command: str, words: str) -> bool {
+    let (a, b) = (std.text.ascii_lower_str(command), std.text.ascii_lower_str(words))
+    a == b || a.starts_with("$b ")
+}
+
+/// Strict rules win over loose ones. "Never" and "ask" count anywhere in the line, while
+/// "allow" needs a line in which every single command is allowed.
+pub fn judge(rules: Vec<Rule>, command: str, folder: str) -> Ruling {
+    let here = [rule.clone() for rule in rules if rule.folder.is_empty() || inside(rule.folder, folder)]
+    let whole = std.text.ascii_lower_str(squeeze(command))
+    for (action, ruling) in [("never", Ruling.Never), ("ask", Ruling.Ask)] {
+        for rule in here {
+            if rule.action == action && whole.contains(std.text.ascii_lower_str(rule.text)) { return ruling }
+        }
+    }
+    if hides_more(command) { return .Open }
+    let parts = pieces(command)
+    if parts.is_empty() { return .Open }
+    for part in parts {
+        if !here.any({ rule => rule.action == "allow" && starts_with_words(part, rule.text) }) { return .Open }
+    }
+    .Allow
+}
+
+/// The words for a rule about commands like this one, or "" if it does more than one thing.
+pub fn words_like(command: str) -> str {
+    let parts = pieces(command)
+    if parts.len() != 1 || hides_more(command) { return "" }
+    let words = parts[0].split(" ")
+    if words.len() > 1 && !words[1].starts_with("-") { "${words[0]} ${words[1]}" } else { words[0].clone() }
+}

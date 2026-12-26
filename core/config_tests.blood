@@ -25,19 +25,58 @@ test "a broken config says which field to check" {
     provide { std.sys.MemFs } {
         test_home().prepare()?
         assert load_problem("{\"port\":\"x\"}")?.contains("`port`")
-        assert load_problem("{\"approvals\":\"never\"}")?.contains("ask or auto")
+        assert load_problem("{\"approvals\":\"never\"}")?.contains("edits or auto")
     }
 }
 
-test "the key comes from the environment and a missing one is named" {
-    provide { std.sys.Env.Test } {
+test "a saved key comes before the environment, and a missing one is named" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
         let home = test_home()
+        home.prepare()?
         let config = Config { provider: "anthropic", model: "m" }
         let problem = try { let _ = config.model(home)?; "" } catch { e => e.explain() }
-        assert problem.contains("ANTHROPIC_API_KEY")
-        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "k")
-        assert config.model(home)?.api_key == "k"
+        assert problem.contains("no API key for Anthropic")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "from-env")
+        assert config.model(home)?.api_key == "from-env"
+        assert key_state(home, config, config.choice())? == KeyState { variable: "ANTHROPIC_API_KEY" }
+        assert save_key(home, config.choice(), " sk-saved-1234 \n")? == ""
+        assert config.model(home)?.api_key == "sk-saved-1234"
+        assert key_state(home, config, config.choice())? == KeyState { saved: true, hint: "1234" }
+        forget_key(home, config.choice())?
+        assert config.model(home)?.api_key == "from-env"
         // A local server works without a key.
-        assert Config { model: "m" }.model(home)?.api_key == ""
+        assert Config { provider: "compatible", model: "m" }.model(home)?.api_key == ""
     }
+}
+
+test "a key for one server is never sent to another" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let home = test_home()
+        home.prepare()?
+        let mine = Choice { provider: "compatible", base_url: "https://a.example/v1/" }
+        assert save_key(home, mine, "secret-key-of-a")? == ""
+        assert saved_key(home, Choice { provider: "compatible", base_url: "https://a.example/v1" })? == "secret-key-of-a"
+        assert saved_key(home, Choice { provider: "compatible", base_url: "https://b.example/v1" })? == ""
+        assert saved_key(home, Choice { provider: OPENCODE_GO.clone() })? == ""
+        assert !save_key(home, mine, "two words")?.is_empty()
+        assert saved_key(home, mine)? == "secret-key-of-a"
+    }
+}
+
+test "choosing a model changes the config and nothing else in it" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let home = test_home()
+        home.prepare()?
+        Config { provider: "openai", model: "old", api_key_env: "MY_KEY", approvals: "auto", port: 9000 }.save(home)?
+        let config = choose_model(home, Choice { provider: OPENCODE_GO.clone() }, " glm-5.3 ")?
+        assert config == Config.load(home)?
+        assert config.provider == "opencode-go" && config.model == "glm-5.3" && config.api_key_env == ""
+        assert config.approvals == "auto" && config.port == 9000
+        assert config.model_with_key("k")?.provider is .Compatible { .. }
+    }
+}
+
+test "an address must be encrypted unless it is on this computer" {
+    for good in ["https://openrouter.ai/api/v1", "http://localhost:11434/v1", "http://127.0.0.1:8080/v1"] { assert address_problem(good) == "" }
+    for bad in ["", "openrouter.ai", "http://example.com/v1", "http://localhost.example.com/v1", "https://me@example.com/v1", "https://a b"] { assert address_problem(bad) != "" }
 }

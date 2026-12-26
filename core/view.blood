@@ -1,0 +1,465 @@
+/// What a front end draws. Every front end shows the same rows, so Markdown,
+/// tool names and tool output are read here once.
+namespace bloody
+
+@derive(std.Json, Copy, Eq)
+pub enum Shape { Text, Heading, Item, Quote, Code, Table, Rule }
+
+/// A piece of a line that looks the same from start to end.
+@derive(std.Json, Eq)
+pub struct Span {
+    pub text: str,
+    /// "" for plain text, "bold", "em", "code" or "link". In code also "key" for words of the
+    /// language and "dim" for comments.
+    pub kind: str = "",
+    /// Where a link goes.
+    pub to: str = "",
+}
+
+/// One block of an answer, ready to draw without knowing Markdown.
+@derive(std.Json, Eq)
+pub struct Passage {
+    pub shape: Shape,
+    /// All of it as plain text, to read out or to copy.
+    pub text: str = "",
+    /// The bullet or number of an item, or the name above code. May be "".
+    pub mark: str = "",
+    /// How deep an item is nested, or the level of a heading.
+    pub depth: u64 = 0,
+    pub spans: Vec<Span> = [],
+    /// The lines of code, or the rows of a table with one span per cell.
+    pub lines: Vec<Vec<Span>> = [],
+    /// For a table that compares amounts: how long the bar of each row below the first is, out of 1000.
+    pub bars: Vec<u64> = [],
+}
+
+/// An amount such as "1,015 ms" or "2.6 GB" as a number, with what kind of amount it is.
+priv fn amount(text: str) -> Option<(str, f64)> {
+    let clean = text.trim().replace(",", "").replace("~", "")
+    let end: u64 = 0
+    while end < clean.len() && ((clean.byte(end) >= '0' && clean.byte(end) <= '9') || clean.byte(end) == '.') { end += 1 }
+    if end == 0 { return .None }
+    let number = std.num.parse_f64(clean[0..end]) catch { _ => return .None }
+    match clean[end..clean.len()].trim() {
+        "" => .Some(("count", number)), "%" => .Some(("share", number)),
+        "ms" => .Some(("time", number)), "s" => .Some(("time", number * 1000.0)), "min" | "m" => .Some(("time", number * 60000.0)), "h" => .Some(("time", number * 3600000.0)),
+        "B" => .Some(("size", number)), "KB" => .Some(("size", number * 1000.0)), "MB" => .Some(("size", number * 1000000.0)), "GB" => .Some(("size", number * 1000000000.0)), "TB" => .Some(("size", number * 1000000000000.0)),
+        _ => .None,
+    }
+}
+
+/// How long a bar is for each row of a table with a name and an amount, or nothing if it is another table.
+priv fn bars_of(rows: Vec<Vec<Span>>) -> Vec<u64> {
+    if rows.len() < 3 || rows.len() > 13 { return [] }
+    let kind = ""
+    let amounts: Vec<f64> = []
+    let most: f64 = 0.0
+    let years = true
+    for i in 1..rows.len() {
+        if rows[i].len() != 2 { return [] }
+        let .Some(found) = amount(rows[i][1].text) else { return [] }
+        if i > 1 && found.0 != kind { return [] }
+        kind = found.0.clone()
+        if found.0 != "count" || found.1 < 1900.0 || found.1 > 2100.0 { years = false }
+        most = std.num.max(most, found.1)
+        amounts.push(found.1)
+    }
+    if years || most <= 0.0 { return [] }
+    [(one / most * 1000.0).to_u64() for one in amounts]
+}
+
+/// One thing that a bot did, or several of the same kind in a row.
+@derive(std.Json, Eq)
+pub struct Did {
+    pub id: str,
+    /// The tool, to pick a picture for it.
+    pub tool: str,
+    /// `title` and `label` read as one phrase, such as "Ran" and "git status".
+    pub title: str,
+    pub label: str = "",
+    pub output: str = "",
+    /// "live", "asks", "done", "failed", or "declined" after a "no" from the person.
+    pub state: str = "done",
+    /// What the person said instead, with "declined".
+    pub instead: str = "",
+    /// How long it took, such as "0.2s", or "" while it runs.
+    pub time: str = "",
+    pub at_ms: i64 = 0,
+    pub added: u64 = 0,
+    pub removed: u64 = 0,
+}
+
+/// A piece of the work of a turn, in order.
+@derive(std.Json, Eq)
+pub enum Piece {
+    Say { id: str, passages: Vec<Passage> },
+    Do { did: Did },
+    /// Another bot at work for this one.
+    Help { id: str, bot: str, task: str, state: str, time: str, at_ms: i64, pieces: Vec<Piece> },
+}
+
+/// A message and everything that came of it.
+@derive(std.Json, Eq)
+pub struct TurnView {
+    pub id: str,
+    pub text: str = "",
+    pub files: Vec<Attached> = [],
+    pub at_ms: i64 = 0,
+    /// True if a job sent the message.
+    pub by_itself: bool = false,
+    pub work: Vec<Piece> = [],
+    /// The answer, apart from the work that led to it. It is still part of the work while the turn runs.
+    pub answer: Vec<Passage> = [],
+    /// The same as Markdown, to copy it.
+    pub answer_text: str = "",
+    /// "live", "asks", "done", "stopped" or "failed".
+    pub state: str = "done",
+    pub error: str = "",
+    /// Such as "Worked for 48s, 9 steps", or "" if there was no work.
+    pub took: str = "",
+    pub model: str = "",
+    pub ended_ms: i64 = 0,
+}
+
+priv const OUTPUT_SHOWN: u64 = 6000
+
+priv fn plain_of(spans: Vec<Span>) -> str { std.text.join([span.text.clone() for span in spans], "") }
+
+/// Inline Markdown as spans.
+priv fn spans_of(text: [u8], mut inlines: md.Inlines) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    let bold: u64 = 0
+    let em: u64 = 0
+    let to = ""
+    inlines.parse(text) { piece =>
+        let style = if !to.is_empty() { "link" } else if bold > 0 { "bold" } else if em > 0 { "em" } else { "" }
+        match piece {
+            .Text { text: t } | .Html { text: t } => add_span(mut spans, std.text.from_utf8_lossy(t), style, to),
+            .Autolink { text: t, .. } => {
+                let address = std.text.from_utf8_lossy(t)
+                add_span(mut spans, address, "link", address)
+            },
+            .Code { text: t } => add_span(mut spans, std.text.from_utf8_lossy(t), "code", ""),
+            .Link { dest, .. } => to = std.text.from_utf8_lossy(dest),
+            .EndLink => to = "",
+            .Open { tag } => match tag { .Strong => bold += 1, .Em => em += 1, .Del => {} },
+            .Close { tag } => match tag { .Strong => bold -= std.num.min(bold, 1), .Em => em -= std.num.min(em, 1), .Del => {} },
+            .Break { kind } => add_span(mut spans, if kind == .Hard { "\n" } else { " " }, style, to),
+            .Image { .. } | .EndImage => {},
+        }
+    }
+    spans
+}
+
+priv fn add_span(mut spans: Vec<Span>, text: str, kind: str, to: str) {
+    let last = spans.len()
+    if last > 0 && kind != "code" && spans[last - 1].kind == kind && spans[last - 1].to == to { spans[last - 1].text.push(text) }
+    else if !text.is_empty() { spans.push(Span { text: text.clone(), kind: kind.clone(), to: to.clone() }) }
+}
+
+/// The rows of a pipe table.
+priv fn table_rows(table: str, mut inlines: md.Inlines) -> Vec<Vec<Span>> {
+    let rows: Vec<Vec<Span>> = []
+    let lines = table.lines()
+    for i in 0..lines.len() {
+        // The second line only holds the dashes.
+        if i == 1 || lines[i].is_empty() { continue }
+        let cells: Vec<md.Span> = []
+        let bytes = std.bytes.of_str(lines[i])
+        md.split_table_row(bytes.view_of(), mut cells)
+        rows.push([Span { text: plain_of(spans_of(cell.slice(bytes.view_of()), mut inlines)) } for cell in cells])
+    }
+    rows
+}
+
+/// The language that a file name or a word after ``` means.
+priv fn language_of(mark: str) -> str {
+    let dot = mark.replace("\\", "/").split("/")
+    let parts = dot[dot.len() - 1].split(".")
+    let end = std.text.ascii_lower_str(parts[parts.len() - 1])
+    match end { "ps1" | "powershell" | "pwsh" => "shell", "go" | "java" | "cs" | "php" | "rb" => "c", _ => end }
+}
+
+/// Code as lines of spans.
+pub fn code_lines(text: str, mark: str) -> Vec<Vec<Span>> {
+    let lexer = syntax.start(language_of(mark))
+    let lines: Vec<Vec<Span>> = []
+    for line in text.split("\n") {
+        let tones: Vec<syntax.Span> = []
+        syntax.lex_line(mut lexer, line, mut tones)
+        let spans: Vec<Span> = []
+        let at: u64 = 0
+        for tone in tones {
+            if tone.start > at { add_span(mut spans, line[at..tone.start].clone(), "", "") }
+            let kind = match tone.tone { .Keyword | .Type => "key", .Comment => "dim", .Addition => "add", .Deletion => "del", _ => "" }
+            add_span(mut spans, line[tone.start..tone.end].clone(), kind, "")
+            at = tone.end
+        }
+        if at < line.len() { add_span(mut spans, line[at..line.len()].clone(), "", "") }
+        lines.push(move spans)
+    }
+    lines
+}
+
+priv fn item_mark(kind: md.ListKind, task: md.TaskState) -> str {
+    match task {
+        .Checked => "✓",
+        .Unchecked => "○",
+        .None => match kind { .Bullet => "•", .Ordered { start } => "$start." },
+    }
+}
+
+pub fn passages(text: str) -> Vec<Passage> {
+    let found: Vec<Passage> = []
+    let lists: u64 = 0
+    let quotes: u64 = 0
+    let mark = ""
+    md.parse_events(text, .Gfm) { batch, mut inlines =>
+        for event in batch.events {
+            match event {
+                .Quote { count } => quotes += count,
+                .EndQuote { count } => quotes -= std.num.min(count, quotes),
+                .Item { kind, position, task } => {
+                    if position is .First { .. } { lists += 1 }
+                    mark = item_mark(kind, task)
+                },
+                .EndList { count, .. } => lists -= std.num.min(count, lists),
+                .Heading { level, text: span } => {
+                    let spans = spans_of(span.slice(batch.text), mut inlines)
+                    found.push(Passage { shape: .Heading, text: plain_of(spans), spans, depth: level })
+                },
+                .Para { text: span, .. } => {
+                    let shape: Shape = if lists > 0 { .Item } else if quotes > 0 { .Quote } else { .Text }
+                    let spans = spans_of(span.slice(batch.text), mut inlines)
+                    found.push(Passage { shape, text: plain_of(spans), spans, mark: std.mem.take(mut mark), depth: if lists > 0 { lists - 1 } else { 0 } })
+                },
+                .Code { info, text: span } => {
+                    let words = std.text.from_utf8_lossy(info.slice(batch.text)).trim().split(" ")
+                    let code = trim_end(std.text.from_utf8_lossy(span.slice(batch.text))).replace("\t", "    ")
+                    found.push(Passage { shape: .Code, lines: code_lines(code, words[0]), text: code, mark: words[0].clone() })
+                },
+                .Raw { text: span } => {
+                    let text = std.text.from_utf8_lossy(span.slice(batch.text)).trim()
+                    found.push(Passage { shape: .Text, spans: [Span { text: text.clone() }], text })
+                },
+                .Table { text: span, .. } => {
+                    let table = std.text.from_utf8_lossy(span.slice(batch.text))
+                    let rows = table_rows(table, mut inlines)
+                    found.push(Passage { shape: .Table, bars: bars_of(rows), lines: move rows, text: table.trim() })
+                },
+                .Rule => found.push(Passage { shape: .Rule }),
+                .EndItem => {},
+            }
+        }
+    }
+    found
+}
+
+priv fn trim_end(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '\n' { end -= 1 }
+    text[0..end].clone()
+}
+
+/// Names a tool as an action, for a call that runs now or one that is over.
+pub fn tool_title(name: str, running: bool) -> str {
+    let (now, past) = match name {
+        "run_command" => ("Running", "Ran"),
+        "read_file" => ("Reading", "Read"),
+        "write_file" => ("Writing", "Wrote"),
+        "edit_file" => ("Changing", "Changed"),
+        "list_files" => ("Looking through", "Looked through"),
+        "search_files" => ("Searching", "Searched"),
+        "remember" => ("Remembering", "Remembered"),
+        "forget" => ("Forgetting", "Forgot"),
+        "read_skill" => ("Reading the skill", "Read the skill"),
+        "save_skill" => ("Saving the skill", "Saved the skill"),
+        "search_sessions" => ("Searching old sessions", "Searched old sessions"),
+        "add_job" => ("Planning", "Planned"),
+        _ => (name.clone(), name.clone()),
+    }
+    if running { now } else { past }
+}
+
+/// Whether the person said no to a step, and what they said instead.
+pub fn declined(step: Step) -> Option<str> {
+    if !step.failed || !step.output.starts_with(DECLINED) { return .None }
+    let said = "$DECLINED and said: "
+    .Some(if step.output.starts_with(said) { step.output[said.len()..step.output.len()].clone() } else { "" })
+}
+
+/// What stands before the label of a step that the person said no to.
+pub fn declined_title(name: str) -> str { if name == "run_command" { "You said no to" } else { "You said no to ${std.text.ascii_lower_str(tool_title(name, true))}" } }
+
+/// A tool's JSON result as text for a person, and whether it went wrong.
+priv fn output_of(json: str) -> (str, bool) {
+    let value = std.json.Value.parse(json) catch { std.json.Bad { .. } => return (json.clone(), false) }
+    if value.as_str() is .Some(text) { return (clip(plain(text), OUTPUT_SHOWN), false) }
+    if value.get_view("lines_added") is .Some(_) { return ("", false) }
+    if value.get_view("error") is .Some(why) { return (plain(why.as_str() ?? ""), true) }
+    let parts: Vec<str> = []
+    for key in ["stdout", "stderr", "text", "files"] {
+        if value.get_view(key) is .Some(part) {
+            let text = trim_end(plain(part.as_str() ?? ""))
+            if !text.is_empty() { parts.push(clip(text, OUTPUT_SHOWN)) }
+        }
+    }
+    let failed = false
+    if value.get_view("timed_out") is .Some(_) { failed = true; parts.push("It ran out of time.") }
+    if value.get_view("exit_code") is .Some(code) {
+        let shown = code.encode()
+        if shown != "0" { failed = true; parts.push("Exit code $shown") }
+    }
+    (std.text.join(parts, "\n"), failed)
+}
+
+/// Steps for a turn that has no end on record, from the messages themselves.
+priv fn steps_of(entries: Vec<Entry>, folder: str) -> Vec<Step> {
+    let results: Map<str, str> = Map.new()
+    for entry in entries { for result in entry.results { results.insert(result.id.clone(), result.json.clone()) } }
+    let steps: Vec<Step> = []
+    for entry in entries {
+        if entry.speaker != .Agent { continue }
+        if !entry.text.is_empty() { steps.push(Step { id: "t${steps.len()}", text: entry.text.clone(), over: true, at_ms: entry.at_ms }) }
+        for call in entry.calls {
+            let (output, failed) = if results.lookup(call.id) is .Some(json) { output_of(json) } else { ("", false) }
+            steps.push(Step {
+                id: "c${steps.len()}", name: call.name.clone(), output, failed, over: true, at_ms: entry.at_ms
+                label: call_label(genai.ToolCall { id: "", name: call.name.clone(), arguments: call.arguments.clone() }, folder)
+            })
+        }
+    }
+    steps
+}
+
+/// Tools whose steps say as much together as they do one by one.
+priv fn joins(name: str) -> bool { name == "read_file" || name == "list_files" || name == "search_files" }
+
+priv fn joined_title(name: str, count: u64, running: bool) -> str {
+    let verb = tool_title(name, running)
+    match name { "read_file" => "$verb $count files", "list_files" => "$verb $count folders", _ => "$verb $count times" }
+}
+
+/// Steps as pieces to draw. `waits` holds the questions that are open, in the words of the tool.
+priv fn pieces_of(steps: Vec<Step>, live: bool, asks: Vec<Approval>, helper: str) -> Vec<Piece> {
+    let pieces: Vec<Piece> = []
+    let i: u64 = 0
+    while i < steps.len() {
+        let step = steps[i]
+        i += 1
+        if step.name.is_empty() {
+            if !step.text.trim().is_empty() { pieces.push(.Say { id: step.id.clone(), passages: passages(plain(step.text)) }) }
+            continue
+        }
+        if step.name == HELP {
+            let state = if !step.over { "live" } else if step.failed { "failed" } else { "done" }
+            for ask in asks { if !step.over && ask.question.bot == step.bot { state = "asks" } }
+            let inner = pieces_of(step.inner, live && !step.over, asks, step.bot)
+            if step.failed && !step.output.is_empty() { inner.push(.Say { id: "${step.id}-why", passages: [Passage { shape: .Text, text: step.output.clone(), spans: [Span { text: step.output.clone() }] }] }) }
+            pieces.push(.Help { id: step.id.clone(), bot: step.bot.clone(), task: step.label.clone(), state, time: if step.over { short_ms(step.ms) } else { "" }, at_ms: step.at_ms, pieces: inner })
+            continue
+        }
+        let running = live && !step.over
+        let state = if running { "live" } else if step.failed { "failed" } else { "done" }
+        // A step that waits for the person is shown by its question.
+        if running && asks.any({ ask => ask.question.bot == helper && ask.question.tool == step.name }) { continue }
+        let did = Did {
+            id: step.id.clone(), tool: step.name.clone(), title: tool_title(step.name, running), label: step.label.clone(), output: step.output.clone(), state
+            time: if running { "" } else { short_ms(step.ms) }, at_ms: step.at_ms, added: step.added, removed: step.removed
+        }
+        if declined(step) is .Some(instead) {
+            pieces.push(.Do { did: Did { title: declined_title(step.name), state: "declined", instead: one_line(instead, 200), output: "", time: "", ..did.clone() } })
+            continue
+        }
+        // Reads in a row become one line, unless one of them went wrong.
+        let count: u64 = 1
+        let total = step.ms
+        while joins(step.name) && !step.failed && i < steps.len() && steps[i].name == step.name && !steps[i].failed && (steps[i].over || !live) {
+            did.label.push(", ${steps[i].label}")
+            if !steps[i].output.is_empty() { did.output.push("\n\n${steps[i].output}") }
+            total += steps[i].ms
+            count += 1
+            i += 1
+        }
+        if count > 1 {
+            did.title = joined_title(step.name, count, running)
+            did.time = short_ms(total)
+            did.output = clip(did.output, OUTPUT_SHOWN)
+        }
+        pieces.push(.Do { did })
+    }
+    pieces
+}
+
+/// The turns of a session, oldest first. `live` is what runs in it now.
+pub fn turn_views(entries: Vec<Entry>, live: LiveView, from: u64 = 0) -> Vec<TurnView> {
+    let starts = [i for i in 0..entries.len() if entries[i].is_prompt()]
+    let turns: Vec<TurnView> = []
+    for k in from..starts.len() {
+        let end = if k + 1 < starts.len() { starts[k + 1] } else { entries.len() }
+        turns.push(turn_view(entries, starts[k], end, "turn-$k", if k + 1 == starts.len() { live.clone() } else { LiveView {} }))
+    }
+    turns
+}
+
+pub fn count_turns(entries: Vec<Entry>) -> u64 { [1u64 for entry in entries if entry.is_prompt()].len() }
+
+priv fn turn_view(entries: Vec<Entry>, start: u64, end: u64, id: str, live: LiveView) -> TurnView {
+    let ask = entries[start]
+    let turn = TurnView { id: id.clone(), text: ask.text.clone(), files: ask.files.clone(), at_ms: ask.at_ms, by_itself: ask.by_itself }
+    let steps: Vec<Step> = []
+    let closed = false
+    for i in start..end {
+        if entries[i].end is .Some(done) {
+            closed = true
+            turn.state = done.state.clone()
+            turn.error = done.error.clone()
+            turn.model = done.model.clone()
+            turn.ended_ms = entries[i].at_ms
+            steps = done.steps.clone()
+            let count = count_steps(steps)
+            if count > 0 { turn.took = "Worked for ${short_ms(done.ms)}, $count ${if count == 1 { "step" } else { "steps" }}" }
+        }
+    }
+    if !closed && live.busy {
+        turn.state = if live.asks.is_empty() { "live" } else { "asks" }
+        turn.work = pieces_of(live.steps, true, live.asks, "")
+        return turn
+    }
+    if !closed {
+        steps = steps_of([entries[i].clone() for i in start..end], ask.folder)
+        let count = count_steps(steps)
+        if count > 0 { turn.took = "Worked for $count ${if count == 1 { "step" } else { "steps" }}" }
+        turn.ended_ms = entries[end - 1].at_ms
+        // Another program works on it, or it was cut short.
+        if steps.is_empty() { turn.state = "stopped" }
+    }
+    // What came after the last tool is the answer.
+    if !steps.is_empty() && steps[steps.len() - 1].name.is_empty() {
+        let last = steps.pop() ?? Step { id: "" }
+        turn.answer_text = plain(last.text)
+        turn.answer = passages(turn.answer_text)
+    }
+    turn.work = pieces_of(steps, false, [], "")
+    turn
+}
+
+/// When something was, as short as a list needs it: "now", "5m", "2h", "Tue" or "12 Dec". `zone_ms` is how
+/// far the clock on the wall is ahead of UTC.
+pub fn ago(now_ms: i64, then_ms: i64, zone_ms: i64) -> str {
+    let minutes = (now_ms - then_ms) / 60000
+    if minutes < 1 { return "now" }
+    if minutes < 60 { return "${minutes}m" }
+    let day = (then_ms + zone_ms) / 86400000
+    let days = (now_ms + zone_ms) / 86400000 - day
+    if days <= 0 || minutes < 360 { return "${minutes / 60}h" }
+    let date = std.time.civil_from_days(std.num.clamp(day, 0, 1000000))
+    if days < 7 { std.time.weekday_short(std.time.weekday(date)) } else { "${date.day.to_u64()} ${std.time.month_short(date.month)}" }
+}
+
+/// `ago` in a sentence: "just now", "2h ago", "on Tue" or "on 12 Dec".
+pub fn ago_words(now_ms: i64, then_ms: i64, zone_ms: i64) -> str {
+    let short = ago(now_ms, then_ms, zone_ms)
+    let last = short.byte(short.len() - 1)
+    if short == "now" { "just now" } else if short.byte(0) <= '9' && (last == 'm' || last == 'h') { "$short ago" } else { "on $short" }
+}

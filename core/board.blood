@@ -1,123 +1,286 @@
 namespace bloody
 
-/// One piece of a running turn, in order.
-@derive(std.Json, Eq)
-pub enum Progress {
-    Text { text: str },
-    Tool { name: str, label: str },
-}
-
 /// A question that waits for the person.
 @derive(std.Json, Eq)
 pub struct Approval {
     pub id: u64,
-    pub name: str,
-    pub summary: str,
+    pub question: Question,
+}
+
+/// A message that waits until the turn before it is done.
+@derive(std.Json, Eq)
+pub struct Waiting {
+    pub id: u64 = 0,
+    pub text: str,
+    pub files: Vec<Attached> = [],
+}
+
+/// A session with a turn right now.
+@derive(std.Json, Eq)
+pub struct Running {
+    pub bot: str,
+    pub session: str,
+    /// The title of the first open question, or "".
+    pub asks: str = "",
+    pub began_ms: i64 = 0,
+    /// It works for another bot, in the session of that one.
+    pub helps: bool = false,
 }
 
 @derive(std.Json, Eq)
 pub struct LiveView {
     pub busy: bool = false,
-    pub progress: Vec<Progress> = [],
-    pub approval: Option<Approval> = .None,
-    /// Why the latest turn failed, or "".
+    pub began_ms: i64 = 0,
+    pub steps: Vec<Step> = [],
+    /// Open questions, the oldest first. Several bots can ask at once.
+    pub asks: Vec<Approval> = [],
+    pub queue: Vec<Waiting> = [],
+    /// Why the latest turn could not run, or "".
     pub error: str = "",
 }
 
+/// Something that a person may want to know while they look elsewhere.
+@derive(std.Json, Eq)
+pub struct News {
+    pub id: u64,
+    pub bot: str,
+    pub session: str,
+    /// "asks", "done" or "failed".
+    pub kind: str,
+    pub text: str,
+}
+
+/// What a search over every session found.
+@derive(std.Json, Eq)
+pub struct Found {
+    pub query: str = "",
+    pub hits: Vec<Hit> = [],
+    pub loading: bool = false,
+}
+
+/// What a person allowed for the rest of a session.
+priv struct Grants {
+    commands: Vec<str> = [],
+    every_command: bool = false,
+    every_change: bool = false,
+}
+
 priv struct Slot {
+    bot: str = "",
     view: LiveView = LiveView {},
-    answer: Option<bool> = .None,
+    answers: Map<u64, Verdict> = Map.new(),
+    grants: Grants = Grants {},
     stop: bool = false,
 }
 
+/// Work that waits for a helper.
+pub struct Handed {
+    pub id: str,
+    /// The home of the bot that asks.
+    pub home: Home,
+    pub desk: Desk,
+    pub errand: Errand,
+}
+
 priv struct BoardState {
+    handed: Vec<Handed> = [],
+    back: Map<str, str> = Map.new(),
     slots: Map<str, Slot> = Map.new(),
     next_id: u64 = 1,
     closing: bool = false,
+    touches: u64 = 0,
+    catalogs: Vec<Catalog> = [],
+    found: Found = Found {},
+    news: Vec<News> = [],
 }
 
 /// The live state of every session with a turn in this process. Workers write
 /// to it and front ends read it, so neither waits for the other.
 pub shareable service Board {
     /// Claims a session for one turn. False if it already has one.
-    fn begin(session: str) -> bool
-    fn finish(session: str, error: str)
-    fn add_text(session: str, delta: str)
-    fn add_tool(session: str, name: str, label: str)
-    fn ask(session: str, name: str, summary: str) -> u64
+    fn begin(bot: str, session: str, now_ms: i64) -> bool
+    /// Ends the turn. If it went well and a message waits, that one is next and the session stays claimed.
+    fn finish(session: str, error: str, go_on: bool, now_ms: i64) -> Option<Waiting>
+    fn add_text(session: str, branch: str, delta: str, now_ms: i64)
+    fn add_step(session: str, branch: str, step: Step, now_ms: i64)
+    /// Goes on with what `bot` did before it asked.
+    fn resume(session: str, bot: str, now_ms: i64)
+    fn ask(session: str, question: Question) -> u64
     /// The answer to a question, once there is one. Stopping the turn declines it.
-    fn answered(session: str, id: u64) -> Option<bool>
+    fn answered(session: str, id: u64) -> Option<Verdict>
     /// False if that question is no longer open.
-    fn answer(session: str, id: u64, allow: bool) -> bool
+    fn answer(session: str, id: u64, verdict: Verdict) -> bool
+    /// Allows more than one thing: "command", "commands" or "changes".
+    fn grant(session: str, kind: str, command: str)
+    fn granted(session: str, question: Question) -> bool
+    /// Keeps a message for after the turn. False if there is no turn.
+    fn queue(session: str, message: Waiting) -> bool
+    /// Takes a waiting message back.
+    fn unqueue(session: str, id: u64) -> Option<Waiting>
+    /// Undoes `unqueue`. The message waits again where it was, whether or not the session works.
+    fn put_back(session: str, message: Waiting)
     fn stop(session: str)
     fn stopping(session: str) -> bool
     fn view(session: str) -> LiveView
+    fn running() -> Vec<Running>
+    fn tell(bot: str, session: str, kind: str, text: str)
+    /// The news after the one with this number, oldest first.
+    fn news(after: u64) -> Vec<News>
+    /// The model list of a provider, if somebody asked for it.
+    fn catalog(choice: Choice) -> Option<Catalog>
+    fn catalogs() -> Vec<Catalog>
+    fn set_catalog(next: Catalog)
+    fn found() -> Found
+    fn set_found(next: Found)
+    /// Puts an errand down for a helper.
+    fn hand(work: Handed)
+    fn take_handed() -> Option<Handed>
+    fn hand_back(id: str, answer: str)
+    /// The answer to an errand, once. It is gone after this.
+    fn handed_back(id: str) -> Option<str>
+    /// Counts changes to bots, notes and settings that somebody else made, so that a window reads them again.
+    fn touch()
+    fn touches() -> u64
+    fn closing() -> bool
     /// Stops every turn, for shutdown.
     fn close()
+}
+
+/// The queue with `message` in it, where its number belongs.
+priv fn in_place(queue: Vec<Waiting>, message: Waiting) -> Vec<Waiting> {
+    let next = [waiting.clone() for waiting in queue if waiting.id < message.id]
+    next.push(message.clone())
+    for waiting in queue { if waiting.id > message.id { next.push(waiting.clone()) } }
+    next
 }
 
 pub layer Board.Memory: Board {
     let state: std.sync.Mutex<BoardState> = std.sync.Mutex.new(BoardState {})
 
-    fn begin(session: str) -> bool {
+    fn begin(bot: str, session: str, now_ms: i64) -> bool {
         state.with { mut s =>
-            let busy = if s.slots.get_view(session) is .Some(slot) { slot.view.busy } else { false }
-            if busy || s.closing { false } else {
-                s.slots.insert(session.clone(), Slot { view: LiveView { busy: true } })
+            let slot = s.slots.get(session) ?? Slot {}
+            if slot.view.busy || s.closing { false } else {
+                s.slots.insert(session.clone(), Slot { bot: bot.clone(), view: LiveView { busy: true, began_ms: now_ms, queue: slot.view.queue.clone() }, grants: slot.grants.clone() })
                 true
             }
         }
     }
-    fn finish(session: str, error: str) {
-        state.with { mut s => s.slots.insert(session.clone(), Slot { view: LiveView { error: error.clone() } }) }
-    }
-    fn add_text(session: str, delta: str) {
+    fn finish(session: str, error: str, go_on: bool, now_ms: i64) -> Option<Waiting> {
         state.with { mut s =>
             let slot = s.slots.get(session) ?? Slot {}
-            let joined = false
-            let last = slot.view.progress.len()
-            if last > 0 && slot.view.progress[last - 1] is .Text(text) {
-                slot.view.progress[last - 1] = .Text("$text$delta")
-                joined = true
+            let left = std.mem.take(mut slot.view.queue)
+            let next: Option<Waiting> = .None
+            if go_on && !slot.stop && !s.closing && !left.is_empty() {
+                next = .Some(left[0].clone())
+                left = [left[i].clone() for i in 1..left.len()]
             }
-            if !joined { slot.view.progress.push(.Text(delta.clone())) }
+            slot.view = LiveView { busy: next is .Some(_), began_ms: if next is .Some(_) { now_ms } else { 0 }, queue: move left, error: error.clone() }
+            slot.answers = Map.new()
+            slot.stop = false
             s.slots.insert(session.clone(), move slot)
+            next
         }
     }
-    fn add_tool(session: str, name: str, label: str) {
+    fn add_text(session: str, branch: str, delta: str, now_ms: i64) {
         state.with { mut s =>
             let slot = s.slots.get(session) ?? Slot {}
-            slot.view.progress.push(.Tool { name: name.clone(), label: label.clone() })
+            add_text(mut slot.view.steps, branch, delta, now_ms)
             s.slots.insert(session.clone(), move slot)
         }
     }
-    fn ask(session: str, name: str, summary: str) -> u64 {
+    fn add_step(session: str, branch: str, step: Step, now_ms: i64) {
+        state.with { mut s =>
+            let slot = s.slots.get(session) ?? Slot {}
+            add_step(mut slot.view.steps, branch, step, now_ms)
+            s.slots.insert(session.clone(), move slot)
+        }
+    }
+    fn resume(session: str, bot: str, now_ms: i64) {
+        state.with { mut s =>
+            let slot = s.slots.get(session) ?? Slot {}
+            resume_steps(mut slot.view.steps, bot, now_ms)
+            s.slots.insert(session.clone(), move slot)
+        }
+    }
+    fn ask(session: str, question: Question) -> u64 {
         state.with { mut s =>
             let id = s.next_id
             s.next_id += 1
             let slot = s.slots.get(session) ?? Slot {}
-            slot.answer = .None
-            slot.view.approval = .Some(Approval { id, name: name.clone(), summary: summary.clone() })
+            slot.view.asks.push(Approval { id, question: question.clone() })
             s.slots.insert(session.clone(), move slot)
             id
         }
     }
-    fn answered(session: str, id: u64) -> Option<bool> {
+    fn answered(session: str, id: u64) -> Option<Verdict> {
         state.with { mut s =>
             let slot = s.slots.get(session) ?? Slot {}
-            if slot.stop || s.closing { Option<bool>.Some(false) } else if slot.view.approval is .Some(open) && open.id == id { .None } else { slot.answer }
+            if slot.stop || s.closing { Option<Verdict>.Some(Verdict { allow: false }) } else { slot.answers.lookup(id) }
         }
     }
-    fn answer(session: str, id: u64, allow: bool) -> bool {
+    fn answer(session: str, id: u64, verdict: Verdict) -> bool {
         state.with { mut s =>
             let slot = s.slots.get(session) ?? Slot {}
-            let open = if slot.view.approval is .Some(question) { question.id == id } else { false }
+            let left = [open.clone() for open in slot.view.asks if open.id != id]
+            let open = left.len() < slot.view.asks.len()
             if open {
-                slot.view.approval = .None
-                slot.answer = .Some(allow)
+                slot.view.asks = move left
+                slot.answers.insert(id, verdict.clone())
                 s.slots.insert(session.clone(), move slot)
             }
             open
+        }
+    }
+    fn grant(session: str, kind: str, command: str) {
+        state.with { mut s =>
+            let slot = s.slots.get(session) ?? Slot {}
+            match kind {
+                "command" => slot.grants.commands.push(command.clone()),
+                "commands" => slot.grants.every_command = true,
+                "changes" => slot.grants.every_change = true,
+                _ => {},
+            }
+            s.slots.insert(session.clone(), move slot)
+        }
+    }
+    fn granted(session: str, question: Question) -> bool {
+        if question.strict { return false }
+        state.with { mut s =>
+            let grants = (s.slots.get(session) ?? Slot {}).grants
+            match question.kind {
+                "run" => grants.every_command || grants.commands.contains(question.detail),
+                "change" => grants.every_change,
+                _ => false,
+            }
+        }
+    }
+    fn queue(session: str, message: Waiting) -> bool {
+        state.with { mut s =>
+            let slot = s.slots.get(session) ?? Slot {}
+            if slot.view.busy {
+                if message.id == 0 { slot.view.queue.push(Waiting { id: s.next_id, ..message.clone() }); s.next_id += 1 }
+                else { slot.view.queue = in_place(slot.view.queue, message) }
+                s.slots.insert(session.clone(), move slot)
+                true
+            } else { false }
+        }
+    }
+    fn put_back(session: str, message: Waiting) {
+        state.with { mut s =>
+            let slot = s.slots.get(session) ?? Slot {}
+            slot.view.queue = in_place(slot.view.queue, message)
+            s.slots.insert(session.clone(), move slot)
+        }
+    }
+    fn unqueue(session: str, id: u64) -> Option<Waiting> {
+        state.with { mut s =>
+            let slot = s.slots.get(session) ?? Slot {}
+            let taken: Option<Waiting> = .None
+            for message in slot.view.queue { if message.id == id { taken = .Some(message.clone()) } }
+            slot.view.queue = [message.clone() for message in slot.view.queue if message.id != id]
+            s.slots.insert(session.clone(), move slot)
+            taken
         }
     }
     fn stop(session: str) {
@@ -125,7 +288,7 @@ pub layer Board.Memory: Board {
             let slot = s.slots.get(session) ?? Slot {}
             if slot.view.busy {
                 slot.stop = true
-                slot.view.approval = .None
+                slot.view.asks = []
                 s.slots.insert(session.clone(), move slot)
             }
         }
@@ -136,44 +299,222 @@ pub layer Board.Memory: Board {
     fn view(session: str) -> LiveView {
         state.with { s => if s.slots.get_view(session) is .Some(slot) { slot.view.clone() } else { LiveView {} } }
     }
+    fn running() -> Vec<Running> {
+        state.with { s =>
+            let found: Vec<Running> = []
+            s.slots.for_each { session, slot =>
+                if slot.view.busy {
+                    let asks = if slot.view.asks.is_empty() { "" } else { slot.view.asks[0].question.title.clone() }
+                    found.push(Running { bot: slot.bot.clone(), session: session.clone(), asks, began_ms: slot.view.began_ms })
+                    for step in slot.view.steps {
+                        if step.name != HELP || step.over { continue }
+                        let asks = ""
+                        for open in slot.view.asks { if open.question.bot == step.bot && asks.is_empty() { asks = open.question.title.clone() } }
+                        found.push(Running { bot: step.bot.clone(), session: session.clone(), asks, began_ms: step.at_ms, helps: true })
+                    }
+                }
+            }
+            found
+        }
+    }
+    fn tell(bot: str, session: str, kind: str, text: str) {
+        state.with { mut s =>
+            s.news.push(News { id: s.next_id, bot: bot.clone(), session: session.clone(), kind: kind.clone(), text: text.clone() })
+            s.next_id += 1
+            if s.news.len() > 50 { s.news = [s.news[i].clone() for i in s.news.len() - 50..s.news.len()] }
+        }
+    }
+    fn news(after: u64) -> Vec<News> { state.with { s => [item.clone() for item in s.news if item.id > after] } }
+    fn catalog(choice: Choice) -> Option<Catalog> {
+        state.with { s =>
+            let known: Option<Catalog> = .None
+            for catalog in s.catalogs { if catalog.choice == choice { known = .Some(catalog.clone()) } }
+            known
+        }
+    }
+    fn catalogs() -> Vec<Catalog> { state.with { s => s.catalogs.clone() } }
+    fn set_catalog(next: Catalog) {
+        state.with { mut s =>
+            s.catalogs = [catalog.clone() for catalog in s.catalogs if catalog.choice != next.choice]
+            s.catalogs.push(next.clone())
+        }
+    }
+    fn found() -> Found { state.with { s => s.found.clone() } }
+    fn set_found(next: Found) { state.with { mut s => if next.loading || s.found.query == next.query { s.found = next.clone() } } }
+    fn hand(work: Handed) { state.with { mut s => s.handed.push(work.clone()) } }
+    fn take_handed() -> Option<Handed> {
+        state.with { mut s =>
+            if s.handed.is_empty() { Option<Handed>.None } else {
+                let first = s.handed[0].clone()
+                s.handed = [s.handed[i].clone() for i in 1..s.handed.len()]
+                Option.Some(move first)
+            }
+        }
+    }
+    fn hand_back(id: str, answer: str) { state.with { mut s => s.back.insert(id.clone(), answer.clone()) } }
+    fn handed_back(id: str) -> Option<str> { state.with { mut s => s.back.remove(id) } }
+    fn touch() { state.with { mut s => s.touches += 1 } }
+    fn touches() -> u64 { state.with { s => s.touches } }
+    fn closing() -> bool { state.with { s => s.closing } }
     fn close() { state.with { mut s => s.closing = true } }
 }
 
 /// Connects a turn to its place on the board.
-pub layer BoardFront(session: str): Front needs { Board, std.sys.Clock } {
-    fn approve(name: str, summary: str) -> bool {
-        let id = Board.ask(session, name, plain(summary))
+pub layer BoardFront(bot: str, session: str): Front needs { Board, std.sys.Clock } {
+    fn approve(question: Question) -> Verdict {
+        if Board.granted(session, question) { return Verdict { allow: true } }
+        let id = Board.ask(session, Question { why: plain(question.why), detail: plain(question.detail), ..question.clone() })
+        Board.tell(bot, session, "asks", question.title)
         loop {
-            if Board.answered(session, id) is .Some(allow) { return allow }
+            if Board.answered(session, id) is .Some(verdict) {
+                Board.resume(session, question.bot, std.sys.Clock.wall().ns / 1000000)
+                return verdict.clone()
+            }
             std.sys.Clock.sleep(std.time.millis(50))
         }
     }
-    fn on_text(delta: str) { Board.add_text(session, delta) }
-    fn on_tool(name: str, summary: str) { Board.add_tool(session, name, summary) }
+    fn on_text(branch: str, delta: str) { Board.add_text(session, branch, delta, std.sys.Clock.wall().ns / 1000000) }
+    fn on_step(branch: str, step: Step) { Board.add_step(session, branch, step, std.sys.Clock.wall().ns / 1000000) }
     fn cancelled() -> bool { Board.stopping(session) }
 }
 
-/// Runs one claimed turn and always releases its session.
-pub fn run_on_board(home: Home, config: Config, key: str, turn: Turn)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Board }
-{
-    let model = config.model_with_key(key) catch { e => { Board.finish(turn.session, e.explain()); return } }
-    let error = try {
-        let answer = provide { BoardFront(turn.session) } { run_streaming(home, config, model, turn)? }
-        if answer.out_of_steps { "Stopped after ${config.max_steps} steps. Say continue to go on." } else { "" }
-    } catch {
-        std.sys.IoError { path, .. } => "Could not use $path.",
-        e => explain_error(e),
+/// Answers the question `id` the way a person chose: "once", "no", or for longer: "command", "like",
+/// "commands" or "changes". "like" writes a rule. False if the question is no longer open.
+pub fn decide(home: Home, session: str, id: u64, choice: str, instead: str) -> bool needs { std.sys.Fs, Board } fails { std.sys.IoError } {
+    if choice == "once" { return Board.answer(session, id, Verdict { allow: true }) }
+    let open: Option<Question> = .None
+    for ask in Board.view(session).asks { if ask.id == id { open = .Some(ask.question.clone()) } }
+    let .Some(question) = open else { return false }
+    match choice {
+        "command" | "commands" | "changes" => Board.grant(session, choice, question.detail),
+        "like" => {
+            let words = words_like(question.detail)
+            if words.is_empty() { return false }
+            let rules = load_rules(home)?
+            rules.push(Rule { text: words, folder: question.folder.clone() })
+            save_rules(home, rules)?
+        },
+        _ => return Board.answer(session, id, Verdict { allow: false, instead: instead.trim() }),
     }
-    Board.finish(turn.session, error)
+    let done = Board.answer(session, id, Verdict { allow: true })
+    // Other questions may be covered now too.
+    for ask in Board.view(session).asks {
+        let covered = Board.granted(session, ask.question)
+        if !covered && choice == "like" && ask.question.kind == "run" && !ask.question.strict { covered = judge(load_rules(home)?, ask.question.detail, ask.question.folder) == .Allow }
+        if covered { let _ = Board.answer(session, ask.id, Verdict { allow: true }) }
+    }
+    done
+}
+
+/// Says how a turn ended, and keeps its steps.
+priv fn close_turn(home: Home, session: str, state: str, error: str, model: str) -> Vec<Step> needs { std.sys.Fs, std.sys.Clock, Board } {
+    let now = std.sys.Clock.wall().ns / 1000000
+    let live = Board.view(session)
+    let steps = live.steps.clone()
+    end_steps(mut steps, now)
+    let end = TurnEnd { state: state.clone(), error: error.clone(), model: model.clone(), steps: steps.clone(), ms: std.num.max(now - live.began_ms, 0).to_u64() }
+    // The turn is over, so there is nobody left to tell about a second problem.
+    let _ = try append_entries(home, session, [Entry { speaker: .Note, at_ms: now, end: .Some(move end) }])
+    steps
+}
+
+/// The text of the answer, which is what came after the last tool.
+priv fn answer_of(steps: Vec<Step>) -> str {
+    if steps.is_empty() { return "" }
+    let last = steps[steps.len() - 1]
+    if last.name.is_empty() { last.text.clone() } else { "" }
+}
+
+/// Runs one claimed turn, then the messages that waited for it, and always releases the session. It reads
+/// the settings first, so a new model or key counts from the next message on.
+pub fn run_claimed(home: Home, first: Turn)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Board, Front }
+{
+    let own = home.of(first.bot)
+    let turn = first.clone()
+    loop {
+        let started = false
+        let model_name = ""
+        let state = "failed"
+        let error = try {
+            let config = bot_config(own) catch { e => fail CallFailed { why: e.explain() } }
+            model_name = config.model.clone()
+            let model = config.model(own) catch { e => fail CallFailed { why: e.explain() } }
+            started = true
+            let answer = run_streaming(own, config, model, turn)?
+            state = "done"
+            if answer.out_of_steps { "It used all ${config.max_steps} steps. Say continue to go on." } else { "" }
+        } catch {
+            std.sys.IoError { path, .. } => "Could not use $path.",
+            genai.Error.Cancelled => { state = "stopped"; "" },
+            CallFailed { why } => why,
+            e => explain_error(e),
+        }
+        // Stopping can look like any other failure to the code that was interrupted.
+        if state == "failed" && Board.stopping(turn.session) { state = "stopped"; error = "" }
+        if !started { let _ = try append_entries(own, turn.session, [Entry { speaker: .User, at_ms: std.sys.Clock.wall().ns / 1000000, text: turn.text.clone(), files: turn.files.clone(), folder: turn.workspace.clone() }]) }
+        let steps = close_turn(own, turn.session, state, error, model_name)
+        let said = answer_of(steps)
+        let quiet = turn.by_itself && std.text.ascii_lower_str(said.trim()).starts_with("nothing to report")
+        let next = Board.finish(turn.session, "", state == "done", std.sys.Clock.wall().ns / 1000000)
+        if next is .Some(waiting) {
+            turn = Turn { text: waiting.text.clone(), files: waiting.files.clone(), by_itself: false, ..turn.clone() }
+            continue
+        }
+        if state == "failed" { Board.tell(own.bot_id(), turn.session, "failed", error) }
+        if state == "done" {
+            if !quiet { Board.tell(own.bot_id(), turn.session, "done", first_words(said)) }
+            name_session(own, turn, said)
+        }
+        return
+    }
+}
+
+/// Lets the model for short jobs name a session after its first turn.
+priv fn name_session(home: Home, turn: Turn, answered: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Board } {
+    let entries = load_entries(home, turn.session) ?? []
+    let prompts: u64 = 0
+    for entry in entries {
+        if entry.is_prompt() { prompts += 1 }
+        if !entry.title.is_empty() { return }
+    }
+    if prompts != 1 { return }
+    let title = think_title(home, turn.text, answered)
+    if title.is_empty() { return }
+    let _ = try rename_session(home, turn.session, capital(title))
+    Board.tell(home.bot_id(), turn.session, "named", title)
 }
 
 /// Takes turns from the queue until it closes. Start one per turn that may run at once.
-pub fn work(queue: std.sync.Channel<Turn>, home: Home, config: Config, key: str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Board }
+pub fn work(queue: std.sync.Channel<Turn>, home: Home)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Board }
 {
     loop {
         let turn = queue.recv() catch { std.sync.ChannelClosed { .. } => return }
-        run_on_board(home, config, key, turn)
+        provide { BoardFront(home.of(turn.bot).bot_id(), turn.session) } { run_claimed(home, turn) }
+    }
+}
+
+/// Starts a turn, or keeps the message for after the one that runs. Returns one sentence if neither works.
+pub fn send(queue: std.sync.Channel<Turn>, home: Home, turn: Turn) -> str needs { std.sys.Fs, std.sys.Clock, Board } {
+    let bot = home.of(turn.bot).bot_id()
+    if !Board.begin(bot, turn.session, std.sys.Clock.wall().ns / 1000000) {
+        return if Board.queue(turn.session, Waiting { id: turn.place, text: turn.text.clone(), files: turn.files.clone() }) { "" } else { "Bloody is closing." }
+    }
+    // Losing the old answer is what the person wants. Keeping it is no harm.
+    if turn.again { let _ = try rewind_session(home.of(turn.bot), turn.session) }
+    if queue.try_send(turn.clone()) is .Ok(_) { return "" }
+    let _ = Board.finish(turn.session, "", false, 0)
+    "Too many sessions work at once. Try again in a moment."
+}
+
+/// Starts every job that is due, each in a session of its own.
+pub fn start_jobs(queue: std.sync.Channel<Turn>, home: Home, workspace: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Board } {
+    for bot in list_bots(home) {
+        let own = home.of(bot.id)
+        for job in claim_jobs(own, local_now()) ?? [] {
+            let folder = if !job.folder.is_empty() { job.folder.clone() } else if !bot.folder.is_empty() { bot.folder.clone() } else { workspace.clone() }
+            let _ = send(queue, home, Turn { bot: bot.id.clone(), session: new_session_id(), text: job.text.clone(), workspace: folder, by_itself: true })
+        }
     }
 }

@@ -1,0 +1,90 @@
+namespace bloody
+
+/// Answers by address, and keeps the headers it was sent.
+priv layer Pages(models: str, usage_status: u64, usage: str): genai.Transport {
+    fn post(_request: genai.Request) -> genai.Response fails { genai.Error } { fail .Unsupported("post") }
+    fn get(request: genai.Request) -> genai.Response fails { genai.Error } {
+        if request.url.ends_with("/usage") {
+            assert request.headers.contains("Authorization: Bearer k")
+            return genai.Response { status: usage_status, body: usage.clone() }
+        }
+        if models.is_empty() { fail .TransportFailed(.None) }
+        genai.Response { status: 200, body: models.clone() }
+    }
+}
+
+priv const GO_LIST: str = r#"{"data":[
+{"id":"plain","name":"Plain","type":"chat","limit":{"context":262144},"go":{"monthly_usage":{"go":15},"featured":false}},
+{"id":"best","name":"Best","type":"chat","limit":{"context":1048576},"go":{"monthly_usage":{"go":60},"featured":true}},
+{"id":"only-in-opencode","name":"Free","type":"chat","go":{"monthly_usage":null}},
+{"id":"vectors","name":"Vectors","type":"embedding","go":{"monthly_usage":{"go":10}}}]}"#
+
+priv fn go() -> Choice { Choice { provider: OPENCODE_GO.clone() } }
+
+test "OpenCode Go lists its chat models, the recommended ones first" {
+    provide { Pages(GO_LIST, 200, r#"{"usage":{"rolling":{"percent":30},"weekly":{"percent":12},"monthly":{"percent":5}}}"#) } {
+        let found = read_catalog(go(), "k")
+        assert found.models == [ModelInfo { id: "best", name: "Best", context: "1M" }, ModelInfo { id: "plain", name: "Plain", context: "262K" }]
+        assert found.usage.len() == 3 && found.usage[0] == UsageBar { label: "Last 5 hours", percent: 30 } && found.problem == ""
+    }
+}
+
+test "without a key nothing is listed, and a refused key is explained" {
+    provide { Pages(GO_LIST, 401, "{}") } {
+        assert read_catalog(go(), "") == Catalog { choice: go() }
+        assert read_catalog(go(), "k").problem == "OpenCode Go refused this key."
+    }
+    provide { Pages(GO_LIST, 403, r#"{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}"#) } {
+        assert read_catalog(go(), "k").problem == "OpenCode Go says: OpenCode Go subscription required."
+    }
+    provide { Pages("", 200, "") } { assert read_catalog(go(), "k").problem.contains("Could not reach OpenCode Go") }
+}
+
+test "other providers are read in their own formats" {
+    provide { Pages(r#"{"data":[{"id":"gpt-b"},{"id":"gpt-a"},{"id":"text-embedding-3"}]}"#, 200, "") } {
+        assert [m.id.clone() for m in read_catalog(Choice { provider: "responses" }, "k").models] == ["gpt-a", "gpt-b"]
+        assert read_catalog(Choice { provider: "responses" }, "").models.is_empty()
+        assert read_catalog(Choice { provider: "compatible", base_url: "http://localhost:1/v1" }, "").models.len() == 3
+    }
+    provide { Pages(r#"{"models":[{"name":"models/gemini-x","displayName":"Gemini X","inputTokenLimit":1048576,"supportedGenerationMethods":["generateContent"]},{"name":"models/embed","supportedGenerationMethods":["embedContent"]}]}"#, 200, "") } {
+        assert read_catalog(Choice { provider: "gemini" }, "k").models == [ModelInfo { id: "gemini-x", name: "Gemini X", context: "1M" }]
+    }
+}
+
+test "a key that a provider refuses does not replace the one before" {
+    provide { Pages(GO_LIST, 401, "{}") } { assert read_catalog(go(), "k").refused == "OpenCode Go refused this key." }
+    provide { Pages("", 200, "") } { assert read_catalog(Choice { provider: "anthropic" }, "k").refused.contains("Could not reach") }
+    provide { Board.Memory } {
+        let looks = std.sync.Channel.new<Look>(4)
+        defer std.sync.Channel.release(move looks)
+        Board.set_catalog(Catalog { choice: go(), models: [ModelInfo { id: "a", name: "A" }] })
+        assert !want_try(looks, go(), "two words").is_empty()
+        assert want_try(looks, go(), " new ").is_empty()
+        let sent = looks.recv() ?? Look.Search("")
+        assert sent == .Try { choice: go(), key: "new" }
+        // The models stay on show while the key is tried.
+        assert Board.catalog(go()) is .Some(known) && known.loading && known.models.len() == 1
+    }
+}
+
+test "every provider keeps its own list, and an old search does not replace a newer one" {
+    provide { Board.Memory } {
+        let looks = std.sync.Channel.new<Look>(4)
+        defer std.sync.Channel.release(move looks)
+        let other = Choice { provider: "anthropic" }
+        want_catalog(looks, go())
+        want_catalog(looks, other)
+        let first = looks.recv() ?? Look.Search("")
+        assert first == .Models(go())
+        Board.set_catalog(Catalog { choice: go(), models: [ModelInfo { id: "a", name: "A" }] })
+        assert Board.catalog(go()) is .Some(done) && !done.loading && done.models.len() == 1
+        assert Board.catalog(other) is .Some(open) && open.loading && Board.catalog(Choice { provider: "gemini" }) is .None
+        // Asking again keeps what is known.
+        want_catalog(looks, go())
+        assert Board.catalog(go()) is .Some(again) && again.loading && again.models.len() == 1
+        want_search(looks, "one")
+        want_search(looks, "two")
+        Board.set_found(Found { query: "one" })
+        assert Board.found().loading && Board.found().query == "two"
+    }
+}

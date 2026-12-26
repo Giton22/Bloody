@@ -1,50 +1,104 @@
 namespace bloody
 
+priv fn command(text: str) -> Question { Question { tool: "run_command", kind: "run", title: "Run this command?", detail: text.clone(), folder: "/work" } }
+
 test "a session runs one turn at a time" {
     provide { Board.Memory } {
-        assert Board.begin("a") && !Board.begin("a") && Board.begin("b")
-        Board.finish("a", "It failed.")
+        assert Board.begin("bloody", "a", 5) && !Board.begin("bloody", "a", 6) && Board.begin("scout", "b", 7)
+        assert Board.running().len() == 2 && Board.running()[1].bot == "scout"
+        assert Board.finish("a", "It failed.", false, 9) is .None
         assert Board.view("a") == LiveView { error: "It failed." }
-        assert Board.begin("a") && Board.view("a").error == ""
+        assert Board.begin("bloody", "a", 10) && Board.view("a").error == ""
     }
 }
 
 test "text joins until a tool runs" {
     provide { Board.Memory } {
-        let _ = Board.begin("a")
-        Board.add_text("a", "one ")
-        Board.add_text("a", "two")
-        Board.add_tool("a", "read_file", "a.txt")
-        Board.add_text("a", "three")
-        let progress = Board.view("a").progress
-        assert progress.len() == 3
-        assert progress[0] == .Text("one two") && progress[2] == .Text("three")
+        let _ = Board.begin("bloody", "a", 0)
+        Board.add_text("a", "", "one ", 1)
+        Board.add_text("a", "", "two", 2)
+        Board.add_step("a", "", Step { id: "x", name: "read_file" }, 3)
+        Board.add_step("a", "", Step { id: "x", name: "read_file", over: true }, 4)
+        Board.add_text("a", "", "three", 5)
+        let steps = Board.view("a").steps
+        assert steps.len() == 3 && steps[0].text == "one two" && steps[0].over && steps[1].over && steps[2].text == "three" && !steps[2].over
     }
 }
 
-test "an answer counts once and only for the open question" {
+test "several questions wait at once, and each answer counts once" {
     provide { Board.Memory } {
-        let _ = Board.begin("a")
-        let first = Board.ask("a", "run_command", "ls")
-        assert Board.answered("a", first) == .None
-        assert !Board.answer("a", first + 1, true) && !Board.answer("b", first, true)
-        assert Board.answer("a", first, true) && !Board.answer("a", first, false)
-        assert Board.answered("a", first) == .Some(true)
-        let second = Board.ask("a", "run_command", "rm x")
-        assert Board.answered("a", second) == .None
-    }
-}
-
-test "stopping or closing declines the open question" {
-    provide { Board.Memory } {
-        let _ = Board.begin("a")
-        let _ = Board.begin("b")
-        let a = Board.ask("a", "run_command", "ls")
-        let b = Board.ask("b", "run_command", "ls")
+        let _ = Board.begin("bloody", "a", 0)
+        let first = Board.ask("a", command("ls"))
+        let second = Board.ask("a", command("rm x"))
+        assert Board.answered("a", first) is .None && Board.view("a").asks.len() == 2
+        assert !Board.answer("a", 99, Verdict { allow: true }) && !Board.answer("b", first, Verdict { allow: true })
+        assert Board.answer("a", second, Verdict { allow: false, instead: "Leave it" }) && !Board.answer("a", second, Verdict { allow: true })
+        assert Board.answered("a", second) == .Some(Verdict { allow: false, instead: "Leave it" }) && Board.answered("a", first) is .None
+        assert Board.running()[0].asks == "Run this command?"
         Board.stop("a")
-        assert Board.stopping("a") && !Board.stopping("b")
-        assert Board.answered("a", a) == .Some(false) && Board.answered("b", b) == .None
-        Board.close()
-        assert Board.answered("b", b) == .Some(false) && !Board.begin("c")
+        assert Board.answered("a", first) == .Some(Verdict { allow: false }) && Board.stopping("a") && Board.view("a").asks.is_empty()
+    }
+}
+
+test "always means what the person chose, and no more" {
+    provide { std.sys.MemFs, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        let _ = Board.begin("bloody", "a", 0)
+        let one = Board.ask("a", command("git push origin"))
+        let same = Board.ask("a", command("git push origin"))
+        assert decide(home, "a", one, "command", "")?
+        // The same command was waiting too.
+        assert Board.answered("a", same) == .Some(Verdict { allow: true })
+        assert Board.granted("a", command("git push origin")) && !Board.granted("a", command("git push -f"))
+        let strict = command("git push origin")
+        strict.strict = true
+        assert !Board.granted("a", strict)
+        // It lasts for the session, but not for others.
+        assert Board.finish("a", "", true, 0) is .None && Board.begin("bloody", "a", 0)
+        assert Board.granted("a", command("git push origin")) && !Board.granted("b", command("git push origin"))
+        let like = Board.ask("a", command("cargo test --all"))
+        assert decide(home, "a", like, "like", "")?
+        assert load_rules(home)? == [Rule { text: "cargo test", folder: "/work" }]
+        let no = Board.ask("a", command("rm x"))
+        assert decide(home, "a", no, "no", " Move it instead ")? && Board.answered("a", no) == .Some(Verdict { allow: false, instead: "Move it instead" })
+        assert !decide(home, "a", no, "once", "")?
+    }
+}
+
+test "a message waits for the turn, and comes back if the turn was stopped" {
+    provide { Board.Memory } {
+        assert !Board.queue("a", Waiting { text: "early" })
+        let _ = Board.begin("bloody", "a", 0)
+        assert Board.queue("a", Waiting { text: "one" }) && Board.queue("a", Waiting { text: "two" }) && Board.queue("a", Waiting { text: "three" })
+        assert Board.unqueue("a", Board.view("a").queue[1].id) is .Some(taken) && taken.text == "two"
+        assert Board.finish("a", "", true, 1) is .Some(next) && next.text == "one" && Board.view("a").busy
+        Board.stop("a")
+        assert Board.finish("a", "", false, 2) is .None
+        assert !Board.view("a").busy && Board.view("a").queue.len() == 1
+        assert Board.begin("bloody", "a", 9) && Board.view("a").queue.len() == 1
+    }
+}
+
+test "an edited message gets its old place back" {
+    provide { Board.Memory } {
+        let _ = Board.begin("bloody", "a", 0)
+        for text in ["one", "two", "three"] { assert Board.queue("a", Waiting { text: text.clone() }) }
+        let .Some(first) = Board.unqueue("a", Board.view("a").queue[0].id) else { assert false; return }
+        assert Board.queue("a", Waiting { text: "one, but better", ..first.clone() })
+        assert [message.text.clone() for message in Board.view("a").queue] == ["one, but better", "two", "three"]
+        // Also after a stop, when nothing goes on by itself.
+        let .Some(second) = Board.unqueue("a", Board.view("a").queue[1].id) else { assert false; return }
+        let _ = Board.finish("a", "", false, 1)
+        Board.put_back("a", second)
+        assert [message.text.clone() for message in Board.view("a").queue] == ["one, but better", "two", "three"] && !Board.view("a").busy
+    }
+}
+
+test "news are told once" {
+    provide { Board.Memory } {
+        Board.tell("scout", "a", "done", "Found it")
+        let first = Board.news(0)
+        assert first.len() == 1 && first[0].text == "Found it" && Board.news(first[0].id).is_empty()
     }
 }

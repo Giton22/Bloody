@@ -4,14 +4,19 @@ namespace bloody
 priv shareable service Tally {
     fn asked() -> u64
     fn text() -> str
+    fn last() -> Question
 }
 
-priv struct Seen { asked: u64 = 0, text: str = "" }
+priv struct Seen { asked: u64 = 0, text: str = "", last: Question = Question { tool: "", title: "" } }
 
 priv layer TestFront(yes: bool): Front, Tally {
     let seen: std.sync.Mutex<Seen> = std.sync.Mutex.new(Seen {})
-    fn approve(_name: str, _summary: str) -> bool { seen.with { mut s => s.asked += 1 }; yes }
-    fn on_text(delta: str) { seen.with { mut s => s.text.push(delta) } }
+    fn approve(question: Question) -> Verdict {
+        seen.with { mut s => { s.asked += 1; s.last = question.clone() } }
+        Verdict { allow: yes }
+    }
+    fn last() -> Question { seen.with { s => s.last.clone() } }
+    fn on_text(_branch: str, delta: str) { seen.with { mut s => s.text.push(delta) } }
     fn asked() -> u64 { seen.with { s => s.asked } }
     fn text() -> str { seen.with { s => s.text.clone() } }
 }
@@ -30,11 +35,11 @@ priv layer WritingModel: genai.StreamTransport needs { genai.Observer } {
 }
 
 priv fn write_turn(config: Config) -> Answer
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Front } fails { genai.Error, std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Front } fails { CallFailed, genai.Error, std.sys.IoError }
 {
     let model = genai.Model { provider: .Compatible("http://127.0.0.1:1/v1"), id: "test" }
     let turn = Turn { session: "s-1", text: "write a note", workspace: "/work" }
-    provide { Relay } { provide { WritingModel } { run_with(test_home(), config, model, turn)? } }
+    provide { Relay(""), NoOthers } { provide { WritingModel } { run_with(test_home(), config, model, turn)? } }
 }
 
 test "an approved tool runs and the whole turn is saved" {
@@ -60,6 +65,70 @@ test "a declined tool changes nothing and the model hears why" {
     }
 }
 
+/// A model that thinks first, and refuses a request without its earlier thoughts. DeepSeek does that.
+priv layer ThinkingModel: genai.StreamTransport needs { genai.Observer } {
+    fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        assert request.url == "https://opencode.ai/inference/go/openai/v1/chat/completions"
+        for header in ["Authorization: Bearer k", "user-agent: bloody/0.1.0", "x-opencode-session: s-1"] { assert request.headers.contains(header) }
+        stream.begin(genai.Response { status: 200, body: "" })?
+        if request.body.contains("tool_call_id") {
+            assert request.body.contains("\"reasoning_content\":\"I need a file.\"")
+            stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Done now.\"}}]}\n\n")?
+            stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Written.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")?
+            return
+        }
+        stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"I need \"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"a file.\"}}]}\n\n")?
+        stream.feed(r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"w1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"note.txt\",\"content\":\"hello\"}"}}]},"finish_reason":"tool_calls"}]}"#)?
+        stream.feed("\n\ndata: [DONE]\n\n")?
+    }
+}
+
+test "a model gets its thoughts back, in the same turn and the next, and nobody else sees them" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, TestFront(true) } {
+        test_home().prepare()?
+        let config = Config { provider: OPENCODE_GO.clone(), model: "deepseek" }
+        let turn = Turn { session: "s-1", text: "write a note", workspace: "/work" }
+        for _ in 0..2u64 {
+            let answer = provide { Relay(""), NoOthers } { provide { ThinkingModel } { run_with(test_home(), config, config.model_with_key("k")?, turn)? } }
+            assert answer.text == "Written."
+        }
+        assert Tally.text() == "Written.Written."
+        let saved = load_entries(test_home(), "s-1")?
+        assert saved[1].thought == "I need a file." && saved[3].thought == "Done now." && saved[3].text == "Written."
+        assert !std.json.encode(turn_views(saved, LiveView {})).contains("Done now.")
+    }
+}
+
+/// A provider that refuses the call, or gives up in the middle when `status` is 200.
+priv layer Refusing(status: u64, body: str): genai.StreamTransport needs { genai.Observer } {
+    fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        stream.begin(genai.Response { status, body: if status == 200 { "" } else { body.clone() } })?
+        if status == 200 { stream.feed(body)? } else { fail genai.Error.Http(status) }
+    }
+}
+
+priv fn failure(status: u64, body: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Front } fails { std.sys.IoError, ConfigError }
+{
+    let config = Config { provider: OPENCODE_GO.clone(), model: "deepseek" }
+    let model = config.model_with_key("k")?
+    let turn = Turn { session: "s-1", text: "hello", workspace: "/work" }
+    try { provide { Relay(""), NoOthers } { provide { Refusing(status, body) } { run_with(test_home(), config, model, turn)?.text } } }
+    catch { std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }, CallFailed { why } => why, e => explain_error(e) }
+}
+
+test "a refused call is a failure that says why, not an empty answer" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, TestFront(true) } {
+        test_home().prepare()?
+        assert failure(401, r#"{"error":{"message":"Invalid credential"}}"#)? == "The provider refused the API key. It says: Invalid credential"
+        assert failure(404, "<html>")? == "The provider does not know this model or address."
+        let broken = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Half\"}}]}\n\ndata: {\"error\":{\"message\":\"overloaded\"}}\n\n"
+        assert failure(200, broken)? == "The provider reported an error partway through the answer. It says: overloaded"
+        // Only the messages were saved, no empty answers.
+        for entry in load_entries(test_home(), "s-1")? { assert entry.speaker == .User }
+    }
+}
+
 test "auto approvals never ask" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, TestFront(false) } {
         test_home().prepare()?
@@ -68,16 +137,16 @@ test "auto approvals never ask" {
     }
 }
 
-priv fn use_tool(name: str, arguments: str) -> str needs { std.sys.Fs, std.sys.Process, Front } {
-    let desk = Desk { home: test_home(), workspace: "/work" }
-    let value = run_tool(desk, genai.ToolCall { id: "c", name: name.clone(), arguments: arguments.clone() }) catch {
+priv fn use_tool(name: str, arguments: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front } {
+    let desk = Desk { home: test_home(), workspace: "/work", base: test_home(), session: "s-1" }
+    let value = try { provide { NoOthers } { run_tool(desk, genai.ToolCall { id: "c", name: name.clone(), arguments: arguments.clone() })? } } catch {
         Refused { why } => .Str(why.clone()),
     }
     value.encode()
 }
 
 test "reads inside the workspace are free and reads outside it ask" {
-    provide { std.sys.MemFs, std.sys.Process.Test, TestFront(false) } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(false) } {
         std.sys.Fs.make_dir_all("/work/sub")?
         std.sys.Fs.make_dir_all("/secret")?
         std.sys.write_text("/work/a.txt", "inside")?
@@ -92,6 +161,78 @@ test "reads inside the workspace are free and reads outside it ask" {
     }
 }
 
+test "nobody gets the keys, and other files of Bloody always ask" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        let home = test_home()
+        home.prepare()?
+        let _ = save_key(home, Choice { provider: OPENCODE_GO.clone() }, "sk-very-secret")?
+        let desk = Desk { workspace: home.root.clone(), home, mode: "auto" }
+        for tool in ["read_file", "write_file"] {
+            let seen = try { provide { NoOthers } { run_tool(desk, genai.ToolCall { id: "c", name: tool.clone(), arguments: r#"{"path":"keys.json","content":"x"}"# })? }.encode() } catch { Refused { why } => why }
+            assert !seen.contains("sk-very-secret") && seen.contains("No bot may use it")
+        }
+        assert Tally.asked() == 0
+        let _ = try { provide { NoOthers } { run_tool(desk, genai.ToolCall { id: "c", name: "write_file", arguments: r#"{"path":"rules.json","content":"[]"}"# })? } }
+        assert Tally.asked() == 1 && Tally.last().strict
+    }
+}
+
+test "rules and modes decide before the person is asked" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(false) } {
+        std.sys.Fs.make_dir_all("/work")?
+        let rules: Vec<Rule> = [Rule { text: "git push", action: "never" }, Rule { text: "ls" }, Rule { text: "rm", action: "ask" }]
+        let desk = Desk { home: test_home(), workspace: "/work", rules, mode: "edits" }
+        assert Tally.asked() == 0
+        let write = try { provide { NoOthers } { run_tool(desk, genai.ToolCall { id: "c", name: "write_file", arguments: r#"{"path":"a","content":"x"}"# })? }.encode() } catch { Refused { why } => why }
+        assert write.contains("\"lines_added\":1") && Tally.asked() == 0
+        desk.mode = "auto"
+        let push = try { provide { NoOthers } { run_tool(desk, genai.ToolCall { id: "c", name: "run_command", arguments: r#"{"command":"git push"}"# })? }.encode() } catch { Refused { why } => why }
+        assert push.contains("never allow") && Tally.asked() == 0
+        let remove = try { provide { NoOthers } { run_tool(desk, genai.ToolCall { id: "c", name: "run_command", arguments: r#"{"command":"rm a","why":"It is old."}"# })? }.encode() } catch { Refused { why } => why }
+        assert remove.contains("declined") && Tally.asked() == 1 && Tally.last().strict && Tally.last().why == "It is old."
+    }
+}
+
+test "a file that was sent along may be read, but not changed, without asking" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(false) } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.make_dir_all("/else")?
+        std.sys.write_text("/else/a.txt", "sent")?
+        let desk = Desk { home: test_home(), workspace: "/work", given: ["/else/a.txt"] }
+        let read = try { provide { NoOthers } { run_tool(desk, genai.ToolCall { id: "c", name: "read_file", arguments: r#"{"path":"/else/a.txt"}"# })? }.encode() } catch { Refused { why } => why }
+        assert read.contains("sent") && Tally.asked() == 0
+        let write = try { provide { NoOthers } { run_tool(desk, genai.ToolCall { id: "c", name: "write_file", arguments: r#"{"path":"/else/a.txt","content":"x"}"# })? }.encode() } catch { Refused { why } => why }
+        assert write.contains("declined") && Tally.last().kind == "outside"
+    }
+}
+
+test "a search finds lines and skips what programs made" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(false) } {
+        std.sys.Fs.make_dir_all("/work/src")?
+        std.sys.Fs.make_dir_all("/work/node_modules")?
+        std.sys.write_text("/work/src/a.txt", "one\nTwo Needles\n")?
+        std.sys.write_text("/work/node_modules/b.txt", "needle")?
+        assert use_tool("search_files", r#"{"text":"needle"}"#) == r#"{"matches":1,"text":"src/a.txt:2: Two Needles"}"#
+    }
+}
+
+test "changes are kept and can be undone, but not over somebody else's work" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        let home = test_home()
+        home.prepare()?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/a.txt", "one\r\ntwo\r\nthree\r\n")?
+        assert use_tool("edit_file", r#"{"path":"a.txt","old":"one\ntwo","new":"1\ntwo"}"#).contains("\"lines_added\":1")
+        let _ = use_tool("write_file", r#"{"path":"new.txt","content":"fresh"}"#)
+        let found = list_changes(home, "s-1", "/work")?
+        assert found.len() == 2 && found[0].label == "a.txt" && found[0].state == "changed" && found[0].diff.removed == 1 && found[1].state == "new"
+        std.sys.write_text("/work/new.txt", "touched by a person")?
+        assert undo_changes(home, "s-1", "")? == ["/work/new.txt"]
+        assert std.sys.Fs.read_text("/work/a.txt")? == "one\r\ntwo\r\nthree\r\n" && std.sys.Fs.exists("/work/new.txt")?
+        assert list_changes(home, "s-1", "/work")?.len() == 1
+    }
+}
+
 test "a folder with the same beginning is not the workspace" {
     assert inside("/work", "/work/a")
     assert inside("/work", "/work")
@@ -100,7 +241,7 @@ test "a folder with the same beginning is not the workspace" {
 }
 
 test "an edit must match exactly once" {
-    provide { std.sys.MemFs, std.sys.Process.Test, TestFront(true) } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
         std.sys.Fs.make_dir_all("/work")?
         std.sys.write_text("/work/a.txt", "one two two")?
         assert use_tool("edit_file", r#"{"path":"a.txt","old":"two","new":"x"}"#).contains("more than once")
@@ -112,7 +253,7 @@ test "an edit must match exactly once" {
 }
 
 test "a long file is read in pieces" {
-    provide { std.sys.MemFs, std.sys.Process.Test, TestFront(false) } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(false) } {
         std.sys.Fs.make_dir_all("/work")?
         let text = ""
         for _ in 0..(READ_LIMIT + 5) { text.push("a") }
@@ -126,14 +267,16 @@ test "the system prompt carries memory and skills" {
     provide { std.sys.MemFs } {
         let home = test_home()
         home.prepare()?
-        remember(home, .User, "Name is Ada")?
+        remember(home, .User, "Name is Ada", "")?
         save_skill(home, "brew-tea", "Use to brew tea", "Boil water")?
-        let prompt = system_prompt(home, "/work", std.time.Timestamp { ns: 0 })?
+        save_skill(home, "wash-up", "Use to wash up", "Soap")?
+        let bot = Bot { name: "Scout", job: "Research", id: "scout", skills_off: ["wash-up"] }
+        let prompt = system_prompt(home, bot, "/work", std.time.utc(std.time.Timestamp { ns: 0 }), [Bot { name: "Patch", job: "Code" }])?
         assert prompt.contains("Name is Ada") && prompt.contains("brew-tea: Use to brew tea")
-        assert !prompt.contains("Boil water") && prompt.contains("1970-01-01")
+        assert !prompt.contains("Boil water") && prompt.contains("Thursday, 1970-01-01") && prompt.contains("You are Scout") && prompt.contains("- Patch: Code") && !prompt.contains("wash-up")
     }
 }
 
 test "every tool schema is valid JSON" {
-    for tool in tool_list() { assert std.json.Value.parse(tool.schema)?.is_object() }
+    for tool in tool_list(true) { assert std.json.Value.parse(tool.schema)?.is_object() }
 }

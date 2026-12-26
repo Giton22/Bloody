@@ -1,0 +1,186 @@
+namespace bloody
+
+pub const OPENCODE_GO: str = "opencode-go"
+priv const GO: str = "https://opencode.ai/inference/go"
+
+/// A service that Bloody can take models from.
+pub struct Provider {
+    pub id: str,
+    pub name: str,
+    pub note: str,
+    /// Where a person makes a key, or "".
+    pub keys_page: str = "",
+    /// The environment variable that usually holds the key, or "".
+    pub variable: str = "",
+}
+
+/// Every provider, in the order in which to offer them.
+pub fn providers() -> Vec<Provider> {
+    [
+        Provider {
+            id: OPENCODE_GO.clone(), name: "OpenCode Go", variable: "OPENCODE_API_KEY", keys_page: "https://opencode.ai/console/go"
+            note: "One subscription for DeepSeek, GLM, Kimi, Qwen and more."
+        }
+        Provider {
+            id: "responses", name: "OpenAI", variable: "OPENAI_API_KEY", keys_page: "https://platform.openai.com/api-keys"
+            note: "GPT models, paid per use."
+        }
+        Provider {
+            id: "anthropic", name: "Anthropic", variable: "ANTHROPIC_API_KEY", keys_page: "https://platform.claude.com/settings/keys"
+            note: "Claude models, paid per use."
+        }
+        Provider {
+            id: "gemini", name: "Gemini", variable: "GEMINI_API_KEY", keys_page: "https://aistudio.google.com/apikey"
+            note: "Google's models, paid per use."
+        }
+        Provider {
+            id: "compatible", name: "Other server"
+            note: "Ollama, OpenRouter or any server that speaks OpenAI's API. A server on this computer needs no key."
+        }
+    ]
+}
+
+/// The provider with this ID. OpenAI has a second one for its older API.
+pub fn find_provider(id: str) -> Option<Provider> {
+    let wanted = if id == "openai" { "responses" } else { id }
+    for provider in providers() { if provider.id == wanted { return .Some(provider.clone()) } }
+    .None
+}
+
+/// A provider, and for another server its address.
+@derive(std.Json, Eq)
+pub struct Choice {
+    pub provider: str = "",
+    pub base_url: str = "",
+}
+
+priv fn trim_slash(address: str) -> str { if address.ends_with("/") { address[0..address.len() - 1].clone() } else { address.clone() } }
+
+/// Another server is only the same if its address is, so a key never goes to a different one.
+priv fn Choice.key_name(choice: Choice) -> str {
+    if choice.provider == "compatible" { return trim_slash(choice.base_url) }
+    if choice.provider == "openai" { "responses" } else { choice.provider.clone() }
+}
+
+/// One sentence if this address cannot be used, else "".
+pub fn address_problem(address: str) -> str {
+    let local = false
+    for host in ["http://127.0.0.1", "http://localhost"] {
+        // Without the next character, http://localhost.example.com would pass too.
+        if address == host || address.starts_with("$host:") || address.starts_with("$host/") { local = true }
+    }
+    if !local && !address.starts_with("https://") { return "Start the address with https://, or with http://localhost for this computer." }
+    for c in address.chars() { if c < 33 || c > 126 || c == '@' || c == '?' || c == '#' { return "This address has a character that does not belong there." } }
+    ""
+}
+
+priv fn read_keys(home: Home) -> Map<str, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = read_or_empty(home.keys_path())?
+    if text.trim().is_empty() { return Map.new() }
+    std.json.decode<Map<str, str>>(text) catch { std.json.Bad { .. } => fail std.sys.IoError { kind: .Invalid, path: home.keys_path() } }
+}
+
+/// Replaces the file. Only its owner can read it. Windows takes that from the user folder instead.
+priv fn write_keys(home: Home, keys: Map<str, str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = home.keys_path()
+    let next = "$path.new"
+    if std.sys.Fs.exists(next)? { std.sys.Fs.remove(next)? }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(next), .CreateNew, 384)?
+    let written = try std.sys.Fs.write_all(fd, "${std.json.encode(keys)}\n")
+    std.sys.Fs.close_quiet(move fd)
+    if written is .Err(problem) { fail problem.clone() }
+    std.sys.Fs.rename(next, path)?
+}
+
+/// The key a person saved for this provider, or "".
+pub fn saved_key(home: Home, choice: Choice) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    read_keys(home)?.get(choice.key_name()) ?? ""
+}
+
+/// One sentence if this cannot be a key, else "".
+pub fn key_problem(key: str) -> str {
+    if key.trim().is_empty() { return "The key is empty." }
+    for c in key.trim().chars() { if c < 33 || c > 126 { return "A key has no spaces or special characters. Copy it again." } }
+    ""
+}
+
+/// Returns one sentence if the key cannot be right, else saves it and returns "".
+pub fn save_key(home: Home, choice: Choice, key: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let clean = key.trim()
+    let wrong = key_problem(key)
+    if !wrong.is_empty() { return wrong }
+    let keys = read_keys(home)?
+    keys.insert(choice.key_name(), clean)
+    write_keys(home, keys)?
+    ""
+}
+
+pub fn forget_key(home: Home, choice: Choice) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let keys = read_keys(home)?
+    if keys.remove(choice.key_name()) is .Some(_) { write_keys(home, keys)? }
+}
+
+/// Where the key for a provider comes from. It never holds the key itself.
+@derive(std.Json, Eq)
+pub struct KeyState {
+    pub saved: bool = false,
+    /// The last characters of a saved key, to tell two keys apart.
+    pub hint: str = "",
+    /// The environment variable that holds the key, when none is saved.
+    pub variable: str = "",
+}
+
+pub fn KeyState.present(state: KeyState) -> bool { state.saved || !state.variable.is_empty() }
+
+pub fn key_state(home: Home, config: Config, choice: Choice) -> KeyState needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let key = saved_key(home, choice)?
+    if !key.is_empty() { return KeyState { saved: true, hint: if key.len() > 12 { key[key.len() - 4..key.len()].clone() } else { "" } } }
+    let variable = key_variable(config, choice)
+    if !variable.is_empty() && std.sys.Env.var_non_empty(variable) is .Some(_) { return KeyState { variable } }
+    KeyState {}
+}
+
+priv fn key_variable(config: Config, choice: Choice) -> str {
+    if !config.api_key_env.is_empty() && config.choice() == choice { return config.api_key_env.clone() }
+    if find_provider(choice.provider) is .Some(provider) { provider.variable.clone() } else { "" }
+}
+
+/// The key to send: a saved one first, then the environment. "" if there is none.
+pub fn find_key(home: Home, config: Config, choice: Choice) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let key = saved_key(home, choice)?
+    if !key.is_empty() { return key }
+    let variable = key_variable(config, choice)
+    if variable.is_empty() { return "" }
+    std.sys.Env.var_non_empty(variable) ?? ""
+}
+
+/// Uses this model from now on. The other settings stay as they are.
+pub fn choose_model(home: Home, choice: Choice, model: str) -> Config needs { std.sys.Fs } fails { ConfigError, std.sys.IoError } {
+    let config = Config.load(home)?
+    if config.choice() != choice { config.api_key_env = "" }
+    config.provider = choice.provider.clone()
+    if choice.provider == "compatible" { config.base_url = choice.base_url.clone() }
+    config.model = model.trim()
+    let _ = config.model_with_key("")?
+    config.save(home)?
+    config
+}
+
+/// The headers a provider asks for besides the key.
+priv fn provider_headers(provider: str, session: str) -> std.json.Value {
+    if provider != OPENCODE_GO { return .Null }
+    // OpenCode Go wants to know the client, and keeps a session on one server.
+    let headers = std.json.object()
+    headers.push("user-agent", .Str("bloody/0.1.0"))
+    headers.push("x-opencode-session", .Str(session.clone()))
+    headers.finish()
+}
+
+/// The choice to show first: the one in use, or OpenCode Go while there is no model.
+pub fn current_choice(home: Home) -> Choice needs { std.sys.Fs } {
+    let config = Config.load(home) ?? Config {}
+    if config.model.is_empty() { return Choice { provider: OPENCODE_GO.clone() } }
+    let choice = config.choice()
+    if choice.provider == "openai" { choice.provider = "responses" }
+    choice
+}
