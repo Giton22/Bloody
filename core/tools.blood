@@ -14,6 +14,8 @@ pub struct Question {
     pub detail: str = "",
     pub path: str = "",
     pub folder: str = "",
+    /// What runs a command, such as "PowerShell".
+    pub shell: str = "",
     /// How long a command may take, or 0.
     pub timeout_s: u64 = 0,
     pub diff: Diff = Diff {},
@@ -70,6 +72,8 @@ pub struct Desk {
     /// The session that the changes belong to, and the home of the bot it was opened with.
     pub session: str = "",
     pub base: Home = Home { root: "" },
+    /// The time of the message, which names the turn.
+    pub turn: i64 = 0,
     pub branch: str = "",
     /// The bot that asks, if it helps another one.
     pub helper: str = "",
@@ -272,26 +276,38 @@ priv fn read_for_model(path: str) -> str needs { std.sys.Fs } fails { Refused } 
     }
 }
 
-/// Asks for a change with its comparison, makes it, and remembers what was there before.
-priv fn change_file(desk: Desk, tool: str, path: str, text: str, why: str) -> std.json.Value needs { std.sys.Fs, Front } fails { Refused } {
+priv fn read_if_there(path: str) -> Option<str> needs { std.sys.Fs } fails { Refused } {
+    if std.sys.Fs.exists(path) ?? false { .Some(read_for_model(path)?) } else { .None }
+}
+
+/// A new text for a file, or another piece for one that is there.
+priv enum Writing { All { text: str }, Piece { edit: EditInput } }
+
+/// Asks for a change with its comparison, makes it, and remembers what was there before. The person may take
+/// their time, so if the file is another one after the answer, the change is made anew and they are asked again.
+priv fn change_file(desk: Desk, tool: str, path: str, why: str, writing: Writing) -> std.json.Value needs { std.sys.Fs, Front } fails { Refused } {
     let mine = desk.guard(path)?
-    let there = std.sys.Fs.exists(path) ?? false
-    let before: Option<str> = if there { .Some(read_for_model(path)?) } else { .None }
-    let old = before ?? ""
-    let diff = compare(old, text)
-    if before is .Some(_) && old == text { return changed(0, 0) }
     let owned = desk.owns(path)
-    permit(desk, Question {
-        tool: tool.clone(), kind: if owned { "change" } else { "outside" }, title: "${if there { "Change" } else { "Create" }} ${name_of(path)}?"
-        why: why.clone(), detail: path.clone(), path: path.clone(), diff: diff.clone(), strict: mine
-    })?
-    try {
-        let folder = std.path.parent(path) ?? ""
-        if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
-        if !desk.session.is_empty() { note_change(desk.base, desk.session, path, before, text)? }
-        std.sys.Fs.write_atomic(path, text)?
-    } catch { std.sys.IoError { kind, path: at } => fail Refused { why: io_reason(kind, at) } }
-    changed(diff.added, diff.removed)
+    let again = false
+    loop {
+        let before = read_if_there(path)?
+        let old = before.clone() ?? ""
+        let text = match writing { .All(all) => all.clone(), .Piece(edit) => edited(before, edit, path)? }
+        if before is .Some(_) && old == text { return changed(0, 0) }
+        let diff = compare(old, text)
+        permit(desk, Question {
+            tool: tool.clone(), kind: if owned { "change" } else { "outside" }, title: "${if before is .Some(_) { "Change" } else { "Create" }} ${name_of(path)}?"
+            why: if again { "The file was changed in the meantime, so look at this once more. $why" } else { why.clone() }, detail: path.clone(), path: path.clone(), diff: diff.clone(), strict: mine
+        })?
+        if read_if_there(path)? != before { again = true; continue }
+        try {
+            let folder = std.path.parent(path) ?? ""
+            if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+            if !desk.session.is_empty() { note_change(desk.base, desk.session, desk.turn, path, before, text)? }
+            std.sys.Fs.write_atomic(path, text)?
+        } catch { std.sys.IoError { kind, path: at } => fail Refused { why: io_reason(kind, at) } }
+        return changed(diff.added, diff.removed)
+    }
 }
 
 priv fn changed(added: u64, removed: u64) -> std.json.Value {
@@ -309,6 +325,9 @@ pub fn clip(text: str, limit: u64) -> str {
     let tail = text.floor_char_boundary(text.len() - limit / 2)
     "${text[0..head]}\n[${tail - head} bytes left out]\n${text[tail..text.len()]}"
 }
+
+/// What runs commands here, by the name that people know.
+pub const SHELL: str = if std.os.target() is .Windows { "PowerShell" } else { "sh" }
 
 priv fn shell(command: str, workspace: str, timeout_seconds: u64) -> std.sys.Command {
     let cmd = if std.os.target() is .Windows {
@@ -333,7 +352,7 @@ priv fn run_command(desk: Desk, input: CommandInput) -> std.json.Value
     needs { std.sys.Fs, std.sys.Process, Front } fails { Refused }
 {
     let timeout = std.num.clamp(input.timeout_seconds, 1, 600)
-    permit(desk, Question { tool: "run_command", kind: "run", title: "Run this command?", why: input.why.clone(), detail: input.command.clone(), timeout_s: timeout })?
+    permit(desk, Question { tool: "run_command", kind: "run", title: "Run this command?", why: input.why.clone(), detail: input.command.clone(), shell: SHELL.clone(), timeout_s: timeout })?
     let done = std.sys.run_bytes(shell(input.command, desk.workspace, timeout), 4000000) catch {
         std.sys.IoError { .. } => fail Refused { why: "The shell did not start. Check that ${desk.workspace} still exists." },
     }
@@ -420,7 +439,12 @@ priv fn search_files(desk: Desk, input: FindInput) -> std.json.Value needs { std
 priv fn edit_file(desk: Desk, input: EditInput) -> std.json.Value needs { std.sys.Fs, Front } fails { Refused } {
     let path = desk.full(input.path)
     permit_read(desk, "edit_file", path)?
-    let text = read_for_model(path)?
+    change_file(desk, "edit_file", path, input.why, .Piece(input.clone()))?
+}
+
+/// The text of a file with one piece replaced.
+priv fn edited(before: Option<str>, input: EditInput, path: str) -> str fails { Refused } {
+    let .Some(text) = before else { fail Refused { why: io_reason(.NotFound, path) } }
     // Models write \n even for a file with Windows line ends.
     let crlf = text.contains("\r\n") && !input.old.contains("\r\n")
     let (old, new) = if crlf { (input.old.replace("\n", "\r\n"), input.new.replace("\n", "\r\n")) } else { (input.old.clone(), input.new.clone()) }
@@ -429,7 +453,7 @@ priv fn edit_file(desk: Desk, input: EditInput) -> std.json.Value needs { std.sy
     if (try text.find_from(old, at + 1)) is .Ok(_) {
         fail Refused { why: "The old text appears more than once in $path. Include more of the lines around it." }
     }
-    change_file(desk, "edit_file", path, "${text[0..at]}$new${text[at + old.len()..text.len()]}", input.why)?
+    "${text[0..at]}$new${text[at + old.len()..text.len()]}"
 }
 
 priv fn done() -> std.json.Value {
@@ -494,7 +518,7 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
         "read_file" => read_file(desk, read_input<ReadInput>(call)?)?,
         "write_file" => {
             let input = read_input<WriteInput>(call)?
-            change_file(desk, "write_file", desk.full(input.path), input.content, input.why)?
+            change_file(desk, "write_file", desk.full(input.path), input.why, .All(input.content.clone()))?
         },
         "edit_file" => edit_file(desk, read_input<EditInput>(call)?)?,
         "run_command" => run_command(desk, read_input<CommandInput>(call)?)?,
@@ -514,6 +538,7 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
         },
         "read_skill" => {
             let input = read_input<NameInput>(call)?
+            if (load_bot(desk.home) ?? Bot {}).skills_off.contains(input.name) { fail Refused { why: "The person switched the skill ${input.name} off for you." } }
             let text = read_skill(desk.home, input.name) catch { std.sys.IoError { .. } => "" }
             if text.is_empty() { fail Refused { why: "There is no skill named ${input.name}." } }
             text_value(text)

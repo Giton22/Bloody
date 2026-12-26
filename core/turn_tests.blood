@@ -243,6 +243,87 @@ test "changes are kept and can be undone, but not over somebody else's work" {
     }
 }
 
+/// Says yes, but somebody else saves the file while the first question waits.
+priv layer SlowPerson: Front, Tally needs { std.sys.Fs } {
+    let seen: std.sync.Mutex<Seen> = std.sync.Mutex.new(Seen {})
+    fn approve(question: Question) -> Verdict {
+        let first = seen.with { mut s => { s.asked += 1; s.last = question.clone(); s.asked == 1 } }
+        if first { let _ = try std.sys.write_text("/work/a.txt", "one\ntwo\nfour\n") }
+        Verdict { allow: true }
+    }
+    fn last() -> Question { seen.with { s => s.last.clone() } }
+    fn asked() -> u64 { seen.with { s => s.asked } }
+    fn text() -> str { "" }
+}
+
+test "a file that changes while a question waits is not overwritten" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } { provide { SlowPerson } {
+        test_home().prepare()?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/a.txt", "one\ntwo\n")?
+        assert use_tool("edit_file", r#"{"path":"a.txt","old":"one","new":"1","why":"Tidy."}"#).contains("true")
+        assert std.sys.Fs.read_text("/work/a.txt")? == "1\ntwo\nfour\n"
+        assert Tally.asked() == 2 && Tally.last().why == "The file was changed in the meantime, so look at this once more. Tidy."
+    } }
+}
+
+test "one turn can be undone without the ones before it" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        home.prepare()?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/a", "1")?
+        for (turn, path, text) in [(5i64, "/work/a", "2"), (5, "/work/b", "new"), (9, "/work/a", "3"), (9, "/work/a", "4")] {
+            let before: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+            note_change(home, "s-1", turn, path, before, text)?
+            std.sys.write_text(path, text)?
+        }
+        let found = list_changes(home, "s-1", "/work")?
+        assert found.len() == 2 && found[0].turns == [5i64, 9] && found[1].turns == [5i64]
+        // The later turn built on the change of the first one.
+        assert undo_changes(home, "s-1", "/work/a", 5)? == ["/work/a"]
+        assert undo_changes(home, "s-1", "", 9)?.is_empty() && std.sys.Fs.read_text("/work/a")? == "2" && std.sys.Fs.exists("/work/b")?
+        assert undo_changes(home, "s-1", "")?.is_empty() && std.sys.Fs.read_text("/work/a")? == "1" && !std.sys.Fs.exists("/work/b")?
+        assert list_changes(home, "s-1", "/work")?.is_empty()
+    }
+}
+
+test "a file that cannot be read stays, and one that is gone comes back" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        home.prepare()?
+        std.sys.Fs.make_dir_all("/work")?
+        for path in ["/work/a", "/work/b"] { note_change(home, "s-1", 1, path, .Some("old"), "new")? }
+        std.sys.Fs.write("/work/a", [0xff, 0xfe])?
+        let found = list_changes(home, "s-1", "/work")?
+        assert found[0].state == "unreadable" && found[1].state == "gone"
+        assert undo_changes(home, "s-1", "")? == ["/work/a"] && std.sys.Fs.read_text("/work/b")? == "old" && std.sys.Fs.read("/work/a")?.len() == 2
+    }
+}
+
+test "a picture that the bot does not see is not passed over in silence" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a.png", "x")?
+        let files: Vec<Attached> = [Attached { path: "/${if i == 0 { "a" } else { "gone" }}.png", name: "$i.png", picture: "image/png" } for i in 0..2]
+        let messages: Vec<genai.Message> = [genai.Message { role: .User, text: "Look" }]
+        add_pictures([Entry { speaker: .User, text: "Look", files: files.clone() }], mut messages)
+        assert messages[0].parts.len() == 3 && messages[0].parts[0] is .Image { .. }
+        assert messages[0].parts[1] is .Text { text } && text.contains("You do not see 1.png")
+        assert picture_problem(files) == "" && picture_problem([files[0].clone() for _ in 0..9]).contains("8 pictures")
+    }
+}
+
+test "a skill that is switched off for a bot cannot be read by it" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        let home = test_home()
+        home.prepare()?
+        save_skill(home, "brew-tea", "Use to brew tea", "Boil water")?
+        assert use_tool("read_skill", r#"{"name":"brew-tea"}"#).contains("Boil water")
+        save_bot(home, Bot { skills_off: ["brew-tea"], ..(load_bot(home) ?? Bot { name: "Bloody" }) })?
+        assert use_tool("read_skill", r#"{"name":"brew-tea"}"#).contains("switched the skill brew-tea off")
+    }
+}
+
 test "a folder with the same beginning is not the workspace" {
     assert inside("/work", "/work/a")
     assert inside("/work", "/work")

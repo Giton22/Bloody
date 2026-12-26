@@ -95,24 +95,40 @@ pub fn run_streaming(home: Home, config: Config, model: genai.Model, turn: Turn)
     provide { Relay(""), BoardOthers(home.clone()) } { provide { genai.StreamCurl } { run_with(home, config, model, turn)? } }
 }
 
-priv const PICTURE_LIMIT: u64 = 8000000
+/// Larger pictures are refused by some providers.
+pub const PICTURE_LIMIT: u64 = 8000000
+/// How many pictures a bot sees at once, the newest messages first.
+pub const PICTURES: u64 = 8
 
-/// Puts the pictures of the latest messages into the history, where they still exist.
+/// One sentence for the person if the bot will not see one of these pictures, or "".
+pub fn picture_problem(files: Vec<Attached>) -> str needs { std.sys.Fs } {
+    let count: u64 = 0
+    for file in files {
+        if file.picture.is_empty() { continue }
+        count += 1
+        let stat = std.sys.Fs.stat(file.path) catch { _ => continue }
+        if stat.len > PICTURE_LIMIT { return "${file.name} is larger than ${PICTURE_LIMIT / 1000000} MB, so the bot will not see it." }
+    }
+    if count > PICTURES { "A bot sees $PICTURES pictures at once, so it will not see the last ones." } else { "" }
+}
+
+/// Puts the pictures of the latest messages into the history, where they still exist, and says which are missing.
 priv fn add_pictures(entries: Vec<Entry>, mut messages: Vec<genai.Message>) needs { std.sys.Fs } {
-    let left: u64 = 8
+    let left = PICTURES
     let at = messages.len()
     let i = entries.len()
-    while i > 0 && at > 0 && left > 0 {
+    while i > 0 && at > 0 {
         i -= 1
         // Notes about finished turns have no message.
         if entries[i].speaker == .Note && (if entries[i].end is .Some(end) { end.state == "done" } else { true }) { continue }
         at -= 1
         let parts: Vec<genai.Part> = []
         for file in entries[i].files {
-            if file.picture.is_empty() || left == 0 { continue }
-            let stat = std.sys.Fs.stat(file.path) catch { _ => continue }
-            if stat.len > PICTURE_LIMIT { continue }
-            let data = std.sys.Fs.read(file.path) catch { _ => continue }
+            if file.picture.is_empty() { continue }
+            if left == 0 { parts.push(.Text { text: "[You do not see ${file.name} here, because only the latest $PICTURES pictures are shown.]" }); continue }
+            let size = if (try std.sys.Fs.stat(file.path)) is .Ok(stat) { stat.len } else { 0 }
+            if size > PICTURE_LIMIT { parts.push(.Text { text: "[You do not see ${file.name}, because it is larger than ${PICTURE_LIMIT / 1000000} MB. Say so if it matters.]" }); continue }
+            let data = std.sys.Fs.read(file.path) catch { _ => { parts.push(.Text { text: "[You do not see ${file.name}, because it is gone from ${file.path}.]" }); continue } }
             parts.push(.Image { media_type: file.picture.clone(), data })
             left -= 1
         }
@@ -149,7 +165,7 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
         speaker: .User, at_ms: std.sys.Clock.wall().ns / 1000000, text: turn.text.clone(), files: turn.files.clone()
         folder: turn.workspace.clone(), by_itself: turn.by_itself
     }
-    append_entries(home, turn.session, [asked])?
+    append_entries(home, turn.session, [asked.clone()])?
     let compatible = model.provider is .Compatible { .. }
     let entries = recent_entries(load_entries(home, turn.session)?, config.history_chars)
     let history = to_messages(entries, compatible)
@@ -164,7 +180,7 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
     for entry in entries { for file in entry.files { given.push(file.path.clone()) } }
     let desk = Desk {
         home: home.clone(), workspace: turn.workspace.clone(), mode: config.approvals.clone(), given
-        session: turn.session.clone(), base: home.clone()
+        session: turn.session.clone(), base: home.clone(), turn: asked.at_ms
     }
     let run = provide { DeskTools(desk), Watch } { genai.stream_agent(model, history, agent_options(home, config, turn.session, system, true))? }
     check_run(run)?
@@ -230,7 +246,7 @@ priv fn help_once(home: Home, desk: Desk, id: str, errand: Errand) -> str
         let system = "${system_prompt(own, bot, desk.workspace, local_now(), [])?}\n\nAnother bot asks you for help with a task for the person. It gets your last message, so put the whole result in there."
         let inner = Desk {
             home: own, workspace: desk.workspace.clone(), mode: stricter(desk.mode, config.approvals), given: desk.given.clone()
-            session: desk.session.clone(), base: desk.base.clone(), branch: id.clone(), helper: bot.id.clone()
+            session: desk.session.clone(), base: desk.base.clone(), turn: desk.turn, branch: id.clone(), helper: bot.id.clone()
         }
         let ask: Vec<genai.Message> = [genai.Message { role: .User, text: errand.task.clone() }]
         let options = agent_options(home, config, desk.session, system, false)

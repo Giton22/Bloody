@@ -154,7 +154,7 @@ function keepDraft() {
 
 function arrive() {
   const parts = location.hash.slice(1).split("/").filter(Boolean), was = S.route;
-  if (was.page === "talk") keepDraft();
+  if (was.bot && begun && (was.page === "talk" || was.page === "home")) keepDraft();
   let next = { page: "home", bot: was.bot || read("bot", "bloody"), id: "" };
   if (parts[0] === "settings") next = { ...next, page: "settings", tab: parts[1] ?? (phone() ? "" : "models") };
   else if (parts[0]) {
@@ -178,7 +178,7 @@ function arrive() {
       // What was typed while the first message was on its way belongs to the session that it began.
       const typed = !was.id && next.id && S.sent?.id === next.id ? { text: S.text, files: S.files } : {};
       if (typed.text) { const drafts = read("drafts", {}); delete drafts[draftKey(was)]; write("drafts", drafts); }
-      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: "", changes: undefined, showChanges: false, file: "", files: [], text: read("drafts", {})[draftKey(next)] ?? "", redo: undefined, typing: false, ...typed, ...redos.get(next.id) });
+      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: "", changes: undefined, showChanges: false, file: "", files: draftKey(was) === draftKey(next) ? S.files : [], text: read("drafts", {})[draftKey(next)] ?? "", redo: undefined, typing: false, ...typed, ...redos.get(next.id) });
       redos.delete(next.id);
       S.unfolded.clear();
       S.folder = pickFolder();
@@ -204,7 +204,7 @@ function finish({ bot }) {
   const text = edit.text?.trim();
   if (edit.kind === "soul" && edit.text !== edit.was) act("save-soul", { bot, text: edit.text }).then((done) => done && tell("Instructions saved"));
   if (edit.kind === "note" && text && text !== edit.old) act("save-note", { bot, choice: edit.book, old: edit.old, text }).then((done) => done && tell("Note saved"));
-  if (edit.kind === "rule" && text) act("save-rules", { rules: [...S.settings.rules, { text, action: "allow", folder: "" }] }).then((done) => done && tell("Rule saved"));
+  if (edit.kind === "rule" && text && !hasRule(text)) act("save-rules", { rules: [...S.settings.rules, { text, action: "allow", folder: "" }] }).then((done) => done && tell("Rule saved"));
   if (edit.kind === "job" && edit.job.text.trim() && JSON.stringify(jobOf(edit)) !== edit.was) act("save-job", { bot, job: jobOf(edit) }).then((done) => done && tell("Job saved"));
   if (edit.kind === "name" && text && text !== mate(bot).bot.name) saveBot(bot, { name: text });
   if (edit.kind === "job-line" && text !== mate(bot).bot.job) saveBot(bot, { job: text });
@@ -437,11 +437,12 @@ export const editLast = () => { const last = S.talk?.turns.at(-1); if (last && !
 export const earlier = async () => { const log = document.getElementById("log"), below = log.scrollHeight - log.scrollTop; await loadTalk(Math.max(0, S.talk.from - 30)); requestAnimationFrame(() => requestAnimationFrame(() => (log.scrollTop = log.scrollHeight - below))); };
 export function unfold(id) { if (!S.unfolded.delete(id)) S.unfolded.add(id); S.follow = false; S.atEnd = false; render(); }
 
-export async function undo(path = "") {
-  if (!path && S.sure !== "undo") { S.sure = "undo"; render(); return; }
-  const count = S.talk.changed.length;
+export async function undo(path = "", turn = 0) {
+  if (!path && !turn && S.sure !== "undo") { S.sure = "undo"; render(); return; }
+  const about = S.talk.changed.filter((file) => !turn || file.turns.includes(turn)), count = about.length;
+  if (count === 1) ({ path } = about[0]);
   S.sure = "";
-  const done = await act("undo", { bot: S.route.bot, session: S.route.id, path });
+  const done = await act("undo", { bot: S.route.bot, session: S.route.id, path, turn });
   if (!done) return;
   await loadTalk();
   loadChanges();
@@ -453,6 +454,7 @@ export async function attach(list) {
   const { bot } = S.route;
   for (const file of list) {
     if (file.size > 26214400) { complain(`${file.name} is larger than 25 MB.`); continue; }
+    if (file.type.startsWith("image/") && file.size > 8000000) complain(`${file.name} is larger than 8 MB, so the bot will not see it.`);
     const name = file.name && file.name !== "image.png" ? file.name : `Picture ${new Date().toISOString().slice(0, 19).replace("T", " ").replaceAll(":", "")}.png`;
     const chip = { name, picture: file.type.startsWith("image/") ? file.type : "", loading: true };
     S.files = [...S.files, chip];
@@ -461,6 +463,7 @@ export async function attach(list) {
     catch (problem) { S.files = S.files.filter((one) => one !== chip); complain(problem.message); }
     render();
   }
+  if (S.files.filter((file) => file.picture).length > 8) complain("A bot sees 8 pictures at once, so it will not see the last ones.");
   if (!phone()) requestAnimationFrame(() => document.getElementById("write")?.focus());
 }
 
@@ -532,6 +535,7 @@ export async function forget(book, note) {
   await reloadNotes();
   tell("Forgotten", async () => { await act("save-note", { bot, choice: book, text: note.text, day: note.day }); reloadNotes(); });
 }
+export const hasRule = (text) => S.settings.rules.some((rule) => !rule.folder && rule.text.toLowerCase() === text.trim().replace(/\s+/g, " ").toLowerCase());
 export async function saveRules(rules) { S.settings.rules = rules; S.menu = S.edit = undefined; render(); await act("save-rules", { rules }); loadSettings(); }
 export async function saveJob(job) {
   const { bot } = S.route;
@@ -630,12 +634,15 @@ function look() {
 }
 
 /** Runs after each drawing: keeps the end of a session in view, and names the tab. */
+let high = 0;
 function after() {
   hold();
   const log = document.getElementById("log");
   if (log) {
     const most = log.scrollHeight - log.clientHeight;
-    if (S.follow || (S.atEnd && busy())) { if (Math.abs(most - log.scrollTop) > 1) log.scrollTop = most; S.follow = false; S.atEnd = true; }
+    const grew = most !== high;
+    high = most;
+    if (S.follow || (S.atEnd && grew)) { if (Math.abs(most - log.scrollTop) > 1) log.scrollTop = most; S.follow = false; S.atEnd = true; }
     else if (!S.atEnd && most - log.scrollTop < 40) { S.atEnd = true; render(); }
   }
   const asks = S.running.some((turn) => turn.asks), name = S.route.id && (S.talk?.title || info(S.route.id)?.title);
@@ -695,13 +702,14 @@ addEventListener("pagehide", () => {
   for (const { session, redo } of open) if (redo.waited) fetch("/api/do/put-back", { method: "POST", keepalive: true, headers: { authorization: `Bearer ${S.token}` }, body: JSON.stringify(waited(session, redo.waited, redo.message)) });
   redos.clear();
   if (S.redo) { S.text = S.redo.text; S.files = S.redo.files; S.redo = undefined; }
-  if (S.route.page === "talk") keepDraft();
+  if (S.route.page === "talk" || S.route.page === "home") keepDraft();
 });
 addEventListener("hashchange", () => { const key = /^#([0-9a-f]{64})$/.exec(location.hash)?.[1]; if (key) { history.replaceState(null, "", "#/"); unlock(key); } });
 addEventListener("keydown", keys);
 addEventListener("resize", () => { const was = phone(); S.wide = innerWidth; S.high = innerHeight; if (was !== phone()) arrive(); render(); });
 addEventListener("focus", () => { if (S.route.id) see(S.route.id); });
-document.addEventListener("visibilitychange", () => { if (!document.hidden && S.home) { if (S.route.id) see(S.route.id); refresh(); } });
+// A phone may throw a page away that nobody looks at.
+document.addEventListener("visibilitychange", () => { if (document.hidden && !S.redo && (S.route.page === "talk" || S.route.page === "home")) keepDraft(); if (!document.hidden && S.home) { if (S.route.id) see(S.route.id); refresh(); } });
 document.addEventListener("paste", (event) => { const files = [...(event.clipboardData?.files ?? [])]; if (files.length && S.route.page !== "settings" && S.route.page !== "bot") { event.preventDefault(); attach(files); } });
 document.addEventListener("dragover", (event) => event.preventDefault());
 document.addEventListener("drop", (event) => { event.preventDefault(); if (S.route.page === "talk" || S.route.page === "home") attach([...event.dataTransfer.files]); });

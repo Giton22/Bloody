@@ -1,6 +1,6 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ago, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { S, act, bots, catalogOf, chooseModel, closeDraft, configOf, connect, copyText, deleteJob, disconnect, forget, fresh, go, goBot, goPage, goSession, goSettings, hasModel, info, jobOf, loadBot, loadHome, makeBot, mate, modelName, moodOf, phone, rename, render, saveBot, saveJob, saveNote, saveRules, setting, showProvider, tell, turnOf, unlock } from "/app.js";
+import { S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, forget, fresh, go, goBot, goPage, goSession, goSettings, hasModel, hasRule, info, jobOf, loadBot, loadHome, makeBot, mate, modelName, moodOf, phone, rename, render, saveBot, saveJob, saveNote, saveRules, setting, showProvider, tell, turnOf, unlock } from "/app.js";
 import { DAYS, TABS, chosen, countModels, folderDialog, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { approvalsName, approvalsNote, chip, helps, phoneBotStart, phoneHome, session, start } from "/talk.js";
 
@@ -166,7 +166,7 @@ async function notify() {
 }
 const goodRule = (rule) => ({ allow: "Allow", ask: "Ask", never: "Never" })[rule.action];
 function permissions() {
-  const { rules } = S.settings, now = S.home.config.approvals, edit = S.edit?.kind === "rule" ? S.edit : undefined, put = () => { if (edit.text.trim()) saveRules([...rules, { text: edit.text.trim(), action: "allow", folder: "" }]); };
+  const { rules } = S.settings, now = S.home.config.approvals, edit = S.edit?.kind === "rule" ? S.edit : undefined, put = () => { if (hasRule(edit.text)) complain(`There is a rule for “${edit.text.trim()}” already. Change that one.`); else if (edit.text.trim()) saveRules([...rules, { text: edit.text.trim(), action: "allow", folder: "" }]); };
   return [title("Permissions", "What bots may do without asking you first. A bot can have its own answer, on its page."),
     h("div.modes", { role: "radiogroup", "aria-label": "Permissions" }, ["ask", "edits", "auto"].map((mode) => button({ role: "radio", "aria-checked": String(mode === now), onclick: () => setting("approvals", mode) }, h("b", {}, approvalsName(mode)), h("span", {}, approvalsNote(mode))))),
     label("Your own rules", small("Add a rule", () => { S.edit = { kind: "rule", text: "" }; render(); })),

@@ -207,6 +207,12 @@ function mine(turn) {
   return h("div.mine", {}, turn.by_itself && h("small", {}, "Did this by itself"), fileChips(turn.files), h("div.bubble", {}, h("div", { class: long && !open ? "folded" : "" }, named(turn.text)), long && !open && button({ class: "word", onclick: () => unfold(turn.id) }, "Show all of it")));
 }
 
+/** The way back from what one turn changed, if it changed something. */
+function undoOf(turn) {
+  const made = S.talk.changed.filter((file) => file.turns.includes(turn.at_ms));
+  return made.length > 0 && small(`Undo ${made.length === 1 ? made[0].path.replaceAll("\\", "/").split("/").pop() : count(made.length, "file")}`, () => undo("", turn.at_ms));
+}
+
 function ending(turn, last) {
   const free = last && !busy();
   if (turn.state === "failed") {
@@ -214,7 +220,7 @@ function ending(turn, last) {
     return h("div.trouble", {}, icon("x", 18, { heavy: true }), h("div", {}, h("b", {}, "This did not work"), h("p", {}, turn.error ? `${turn.error} Your message is still here.` : "Nobody said why. Your message is still here."),
       free && h("div.acts", {}, key ? small("Change key", () => goSettings("models"), true) : small("Try again", again, true), key && small("Try again", again), small("Use another model", (event) => openMenu(event, { kind: "model", whose: "bot" })))));
   }
-  if (turn.state === "stopped") return h("div.stopped", {}, h("p", {}, "Stopped by you"), free && h("div.acts", {}, small("Go on", () => send("Go on.", []), true), S.talk.changed.length > 0 && small(S.sure === "undo" ? "Undo all of them?" : "Undo the changes", () => undo())));
+  if (turn.state === "stopped") return h("div.stopped", {}, h("p", {}, "Stopped by you"), free && h("div.acts", {}, small("Go on", () => send("Go on.", []), true), undoOf(turn)));
   return [turn.error && h("p.quiet", {}, turn.error), !turn.answer_text && !turn.error && h("p.quiet", {}, "Done, without a word"),
     h("div.after", {}, iconButton("copy", "Copy the answer", () => copyText(turn.answer_text), 15), free && iconButton("retry", "Try again", again, 15), free && iconButton("pen", "Edit your message", editLast, 15), h("small", {}, `${turn.model ? `${modelName(configOf(openBot()), turn.model)}, ` : ""}${agoWords(turn.ended_ms)}`))];
 }
@@ -237,7 +243,7 @@ function turnView(turn, last) {
 
 const span = (s) => (s < 60 ? `${s} seconds` : s < 120 ? "1 minute" : `${Math.floor(s / 60)} minutes`);
 
-const answers = (ask) => (ask.question.kind === "run" ? "Run it" : ask.question.kind === "change" || ask.question.diff.lines.length ? "Change it" : "Allow it");
+const answers = (ask) => (ask.question.kind === "run" ? "Run it" : ask.question.title.startsWith("Create ") ? "Create it" : ask.question.kind === "change" || ask.question.diff.lines.length ? "Change it" : "Allow it");
 
 function askCard(ask) {
   const q = ask.question, run = q.kind === "run", diff = q.diff.lines.length > 0, who = q.bot ? mate(q.bot).bot : openBot(), narrow = phone(), inside = diff && !roomy();
@@ -248,7 +254,7 @@ function askCard(ask) {
     h("h2", {}, h("span.grow", {}, q.bot ? `${who.name}: ${q.title}` : q.title), S.talk.asks.length > 1 && h("small", {}, `1 of ${S.talk.asks.length}`)), q.why && h("p", {}, q.why),
     q.detail && !diff && h("pre", {}, q.detail), inside && diffView(q.diff),
     h("div.facts", {}, diff ? [h("span.add", {}, `+${q.diff.added}`), q.diff.removed > 0 && h("span.del", {}, `−${q.diff.removed}`), S.showChanges && !inside ? "Shown on the right" : button({ class: "word", onclick: () => { S.showChanges = true; S.file = ""; loadChanges(); render(); } }, inside ? "Show it larger" : "Show the change")]
-      : [q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), run && h("span", {}, icon("term", 14), `PowerShell${q.timeout_s ? `, stops after ${span(q.timeout_s)}` : ""}`)]),
+      : [q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), run && h("span", {}, icon("term", 14), `${q.shell}${q.timeout_s ? `, stops after ${span(q.timeout_s)}` : ""}`)]),
     narrow ? [h("div.acts", {}, button({ class: "big", onclick: () => decide(ask.id, "no") }, "Don’t"), button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes)), always, instead]
       : [h("div.acts", {}, button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes, !S.instead.trim() && h("kbd", {}, "Ctrl Enter")), button({ class: "big", onclick: () => decide(ask.id, "no") }, "Don’t", h("kbd", {}, "Esc")), h("span.grow"), always), instead]);
 }
@@ -259,7 +265,7 @@ export const diffView = (diff) => h("div.diff", {}, h("div", {}, diff.lines.map(
 
 function changesPanel() {
   const ask = S.talk.asks[0]?.question, waits = ask?.diff.lines.length ? ask : undefined;
-  const files = [waits && { path: waits.path, label: waits.path.replaceAll("\\", "/").replace(`${(S.talk.folder || "").replaceAll("\\", "/")}/`, ""), note: "Waits for you", diff: waits.diff, waits: true }, ...(S.changes ?? []).filter((one) => one.path !== waits?.path).map((one) => ({ ...one, note: { new: "New", gone: "Gone" }[one.state] ?? "Changed" }))].filter(Boolean);
+  const files = [waits && { path: waits.path, label: waits.path.replaceAll("\\", "/").replace(`${(S.talk.folder || "").replaceAll("\\", "/")}/`, ""), note: "Waits for you", diff: waits.diff, waits: true }, ...(S.changes ?? []).filter((one) => one.path !== waits?.path).map((one) => ({ ...one, note: { new: "New", gone: "Gone", unreadable: "Cannot be read" }[one.state] ?? "Changed" }))].filter(Boolean);
   const open = files.find((file) => file.path === S.file) ?? files[0], covers = !roomy(), shut = () => { S.showChanges = S.openedChanges = false; render(); };
   const yes = (key) => button({ class: "big yes", onclick: () => decide(S.talk.asks[0].id, "once") }, answers(S.talk.asks[0]), key), no = button({ class: "big", onclick: () => decide(S.talk.asks[0].id, "no") }, "Don’t");
   return h("aside.changes", { key: "changes", class: covers ? "covers" : "", "aria-label": "Changes" }, h("header", {}, h("b", {}, "Changes"), h("span.grow", {}, count(files.length, "file")), S.talk.changed.length > 0 && button({ class: "word", onclick: () => undo() }, icon("undo", 14), S.sure === "undo" ? "Undo all of them?" : "Undo all"), iconButton("x", "Close the changes", shut, phone() ? 18 : 14)),

@@ -1,6 +1,7 @@
 # Uses the window without a mouse or a keyboard, off the screen, so that nobody is disturbed.
 #   pwsh tools/window.ps1 start TRIAL     fills TRIAL with tools/seed.mjs, starts a fake model and the window
 #   pwsh tools/window.ps1 empty TRIAL     the same with an empty home, as after the first start
+#   pwsh tools/window.ps1 again TRIAL     opens the window once more on what is there
 #   pwsh tools/window.ps1 do TRIAL "press 100 200" "type hello" "key Enter" "look one"
 #   pwsh tools/window.ps1 stop TRIAL
 # Places are in the pixels of a picture made with "look", which is 1280 wide by default. Actions:
@@ -38,18 +39,23 @@ $repo = Split-Path $PSScriptRoot
 $Trial = [IO.Path]::GetFullPath($Trial, $PWD.Path)
 $note = Join-Path $Trial 'run.json'
 
-if ($Verb -in 'start', 'empty' -and (Test-Path $note)) {
+if ($Verb -in 'start', 'empty', 'again' -and (Test-Path $note)) {
   # Only what this folder started before, and only if the number still belongs to it.
   $old = Get-Content $note | ConvertFrom-Json
   Get-Process -Id $old.app -ErrorAction Ignore | Where-Object Name -eq 'bloody-desktop' | Stop-Process
   Get-Process -Id $old.model -ErrorAction Ignore | Where-Object Name -eq 'node' | Stop-Process
   Remove-Item $note
 }
-if ($Verb -in 'start', 'empty') {
+if ($Verb -in 'start', 'empty', 'again') {
   [void](New-Item -ItemType Directory -Force $Trial)
   $port = Get-Random -Minimum 20000 -Maximum 40000
-  [void](node "$repo/tools/seed.mjs" $Trial $port)
   $bhome = Join-Path $Trial 'home'
+  if ($Verb -ne 'again') { [void](node "$repo/tools/seed.mjs" $Trial $port) }
+  else {
+    # The fake model listens somewhere else each time.
+    $file = Join-Path $bhome 'config.json'; $config = Get-Content $file | ConvertFrom-Json -AsHashtable
+    $config.base_url = "http://127.0.0.1:$port/v1"; $config | ConvertTo-Json -Depth 9 | Set-Content $file
+  }
   if ($Verb -eq 'empty') { $bhome = Join-Path $Trial 'empty'; if (Test-Path $bhome) { Remove-Item -Recurse -Force $bhome }; [void](New-Item -ItemType Directory $bhome) }
   $model = Start-Process node -ArgumentList "`"$repo/tools/fake-model.mjs`"", $port -PassThru -WindowStyle Hidden
   $env:BLOODY_HOME = $bhome

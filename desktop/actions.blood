@@ -182,7 +182,7 @@ priv fn close_forms(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Ran
     save_name(mut s)
     if s.note is .Some(note) { if !note.text.trim().is_empty() && note.text.trim() != note.old { save_note(mut s); if s.note is .None { tell(mut s, "Note saved") } } }
     if s.job is .Some(_) { leave_job(mut s) }
-    if s.new_rule is .Some(text) { if !text.trim().is_empty() { save_rule(mut s); tell(mut s, "Rule saved") } }
+    if s.new_rule is .Some(text) { if !text.trim().is_empty() { let count = s.rules.len(); save_rule(mut s); if s.rules.len() > count { tell(mut s, "Rule saved") } } }
     let text = if s.soul is .Some(open) { open.text.trim() } else { s.soul_text.clone() }
     if text != s.soul_text { if save_soul(mut s, text) { tell(mut s, "Instructions saved") } }
     drop_forms(mut s)
@@ -202,6 +202,7 @@ priv fn save_name(mut s: State) needs { std.sys.Fs } {
 priv fn save_rule(mut s: State) needs { std.sys.Fs } {
     let text = (s.new_rule ?? "").trim()
     s.new_rule = .None
+    if s.rules.any({ rule => rule.folder.is_empty() && std.text.ascii_lower_str(rule.text) == std.text.ascii_lower_str(text) }) { complain(mut s, "There is a rule for “$text” already. Change that one."); return }
     if !text.is_empty() { change_rules(mut s) { mut rules => rules.push(bloody.Rule { text: text.clone() }) } }
 }
 
@@ -226,7 +227,7 @@ priv fn leave_job(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Rando
     let .Some(edit) = s.job else { return }
     let text = edit.text.text.trim()
     let same = text.is_empty()
-    for job in s.jobs { if job.id == edit.job.id && job.text == text && job.days == edit.job.days && bloody.clock_text(job.at) == edit.clock { same = true } }
+    for job in s.jobs { if job.id == edit.job.id && job.text == text && job.days == edit.job.days && job_clock(job) == edit.clock { same = true } }
     if same { s.job = .None; return }
     save_job(mut s)
     if s.job is .Some(left) { let why = left.problem.clone(); s.job = .None; complain(mut s, "The job was not saved. $why") } else { tell(mut s, "Job saved") }
@@ -309,11 +310,13 @@ priv fn keep_folder(mut s: State, folder: str) needs { std.sys.Fs } {
     save_recent(s)
 }
 
-pub fn attach(mut s: State, paths: Vec<str>) {
+pub fn attach(mut s: State, paths: Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
     for path in paths {
         if path.is_empty() || s.files.any({ file => file.path == path }) { continue }
         s.files.push(bloody.Attached { path: path.clone(), name: folder_name(path), picture: bloody.picture_type(path) })
     }
+    let problem = bloody.picture_problem(s.files)
+    if !problem.is_empty() { complain(mut s, problem) }
 }
 
 pub fn pick_folder(mut s: State, path: str, bot: bool) needs { std.sys.Fs } {
@@ -558,6 +561,9 @@ priv fn turn_text(s: State, id: str) -> str { for turn in s.turns { if turn.id =
 
 priv fn is_job_day(days: str) -> bool { days == "hourly" }
 
+/// The time of a job, as its form shows it.
+priv fn job_clock(job: bloody.Job) -> str { if is_job_day(job.days) { "${job.at}" } else { bloody.clock_text(job.at) } }
+
 /// Reads the news, and rings only if nobody looks. Returns true if a session has a new name.
 priv fn read_news(mut s: State) -> bool needs { bloody.Board } {
     let named = false
@@ -627,7 +633,10 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, bloody.Board }
 {
     match msg.clone() {
-        .Tick => { tick(mut s, queue, looks); if s.adrift { s.adrift = false; cmds.focus(if s.question() is .Some(_) && !s.typing { instead_id() } else if s.has_model() { composer_id(s) } else { key_id(s) }) }; if s.palette || s.menu is .Some(_) { s.items = items(s) } ; return },
+        .Tick => {
+            tick(mut s, queue, looks)
+            if std.mem.take(mut s.called) { if s.alerted is .Some(item) { cmds.send(.GoSession { bot: item.bot.clone(), id: item.session.clone() }) } }
+ if s.adrift { s.adrift = false; cmds.focus(if s.question() is .Some(_) && !s.typing { instead_id() } else if s.has_model() { composer_id(s) } else { key_id(s) }) }; if s.palette || s.menu is .Some(_) { s.items = items(s) } ; return },
         .Edit { spot, event } => { edit(mut s, spot, event, mut cmds); if s.menu is .Some(_) { s.items = items(s) }; return },
         _ => {},
     }
@@ -688,7 +697,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             else if s.question() is .Some(open) { decide(mut s, open.id, if s.instead.trim().is_empty() { "once" } else { "no" }) }
             else { send(mut s, queue, looks, mut cmds) }
         },
-        .Tick | .Edit { .. } => {},
+        .Tick | .Stay | .Edit { .. } => {},
 
         .Attach => s.wants.push(.Files),
         .Detach(at) => s.files = [s.files[i].clone() for i in 0..s.files.len() if i != at],
@@ -727,7 +736,13 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             begin_redo(mut s, last.text, last.files, .None, mut cmds)
         },
         .GoOn => if !s.live.busy { let _ = send_text(mut s, "Go on.", [], "", queue, looks) },
-        .UndoTurn => cmds.send(.UndoAll),
+        .UndoTurn(at) => {
+            let names = [folder_name(change.path) for change in s.changes if change.turns.contains(at)]
+            let left = bloody.undo_changes(s.own(), s.session, "", at) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
+            load_session(mut s)
+            if !left.is_empty() { complain(mut s, "${folder_name(left[0])} was changed since, so it stays as it is.") }
+            else { tell(mut s, "Put back ${if names.len() == 1 { names[0].clone() } else { "${names.len()} files" }}") }
+        },
         .Visit(page) => s.wants.push(.Visit(page)),
         .Bar(button) => s.wants.push(.Bar(button)),
         .ShowFolder => s.wants.push(.Show(s.folder.clone())),
@@ -817,12 +832,14 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .DraftFrom(at) => if s.draft is .Some(draft) {
             let from = bloody.templates()[at].clone()
             let taken = s.mates.any({ mate => mate.bot.name == from.name })
+            // A name of its own stays, one from another start does not.
+            let own = !draft.name.trim().is_empty() && !bloody.templates().any({ one => one.name == draft.name })
             // Ctrl Z brings back what was written.
             let soul = draft.soul.clone()
             soul.anchor = 0
             soul.caret = soul.text.len()
             soul.insert(from.soul, s.now_ms)
-            s.draft = .Some(Draft { name: if draft.name.trim().is_empty() && !taken { from.name.clone() } else { draft.name.clone() }, shape: from.shape.clone(), job: from.job.clone(), soul, problem: "", ..draft.clone() })
+            s.draft = .Some(Draft { name: if own { draft.name.clone() } else if taken { "" } else { from.name.clone() }, shape: from.shape.clone(), job: from.job.clone(), soul, problem: "", ..draft.clone() })
             cmds.focus(ui.key("root").child("dialog").child("place").child("box").child("soul").child("area"))
         },
         .Create => if s.draft is .Some(open) {
@@ -880,7 +897,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             tell(mut s, "Forgotten", .Note { book, bot: s.bot.clone(), text, day })
         },
         .AddJob => { leave_job(mut s); s.job = .Some(JobEdit {}); cmds.focus(job_id()) },
-        .EditJob(id) => { leave_job(mut s); for job in s.jobs.clone() { if job.id == id { s.job = .Some(JobEdit { job: job.clone(), clock: bloody.clock_text(job.at), text: Area.with(job.text) }); cmds.focus(job_id()) } } },
+        .EditJob(id) => { leave_job(mut s); for job in s.jobs.clone() { if job.id == id { s.job = .Some(JobEdit { job: job.clone(), clock: job_clock(job), text: Area.with(job.text) }); cmds.focus(job_id()) } } },
         .JobClock(text) => if s.job is .Some(job) { s.job = .Some(JobEdit { clock: text, problem: "", ..job.clone() }) },
         .JobDays(days) => { close_menu(mut s); if s.job is .Some(job) { s.job = .Some(JobEdit { job: bloody.Job { days: days.clone(), ..job.job.clone() }, clock: if is_job_day(days) { "0" } else if is_job_day(job.job.days) { "08:00" } else { job.clock.clone() }, ..job.clone() }) } },
         .SaveJob => save_job(mut s),
@@ -938,7 +955,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
 /// Whether other devices should look again after this.
 priv fn changes_something(msg: Msg) -> bool {
     match msg {
-        .Unqueue { .. } | .DropEdit | .UndoFile { .. } | .UndoAll | .PickModel { .. } | .PickMode { .. } | .PickFolder { .. } | .ToggleSkill { .. } => true,
+        .Unqueue { .. } | .DropEdit | .UndoFile { .. } | .UndoTurn { .. } | .UndoAll | .PickModel { .. } | .PickMode { .. } | .PickFolder { .. } | .ToggleSkill { .. } => true,
         .SaveName | .DeleteSession { .. } | .Create | .Shape { .. } | .SaveSoul | .CopyBot { .. } | .DeleteBot { .. } => true,
         .SaveNote | .Forget { .. } | .SaveJob | .DeleteJob { .. } | .ToggleJob { .. } | .Connect | .Disconnect => true,
         .SaveRule | .RuleAction { .. } | .RuleFolder { .. } | .DeleteRule { .. } | .Undo => true,
