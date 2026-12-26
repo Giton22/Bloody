@@ -1,10 +1,28 @@
 namespace bloody
 
+/// One line of a list of files that a person decides about.
+@derive(std.Json, Eq)
+pub struct Item {
+    pub path: str,
+    pub label: str,
+    /// Where it goes, if it moves.
+    pub to: str = "",
+    pub folder: bool = false,
+    /// How large it is, in words, and its share of the whole list in percent.
+    pub amount: str = "",
+    pub share: u64 = 0,
+}
+
+/// Another way to say yes. `choice` is what `decide` takes.
+@derive(std.Json, Eq)
+pub struct Way { pub label: str, pub choice: str }
+
 /// Something that a person decides before it happens.
 @derive(std.Json, Eq)
 pub struct Question {
     pub tool: str,
-    /// "run" for a command, "change" for a file in the folder, "outside" for one that is not, "other" for the rest.
+    /// "run" for a command, "change" for a file in the folder, "delete" for files that go, "outside" for what is
+    /// not in the folder, "other" for the rest.
     pub kind: str = "other",
     /// The question itself, such as "Run this command?".
     pub title: str,
@@ -21,6 +39,20 @@ pub struct Question {
     /// How long a command may take, or 0.
     pub timeout_s: u64 = 0,
     pub diff: Diff = Diff {},
+    /// Every file that this is about, and how much that is together. `detail` has the same as text.
+    pub items: Vec<Item> = [],
+    pub sum: str = "",
+    /// Files that the bot leaves alone because it is not sure.
+    pub spared: Vec<str> = [],
+    /// Whether and how there is a way back.
+    pub note: str = "",
+    /// What the buttons and the field say, if not the usual.
+    pub yes: str = "",
+    pub no: str = "",
+    pub other: str = "",
+    pub ways: Vec<Way> = [],
+    /// What to say once it is done, such as "Renamed 12 files".
+    pub past: str = "",
     /// The bot that asks, if it helps another one.
     pub bot: str = "",
     /// The step that waits for the answer.
@@ -34,6 +66,8 @@ pub struct Verdict {
     pub allow: bool,
     /// What to do instead, in the person's words.
     pub instead: str = "",
+    /// Which of `Question.ways` they chose, or "".
+    pub way: str = "",
 }
 
 /// What a front end does for a running turn. `branch` is the step of a bot that helps, or "".
@@ -85,6 +119,8 @@ pub struct Desk {
     pub helper: str = "",
     /// The step that runs now.
     pub step: str = "",
+    /// Where deleted files go, instead of the bin of this computer.
+    pub bin: str = "",
 }
 
 priv const READ_LIMIT: u64 = 60000
@@ -150,6 +186,14 @@ pub fn tool_list(others: bool) -> Vec<genai.Tool> {
         genai.Tool {
             name: "edit_file", description: "Replace one piece of a file. The old text must appear exactly once.",
             schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\",\"minLength\":1},\"new\":{\"type\":\"string\"},$WHY},\"required\":[\"path\",\"old\",\"new\"],\"additionalProperties\":false}",
+        },
+        genai.Tool {
+            name: "delete_files", description: "Delete files or whole folders. They go to the $BIN, and the person sees the exact list with sizes first. Always use this instead of a command that deletes.",
+            schema: "{\"type\":\"object\",\"properties\":{\"paths\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":500,\"items\":{\"type\":\"string\"},\"description\":\"Exact paths, without wildcards\"},$WHY},\"required\":[\"paths\"],\"additionalProperties\":false}",
+        },
+        genai.Tool {
+            name: "move_files", description: "Move or rename files and folders. The person sees the exact list and can undo it. Always use this instead of a command that moves or renames. Put everything that belongs together into one call. Missing folders are created, and nothing is ever replaced.",
+            schema: "{\"type\":\"object\",\"properties\":{\"moves\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":500,\"items\":{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\",\"description\":\"The new path, or a folder with a slash at the end\"}},\"required\":[\"from\",\"to\"],\"additionalProperties\":false}},\"unclear\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Files that you leave alone because you are not sure about them, each with a few words why\"},$WHY},\"required\":[\"moves\"],\"additionalProperties\":false}",
         },
         genai.Tool {
             name: "run_command", description: "Run a shell command in the workspace and return its output. PowerShell on Windows, sh elsewhere.",
@@ -218,6 +262,13 @@ priv fn real_path(path: str) -> str needs { std.sys.Fs } {
     }
 }
 
+/// Whether a path is complete, on Windows too: "C:/a" and "\\\\server\\a" are.
+pub fn is_full(path: str) -> bool {
+    if path.starts_with("/") { return true }
+    if !(std.os.target() is .Windows) { return false }
+    path.starts_with("\\") || (path.len() > 1 && path.byte(1) == ':' && ((path.byte(0) >= 'a' && path.byte(0) <= 'z') || (path.byte(0) >= 'A' && path.byte(0) <= 'Z')))
+}
+
 pub fn inside(folder: str, path: str) -> bool {
     let root = fold_path(folder)
     let target = fold_path(path)
@@ -225,19 +276,19 @@ pub fn inside(folder: str, path: str) -> bool {
     target.starts_with(if root.ends_with("/") { root } else { "$root/" })
 }
 
-priv fn Desk.full(desk: Desk, path: str) -> str {
-    std.path.normalize(if std.path.is_abs(path) { path.clone() } else { std.path.join(desk.workspace, path) })
+pub fn Desk.full(desk: Desk, path: str) -> str {
+    std.path.normalize(if is_full(path) { path.clone() } else { std.path.join(desk.workspace, path) })
 }
 
-priv fn Desk.owns(desk: Desk, path: str) -> bool needs { std.sys.Fs } { inside(real_path(desk.workspace), real_path(path)) }
+pub fn Desk.owns(desk: Desk, path: str) -> bool needs { std.sys.Fs } { inside(real_path(desk.workspace), real_path(path)) }
 
-priv fn Desk.was_given(desk: Desk, path: str) -> bool needs { std.sys.Fs } {
+pub fn Desk.was_given(desk: Desk, path: str) -> bool needs { std.sys.Fs } {
     let real = real_path(path)
     desk.given.any({ file => inside(real_path(file), real) })
 }
 
 /// Nobody gets the keys, not even with a yes. Everything else that Bloody keeps about itself is `mine`.
-priv fn Desk.guard(desk: Desk, path: str) -> bool needs { std.sys.Fs } fails { Refused } {
+pub fn Desk.guard(desk: Desk, path: str) -> bool needs { std.sys.Fs } fails { Refused } {
     let real = real_path(path)
     for secret in [desk.home.keys_path(), "${desk.home.keys_path()}.new", desk.home.token_path()] {
         if inside(real_path(secret), real) { fail Refused { why: "This file holds the person's keys. No bot may use it." } }
@@ -253,31 +304,42 @@ pub fn stricter(a: str, b: str) -> str {
 /// How the answer to a bot begins after a "no".
 pub const DECLINED: str = "The person declined this"
 
+/// What the model hears after a "no".
+priv fn no_words(instead: str) -> str {
+    let said = instead.trim()
+    if said.is_empty() { "$DECLINED. Ask what they would like instead." } else { "$DECLINED and said: $said" }
+}
+
 /// Asks if the rules and the mode of the bot want it, and fails if the person says no.
 priv fn permit(desk: Desk, move question: Question) needs { std.sys.Fs, Front } fails { Refused } {
+    let verdict = ask_first(desk, question)?
+    if !verdict.allow { fail Refused { why: no_words(verdict.instead) } }
+}
+
+/// What the rules, the mode of the bot or the person say to something.
+priv fn ask_first(desk: Desk, move question: Question) -> Verdict needs { std.sys.Fs, Front } fails { Refused } {
     // The person may write a rule in the middle of a turn, so they are read each time.
     let rules = load_rules(desk.home) catch { std.sys.IoError { path, .. } => fail Refused { why: "The person's rules in $path cannot be read, so nothing may run." } }
     let judged = if question.kind == "run" { weigh(rules, question.detail, desk.workspace) } else { Judgement { ruling: .Open } }
     match judged.ruling {
         .Never => fail Refused { why: "The person's rules never allow this command. Do not look for a way around it." },
-        .Allow => return,
+        .Allow => return Verdict { allow: true },
         .Ask => question.strict = true,
         .Open => {},
     }
-    if !question.strict && (desk.mode == "auto" || (desk.mode == "edits" && question.kind == "change")) { return }
-    question.because = if question.strict && question.kind != "run" { "One of Bloody’s own files" }
+    if !question.strict && (desk.mode == "auto" || (desk.mode == "edits" && question.kind == "change")) { return Verdict { allow: true } }
+    question.because = if !question.because.is_empty() { question.because.clone() }
+        else if question.strict && question.kind != "run" { "One of Bloody’s own files" }
         else if question.kind == "outside" { "Outside this folder" }
         else if !judged.because.is_empty() { judged.because.clone() }
         else if question.kind == "run" { "This bot asks before every command" }
         else if question.kind == "change" { "This bot asks before every change" }
+        else if question.kind == "delete" { "This bot asks before it deletes anything" }
         else { "" }
     question.folder = desk.workspace.clone()
     question.bot = desk.helper.clone()
     question.step = desk.step.clone()
-    let verdict = Front.approve(question)
-    if verdict.allow { return }
-    let instead = verdict.instead.trim()
-    fail Refused { why: if instead.is_empty() { "$DECLINED. Ask what they would like instead." } else { "$DECLINED and said: $instead" } }
+    Front.approve(question)
 }
 
 /// Reads are free in the workspace and for files that the person sent along.
@@ -622,6 +684,8 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
             change_file(desk, "write_file", desk.full(input.path), input.why, .All(input.content.clone()))?
         },
         "edit_file" => edit_file(desk, read_input<EditInput>(call)?)?,
+        "delete_files" => delete_files(desk, read_input<DeleteInput>(call)?)?,
+        "move_files" => move_files(desk, read_input<MoveInput>(call)?)?,
         "run_command" => run_command(desk, read_input<CommandInput>(call)?)?,
         "add_job" => add_job(desk, read_input<JobInput>(call)?)?,
         "ask_bots" => ask_bots(desk, call)?,
@@ -683,13 +747,14 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
 
 /// A short label for a step, such as the command, or the path below the workspace.
 pub fn call_label(call: genai.ToolCall, workspace: str) -> str {
+    if call.name == "delete_files" || call.name == "move_files" { return list_label(call, workspace) }
     let input = std.json.Value.parse(call.arguments) catch { std.json.Bad { .. } => return "" }
     for key in ["command", "path", "name", "title", "query", "text"] {
         let .Some(value) = input.get_view(key) else { continue }
         // Where a search looked says less than what it looked for.
         if key == "path" && call.name == "search_files" { continue }
         let text = plain(value.as_str() ?? "")
-        if key == "path" && std.path.is_abs(text) { text = short_path(workspace, text) }
+        if key == "path" && is_full(text) { text = short_path(workspace, text) }
         if key == "path" && (text == "." || text == "./" || text.is_empty()) { let parts = workspace.replace("\\", "/").split("/"); text = parts[parts.len() - 1].clone() }
         return one_line(text, 160)
     }

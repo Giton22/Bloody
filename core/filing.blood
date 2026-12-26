@@ -1,0 +1,256 @@
+/// Deleting and moving files by their exact paths. The person sees the whole list before anything happens, and
+/// nothing outside of that list is touched.
+namespace bloody
+
+@derive(std.Json)
+priv struct DeleteInput { paths: Vec<str>, why: str = "" }
+@derive(std.Json)
+priv struct Pair { from: str, to: str }
+@derive(std.Json)
+priv struct MoveInput { moves: Vec<Pair>, unclear: Vec<str> = [], why: str = "" }
+
+/// More things than this need more than one call.
+priv const MOST: u64 = 500
+/// Folders are counted up to this many files.
+priv const COUNTED: u64 = 50000
+
+priv fn folder_of(path: str) -> str { std.path.parent(path) ?? "" }
+
+/// Such as "640 MB" or "2.1 GB".
+pub fn size_words(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes ${if bytes == 1 { "byte" } else { "bytes" }}" }
+    let unit: u64 = 1024
+    let names = ["KB", "MB", "GB", "TB"]
+    let at: u64 = 0
+    // 1000 KB is easier to read as 1 MB.
+    while bytes >= unit * 1000 && at < 3 { unit *= 1024; at += 1 }
+    let tenths = (bytes * 10 + unit / 2) / unit
+    if tenths >= 100 || tenths % 10 == 0 { "${(tenths + 5) / 10} ${names[at]}" } else { "${tenths / 10}.${tenths % 10} ${names[at]}" }
+}
+
+/// Such as "18,412".
+pub fn count_words(n: u64) -> str {
+    let text = "$n"
+    let out = ""
+    for i in 0..text.len() { if i > 0 && (text.len() - i) % 3 == 0 { out.push(",") }; out.push(text[i..i + 1]) }
+    out
+}
+
+/// Such as "3 files and 1 folder".
+priv fn things_words(files: u64, folders: u64) -> str {
+    let some = "${count_words(files)} ${if files == 1 { "file" } else { "files" }}"
+    let more = "${count_words(folders)} ${if folders == 1 { "folder" } else { "folders" }}"
+    if folders == 0 { some } else if files == 0 { more } else { "$some and $more" }
+}
+
+/// One thing that somebody wants to delete or move, as it is right now.
+priv struct Target { path: str, to: str = "", stat: std.sys.Stat, files: u64 = 0, size: u64 = 0 }
+
+/// Whether every one of them is still what it was when the person was asked.
+priv fn unchanged(found: Vec<Target>) -> bool needs { std.sys.Fs } {
+    for one in found {
+        let now = std.sys.Fs.stat(one.path) catch { std.sys.IoError { .. } => return false }
+        if now.kind != one.stat.kind || now.len != one.stat.len || now.modified != one.stat.modified { return false }
+    }
+    true
+}
+
+/// Looks at something that is to go away from where it is. Nobody may take away the folder that they work in, or what Bloody lives in.
+priv fn find_target(desk: Desk, raw: str) -> Target needs { std.sys.Fs } fails { Refused } {
+    let path = desk.full(raw)
+    if path.len() > 3 && (path.ends_with("/") || path.ends_with("\\")) { path = path[0..path.len() - 1].clone() }
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { kind, .. } => fail Refused { why: "${io_reason(kind, path)} Nothing was done." } }
+    if folder_of(path).is_empty() || folder_of(path) == path { fail Refused { why: "$path is a whole drive." } }
+    let real = real_path(path)
+    if inside(real, real_path(desk.workspace)) { fail Refused { why: "$path is the folder that you work in, or one around it." } }
+    if inside(real, real_path(desk.home.root)) { fail Refused { why: "Bloody keeps everything about itself in $path." } }
+    Target { path, stat }
+}
+
+/// Counts what is in a folder. Links are not followed.
+priv fn count_in(folder: str, mut files: u64, mut size: u64) needs { std.sys.Fs, Front } {
+    let left: Vec<str> = [folder.clone()]
+    while files < COUNTED && !Front.cancelled() {
+        let at = left.pop() catch { NotFound { .. } => return }
+        for entry in std.sys.Fs.list(at) ?? [] {
+            let path = std.path.join(at, entry.name)
+            if entry.kind == .Dir { left.push(move path); continue }
+            files += 1
+            let stat = std.sys.Fs.stat(path) catch { _ => continue }
+            size += stat.len
+        }
+    }
+}
+
+priv fn many(found: Vec<Target>) -> str {
+    let folders = [1u64 for one in found if one.stat.kind == .Dir].len()
+    if found.len() == 1 { name_of(found[0].path) } else { things_words(found.len() - folders, folders) }
+}
+
+/// What the model hears after the work: how many, which ones, and what did not work.
+priv fn report(key: str, count: u64, lines: Vec<str>, wrong: Vec<str>) -> std.json.Value {
+    let out = std.json.object()
+    out.push(key, count_value(count))
+    out.push("text", text_value(std.text.join(lines, "\n")))
+    if !wrong.is_empty() { out.push("not_done", text_value(std.text.join(wrong, "\n"))) }
+    out.finish()
+}
+
+priv fn delete_files(desk: Desk, input: DeleteInput) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front } fails { Refused } {
+    if input.paths.is_empty() { fail Refused { why: "Say which files." } }
+    if input.paths.len() > MOST { fail Refused { why: "At most $MOST in one call." } }
+    let again = false
+    loop {
+        let found: Vec<Target> = []
+        let mine = false
+        let outside = false
+        for raw in input.paths {
+            let one = find_target(desk, raw)?
+            if desk.guard(one.path)? { mine = true }
+            if !desk.owns(one.path) { outside = true }
+            // A folder takes everything in it along.
+            if found.any({ other => inside(other.path, one.path) }) { continue }
+            found = [other.clone() for other in found if !inside(one.path, other.path)]
+            if one.stat.kind == .Dir { count_in(one.path, mut one.files, mut one.size) } else { one.files = 1; one.size = one.stat.len }
+            found.push(one)
+        }
+        found.sort_by({ a, b => b.size.cmp(a.size) })
+        // One drive has a bin and another one may have none.
+        let bins: Vec<(u64, Option<Bin>)> = []
+        for one in found { if !bins.any({ bin => bin.0 == one.stat.dev }) { bins.push((one.stat.dev, bin_for(one.path))) } }
+        if !desk.bin.is_empty() { bins = [(bin.0, Option<Bin>.Some(Bin { root: desk.bin.clone() })) for bin in bins] }
+        let without = [1u64 for bin in bins if bin.1 is .None].len()
+        if without > 0 && without < bins.len() { fail Refused { why: "Some of these are on a drive without a $BIN. Delete them in a call of their own." } }
+        let good = without > 0
+        let (files, size) = (0u64, 0u64)
+        for one in found { files += one.files; size += one.size }
+        let items = [Item {
+            path: one.path.clone(), label: plain(short_path(desk.workspace, one.path)), folder: one.stat.kind == .Dir
+            amount: size_words(one.size), share: if size == 0 { 0 } else { (one.size.to_f64() * 100.0 / size.to_f64()).to_u64() }
+        } for one in found]
+        let them = if found.len() == 1 { "it" } else { "them" }
+        let verdict = ask_first(desk, Question {
+            tool: "delete_files", past: "Deleted ${many(found)}", kind: if outside { "outside" } else { "delete" }, title: "Delete ${many(found)}?"
+            why: if again { "Something changed in the meantime, so look at this once more. ${input.why}" } else { input.why.clone() }
+            detail: std.text.join(["${item.label}  ${item.amount}" for item in items], "\n"), items
+            sum: if found.len() == 1 && found[0].stat.kind != .Dir { "" } else { "${if files >= COUNTED { "More than " } else { "" }}${things_words(files, 0)}, ${size_words(size)}" }
+            because: if good { "This cannot be undone" } else { "" }, strict: mine || good
+            note: if good { "This drive has no $BIN" } else { "You can get $them back from the $BIN" }
+            yes: if good { "Delete for good" } else { "Move to $BIN" }, ways: if good { [] } else { [Way { label: "Delete for good", choice: "forever" }] }
+        })?
+        if !verdict.allow { fail Refused { why: no_words(verdict.instead) } }
+        if !unchanged(found) { again = true; continue }
+        let forever = good || verdict.way == "forever"
+        let (lines, wrong): (Vec<str>, Vec<str>) = ([], [])
+        for i in 0..found.len() {
+            let one = found[i]
+            let label = items_label(desk, one.path)
+            if Front.cancelled() { wrong.push("$label: $STOPPED"); continue }
+            try {
+                if forever { std.sys.Fs.remove_tree(one.path)? }
+                else {
+                    let root = ""
+                    for bin in bins { if bin.0 == one.stat.dev { root = match bin.1 { .Some(it) => it.root.clone(), .None => "" } } }
+                    let place = put_in_bin(Bin { root }, one.path, one.size, std.sys.Clock.wall())?
+                    if !desk.session.is_empty() { note_move(desk.base, desk.session, Change { path: one.path.clone(), turn: desk.turn, moved: place, binned: true, size: one.size })? }
+                }
+                lines.push(label)
+            } catch { std.sys.IoError { kind, path } => wrong.push(io_reason(kind, path)) }
+        }
+        let done = lines.len()
+        if done > 0 { lines.push(if forever { "Deleted for good" } else { "They are in the $BIN" }) }
+        return report("deleted", done, lines, wrong)
+    }
+}
+
+priv fn items_label(desk: Desk, path: str) -> str { plain(short_path(desk.workspace, path)) }
+
+/// Where each thing goes, or why that cannot be. Nothing is ever replaced.
+priv fn plan_moves(desk: Desk, moves: Vec<Pair>) -> Vec<Target> needs { std.sys.Fs } fails { Refused } {
+    let found: Vec<Target> = []
+    for pair in moves {
+        let one = find_target(desk, pair.from)?
+        let to = desk.full(pair.to)
+        let into = pair.to.ends_with("/") || pair.to.ends_with("\\")
+        if into || (fold_path(to) != fold_path(one.path) && (std.sys.Fs.stat(to) ?? one.stat).kind == .Dir && (std.sys.Fs.exists(to) ?? false)) { to = std.path.join(to, name_of(one.path)) }
+        if to == one.path { continue }
+        let same = fold_path(to) == fold_path(one.path)
+        if !same && inside(one.path, to) { fail Refused { why: "${one.path} cannot go into itself." } }
+        if !same && (std.sys.Fs.exists(to) ?? true) || found.any({ other => fold_path(other.to) == fold_path(to) }) { fail Refused { why: "$to is there already, and nothing is ever replaced. Nothing was moved." } }
+        // A move to another drive is a copy, which can end half way.
+        let near = to.clone()
+        while !(std.sys.Fs.exists(near) ?? false) && !folder_of(near).is_empty() && folder_of(near) != near { near = folder_of(near) }
+        let there = std.sys.Fs.stat(near) catch { std.sys.IoError { kind, .. } => fail Refused { why: "${io_reason(kind, near)} Nothing was moved." } }
+        if there.dev != one.stat.dev { fail Refused { why: "$to is on another drive. move_files works within one drive only." } }
+        found.push(Target { to, ..one })
+    }
+    found
+}
+
+/// Moves one thing, and remembers it.
+priv fn carry(desk: Desk, one: Target) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = folder_of(one.to)
+    let made = ""
+    while !folder.is_empty() && !std.sys.Fs.exists(folder)? { made = folder.clone(); folder = folder_of(folder) }
+    std.sys.Fs.make_dir_all(folder_of(one.to))?
+    std.sys.Fs.rename(one.path, one.to)?
+    if !desk.session.is_empty() { note_move(desk.base, desk.session, Change { path: one.path.clone(), turn: desk.turn, moved: one.to.clone(), made })? }
+}
+
+/// Only the new name if it stays in its folder.
+priv fn to_label(desk: Desk, one: Target) -> str { if beside(one) { plain(name_of(one.to)) } else { items_label(desk, one.to) } }
+
+priv fn beside(one: Target) -> bool { folder_of(one.to) == folder_of(one.path) }
+
+priv fn move_files(desk: Desk, input: MoveInput) -> std.json.Value needs { std.sys.Fs, Front } fails { Refused } {
+    if input.moves.is_empty() { fail Refused { why: "Say what goes where." } }
+    if input.moves.len() > MOST { fail Refused { why: "At most $MOST in one call." } }
+    let again = false
+    let left = input.moves.clone()
+    let (lines, wrong): (Vec<str>, Vec<str>) = ([], [])
+    // The one that was done as an example.
+    let tried = ""
+    loop {
+        let found = plan_moves(desk, left)?
+        if found.is_empty() { fail Refused { why: "Everything is where it should be already." } }
+        let mine = false
+        let outside = false
+        for one in found { for path in [one.path, one.to] { if desk.guard(path)? { mine = true }; if !desk.owns(path) { outside = true } } }
+        let renames = !found.any({ one => !beside(one) })
+        let target = folder_of(found[0].to)
+        let word = if renames { "Rename" } else { "Move" }
+        let n = found.len()
+        let place = if !renames && !found.any({ one => folder_of(one.to) != target }) { " to ${name_of(target)}" } else { "" }
+        let items = [Item { path: one.path.clone(), label: items_label(desk, one.path), to: to_label(desk, one), folder: one.stat.kind == .Dir } for one in found]
+        let example = "${items[0].label} → ${items[0].to}"
+        let verdict = ask_first(desk, Question {
+            tool: "move_files", past: if tried.is_empty() { "${word}d ${many(found)}$place" } else { "Did the other ${count_words(n)}" }, kind: if outside { "outside" } else { "change" }, strict: mine
+            title: if tried.is_empty() { "$word ${many(found)}$place?" } else { "Do the other ${count_words(n)}?" }
+            why: if again { "Something changed in the meantime, so look at this once more. ${input.why}" } else if tried.is_empty() { input.why.clone() } else { "One is done, so you can see how it looks: $tried" }
+            detail: std.text.join(["${item.label} → ${item.to}" for item in items], "\n"), items, spared: [one_line(plain(name), 160) for name in input.unclear]
+            note: "You can undo this", yes: if tried.is_empty() { if n == 1 { "$word it" } else { "$word all ${count_words(n)}" } } else { "Do the other ${count_words(n)}" }
+            no: if tried.is_empty() { "" } else { "Leave them alone" }, other: if n > 1 { "Or say how to do it instead" } else { "" }
+            ways: if tried.is_empty() && n > 2 { [Way { label: "Try one first", choice: "one" }] } else { [] }
+        })?
+        if !verdict.allow { fail Refused { why: if tried.is_empty() { no_words(verdict.instead) } else { "${no_words(verdict.instead)}\nOne was done as an example before that: $tried" } } }
+        if !unchanged(found) { again = true; continue }
+        again = false
+        let one_only = verdict.way == "one"
+        for one in found {
+            if Front.cancelled() { wrong.push("${items_label(desk, one.path)}: $STOPPED"); continue }
+            try { carry(desk, one)?; lines.push("${items_label(desk, one.path)} → ${to_label(desk, one)}") } catch { std.sys.IoError { kind, path } => wrong.push(io_reason(kind, path)) }
+            if one_only { break }
+        }
+        if !one_only || !wrong.is_empty() || Front.cancelled() { return report("moved", lines.len(), lines, wrong) }
+        tried = example
+        left = [Pair { from: found[i].path.clone(), to: found[i].to.clone() } for i in 1..n]
+    }
+}
+
+/// What a step with a list of files worked on, such as "a.txt and 4 more".
+priv fn list_label(call: genai.ToolCall, workspace: str) -> str {
+    let paths = if call.name == "delete_files" { (std.json.decode<DeleteInput>(call.arguments) ?? DeleteInput { paths: [] }).paths } else { [pair.from.clone() for pair in (std.json.decode<MoveInput>(call.arguments) ?? MoveInput { moves: [] }).moves] }
+    if paths.is_empty() { return "" }
+    let first = one_line(plain(if is_full(paths[0]) { short_path(workspace, paths[0]) } else { paths[0].clone() }), 160)
+    if paths.len() == 1 { first } else { "$first and ${count_words(paths.len() - 1)} more" }
+}

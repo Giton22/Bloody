@@ -1,6 +1,6 @@
 namespace bloody
 
-/// A file that a turn changed, as it was before that.
+/// A file that a turn changed, as it was before that. A move keeps where the file or folder went instead.
 @derive(std.Json, Eq)
 pub struct Change {
     pub path: str,
@@ -11,6 +11,12 @@ pub struct Change {
     pub after: str = "",
     /// The turn that changed it, as the time of its message.
     pub turn: i64 = 0,
+    /// Where it went, if it was moved or deleted: its new path, or its place in the bin.
+    pub moved: str = "",
+    pub binned: bool = false,
+    /// The first folder that had to be made for it.
+    pub made: str = "",
+    pub size: u64 = 0,
 }
 
 /// One line of a comparison. `mark` is "+", "-", " " or "…" where lines were left out.
@@ -35,11 +41,15 @@ pub struct FileChange {
     pub path: str,
     /// The path below the folder of the session, if it is there.
     pub label: str,
-    /// "new", "changed", "gone" or "unreadable".
+    /// Where it is now, if it moved.
+    pub to: str = "",
+    /// "new", "changed", "moved", "deleted", "gone" or "unreadable". Something deleted is in the bin.
     pub state: str,
     /// The turns that changed it, see `Change.turn`.
     pub turns: Vec<i64> = [],
     pub diff: Diff = Diff {},
+    /// What there is to say if no text changed.
+    pub about: str = "",
 }
 
 /// Beyond this many comparisons the middle of a file counts as replaced.
@@ -136,11 +146,29 @@ priv fn save_changes(home: Home, session: str, list: Vec<Change>) needs { std.sy
 pub fn note_change(home: Home, session: str, turn: i64, path: str, before: Option<str>, after: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let list = load_changes(home, session)?
     let known = false
-    for i in 0..list.len() {
-        if list[i].path == path && list[i].turn == turn { list[i].after = after.clone(); known = true }
+    for n in 0..list.len() {
+        let i = list.len() - 1 - n
+        // After a move the same path is another file.
+        if list[i].moves() && (relocated(path, list[i].path, "") is .Some(_) || relocated(path, list[i].moved, "") is .Some(_)) { break }
+        if !list[i].moves() && list[i].path == path && list[i].turn == turn { list[i].after = after.clone(); known = true; break }
     }
     if !known { list.push(Change { path: path.clone(), existed: before is .Some(_), before: before.clone() ?? "", after: after.clone(), turn }) }
     save_changes(home, session, list)?
+}
+
+/// Remembers that something moved.
+pub fn note_move(home: Home, session: str, change: Change) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let list = load_changes(home, session)?
+    list.push(change.clone())
+    save_changes(home, session, list)?
+}
+
+priv fn Change.moves(change: Change) -> bool { !change.moved.is_empty() }
+
+/// Where `path` is after `from` went to `to`, or `.None` if it does not lie there.
+priv fn relocated(path: str, from: str, to: str) -> Option<str> {
+    if path == from { return .Some(to.clone()) }
+    if path.len() > from.len() && path.starts_with(from) && (path.byte(from.len()) == '/' || path.byte(from.len()) == '\\') { .Some("$to${path[from.len()..path.len()]}") } else { .None }
 }
 
 /// The part of `path` below `folder`, with `/` between names, or all of it.
@@ -159,51 +187,173 @@ priv fn look_at(path: str) -> Present needs { std.sys.Fs } {
     }
 }
 
+/// One file or folder with all that happened to it, wherever it went.
+priv struct Thing {
+    /// Where it was at first, and where it is now.
+    path: str, place: str,
+    /// The first time that its text changed.
+    first: Option<u64> = .None,
+    moved: bool = false, binned: bool = false, turns: Vec<i64> = [], steps: Vec<u64> = [],
+}
+
+/// Follows every file through the changes of a session.
+priv fn things_in(all: Vec<Change>) -> Vec<Thing> {
+    let things: Vec<Thing> = []
+    for i in 0..all.len() {
+        let one = all[i]
+        let at = things.len()
+        for k in 0..things.len() { if things[k].place == one.path { at = k } }
+        if at == things.len() { things.push(Thing { path: one.path.clone(), place: one.path.clone() }) }
+        things[at].steps.push(i)
+        if (one.moves() || one.before != one.after || !one.existed) && !things[at].turns.contains(one.turn) { things[at].turns.push(one.turn) }
+        if !one.moves() { if things[at].first is .None { things[at].first = .Some(i) }; continue }
+        things[at].moved = true
+        for k in 0..things.len() {
+            if relocated(things[k].place, one.path, one.moved) is .Some(place) { things[k].place = place.clone(); if one.binned { things[k].binned = true } }
+        }
+    }
+    things
+}
+
+priv fn change_words(row: FileChange, thing: Thing) -> str {
+    match row.state {
+        "deleted" => "In the $BIN. Undo brings it back",
+        "moved" => if folder_of(thing.place) == folder_of(thing.path) { "Only the name changed" } else { "Only the place changed" },
+        "gone" => if thing.binned { "No longer in the $BIN" } else { "It is not there any more" },
+        _ => "",
+    }
+}
+
 /// Every file that is different from before the session, compared with what is on disk now.
 pub fn list_changes(home: Home, session: str, folder: str) -> Vec<FileChange> needs { std.sys.Fs } fails { std.sys.IoError } {
     let found: Vec<FileChange> = []
     let all = load_changes(home, session)?
-    for i in 0..all.len() {
-        let first = all[i]
-        if found.any({ other => other.path == first.path }) { continue }
-        let (now, state) = match look_at(first.path) {
-            .Text(text) => (text.clone(), if first.existed { "changed" } else { "new" }),
+    for thing in things_in(all) {
+        // A deleted folder stands for everything in it.
+        if thing.binned && !thing.moved { continue }
+        let away = thing.moved && thing.place != thing.path
+        let row = FileChange { path: thing.path.clone(), label: short_path(folder, thing.path), state: "changed", turns: thing.turns.clone() }
+        if away && !thing.binned { row.to = if (std.path.parent(thing.place) ?? "") == (std.path.parent(thing.path) ?? "") { name_of(thing.place) } else { short_path(folder, thing.place) } }
+        let .Some(at) = thing.first else {
+            if !away { continue }
+            row.state = if !std.sys.Fs.exists(thing.place)? { "gone" } else if thing.binned { "deleted" } else { "moved" }
+            row.about = change_words(row, thing)
+            found.push(row)
+            continue
+        }
+        let first = all[at]
+        let (now, state) = match look_at(thing.place) {
+            .Text(text) => (text.clone(), if thing.binned { "deleted" } else if away { "moved" } else if first.existed { "changed" } else { "new" }),
             .Gone => ("", "gone"),
             // Nobody knows what is in there, so there is nothing to compare.
             .Unreadable => (first.before.clone(), "unreadable"),
         }
-        if state != "unreadable" && now == first.before && (state == "gone") != first.existed { continue }
-        let turns = [one.turn for one in all if one.path == first.path && (one.before != one.after || !one.existed)]
-        found.push(FileChange { path: first.path.clone(), label: short_path(folder, first.path), state: state.clone(), turns, diff: compare(first.before, now) })
+        if state != "unreadable" && !away && now == first.before && (state == "gone") != first.existed { continue }
+        row.state = state.clone()
+        if !thing.binned { row.diff = compare(first.before, now) }
+        if row.diff.lines.is_empty() { row.about = change_words(row, thing) }
+        found.push(row)
     }
     found
+}
+
+/// Takes a move back. False if something is in the way, or if it is no longer where it went.
+priv fn move_back(one: Change) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(one.moved)? || (std.sys.Fs.exists(one.path)? && fold_path(one.path) != fold_path(one.moved)) { return false }
+    std.sys.Fs.make_dir_all(std.path.parent(one.path) ?? "")?
+    if one.binned { take_out(one.moved, one.path)?; return true }
+    std.sys.Fs.rename(one.moved, one.path)?
+    // The folders that were made for it go too, unless something else is in there by now.
+    let folder = one.moved.clone()
+    while !one.made.is_empty() && folder != one.made {
+        folder = std.path.parent(folder) ?? one.made.clone()
+        if (try std.sys.Fs.remove(folder)) is .Err(_) { break }
+    }
+    true
 }
 
 /// Puts one file, or all of them if `path` is "", back to what it was before the session, or before one turn
 /// of it. With `later` it takes back that turn and all after it. A file that somebody changed since, or that cannot be read, stays as it is. Returns the paths that stayed.
 pub fn undo_changes(home: Home, session: str, path: str, turn: i64 = 0, later: bool = false) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let all = load_changes(home, session)?
+    let count = all.len()
+    let mine: Vec<bool> = [if later { one.turn >= turn } else { turn == 0 || one.turn == turn } for one in all]
+    // What each file held before the first change that is taken back.
+    let start: Vec<u64> = [i for i in 0..count]
+    for thing in things_in(all) {
+        let first: Option<u64> = .None
+        for i in thing.steps {
+            if !path.is_empty() && thing.path != path { mine[i] = false }
+            if !mine[i] || all[i].moves() { continue }
+            if first is .None { first = .Some(i) }
+            start[i] = first ?? i
+        }
+    }
+    let first = [all[start[i]].before.clone() for i in 0..count]
     let stayed: Vec<str> = []
-    let seen: Vec<str> = []
     let undone: Vec<bool> = [false for _ in all]
-    for i in 0..all.len() {
-        let change = all[i]
-        if (!path.is_empty() && change.path != path) || (if later { change.turn < turn } else { turn != 0 && change.turn != turn }) || seen.contains(change.path) { continue }
-        seen.push(change.path.clone())
-        let last = i
-        for k in i..all.len() { if all[k].path == change.path { last = k } }
-        let safe = match look_at(change.path) {
+    // Files that are as they should be, and those that a later change still counts on.
+    let settled: Vec<str> = []
+    let held: Vec<str> = []
+    for n in 0..count {
+        let i = count - 1 - n
+        let one = all[i].clone()
+        if !mine[i] { held.push(one.path.clone()); continue }
+        if one.moves() {
+            if !(move_back(one) catch { std.sys.IoError { .. } => false }) { if !stayed.contains(one.path) { stayed.push(one.path.clone()) }; held.push(one.path.clone()); continue }
+            // What happened to it later happened to the file that is back in its place now.
+            for k in i + 1..count {
+                if relocated(all[k].path, one.moved, one.path) is .Some(place) { all[k].path = place.clone() }
+                if relocated(all[k].moved, one.moved, one.path) is .Some(place) { all[k].moved = place.clone() }
+            }
+            held = [relocated(place, one.moved, one.path) ?? place.clone() for place in held]
+            undone[i] = true
+            continue
+        }
+        let blocked = held.any({ place => relocated(one.path, place, "") is .Some(_) })
+        let safe = match look_at(one.path) {
             // A later turn may have built on what this one did.
-            .Text(text) => text == change.before || (text == all[last].after && (turn == 0 || later || last == i)),
-            .Gone => true,
+            .Text(text) => text == first[i] || (!blocked && (text == one.after || settled.contains(one.path))),
+            .Gone => !blocked,
             .Unreadable => false,
         }
-        if !safe { stayed.push(change.path.clone()); continue }
-        if change.existed { std.sys.Fs.write_atomic(change.path, change.before)? }
-        else if look_at(change.path) is .Text(_) { std.sys.Fs.remove(change.path)? }
-        for k in i..all.len() { if all[k].path == change.path && (turn == 0 || later || k == i) { undone[k] = true } }
+        if safe {
+            try {
+                if one.existed { std.sys.Fs.make_dir_all(std.path.parent(one.path) ?? "")?; std.sys.Fs.write_atomic(one.path, one.before)? }
+                else if look_at(one.path) is .Text(_) { std.sys.Fs.remove(one.path)? }
+            } catch { std.sys.IoError { .. } => safe = false }
+        }
+        if !safe { if !stayed.contains(one.path) { stayed.push(one.path.clone()) }; held.push(one.path.clone()); continue }
+        settled.push(one.path.clone())
+        undone[i] = true
     }
-    let kept = [all[i].clone() for i in 0..all.len() if !undone[i]]
-    save_changes(home, session, kept)?
+    save_changes(home, session, [all[i].clone() for i in 0..count if !undone[i]])?
+    stayed
+}
+
+/// Makes the changes again that `undo_changes` took back, one after the other. Those in `open` were never
+/// taken back. Returns the paths that somebody changed in between.
+priv fn redo_changes(changes: Vec<Change>, open: Vec<Change>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stayed: Vec<str> = []
+    let settled: Vec<str> = []
+    for one in changes {
+        if open.any({ left => left.turn == one.turn && left.path == one.path && left.moved == one.moved }) { continue }
+        let known = settled.contains(one.path)
+        let blocked = stayed.any({ place => relocated(one.path, place, "") is .Some(_) })
+        let done = false
+        if blocked {}
+        else if one.moves() {
+            if std.sys.Fs.exists(one.path)? && (!std.sys.Fs.exists(one.moved)? || fold_path(one.path) == fold_path(one.moved)) {
+                std.sys.Fs.make_dir_all(std.path.parent(one.moved) ?? "")?
+                if one.binned { put_at(one.path, one.moved, one.size, std.time.Timestamp { ns: one.turn * 1000000 })? } else { std.sys.Fs.rename(one.path, one.moved)? }
+                settled = [relocated(place, one.path, one.moved) ?? place.clone() for place in settled]
+                done = true
+            }
+        } else {
+            done = known || match look_at(one.path) { .Text(text) => one.existed && text == one.before, .Gone => !one.existed, .Unreadable => false }
+            if done { std.sys.Fs.write_atomic(one.path, one.after)?; settled.push(one.path.clone()) }
+        }
+        if !done && !stayed.contains(one.path) { stayed.push(one.path.clone()) }
+    }
     stayed
 }

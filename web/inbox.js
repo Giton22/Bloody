@@ -1,7 +1,7 @@
 // The page with everything that waits for the person, from every bot.
 import { ago, button, count, face, folderName, h, icon, iconButton, small } from "/kit.js";
 import { S, answerMatter, bots, dropHeld, goSession, goSettings, mate, matters, modelName, phone, render, replyTo, retry, seeAll, seeMatter, sendHeld } from "/app.js";
-import { diffView } from "/talk.js";
+import { answers, diffView, itemList } from "/talk.js";
 
 const word = (text, act, title) => button({ class: "word", onclick: act, title }, text);
 const files = (path) => path.replaceAll("\\", "/").split("/").pop();
@@ -9,11 +9,11 @@ const files = (path) => path.replaceAll("\\", "/").split("/").pop();
 /** What the bot wants, as the end of a sentence that begins with its name. */
 function wants({ question: q }) {
   if (q.kind === "run") return "wants to run a command";
+  if (q.items.length && !q.title.startsWith("Do ")) return `wants to ${q.title[0].toLowerCase()}${q.title.slice(1, -1)}`;
   if (q.path && q.title.startsWith("Create ")) return `wants to create ${files(q.path)}`;
   if (q.path && q.diff.lines.length) return `wants to change ${files(q.path)}`;
   return "asks";
 }
-const yes = (q) => (q.kind === "run" ? "Run it" : q.title.startsWith("Create ") ? "Create it" : q.kind === "change" || q.diff.lines.length ? "Change it" : "Allow it");
 
 const row = (one, sign, name, about, ...kids) => h("article.matter", { key: `${one.kind}-${one.session}-${one.ask?.id ?? one.number}`, class: one.kind },
   h("div.sign-of", {}, sign), h("div.inside", {}, h("header", {}, h("h3.cut", {}, name), h("small.cut", {}, [about, one.at_ms && ago(one.at_ms)].filter(Boolean).join(" · "))), kids));
@@ -21,9 +21,9 @@ const open = (one) => button({ class: "word open", onclick: () => goSession(one.
 
 function approval(one, first) {
   const { bot } = mate(one.bot), { ask } = one, q = ask.question, diff = q.diff.lines.length > 0, said = wants(ask);
-  return row(one, face(bot.shape, 30, "asks"), `${bot.name} ${said}`, one.title, said === "asks" && h("p", {}, q.title), q.why && h("p", {}, q.why), diff ? h("div.change", {}, diffView(q.diff)) : q.detail && h("pre", {}, q.detail),
-    h("div.facts", {}, diff && h("span.add", {}, `+${q.diff.added}`), diff && q.diff.removed > 0 && h("span.del", {}, `−${q.diff.removed}`), q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), q.because && h("span", {}, icon("shield", 14), q.because)),
-    h("div.acts", {}, button({ class: "small yes", onclick: () => answerMatter(one, "once") }, yes(q), first && !phone() && h("kbd", {}, "Ctrl Enter")), small("Don’t", () => answerMatter(one, "no")), one.like && word(`Always allow “${one.like}” here`, () => answerMatter(one, "like")), h("span.grow"), open(one)));
+  return row(one, face(bot.shape, 30, "asks"), `${bot.name} ${said}`, one.title, said === "asks" && h("p", {}, q.title), q.why && h("p", {}, q.why), diff ? h("div.change", {}, diffView(q.diff)) : q.items.length ? itemList(q) : q.detail && h("pre", {}, q.detail),
+    h("div.facts", {}, diff && h("span.add", {}, `+${q.diff.added}`), diff && q.diff.removed > 0 && h("span.del", {}, `−${q.diff.removed}`), q.sum && h("span.sum", {}, q.sum), q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), q.note && h("span", {}, icon("undo", 14), q.note), q.because && !(q.note && q.because.startsWith("This bot asks")) && h("span", {}, icon("shield", 14), q.because)),
+    h("div.acts", {}, button({ class: "small yes", onclick: () => answerMatter(one, "once") }, answers(ask), first && !phone() && h("kbd", {}, "Ctrl Enter")), small(q.no || "Don’t", () => answerMatter(one, "no")), one.like && word(`Always allow “${one.like}” here`, () => answerMatter(one, "like")), h("span.grow"), open(one)));
 }
 
 function question(one) {

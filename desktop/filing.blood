@@ -1,0 +1,91 @@
+/// Questions about a list of files: what goes and how large it is, or what goes where.
+namespace bloody.desktop
+
+/// How high the list is. A cut row at the end shows that there is more.
+priv fn listed_height(count: u64, most: f32) -> f32 { std.num.min(count.to_f32() * 30.0, most) + 12.0 }
+
+pub fn draw_listed(mut v: ui.View<Msg>, q: bloody.Question, t: Ink, wide: f32, most: f32) {
+    let moves = !q.items[0].to.is_empty()
+    let inner = wide - 32.0
+    v.scroll("items", ui.Box { h: .Fixed(listed_height(q.items.len(), most)), style: v.style(ui.Style { bg: .Some(paint(t.panel)), radius: 11.0, pad: sides(16.0, 6.0) }) }) { mut v =>
+        for i in 0..q.items.len() {
+            let one = q.items[i]
+            v.row_at("item", i, ui.Box { h: .Fixed(30.0), gap: 10.0, align: .Center }) { mut v =>
+                sign(mut v, "icon", if one.folder { .Folder } else { .File }, 14.0, t.muted)
+                if moves {
+                    line(mut v, "was", one.label, words(13.0, MONO, t.second), (inner * 0.46).floor())
+                    sign(mut v, "to", .Arrow, 14.0, t.muted)
+                    let used = std.num.min(v.measure_text(one.label, font(13.0, MONO)), (inner * 0.46).floor())
+                    line(mut v, "goes", one.to, words(13.0, MONO, t.ink), inner - used - 60.0)
+                } else {
+                    let bar = if q.items.len() > 1 { if inner < 420.0 { 48.0f32 } else { 128.0 } } else { 0.0 }
+                    line(mut v, "was", one.label, words(13.0, MONO, t.ink), inner - bar - 64.0 - 14.0 - 40.0)
+                    v.space()
+                    if bar > 0.0 {
+                        v.col("bar", ui.Box { w: .Fixed(bar), h: .Fixed(6.0), style: v.style(ui.Style { bg: .Some(paint(t.raise)), radius: 3.0, clip_children: true }) }) { mut v =>
+                            v.rect("share", ui.Box { w: .Fixed(std.num.max(bar * one.share.to_f32() / 100.0, 2.0)), h: .Fixed(6.0), style: v.style(ui.Style { bg: .Some(paint(t.second)), radius: 3.0 }) })
+                        }
+                    }
+                    v.row("amount", ui.Box { w: .Fixed(64.0), justify: .End }) { mut v => v.text("text", one.amount, v.style(words(13.0, MONO, t.second))) }
+                }
+            }
+        }
+    }
+    if !q.spared.is_empty() {
+        v.col("spared", ui.Box { pad: around(0.0, 10.0, 0.0, 0.0) }) { mut v =>
+            v.text_box("text", "Stay as they are, because it is not sure: ${std.text.join(q.spared, " · ")}", .Fill, .Hug, v.style(words(13.5, REGULAR, t.muted)))
+        }
+    }
+}
+
+/// A button without a ground, for what only few people look for.
+pub fn quiet_button(mut v: ui.View<Msg>, key: str, label: str, t: Ink, move msg: Msg) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(42.0), align: .Center, style: v.style(press(t, .None, t.raise, 11.0, 12.0)) }) { mut v =>
+        v.on_click(move msg)
+        v.text("label", label, v.style(words(14.0, REGULAR, t.second)))
+    }
+}
+
+/// What the button says that does not allow it.
+pub fn no_words(q: bloody.Question) -> str { if q.no.is_empty() { "Don’t" } else { q.no.clone() } }
+
+/// What was moved or deleted may be a folder.
+pub fn count_changes(changes: Vec<bloody.FileChange>) -> str {
+    let word = if changes.any({ one => one.state == "moved" || one.state == "deleted" }) { "change" } else { "file" }
+    "${changes.len()} $word${if changes.len() == 1 { "" } else { "s" }}"
+}
+
+/// What to say once these changes are taken back.
+pub fn back_words(changes: Vec<bloody.FileChange>) -> str {
+    if changes.len() == 1 { "Put back ${folder_name(changes[0].path)}" } else if count_changes(changes).ends_with("changes") { "Everything is back" } else { "Put back ${changes.len()} files" }
+}
+
+/// Files that a bot moves or deletes after a yes. Once it is done, they can come back at once.
+pub struct Filed { pub session: str, pub past: str, pub paths: Vec<str>, pub turn: i64 }
+
+/// Remembers what the answer to a question will do to files.
+pub fn mind_files(mut s: State, id: u64, choice: str) {
+    if s.turns.is_empty() || (choice != "once" && choice != "changes") { return }
+    for ask in s.live.asks {
+        if ask.id == id && !ask.question.items.is_empty() { s.filed = .Some(Filed { session: s.session.clone(), past: ask.question.past.clone(), paths: [item.path.clone() for item in ask.question.items], turn: s.turns[s.turns.len() - 1].at_ms }) }
+    }
+}
+
+/// Offers the way back as soon as the files are gone from where they were.
+pub fn offer_back(mut s: State) {
+    let .Some(filed) = s.filed else { return }
+    let last = filed.paths[filed.paths.len() - 1]
+    if filed.session != s.session || !s.changes.any({ one => one.path == last && (one.state == "moved" || one.state == "deleted") }) { return }
+    let undo = Undo.Files { bot: s.bot.clone(), session: filed.session.clone(), paths: filed.paths.clone(), turn: filed.turn }
+    let past = filed.past.clone()
+    s.filed = .None
+    tell(mut s, past, move undo)
+}
+
+pub fn bring_files_back(mut s: State, bot: str, session: str, paths: Vec<str>, turn: i64) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
+    let left: u64 = 0
+    for path in paths { if !(bloody.undo_changes(s.home.of(bot), session, path, turn) ?? [path.clone()]).is_empty() { left += 1 } }
+    if s.session == session { load_session(mut s) }
+    if left == 0 { tell(mut s, if paths.len() == 1 { "It is back" } else { "They are back" }) }
+    else { complain(mut s, if left == 1 { "One of them was changed since and stays as it is." } else { "$left of them were changed since and stay as they are." }) }
+}

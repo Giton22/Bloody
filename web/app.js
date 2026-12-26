@@ -308,12 +308,27 @@ export async function loadTalk(from) {
     if (S.openedChanges && !next.busy) S.openedChanges = S.showChanges = false;
     if (S.showChanges) loadChanges();
     if (!next.changed.length && !ask) S.showChanges = false;
+    offerBack();
     render();
   } catch (problem) {
     if (S.sent) return;
     if (problem.status === 404) gone(bot, id);
     else if (!S.away && !S.locked) { complain(problem.message); go(`/${bot}`, true); }
   } finally { loading = false; if (missed) { missed = false; loadTalk(S.talk?.from); } }
+}
+/** Files that a bot deleted or moved after a yes can come back at once. */
+function offerBack() {
+  const { filed } = S, last = filed?.paths.at(-1);
+  if (!filed || filed.id !== S.route.id || !S.talk.changed.some((file) => file.path === last && ["moved", "deleted"].includes(file.state))) return;
+  S.filed = undefined;
+  const { bot } = S.route;
+  tell(filed.past, async () => {
+    const left = [];
+    for (const path of filed.paths) left.push(...(await act("undo", { bot, session: filed.id, path, turn: filed.turn }))?.left ?? [path]);
+    if (S.route.id === filed.id) { await loadTalk(); loadChanges(); }
+    if (left.length) complain(`${left.length === 1 ? "One of them was" : `${left.length} of them were`} changed since and stay${left.length === 1 ? "s" : ""} as ${left.length === 1 ? "it is" : "they are"}.`);
+    else tell(filed.paths.length === 1 ? "It is back" : "They are back");
+  });
 }
 /** The open session was deleted on another device. What was being written stays. */
 function gone(bot, id, { text, files, folder } = S.redo && !S.redo.waited ? S.redo : S) {
@@ -426,6 +441,8 @@ export async function decide(id, choice) {
   // What was typed for another answer is not lost.
   if (choice !== "no" && S.instead.trim()) S.text = [S.text.trim(), S.instead.trim()].filter(Boolean).join("\n\n");
   S.menu = undefined;
+  const { question: q } = S.talk?.asks.find((ask) => ask.id === id) ?? {};
+  if (q?.items.length && (choice === "once" || choice === "changes")) S.filed = { id: S.route.id, past: q.past, paths: q.items.map((one) => one.path), turn: S.talk.turns.at(-1)?.at_ms };
   if (S.talk) S.talk = { ...S.talk, asks: S.talk.asks.filter((ask) => ask.id !== id) };
   S.instead = "";
   S.follow = true;
@@ -576,7 +593,7 @@ export async function undo(path = "", turn = 0) {
   await loadTalk();
   loadChanges();
   if (done.left.length) complain(path ? "That file was changed since, so it stays as it is." : `${done.left.length === 1 ? "One file was" : `${done.left.length} files were`} changed since and stay as they are.`);
-  else tell(path ? `Put back ${path.replaceAll("\\", "/").split("/").pop()}` : `Put back ${count} ${count === 1 ? "file" : "files"}`);
+  else tell(path ? `Put back ${path.replaceAll("\\", "/").split("/").pop()}` : about.some((file) => ["moved", "deleted"].includes(file.state)) ? "Everything is back" : `Put back ${count} files`);
 }
 
 export async function attach(list) {

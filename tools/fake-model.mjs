@@ -4,6 +4,8 @@
 //   run: COMMAND            calls run_command
 //   write: PATH             writes a small file
 //   edit: PATH OLD => NEW   changes one piece of a file
+//   delete: PATH & PATH     deletes files, and move: OLD => NEW & OLD => NEW moves them
+//   name my receipts        names the pictures in receipts/ of tools/seed.mjs, and leaves two alone
 //   ask: BOT TASK           gives work to another bot, several with " & " between them
 //   every day TASK          makes a job, also with "every weekday" and "every hour"
 //   remember TEXT           saves a note
@@ -11,7 +13,7 @@
 //   fix ...                 works for a while in the project of tools/seed.mjs, and changes two files there
 //   read: FILE & FILE        reads documents and says how each begins, with links to the pages
 //   ... by when ...         reads the two papers of tools/seed.mjs, with sources, a table, dates and a letter
-//   free up space ...       looks around, then wants to delete a folder
+//   free up space ...       looks around, then wants to delete three folders
 //   endless                 looks around until it has no steps left
 //   slow ...                answers a word at a time
 //   markdown                answers with every kind of block
@@ -61,8 +63,14 @@ const fixing = [
 ];
 const freeing = [
   { say: "", calls: [call("list_files", { path: "." })] },
-  { say: "`dist` holds **240 MB** and can be built again. Git ignores it, so no source is lost.", calls: [call("run_command", { command: "Remove-Item -Recurse dist", why: "It deletes the folder for good. It does not go to the recycle bin." })] },
-  { say: "Done. The folder is gone and the source is as it was." },
+  { say: "Three folders are made again by builds, so they are safe to remove.", calls: [call("delete_files", { paths: ["notes/.cache", "site/node_modules", "dist"], why: "A build and an install make them again." })] },
+  { say: "Done. All three are in the Recycle Bin, and the source is as it was." },
+];
+const SHOPS = ["IKEA 84.90", "Aldi 23.15", "BP 61.20", "Billa 12.48", "Obi 149.00", "Post 8.60", "Spar 31.07", "Thalia 19.99", "Hofer 27.35", "Libro 6.49", "Bipa 14.20", "Shell 58.75"];
+const naming = [
+  { say: "", calls: [call("list_files", { path: "receipts" })] },
+  { say: "I found **14 receipts** and would name them by date and shop.", calls: [call("move_files", { moves: SHOPS.map((shop, i) => ({ from: `receipts/IMG_41${String(i + 2).padStart(2, "0")}.jpg`, to: `receipts/2026-12-${String(i + 3).padStart(2, "0")} ${shop}.jpg` })), unclear: ["IMG_4114.jpg, no date on it", "IMG_4115.jpg, too blurry"], why: "So you find them by date and shop." })] },
+  { say: "All of them have a name that says what they are. Two are left as they were:\n\n- `IMG_4114.jpg` has no date\n- `IMG_4115.jpg` is too blurry to read" },
 ];
 // Two bots at work for a third one: "@Scout find out what changed in Blood 0.0.23, then @Patch make the app build with it."
 const together = [
@@ -103,7 +111,7 @@ const plan = (messages) => {
     const asked = /Person: (.*)/.exec(text)?.[1] ?? "A session";
     return { say: asked.replace(/^(\w+): /, "$1 ").split(/\s+/).slice(0, 5).join(" ").slice(0, 40).replace(/[.,:]$/, "") };
   }
-  const script = /^fix /i.test(text) ? fixing : /^free up/i.test(text) ? freeing : /^@Scout find out/.test(text) ? together : /read the release notes/.test(text) ? notes : /make the app build$/.test(text) ? building : null;
+  const script = /^fix /i.test(text) ? fixing : /^free up/i.test(text) ? freeing : /^name my receipts/i.test(text) ? naming : /^@Scout find out/.test(text) ? together : /read the release notes/.test(text) ? notes : /make the app build$/.test(text) ? building : null;
   if (script) return script[Math.min(done, script.length - 1)];
   if (/by when\b/i.test(text)) return papers(results)[Math.min(done, 2)];
   if (text === "endless") return { calls: [call("list_files", { path: "." })] };
@@ -113,6 +121,8 @@ const plan = (messages) => {
     if ((found = /^write: (\S+)/.exec(text))) return { calls: [call("write_file", { path: found[1], content: "one\ntwo\nthree\n", why: "You asked for this file." })] };
     if ((found = /^edit: (\S+) (.+?) => (.*)/s.exec(text))) return { calls: [call("edit_file", { path: found[1], old: found[2], new: found[3], why: "You asked for this change." })] };
     if ((found = /^break: (\S+) (.+?) => (.*)/s.exec(text))) return { calls: [call("edit_file", { path: found[1], old: found[2], new: found[3], why: "You asked for this change." })] };
+    if ((found = /^delete: (.+)/s.exec(text))) return { calls: [call("delete_files", { paths: found[1].split(" & "), why: "You asked for this." })] };
+    if ((found = /^move: (.+)/s.exec(text))) return { calls: [call("move_files", { moves: found[1].split(" & ").map((one) => ({ from: one.split(" => ")[0], to: one.split(" => ")[1] })), why: "You asked for this." })] };
     if ((found = /^ask: (.+)/s.exec(text))) return { calls: [call("ask_bots", { errands: found[1].split(" & ").map((part) => ({ bot: part.split(" ")[0], task: part.split(" ").slice(1).join(" ") })) })] };
     if ((found = /^every (day|weekday|hour) (.+)/s.exec(text))) return { calls: [call("add_job", { text: found[2], days: { day: "daily", weekday: "weekdays", hour: "hourly" }[found[1]], at: "08:00" })] };
     if ((found = /^read: (.+)/s.exec(text))) return { calls: found[1].split("\n")[0].split(" & ").map((path) => call("read_document", { path })) };

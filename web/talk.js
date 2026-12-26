@@ -184,7 +184,7 @@ export function passages(all, lead, acts) {
   });
 }
 
-const TOOL = { run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock" };
+const TOOL = { run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", delete_files: "bin", move_files: "arrow", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock" };
 
 function did(one) {
   const no = one.state === "declined", more = no ? "" : one.output.trim(), there = !more && one.path && S.talk?.changed.some((file) => file.path === one.path), open = more && S.unfolded.has(one.id), live = one.state === "live" || one.state === "asks", bad = one.state === "failed";
@@ -227,7 +227,7 @@ function mine(turn) {
 /** The way back from what one turn changed, if it changed something. */
 function undoOf(turn) {
   const made = S.talk.changed.filter((file) => file.turns.includes(turn.at_ms));
-  return made.length > 0 && small(`Undo ${made.length === 1 ? made[0].path.replaceAll("\\", "/").split("/").pop() : count(made.length, "file")}`, () => undo("", turn.at_ms));
+  return made.length > 0 && small(`Undo ${made.length === 1 ? made[0].path.replaceAll("\\", "/").split("/").pop() : countOf(made)}`, () => undo("", turn.at_ms));
 }
 
 function ending(turn, last) {
@@ -287,34 +287,44 @@ function turnView(turn, last) {
 
 const span = (s) => (s < 60 ? `${s} seconds` : s < 120 ? "1 minute" : `${Math.floor(s / 60)} minutes`);
 
-const answers = (ask) => (ask.question.kind === "run" ? "Run it" : ask.question.title.startsWith("Create ") ? "Create it" : ask.question.kind === "change" || ask.question.diff.lines.length ? "Change it" : "Allow it");
+export const answers = ({ question: q }) => q.yes || (q.kind === "run" ? "Run it" : q.title.startsWith("Create ") ? "Create it" : q.kind === "change" || q.diff.lines.length ? "Change it" : "Allow it");
+
+/** Every file that a question is about: what goes and how large it is, or what goes where. */
+export const itemList = (q) => [h("div.items", { class: q.items[0].to ? "moves" : "", key: "items", tabindex: q.items.length > 6 ? "0" : undefined, "aria-label": "The files" }, q.items.map((one) => h("div", { title: one.path }, icon(one.folder ? "folder" : "file", 14), h("span.was.cut", {}, one.label),
+  one.to ? [icon("arrow", 14), h("span.goes.cut", {}, one.to)] : [q.items.length > 1 && h("i.bar", {}, h("i", { style: `width:${Math.max(one.share, 1)}%` })), h("span.amount", {}, one.amount)]))),
+  q.spared.length > 0 && h("p.spared", { key: "spared" }, `Stay as they are, because it is not sure: ${q.spared.join(" · ")}`)];
 
 function askCard(ask) {
   const q = ask.question, run = q.kind === "run", diff = q.diff.lines.length > 0, who = q.bot ? mate(q.bot).bot : openBot(), narrow = phone(), inside = diff && !roomy();
-  const offers = !q.strict && (run || q.kind === "change"), yes = answers(ask);
+  const offers = !q.strict && (run || q.kind === "change"), yes = answers(ask), no = q.no || "Don’t";
+  // To try one is a step on the way, and the others are for those who look for them.
+  const ways = q.ways.map((way) => button({ key: way.choice, class: way.choice === "one" ? "big" : "always", onclick: () => decide(ask.id, way.choice) }, way.label));
   const always = offers && button({ class: "always", onclick: (event) => openMenu(event, { kind: "always", ask }) }, "Always allow", icon("down", 13));
-  const instead = h("form.instead", { onsubmit: (event) => { event.preventDefault(); if (S.instead.trim()) decide(ask.id, "no"); } }, h("input", { id: "instead", value: S.instead, placeholder: "Or say what to do instead", "aria-label": "Say what to do instead", autocomplete: "off", enterkeyhint: "send", oninput: (event) => { S.instead = event.target.value; render(); } }), S.instead.trim() ? button({ class: "small main", onclick: () => decide(ask.id, "no") }, "Tell it") : !narrow && h("kbd", {}, "Enter"));
+  const instead = h("form.instead", { onsubmit: (event) => { event.preventDefault(); if (S.instead.trim()) decide(ask.id, "no"); } }, h("input", { id: "instead", value: S.instead, placeholder: q.other || "Or say what to do instead", "aria-label": "Say what to do instead", autocomplete: "off", enterkeyhint: "send", oninput: (event) => { S.instead = event.target.value; render(); } }), S.instead.trim() ? button({ class: "small main", onclick: () => decide(ask.id, "no") }, "Tell it") : !narrow && h("kbd", {}, "Enter"));
   return h("section.ask", { key: `ask-${ask.id}`, "aria-label": q.title }, !q.bot && h("i.thread"), h("div.asker", {}, face(who.shape, narrow ? 48 : 36, "asks")),
     h("h2", {}, h("span.grow", {}, q.bot ? `${who.name}: ${q.title}` : q.title), S.talk.asks.length > 1 && h("small", {}, `1 of ${S.talk.asks.length}`)), q.why && h("p", {}, q.why),
-    q.detail && !diff && h("pre", {}, q.detail), inside && diffView(q.diff),
+    q.items.length ? itemList(q) : q.detail && !diff && h("pre", {}, q.detail), inside && diffView(q.diff),
     h("div.facts", {}, diff ? [h("span.add", {}, `+${q.diff.added}`), q.diff.removed > 0 && h("span.del", {}, `−${q.diff.removed}`), S.showChanges && !inside ? "Shown on the right" : button({ class: "word", onclick: () => { S.showChanges = true; S.file = ""; loadChanges(); render(); } }, inside ? "Show it larger" : "Show the change")]
-      : [q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), run && h("span", {}, icon("term", 14), `${q.shell}${q.timeout_s ? `, stops after ${span(q.timeout_s)}` : ""}`)], q.because && h("span.because", {}, icon("shield", 14), q.because)),
-    narrow ? [h("div.acts", {}, button({ class: "big", onclick: () => decide(ask.id, "no") }, "Don’t"), button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes)), always, instead]
-      : [h("div.acts", {}, button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes, !S.instead.trim() && h("kbd", {}, "Ctrl Enter")), button({ class: "big", onclick: () => decide(ask.id, "no") }, "Don’t", h("kbd", {}, "Esc")), h("span.grow"), always), instead]);
+      : [q.sum && h("span.sum", {}, q.sum), q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), q.note && h("span", {}, icon("undo", 14), q.note), run && h("span", {}, icon("term", 14), `${q.shell}${q.timeout_s ? `, stops after ${span(q.timeout_s)}` : ""}`)], q.because && h("span.because", {}, icon("shield", 14), q.because)),
+    narrow ? [h("div.acts", {}, button({ class: "big", onclick: () => decide(ask.id, "no") }, no), button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes)), ways, always, instead]
+      : [h("div.acts", {}, button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes, !S.instead.trim() && h("kbd", {}, "Ctrl Enter")), ways.filter((_, i) => q.ways[i].choice === "one"), button({ class: "big", onclick: () => decide(ask.id, "no") }, no, h("kbd", {}, "Esc")), h("span.grow"), ways.filter((_, i) => q.ways[i].choice !== "one"), always), instead]);
 }
 
 // ---------- The files that a session changed
 
 export const diffView = (diff) => h("div.diff", {}, h("div", {}, diff.lines.map((line) => line.mark === "…" ? h("div.gap", {}, "…") : h("div", { class: line.mark === "+" ? "add" : line.mark === "-" ? "del" : "" }, h("i", {}, line.line || ""), h("b", {}, line.mark === "-" ? "−" : line.mark), h("span", {}, line.text)))));
 
+/** What was moved or deleted may be a folder. */
+const countOf = (files) => count(files.length, files.some((file) => ["moved", "deleted"].includes(file.state)) ? "change" : "file");
+
 function changesPanel() {
   const ask = S.talk.asks[0]?.question, waits = ask?.diff.lines.length ? ask : undefined;
-  const files = [waits && { path: waits.path, label: waits.path.replaceAll("\\", "/").replace(`${(S.talk.folder || "").replaceAll("\\", "/")}/`, ""), note: "Waits for you", diff: waits.diff, waits: true }, ...(S.changes ?? []).filter((one) => one.path !== waits?.path).map((one) => ({ ...one, note: { new: "New", gone: "Gone", unreadable: "Cannot be read" }[one.state] ?? "Changed" }))].filter(Boolean);
+  const files = [waits && { path: waits.path, label: waits.path.replaceAll("\\", "/").replace(`${(S.talk.folder || "").replaceAll("\\", "/")}/`, ""), note: "Waits for you", diff: waits.diff, waits: true }, ...(S.changes ?? []).filter((one) => one.path !== waits?.path).map((one) => ({ ...one, label: one.to ? `${one.label} → ${one.to}` : one.label, note: { new: "New", gone: "Gone", moved: one.to?.includes("/") ? "Moved" : "Renamed", deleted: "Deleted", unreadable: "Cannot be read" }[one.state] ?? "Changed" }))].filter(Boolean);
   const open = files.find((file) => file.path === S.file) ?? files[0], covers = !roomy(), shut = () => { S.showChanges = S.openedChanges = false; render(); };
   const yes = (key) => button({ class: "big yes", onclick: () => decide(S.talk.asks[0].id, "once") }, answers(S.talk.asks[0]), key), no = button({ class: "big", onclick: () => decide(S.talk.asks[0].id, "no") }, "Don’t");
-  return h("aside.changes", { key: "changes", class: covers ? "covers" : "", "aria-label": "Changes" }, h("header", {}, h("b", {}, "Changes"), h("span.grow", {}, count(files.length, "file")), S.talk.changed.length > 0 && button({ class: "word", onclick: () => undo() }, icon("undo", 14), S.sure === "undo" ? "Undo all of them?" : "Undo all"), iconButton("x", "Close the changes", shut, phone() ? 18 : 14)),
-    h("div.names", {}, files.map((file) => h("div.name", { key: file.path, class: file === open ? "on" : "" }, button({ class: "open", onclick: () => { S.file = file.path; render(); } }, file.waits ? h("i.dot") : icon("check", 13), h("span.path.cut", {}, file.label), h("span", {}, file.note), (file.diff.added > 0 || !file.diff.removed) && h("small.add", {}, `+${file.diff.added}`), file.diff.removed > 0 && h("small.del", {}, `−${file.diff.removed}`)), !file.waits && iconButton("undo", `Undo ${file.label}`, () => undo(file.path), 14)))),
-    open && h("div.lines", { key: open.path }, diffView(open.diff)),
+  return h("aside.changes", { key: "changes", class: covers ? "covers" : "", "aria-label": "Changes" }, h("header", {}, h("b", {}, "Changes"), h("span.grow", {}, countOf(files)), S.talk.changed.length > 0 && button({ class: "word", onclick: () => undo() }, icon("undo", 14), S.sure === "undo" ? "Undo all of them?" : "Undo all"), iconButton("x", "Close the changes", shut, phone() ? 18 : 14)),
+    h("div.names", {}, files.map((file) => h("div.name", { key: file.path, class: file === open ? "on" : "" }, button({ class: "open", onclick: () => { S.file = file.path; render(); } }, file.waits ? h("i.dot") : icon("check", 13), h("span.path.cut", {}, file.label), h("span", {}, file.note), file.diff.added > 0 && h("small.add", {}, `+${file.diff.added}`), file.diff.removed > 0 && h("small.del", {}, `−${file.diff.removed}`)), !file.waits && iconButton("undo", `Undo ${file.label}`, () => undo(file.path), 14)))),
+    open && h("div.lines", { key: open.path }, open.about && !open.diff.lines.length ? h("p.about", {}, open.about) : diffView(open.diff)),
     // The question lies below, so its answers come along.
     covers && waits && h("div.acts", {}, phone() ? [no, yes()] : [yes(h("kbd", {}, "Ctrl Enter")), no, h("span.grow"), small("Back to the question", shut)]));
 }
@@ -325,7 +335,7 @@ function head() {
   const bot = openBot(), turn = S.talk, title = turn?.title || info(S.route.id)?.title || S.sent?.text || "", files = turn?.changed ?? [];
   const mood = turn?.asks.length ? "asks" : busy() ? "live" : turn?.turns.at(-1)?.state === "failed" ? "stuck" : "idle";
   const sum = (key) => files.reduce((all, file) => all + file[key], 0);
-  const changes = files.length > 0 && !(S.showChanges && roomy()) && button({ class: "changed", onclick: () => { S.showChanges = true; S.openedChanges = false; loadChanges(); render(); } }, count(files.length, "file"), (sum("added") > 0 || !sum("removed")) && h("small.add", {}, `+${sum("added")}`), sum("removed") > 0 && h("small.del", {}, `−${sum("removed")}`));
+  const changes = files.length > 0 && !(S.showChanges && roomy()) && button({ class: "changed", onclick: () => { S.showChanges = true; S.openedChanges = false; loadChanges(); render(); } }, countOf(files), sum("added") > 0 && h("small.add", {}, `+${sum("added")}`), sum("removed") > 0 && h("small.del", {}, `−${sum("removed")}`));
   if (phone()) return h("header.head", {}, iconButton("menu", "Bots and sessions", () => { S.drawer = true; render(); }, 20), button({ class: "whose", onclick: () => goPage(bot.id) }, h("b.cut", {}, bot.name), h("span.cut", {}, title)), changes, iconButton("dots", "More", (event) => openMenu(event, { kind: "session", id: S.route.id, bot: bot.id }), 20));
   return h("header.head", {}, !S.side && iconButton("side", "Show the sidebar, Ctrl B", () => { S.side = true; render(); }), button({ class: "bot", title: `Open ${bot.name}’s page`, onclick: () => goPage(bot.id) }, face(bot.shape, 24, mood), bot.name), h("span.title.cut", {}, title), h("span.grow"), changes);
 }

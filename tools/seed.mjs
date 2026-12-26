@@ -12,7 +12,7 @@ for (const folder of [home, work]) rmSync(folder, { recursive: true, force: true
 
 const put = (path, text) => {
   mkdirSync(join(path, ".."), { recursive: true });
-  writeFileSync(path, typeof text === "string" ? text : JSON.stringify(text));
+  writeFileSync(path, typeof text === "string" || Buffer.isBuffer(text) ? text : JSON.stringify(text));
 };
 const now = Date.now();
 const minute = 60000, hour = 60 * minute, day = 24 * hour;
@@ -98,6 +98,11 @@ put(join(work, "core", "home.blood"), "namespace bloody\n\npub struct Home { roo
 put(join(work, "core", "session_tests.blood"), "namespace bloody\n\ntest \"sessions are listed\" {\n    assert true\n}\n");
 put(join(work, "README.md"), "# Bloody\n\nAn agent with a window.\n");
 put(join(work, "dist", "old.txt"), "This can be made again.\n");
+// Things to delete and to name: "free up space" and "name my receipts".
+put(join(work, "dist", "bloody.exe"), Buffer.alloc(21e6));
+for (let i = 0; i < 40; i++) put(join(work, "site", "node_modules", `part-${i}`, "index.js"), Buffer.alloc(160000));
+put(join(work, "notes", ".cache", "thumbs.bin"), Buffer.alloc(1200000));
+for (let i = 0; i < 14; i++) put(join(work, "receipts", `IMG_41${String(i + 2).padStart(2, "0")}.jpg`), Buffer.alloc(9000 + i * 731, i));
 // Two papers to ask about: "What do I have to do, and by when?"
 const pdf = (pages) => {
   const parts = ["<< /Type /Catalog /Pages 2 0 R >>", `<< /Type /Pages /Kids [${pages.map((_, i) => `${4 + i * 2} 0 R`).join(" ")}] /Count ${pages.length} >>`, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"];

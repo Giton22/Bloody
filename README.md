@@ -14,7 +14,8 @@ Bloody is young, and has been run on Windows 11 only.
 - **Waiting on you.** One list has every question, failure and finished piece of work from all bots. Answer right there: run it or not, reply, or go on with another model where a turn broke off, without doing anything twice.
 - **Documents.** Send PDF, Word, Excel, PowerPoint, EPUB or mail files along. Each one says whether the bot can read it, and a picture that is too large gets a smaller copy. An answer links to the page that a fact comes from, with the words marked. Tables go to Excel, letters to your mail program, dates to your calendar.
 - **Reminders.** "Follow this up" brings a session back on the day you pick, with its files.
-- **Undo.** Every file that a session changed is listed, with a way back for one or for all. Go back to any earlier message and take the files along, or fork the session there and try it another way.
+- **Exact lists.** Deleting and moving shows every file with its size first. Deleted files go to the Recycle Bin, and for many files you can try one before the rest.
+- **Undo.** Every file that a session changed, moved or deleted is listed, with a way back for one or for all. Go back to any earlier message and take the files along, or fork the session there and try it another way.
 - **Nothing gets lost.** What you were writing is still there after a restart, with its files. A message that waited for its turn waits on until you send it.
 - **Together.** Write `@Scout` in a message, and Scout helps with it in the same session.
 - **By itself.** Give a bot a job for every hour, every day or some weekdays. It runs while Bloody is open.

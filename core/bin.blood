@@ -1,0 +1,115 @@
+/// The Recycle Bin, or the trash as other systems call it. Bloody moves things there itself, so that it knows
+/// where each one went and can bring it back. A move on the same drive either happens or fails, and never
+/// deletes something for good because it is too large.
+namespace bloody
+
+/// The bin that can take the things of one drive.
+pub struct Bin { pub root: str }
+
+/// What people call it here.
+pub const BIN: str = if std.os.target() is .Windows { "Recycle Bin" } else { "trash" }
+
+/// What a short program prints. Empty if it cannot run.
+priv fn said_by(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 10000000000
+    let done = std.sys.run_bytes(cmd, 10000) catch { std.sys.IoError { .. } => return "" }
+    std.text.from_utf8_lossy(done.stdout).trim()
+}
+
+/// Where this person's bin for `path` is, or `.None` if its drive has none, as with most USB sticks.
+pub fn bin_for(path: str) -> Option<Bin> needs { std.sys.Fs, std.sys.Process } {
+    let root = if std.os.target() is .Windows {
+        let drive = std.path.normalize(path)
+        if drive.len() < 3 || drive.byte(1) != ':' { return .None }
+        // Prints "name","S-1-5-21-…". Other tools bring a program of this name too, so the one of Windows comes first.
+        let own = "C:\\Windows\\System32\\whoami.exe"
+        let parts = said_by(if std.sys.Fs.exists(own) ?? false { own } else { "whoami.exe" }, ["/user", "/fo", "csv", "/nh"]).split("\"")
+        if parts.len() < 4 || !parts[3].starts_with("S-1-") { return .None }
+        "${drive[0..2]}\\$$Recycle.Bin\\${parts[3]}"
+    } else {
+        let home = said_by("/bin/sh", ["-c", if std.os.target() is .MacOs { "echo \"$$HOME/.Trash\"" } else { "echo \"$${XDG_DATA_HOME:-$$HOME/.local/share}/Trash\"" }])
+        if !home.starts_with("/") { return .None }
+        if std.os.target() is .Linux { for part in ["files", "info"] { let _ = try std.sys.Fs.make_dir_all("$home/$part") } }
+        home
+    }
+    let there = std.sys.Fs.stat(root) catch { std.sys.IoError { .. } => return .None }
+    let what = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    if there.kind == .Dir && there.dev == what.dev { .Some(Bin { root }) } else { .None }
+}
+
+/// The file beside a thing in the bin that says where it was. "" where there is none.
+priv fn label_path(thing: str) -> str {
+    let folder = std.path.parent(thing) ?? ""
+    let name = std.path.file_name(thing) ?? ""
+    match std.os.target() {
+        .Windows => if name.starts_with("$$R") { std.path.join(folder, "$$I${name[2..name.len()]}") } else { "" },
+        .Linux => std.path.join(std.path.join(std.path.parent(folder) ?? "", "info"), "$name.trashinfo"),
+        _ => "",
+    }
+}
+
+/// What the system reads to show a thing in its bin and to restore it.
+priv fn label_for(path: str, size: u64, now: std.time.Timestamp) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if std.os.target() is .Windows {
+        out.push_u64_le(2)
+        out.push_u64_le(size)
+        out.push_u64_le((now.ns / 100).to_u64() + 116444736000000000)
+        let name = std.sys.utf8_to_utf16_nul(std.path.normalize(path).replace("/", "\\"))
+        out.push_u32_le(name.len().to_u32())
+        for unit in name { out.push_u16_le(unit) }
+    } else {
+        let at = std.time.format_rfc3339(now)
+        out.push_str("[Trash Info]\nPath=${escaped(path).replace("%2F", "/")}\nDeletionDate=${at[0..std.num.min(at.len(), 19)]}\n")
+    }
+    out
+}
+
+/// A name in the bin that nothing has yet.
+priv fn free_place(bin: Bin, path: str, now: std.time.Timestamp) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = name_of(path)
+    let dot = name.rfind(".") ?? name.len()
+    let round: u64 = 0
+    loop {
+        let place = if std.os.target() is .Windows {
+            let mark = std.hash.blake3(std.bytes.of_str("$path ${now.ns} $round"))
+            let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+            let id = ""
+            for i in 0..6 { let k = mark[i].to_u64() % 36; id.push(letters[k..k + 1]) }
+            std.path.join(bin.root, "$$R$id${name[dot..name.len()]}")
+        } else {
+            let own = if round == 0 { name.clone() } else { "${name[0..dot]} ${round + 1}${name[dot..name.len()]}" }
+            std.path.join(if std.os.target() is .Linux { std.path.join(bin.root, "files") } else { bin.root.clone() }, own)
+        }
+        if !std.sys.Fs.exists(place)? { return place }
+        round += 1
+    }
+}
+
+/// Moves a file or a folder to `place` in the bin.
+priv fn put_at(path: str, place: str, size: u64, now: std.time.Timestamp) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let label = label_path(place)
+    if !label.is_empty() { std.sys.Fs.write_atomic(label, label_for(path, size, now))? }
+    std.sys.Fs.rename(path, place) catch {
+        failure => {
+            if !label.is_empty() { let _ = try std.sys.Fs.remove(label) }
+            fail failure
+        },
+    }
+}
+
+/// Moves a file or a folder to the bin, and says where it is there.
+pub fn put_in_bin(bin: Bin, path: str, size: u64, now: std.time.Timestamp) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let place = free_place(bin, path, now)?
+    put_at(path, place, size, now)?
+    place
+}
+
+/// Brings something back from the bin.
+pub fn take_out(place: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.rename(place, path)?
+    let label = label_path(place)
+    if !label.is_empty() { let _ = try std.sys.Fs.remove(label) }
+}

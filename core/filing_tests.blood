@@ -1,0 +1,139 @@
+namespace bloody
+
+/// Answers one question after the other, and keeps them.
+priv shareable service Asked { fn all() -> Vec<Question> }
+
+priv layer Script(answers: Vec<Verdict>): Front, Asked {
+    let seen: std.sync.Mutex<Vec<Question>> = std.sync.Mutex.new([])
+    fn approve(question: Question) -> Verdict {
+        seen.with { mut list => { list.push(question.clone()); answers.get_cloned(list.len() - 1) ?? Verdict { allow: false } } }
+    }
+    fn all() -> Vec<Question> { seen.with { list => list.clone() } }
+}
+
+priv const YES: Verdict = Verdict { allow: true }
+
+priv fn file_desk() -> Desk { Desk { home: test_home(), base: test_home(), workspace: "/work", session: "s-1", turn: 5, bin: "/bin" } }
+
+priv fn filing(name: str, arguments: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front } {
+    try { provide { NoOthers } { run_tool(file_desk(), genai.ToolCall { id: "c", name: name.clone(), arguments: arguments.clone() })? }.encode() } catch { Refused { why } => why }
+}
+
+priv fn fill(files: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for folder in ["/work", "/bin/files", "/bin/info", "/else"] { std.sys.Fs.make_dir_all(folder)? }
+    test_home().prepare()?
+    for one in files { std.sys.Fs.make_dir_all(std.path.parent(one.0) ?? "")?; std.sys.write_text(one.0, one.1)? }
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+test "sizes and counts read well" {
+    for (bytes, words) in [(0u64, "0 bytes"), (1, "1 byte"), (2048, "2 KB"), (1023 * 1024, "1 MB"), (671088640, "640 MB"), (2254857830, "2.1 GB")] { assert size_words(bytes) == words }
+    assert count_words(7) == "7" && count_words(18412) == "18,412" && count_words(1000000) == "1,000,000"
+}
+
+test "deleted files are listed first, go to the bin and come back" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, Script([YES]) } {
+        fill([("/work/dist/a.js", "12345"), ("/work/dist/in/b.js", "123"), ("/work/old.txt", "x"), ("/work/keep.txt", "k")])?
+        let said = filing("delete_files", r#"{"paths":["dist/in","dist/","old.txt"],"why":"Built again."}"#)
+        assert said.contains("\"deleted\":2") && !there("/work/dist") && !there("/work/old.txt") && there("/work/keep.txt")
+        let q = Asked.all()[0].clone()
+        assert q.kind == "delete" && q.title == "Delete 1 file and 1 folder?" && q.sum == "3 files, 9 bytes" && !q.strict
+        assert q.items.len() == 2 && q.items[0].label == "dist" && q.items[0].amount == "8 bytes" && q.items[0].share == 88 && q.ways[0].choice == "forever"
+        let rows = list_changes(test_home(), "s-1", "/work")?
+        assert rows.len() == 2 && rows[0].state == "deleted" && rows[0].label == "dist"
+        assert undo_changes(test_home(), "s-1", "")?.is_empty()
+        assert std.sys.Fs.read_text("/work/dist/in/b.js")? == "123" && there("/work/old.txt") && load_changes(test_home(), "s-1")?.is_empty()
+    }
+}
+
+test "a no deletes nothing, and for good means for good" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, Script([Verdict { allow: false, instead: "only a" }, Verdict { allow: true, way: "forever" }]) } {
+        fill([("/work/a", "1"), ("/work/b", "2")])?
+        assert filing("delete_files", r#"{"paths":["a","b"]}"#) == "The person declined this and said: only a" && there("/work/a") && there("/work/b")
+        assert filing("delete_files", r#"{"paths":["a"]}"#).contains("Deleted for good") && !there("/work/a") && load_changes(test_home(), "s-1")?.is_empty()
+    }
+}
+
+test "nobody can delete the folder they work in, or Bloody itself" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, Script([YES, YES, YES, YES]) } {
+        fill([("/work/a", "1")])?
+        for path in [".", "/", "missing", test_home().root, test_home().keys_path()] {
+            let _ = filing("delete_files", "{\"paths\":[\"a\",\"$path\"]}")
+            assert there("/work/a") && there(test_home().root)
+        }
+        assert Asked.all().is_empty()
+    }
+}
+
+test "one file is moved as an example, then the others" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, Script([Verdict { allow: true, way: "one" }, YES]) } {
+        fill([("/work/1.jpg", "a"), ("/work/2.jpg", "b"), ("/work/3.jpg", "c")])?
+        let said = filing("move_files", r#"{"moves":[{"from":"1.jpg","to":"IKEA.jpg"},{"from":"2.jpg","to":"Aldi.jpg"},{"from":"3.jpg","to":"BP.jpg"}],"unclear":["4.jpg, no date"]}"#)
+        let asked = Asked.all()
+        assert asked.len() == 2 && asked[0].title == "Rename 3 files?" && asked[0].ways[0].choice == "one" && asked[0].spared.len() == 1
+        assert asked[1].title == "Do the other 2?" && asked[1].items.len() == 2 && asked[1].ways.is_empty() && asked[1].why.contains("1.jpg → IKEA.jpg")
+        assert said.contains("\"moved\":3") && there("/work/BP.jpg") && !there("/work/1.jpg")
+        let rows = list_changes(test_home(), "s-1", "/work")?
+        assert rows.len() == 3 && rows[0].state == "moved" && rows[0].to == "IKEA.jpg"
+        // One of them goes back, and then the rest.
+        assert undo_changes(test_home(), "s-1", rows[1].path)?.is_empty() && there("/work/2.jpg") && there("/work/IKEA.jpg")
+        assert undo_changes(test_home(), "s-1", "")?.is_empty() && there("/work/1.jpg") && there("/work/3.jpg")
+    }
+}
+
+test "after one example the others can stay" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, Script([Verdict { allow: true, way: "one" }, Verdict { allow: false, instead: "shop first" }]) } {
+        fill([("/work/1", "a"), ("/work/2", "b"), ("/work/3", "c")])?
+        let said = filing("move_files", r#"{"moves":[{"from":"1","to":"x1"},{"from":"2","to":"x2"},{"from":"3","to":"x3"}]}"#)
+        assert said == "The person declined this and said: shop first\nOne was done as an example before that: 1 → x1"
+        assert declined(Step { id: "a", failed: true, output: said }) == Option<str>.Some("shop first") && there("/work/x1") && there("/work/2")
+    }
+}
+
+test "nothing is replaced by a move" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, Script([YES]) } {
+        fill([("/work/a", "1"), ("/work/b", "2")])?
+        assert filing("move_files", r#"{"moves":[{"from":"a","to":"b"}]}"#).contains("is there already") && filing("move_files", r#"{"moves":[{"from":"a","to":"c"},{"from":"b","to":"c"}]}"#).contains("is there already")
+        assert Asked.all().is_empty() && std.sys.Fs.read_text("/work/b")? == "2"
+        // A new folder goes away again with the last thing in it.
+        assert filing("move_files", r#"{"moves":[{"from":"a","to":"in/2026/"},{"from":"b","to":"in/2026/"}]}"#).contains("\"moved\":2") && there("/work/in/2026/b")
+        assert Asked.all()[0].title == "Move 2 files to 2026?"
+        assert undo_changes(test_home(), "s-1", "")?.is_empty() && there("/work/a") && !there("/work/in") && there("/work")
+    }
+}
+
+test "a file is followed through edits and moves, back and forth" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, Script([YES, YES, YES, YES, YES]) } {
+        let home = test_home()
+        fill([("/work/a.txt", "one\n")])?
+        append_entries(home, "s-1", [Entry { speaker: .User, text: "go", at_ms: 5 }, Entry { speaker: .Agent, text: "Done.", at_ms: 6 }])?
+        let _ = filing("edit_file", r#"{"path":"a.txt","old":"one","new":"two"}"#)
+        let _ = filing("move_files", r#"{"moves":[{"from":"a.txt","to":"in/b.txt"}]}"#)
+        let _ = filing("edit_file", r#"{"path":"in/b.txt","old":"two","new":"three"}"#)
+        let _ = filing("write_file", r#"{"path":"a.txt","content":"new\n"}"#)
+        let _ = filing("delete_files", r#"{"paths":["in"]}"#)
+        assert !there("/work/in") && std.sys.Fs.read_text("/work/a.txt")? == "new\n"
+        let gone = go_back(home, "s-1", 5, 90, true)?
+        assert gone.stayed.is_empty() && std.sys.Fs.read_text("/work/a.txt")? == "one\n" && !there("/work/in")
+        // And all of it again.
+        assert return_from(home, "s-1", gone.copy)? is .Some(left) && left.is_empty()
+        assert std.sys.Fs.read_text("/work/a.txt")? == "new\n" && !there("/work/in") && load_changes(home, "s-1")?.len() == 5
+        assert undo_changes(home, "s-1", "")?.is_empty() && std.sys.Fs.read_text("/work/a.txt")? == "one\n"
+    }
+}
+
+test "what somebody did in between stays" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, Script([YES, YES]) } {
+        fill([("/work/a", "1"), ("/work/b", "2")])?
+        let _ = filing("move_files", r#"{"moves":[{"from":"a","to":"c"},{"from":"b","to":"d"}]}"#)
+        std.sys.write_text("/work/a", "mine")?
+        assert undo_changes(test_home(), "s-1", "")? == ["/work/a"] && std.sys.Fs.read_text("/work/a")? == "mine" && there("/work/b") && std.sys.Fs.read_text("/work/c")? == "1"
+    }
+}
+
+test "a full path is not looked for below the folder" {
+    let desk = file_desk()
+    assert desk.full("a.txt").replace("\\", "/") == "/work/a.txt" && desk.full("/else/a.txt").replace("\\", "/") == "/else/a.txt"
+    if std.os.target() is .Windows { for path in ["C:/a/b.txt", "c:\\a\\b.txt", "\\\\server\\a"] { assert is_full(path) && !desk.full(path).contains("work") } }
+}
