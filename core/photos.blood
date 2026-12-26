@@ -1,0 +1,188 @@
+/// Photos on their way to a model. A camera writes the place, the time and itself into the file, and a model
+/// has no need for any of it, so only what draws the picture is sent. The file itself never changes.
+namespace bloody
+
+/// A picture as a model gets it.
+pub struct Sight { pub media_type: str, pub data: Vec<u8> }
+
+/// How many redrawn pictures are kept, and a name for the way they were made.
+priv const REDRAWN: u64 = 60
+priv const WAY: str = "1"
+
+/// A picture without anything beside it, upright. It fails if that cannot be done for sure.
+pub fn clean_picture(home: Home, bytes: Vec<u8>) -> Sight needs { std.sys.Fs } fails { Unread } {
+    if held(bytes) == 1 {
+        if bare_jpeg(bytes) is .Some(data) { return Sight { media_type: "image/jpeg", data } }
+        if bare_png(bytes) is .Some(data) { return Sight { media_type: "image/png", data } }
+        if bare_webp(bytes) is .Some(data) { return Sight { media_type: "image/webp", data } }
+    }
+    let folder = "${home.own()}/clean"
+    let path = "$folder/${std.enc.hex_32(std.hash.blake3(bytes))[0..32]}-$WAY"
+    if (try std.sys.Fs.read(path)) is .Ok(data) { return Sight { media_type: if begins(data, 1, "PNG") { "image/png" } else { "image/jpeg" }, data } }
+    let fresh = redraw(bytes) catch { _ => fail Unread { why: "the place and the camera in it could not be taken out" } }
+    // Without the copy it is only made again the next time.
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write(path, fresh.data)?
+        drop_oldest(folder, REDRAWN)?
+    } catch { std.sys.IoError { .. } => {} }
+    fresh
+}
+
+/// Decodes a picture and draws it again, which leaves nothing but the pixels.
+priv fn redraw(bytes: [u8]) -> Sight fails { image.Error } {
+    if begins(bytes, 0, b"\xFF\xD8") { return Sight { media_type: "image/jpeg", data: shrink(bytes)? } }
+    let data = image.png_encode(turned(image.decode(bytes, image.Caps { max_pixels: image.MAX_RASTER_PIXELS })?, held(bytes)))?
+    if data.len() <= PICTURE_LIMIT { Sight { media_type: "image/png", data } } else { Sight { media_type: "image/jpeg", data: shrink(bytes)? } }
+}
+
+priv fn drop_oldest(folder: str, keep: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<(i64, str)> = []
+    for entry in std.sys.Fs.list(folder)? { found.push((std.sys.Fs.stat("$folder/${entry.name}")?.modified.ns, entry.name.clone())) }
+    if found.len() <= keep { return }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    for i in 0..found.len() - keep { std.sys.Fs.remove("$folder/${found[i].1}")? }
+}
+
+/// How a camera was held, from 1 to 8. 1 is upright.
+priv fn held(bytes: [u8]) -> u64 {
+    let way = if (try exif.inspect(bytes)) is .Ok(about) && about.exif is .Some(found) { (found.orientation ?? 1).to_u64() } else { 1 }
+    if way >= 1 && way <= 8 { way } else { 1 }
+}
+
+priv fn begins(bytes: [u8], at: u64, mark: [u8]) -> bool { at + mark.len() <= bytes.len() && bytes[at..at + mark.len()] == mark }
+
+/// A number whose first byte counts most, as JPEG and PNG write it.
+priv fn big(bytes: [u8], at: u64, size: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..size { out = out * 256 + bytes[at + i].to_u64() }
+    out
+}
+
+/// The parts of a JPEG that draw it, or nothing if any part is unknown or broken.
+priv fn bare_jpeg(bytes: [u8]) -> Option<Vec<u8>> {
+    if !begins(bytes, 0, b"\xFF\xD8") { return .None }
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    out.push(0xFF)
+    out.push(0xD8)
+    let at: u64 = 2
+    let drawn = false
+    while at + 2 <= bytes.len() && bytes[at] == 0xFF {
+        let mark = bytes[at + 1]
+        if mark == 0xFF { at += 1; continue }
+        if mark == 0xD9 {
+            out.push(0xFF)
+            out.push(0xD9)
+            // Some cameras hide a second picture behind the end.
+            return if drawn { .Some(out) } else { .None }
+        }
+        if at + 4 > bytes.len() { return .None }
+        let end = at + 2 + big(bytes, at + 2, 2)
+        if end < at + 4 || end > bytes.len() { return .None }
+        let app = mark >= 0xE0 && mark <= 0xEF
+        // This one says how the colors are kept. It is always this long.
+        let colors = mark == 0xEE && end == at + 16 && begins(bytes, at + 4, "Adobe")
+        let draws = (mark >= 0xC0 && mark <= 0xCF && mark != 0xC8) || mark == 0xDB || mark == 0xDD || mark == 0xDA
+        if !draws && !app && mark != 0xFE { return .None }
+        if draws || colors { for i in at..end { out.push(bytes[i]) } }
+        at = end
+        if mark != 0xDA { continue }
+        drawn = true
+        while at + 1 < bytes.len() && (bytes[at] != 0xFF || bytes[at + 1] == 0 || (bytes[at + 1] >= 0xD0 && bytes[at + 1] <= 0xD7)) { out.push(bytes[at]); at += 1 }
+    }
+    .None
+}
+
+/// The parts of a PNG that draw it. Of a moving one, that is the first picture.
+priv fn bare_png(bytes: [u8]) -> Option<Vec<u8>> {
+    if !begins(bytes, 0, b"\x89PNG\r\n\x1a\n") { return .None }
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..8 { out.push(bytes[i]) }
+    let at: u64 = 8
+    while at + 12 <= bytes.len() {
+        let end = at + 12 + big(bytes, at, 4)
+        if end > bytes.len() { return .None }
+        let draws = false
+        for name in ["IHDR", "PLTE", "IDAT", "IEND", "tRNS", "gAMA", "cHRM", "sRGB"] { if begins(bytes, at + 4, name) { draws = true } }
+        if draws { for i in at..end { out.push(bytes[i]) } }
+        if begins(bytes, at + 4, "IEND") { return if end == at + 12 { .Some(out) } else { .None } }
+        at = end
+    }
+    .None
+}
+
+/// The parts of a WebP that draw it. A moving one is drawn again instead.
+priv fn bare_webp(bytes: [u8]) -> Option<Vec<u8>> {
+    if !begins(bytes, 0, "RIFF") || !begins(bytes, 8, "WEBP") { return .None }
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..12 { out.push(bytes[i]) }
+    let at: u64 = 12
+    let drawn = false
+    while at + 8 <= bytes.len() {
+        let size = number(bytes, at + 4, 4, true)
+        let end = at + 8 + size + size % 2
+        if end > bytes.len() || begins(bytes, at, "ANIM") || begins(bytes, at, "ANMF") { return .None }
+        let start = out.len()
+        let about = begins(bytes, at, "VP8X") && size == 10
+        let picture = begins(bytes, at, "VP8 ") || begins(bytes, at, "VP8L")
+        if about || picture || begins(bytes, at, "ALPH") { for i in at..end { out.push(bytes[i]) } }
+        // It no longer has colors of its own, a camera or notes, only whether it can be seen through.
+        if about { out[start + 8] = out[start + 8] & 0x10; for i in 1..4 { out[start + 8 + i] = 0 } }
+        if picture { drawn = true }
+        at = end
+    }
+    if !drawn { return .None }
+    let size = out.len() - 8
+    for i in 4..8 { out[i] = (size % 256).to_u8(); size /= 256 }
+    .Some(out)
+}
+
+@derive(std.Json)
+priv struct PhotosInput { paths: Vec<str>, place: bool = false }
+
+/// When photos were taken and with what. Where they were taken only after the person said yes to it.
+priv fn photo_details(desk: Desk, input: PhotosInput) -> std.json.Value needs { std.sys.Fs, Front } fails { Refused } {
+    if input.paths.is_empty() || input.paths.len() > 100 { fail Refused { why: "Name 1 to 100 photos." } }
+    let found: Vec<Option<exif.ExifData>> = []
+    let spots: Vec<str> = []
+    for path in input.paths {
+        let full = desk.full(path)
+        permit_read(desk, "read_file", full)?
+        let bytes = std.sys.Fs.read(full) catch { std.sys.IoError { kind, .. } => fail Refused { why: io_reason(kind, full) } }
+        let about: Option<exif.ExifData> = if (try exif.inspect(bytes)) is .Ok(about) { about.exif.clone() } else { .None }
+        if about is .Some(data) && spot(data) is .Some(where) { spots.push("${name_of(full)}: $where") }
+        found.push(about)
+    }
+    let told = false
+    if input.place && !spots.is_empty() {
+        let title = if spots.len() == 1 { "Tell the model where this photo was taken?" } else { "Tell the model where ${count_words(spots.len())} photos were taken?" }
+        told = ask_first(desk, Question { tool: "photo_details", title, because: "Places are taken out of photos before a model sees them", detail: std.text.join(spots, "\n"), strict: true })?.allow
+    }
+    let out = std.json.object()
+    for i in 0..found.len() {
+        let one = std.json.object()
+        if found[i] is .Some(data) {
+            let taken = if data.datetime_original.is_empty() { data.datetime.clone() } else { data.datetime_original.clone() }
+            if !taken.is_empty() { one.push("taken", text_value(one_line(plain(taken), 40))) }
+            let camera = if data.model.starts_with(data.make) { data.model.clone() } else { "${data.make} ${data.model}" }
+            if !camera.trim().is_empty() { one.push("camera", text_value(one_line(plain(camera), 80))) }
+            if spot(data) is .Some(where) { one.push("place", text_value(if told { where } else if input.place { "The person did not want to say" } else { "Known, but only with place: true, and the person is asked" })) }
+        }
+        out.push(input.paths[i], one.finish())
+    }
+    out.push("note", text_value("A photo with nothing here does not say it. The date of the file may be the day it was copied."))
+    out.finish()
+}
+
+/// The place in a photo, as a map understands it.
+priv fn spot(data: exif.ExifData) -> Option<str> {
+    if data.gps is .Some(gps) && gps.lat is .Some(lat) && gps.lon is .Some(lon) { .Some("${degrees(lat)}, ${degrees(lon)}") } else { .None }
+}
+
+priv fn degrees(value: f64) -> str {
+    let all = (value * 100000.0).to_i64()
+    let size = if all < 0 { -all } else { all }
+    let rest = "${size % 100000}"
+    while rest.len() < 5 { rest = "0$rest" }
+    "${if all < 0 { "-" } else { "" }}${size / 100000}.$rest"
+}

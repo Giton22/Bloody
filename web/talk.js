@@ -192,7 +192,7 @@ export function passages(all, lead, acts) {
   });
 }
 
-const TOOL = { run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", delete_files: "bin", move_files: "arrow", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock" };
+const TOOL = { run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", delete_files: "bin", move_files: "arrow", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock" };
 
 function did(one) {
   const no = one.state === "declined", more = no ? "" : one.output.trim(), there = !more && one.path && S.talk?.changed.some((file) => file.path === one.path), open = more && S.unfolded.has(one.id), live = one.state === "live" || one.state === "asks", bad = one.state === "failed";

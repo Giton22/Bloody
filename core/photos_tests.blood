@@ -1,0 +1,158 @@
+namespace bloody
+
+/// Two pixels next to each other, dark and light.
+priv fn two_pixels() -> image.Image {
+    let pixels: Vec<u8> = []
+    for _ in 0..16 { for x in 0..32 { for _ in 0..3 { pixels.push(if x < 16 { 0 } else { 255 }) }; pixels.push(255) } }
+    image.Image { w: 32, h: 16, pixels }
+}
+
+priv fn put(mut out: Vec<u8>, bytes: [u8]) { for i in 0..bytes.len() { out.push(bytes[i]) } }
+
+/// What a camera writes: how it was held, its name, the day, and a place in Budapest.
+priv fn camera_notes(way: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put(mut out, b"II\x2a\x00\x08\x00\x00\x00\x04\x00")
+    put(mut out, b"\x0f\x01\x02\x00\x07\x00\x00\x00\x3e\x00\x00\x00")
+    put(mut out, b"\x12\x01\x03\x00\x01\x00\x00\x00")
+    put(mut out, [way, 0, 0, 0])
+    put(mut out, b"\x32\x01\x02\x00\x14\x00\x00\x00\x46\x00\x00\x00")
+    put(mut out, b"\x25\x88\x04\x00\x01\x00\x00\x00\x5a\x00\x00\x00\x00\x00\x00\x00")
+    put(mut out, b"SECRET\x00\x002026:08:14 09:30:00\x00")
+    put(mut out, b"\x04\x00\x01\x00\x02\x00\x02\x00\x00\x00N\x00\x00\x00\x02\x00\x05\x00\x03\x00\x00\x00\x90\x00\x00\x00")
+    put(mut out, b"\x03\x00\x02\x00\x02\x00\x00\x00E\x00\x00\x00\x04\x00\x05\x00\x03\x00\x00\x00\xa8\x00\x00\x00\x00\x00\x00\x00")
+    for n in [47u8, 30, 0, 19, 3, 0] { put(mut out, [n, 0, 0, 0, 1, 0, 0, 0]) }
+    out
+}
+
+priv fn jpeg_part(mark: u8, bytes: [u8]) -> Vec<u8> {
+    let size = bytes.len() + 2
+    let out: Vec<u8> = [0xFF, mark, (size / 256).to_u8(), (size % 256).to_u8()]
+    put(mut out, bytes)
+    out
+}
+
+priv fn camera_jpeg(way: u8) -> Vec<u8> fails { image.Error } {
+    let plain = image.jpeg_encode(two_pixels(), 90)?
+    let out: Vec<u8> = [0xFF, 0xD8]
+    let notes = std.bytes.of_str("Exif")
+    put(mut notes, [0, 0])
+    put(mut notes, camera_notes(way))
+    put(mut out, jpeg_part(0xE1, notes))
+    put(mut out, jpeg_part(0xE2, "ICC_PROFILE SECRET"))
+    put(mut out, jpeg_part(0xE7, "SECRET"))
+    put(mut out, jpeg_part(0xFE, "SECRET"))
+    put(mut out, plain[2..plain.len()])
+    put(mut out, "SECRET second picture")
+    out
+}
+
+priv fn png_part(name: str, bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0, 0, (bytes.len() / 256).to_u8(), (bytes.len() % 256).to_u8()]
+    put(mut out, name)
+    put(mut out, bytes)
+    put(mut out, [0, 0, 0, 0])
+    out
+}
+
+/// A PNG with more parts behind its first one.
+priv fn png_with(parts: Vec<Vec<u8>>) -> Vec<u8> fails { image.Error } {
+    let plain = image.png_encode(two_pixels())?
+    let out: Vec<u8> = []
+    put(mut out, plain[0..33])
+    for part in parts { put(mut out, part) }
+    put(mut out, plain[33..plain.len()])
+    out
+}
+
+/// One pixel, with what a camera adds.
+priv fn webp_with(way: u8) -> Vec<u8> {
+    let inner: Vec<u8> = []
+    put(mut inner, b"WEBPVP8X\x0a\x00\x00\x00\x3c\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    put(mut inner, b"VP8L\x0d\x00\x00\x00\x2f\x00\x00\x00\x10\x07\x10\x11\x11\x88\x88\xfe\x07\x00")
+    let notes = camera_notes(way)
+    put(mut inner, "EXIF")
+    put(mut inner, [notes.len().to_u8(), 0, 0, 0])
+    put(mut inner, notes)
+    put(mut inner, b"ODD \x06\x00\x00\x00SECRET")
+    let out = std.bytes.of_str("RIFF")
+    put(mut out, [(inner.len() % 256).to_u8(), (inner.len() / 256).to_u8(), 0, 0])
+    put(mut out, inner)
+    out
+}
+
+priv fn tells(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() { if begins(bytes, i, "SECRET") || begins(bytes, i, "Exif") || begins(bytes, i, "EXIF") || begins(bytes, i, "eXIf") { return true } }
+    false
+}
+
+test "a photo goes to a model without the place, the camera and anything unknown" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        let photo = camera_jpeg(1)?
+        assert tells(photo)
+        let sight = clean_picture(home, photo)?
+        assert sight.media_type == "image/jpeg" && !tells(sight.data) && image.decode(sight.data, image.Caps {})?.pixels == image.decode(photo, image.Caps {})?.pixels
+        let drawn = clean_picture(home, png_with([png_part("tEXt", "Comment SECRET"), png_part("eXIf", camera_notes(1)), png_part("odDd", "SECRET")])?)?
+        assert drawn.media_type == "image/png" && !tells(drawn.data) && image.decode(drawn.data, image.Caps {})?.pixels == two_pixels().pixels
+        let web = clean_picture(home, webp_with(1))?
+        assert web.media_type == "image/webp" && !tells(web.data) && image.decode(web.data, image.Caps {})?.w == 1 && web.data[20] == 0x10
+        // None of these had to be drawn again.
+        assert !std.sys.Fs.exists("${home.own()}/clean")?
+    }
+}
+
+test "a turned photo is sent upright, whatever kind it is, and is drawn only once" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        let photo = camera_jpeg(6)?
+        for (bytes, kind) in [(photo.clone(), "image/jpeg"), (png_with([png_part("eXIf", camera_notes(6))])?, "image/png")] {
+            let sight = clean_picture(home, bytes)?
+            let seen = image.decode(sight.data, image.Caps {})?
+            assert sight.media_type == kind && !tells(sight.data) && seen.w == 16 && seen.h == 32 && seen.pixels[0] < 60
+        }
+        assert clean_picture(home, webp_with(3))?.media_type == "image/png"
+        let folder = "${home.own()}/clean"
+        let kept = std.sys.Fs.list(folder)?
+        assert kept.len() == 3
+        for entry in kept { std.sys.Fs.write("$folder/${entry.name}", b"\x89PNG kept")? }
+        assert clean_picture(home, photo)?.data == b"\x89PNG kept"
+        drop_oldest(folder, 1)?
+        assert std.sys.Fs.list(folder)?.len() == 1
+    }
+}
+
+test "a photo that cannot be cleaned is left out, never sent as it is" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        let photo = camera_jpeg(1)?
+        // Damaged at any place, it is either clean or refused.
+        for part in 1..40 {
+            let cut = photo[0..photo.len() * part / 40]
+            if (try clean_picture(home, std.bytes.of_str("x"))) is .Ok(_) { assert false }
+            if (try clean_picture(home, [byte for byte in cut])) is .Ok(sight) { assert !tells(sight.data) }
+        }
+        let odd: Vec<u8> = [0xFF, 0xD8]
+        for _ in 0..70000 { put(mut odd, jpeg_part(0xFE, "SECRET")) }
+        put(mut odd, photo[2..photo.len()])
+        assert !tells(clean_picture(home, odd)?.data)
+        std.sys.write_text("/odd.png", "SECRET")?
+        let messages: Vec<genai.Message> = [genai.Message { role: .User, text: "Look" }]
+        add_pictures(home, [Entry { speaker: .User, text: "Look", files: [Attached { path: "/odd.png", name: "odd.png", picture: "image/png" }] }], mut messages)
+        assert messages[0].parts[0] is .Text { text } && text.contains("could not be taken out")
+        assert std.sys.Fs.read_text("/odd.png")? == "SECRET"
+    }
+}
+
+test "a bot learns when a photo was taken, but where only after a yes" {
+    for yes in [true, false] {
+        provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(yes) } {
+            std.sys.Fs.make_dir_all("/work")?
+            std.sys.Fs.write("/work/a.jpg", camera_jpeg(1)?)?
+            let day = use_tool("photo_details", r#"{"paths":["a.jpg"]}"#)
+            assert day.contains("2026:08:14 09:30:00") && day.contains("SECRET") && !day.contains("47.5") && Tally.asked() == 0
+            let place = use_tool("photo_details", r#"{"paths":["a.jpg"],"place":true}"#)
+            assert Tally.asked() == 1 && Tally.last().detail == "a.jpg: 47.50000, 19.05000" && place.contains("47.50000") == yes
+        }
+    }
+}
