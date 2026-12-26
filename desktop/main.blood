@@ -1,81 +1,374 @@
+/// `bloody-desktop [folder]`: opens the window and does what only the window can do.
 namespace bloody.desktop
 
 @derive(Copy, Eq)
 priv enum Win { Main }
 
-priv struct Start { state: State, config: bloody.Config, key: str }
+/// 820 on Windows, where the bar that is taken away counts too.
+priv const TALL: f32 = 789.0
 
-/// A problem with the config is shown in the window, where it can be read.
-priv fn prepare() -> Start needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bloody.NoHome } {
+/// A problem with the settings is shown in the window, where it can be read.
+priv fn prepare() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bloody.NoHome } {
     let home = bloody.Home.locate()?
     home.prepare()?
-    let workspace = std.path.resolve(std.sys.Env.arg(0) ?? ".")?
-    let state = State { home: home.clone(), workspace, sessions: bloody.list_sessions(home)? }
-    try {
-        let config = bloody.Config.load(home)?
-        let key = config.key(home)?
-        state.model = config.model.clone()
-        Start { state, config, key }
-    } catch {
-        e => {
-            state.problem = "${e.explain()} Then start Bloody again."
-            Start { state, config: bloody.Config {}, key: "" }
-        },
+    let folder = std.path.resolve(std.sys.Env.arg(0) ?? ".")?
+    let state = State { home: home.clone(), started_in: folder.clone(), folder: folder.clone(), now_ms: std.sys.Clock.wall().ns / 1000000, zone_ms: bloody.zone_ms() }
+    state.config = bloody.Config.load(home) catch { e => { complain(mut state, e.explain()); bloody.Config {} } }
+    load_recent(mut state)
+    load_mates(mut state)
+    // A folder in the command counts more than the last one.
+    if std.sys.Env.arg(0) is .None {
+        let own = state.open_bot().folder
+        if !own.is_empty() { state.folder = own.clone() } else if !state.folders.is_empty() { state.folder = state.folders[0].clone() }
     }
+    state.web_want = state.config.web
+    state.account.choice = bloody.current_choice(home)
+    if state.config.provider == "compatible" { state.account.address = state.config.base_url.clone() }
+    state.account.keys = bloody.key_state(home, state.config, state.account.choice) ?? bloody.KeyState {}
+    state
 }
 
-priv fn run_window(move first: State, queue: std.sync.Channel<bloody.Turn>) -> u8
-    needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board }
+/// Installs Bloody's typefaces. One that is missing falls back to the system's.
+priv fn dress(mut window: ui.Window, assets: str) needs { ui.WindowHost } {
+    for (face, file, weight) in FACES { let _ = window.font(face, "$assets/$file.ttf", weight) }
+}
+
+/// Where the transcript was scrolled to the last time, and how far it went.
+@derive(Copy, Eq)
+priv struct Place {
+    at: f32 = 0.0,
+    most: f32 = 0.0,
+    high: f32 = 0.0,
+    wide: f32 = 0.0,
+    /// False once the reader has scrolled up.
+    end: bool = true,
+    /// For how many more turns of the loop the end is wanted: the first layout after another
+    /// session was opened is still the one of the session before.
+    settle: u32 = 0,
+    /// For how many more turns nothing moves, after the reader opened something.
+    still: u32 = 0,
+}
+
+/// Keeps the end of the session in view as it grows or the window changes size, unless the
+/// reader has scrolled up. Returns where it is now.
+priv fn follow(mut scene: ui.Scene<Msg>, mut s: State, last: Place) -> Place {
+    let log = panel_id().child("talk").child("main").child("middle").child("log")
+    let .Some(box) = scene.rect_of(log) else { return last }
+    let .Some(range) = scene.scroll_range(box.x + box.w / 2.0, box.y + box.h / 2.0) else { return last }
+    if range.key != log.bits { return last }
+    let at = scene.scroll_of(log)
+    let hold = std.mem.take(mut s.hold)
+    if hold == "keep" && range.most > last.most {
+        if scene.eph.scroll_by(log, range.most - last.most, range.most, scene.now_ns) { scene.invalidate() }
+        return Place { at: at + range.most - last.most, most: range.most, high: box.h, wide: box.w, end: false }
+    }
+    // Only the reader moves up: whatever grows below, the end stays in view. After something was
+    // opened by hand, its top stays where it is instead.
+    let still: u32 = if hold == "stay" { 4 } else if last.still > 0 { last.still - 1 } else { 0 }
+    let settle: u32 = if s.follow { 4 } else if last.settle > 0 { last.settle - 1 } else { 0 }
+    let end = settle > 0 || at >= range.most - 24.0 || (last.end && still == 0 && (at >= last.at - 0.5 || range.most < last.most || box.w != last.wide))
+    s.follow = false
+    if !end || at == range.most { return Place { at, most: range.most, high: box.h, wide: box.w, end, settle, still } }
+    if scene.eph.scroll_by(log, range.most - at, range.most, scene.now_ns) { scene.invalidate() }
+    Place { at: range.most, most: range.most, high: box.h, wide: box.w, end, settle, still }
+}
+
+/// The form that is open on a page, and the part that scrolls around it.
+priv fn open_form(s: State) -> (ui.Id, ui.Id) {
+    if s.page == .Bot {
+        let about = panel_id().child("bot").child("page").child("about")
+        if s.job is .Some(_) { return (about.child("jobs").child("edit"), about) }
+        if s.note is .Some(_) { return (about.child("notes").child("edit"), about) }
+    }
+    if s.page == .Settings {
+        let inner = panel_id().child("settings").child("page").child("inner")
+        if s.new_rule is .Some(_) { return (inner.child("rules").child("new"), inner) }
+        if s.note is .Some(note) { return (inner.child(if note.book is .User { "user" } else { "work" }).child("edit"), inner) }
+    }
+    (ui.Id.none(), ui.Id.none())
+}
+
+/// Scrolls a form that was just opened into view. Returns the form that is in view now.
+priv fn reveal(mut scene: ui.Scene<Msg>, s: State, last: ui.Id) -> ui.Id {
+    let (form, page) = open_form(s)
+    if form == last || form == ui.Id.none() { return form }
+    let .Some(box) = scene.rect_of(form) else { return last }
+    let .Some(around) = scene.rect_of(page) else { return last }
+    let hidden = box.y + box.h + 24.0 - (around.y + around.h)
+    if hidden > 0.0 {
+        let .Some(range) = scene.scroll_range(around.x + around.w / 2.0, around.y + around.h / 2.0) else { return form }
+        if range.key == page.bits && scene.eph.scroll_by(page, hidden, range.most, scene.now_ns) { scene.invalidate() }
+    }
+    form
+}
+
+/// Where the fields for several lines are, with the size of their text.
+priv fn area_ids(s: State) -> Vec<(Spot, ui.Id, f32)> {
+    let ids: Vec<(Spot, ui.Id, f32)> = []
+    if s.page == .Talk { ids.push((.Composer, composer_id(s), 16.0)) }
+    if s.page == .Bot && s.soul is .Some(_) { ids.push((.Soul, panel_id().child("bot").child("page").child("about").child("soul").child("area"), 14.5)) }
+    if s.page == .Bot && s.job is .Some(_) { ids.push((.Errand, job_id(), 14.5)) }
+    if s.draft is .Some(_) { ids.push((.Draft, ui.key("root").child("dialog").child("place").child("box").child("soul").child("area"), 15.0)) }
+    ids
+}
+
+/// The places in the bar that take clicks.
+priv fn clear_places(scene: ui.Scene<Msg>, s: State) -> Vec<ui.Rect> {
+    let page = scene.vp()
+    // Something lies over the page and wants every click.
+    if s.palette || s.menu is .Some(_) || s.draft is .Some(_) { return [ui.Rect { x: 0.0, y: 0.0, w: page.w, h: BAR }] }
+    let side = ui.key("root").child("body").child("side")
+    let main = panel_id().child("talk").child("main").child("head")
+    let found: Vec<ui.Rect> = []
+    for id in [
+        side.child("head").child("search"), side.child("head").child("hide"), side.child("bots-title").child("new"), panel_id().child("show-side").child("button-place")
+        main.child("bot"), main.child("changes"), panel_id().child("talk").child("changes").child("box").child("head"), ui.key("root").child("toast").child("box")
+    ] { if scene.rect_of(id) is .Some(rect) { found.push(rect) } }
+    found
+}
+
+/// The right button of the mouse opens the menu of the bot or the session under it.
+priv fn menu_under(mut s: State, scene: ui.Scene<Msg>, x: f32, y: f32) -> bool {
+    if s.palette || s.draft is .Some(_) || !s.side { return false }
+    if s.menu is .Some(_) { close_menu(mut s); return true }
+    let side = ui.key("root").child("body").child("side")
+    let found: Option<(Menu, ui.Id)> = .None
+    for mate in s.mates {
+        let id = side.child("bots").child(mate.bot.id)
+        if holds(scene, id, x, y) { found = .Some((.Bot(mate.bot.id.clone()), id)) }
+    }
+    if holds(scene, side.child("sessions"), x, y) {
+        for info in s.mate(s.bot).sessions {
+            let id = side.child("sessions").child(info.id)
+            if holds(scene, id, x, y) { found = .Some((.Session(info.id.clone()), id)) }
+        }
+    }
+    let .Some((menu, id)) = found else { return false }
+    open_menu(mut s, menu, id)
+    true
+}
+
+priv fn holds(scene: ui.Scene<Msg>, id: ui.Id, x: f32, y: f32) -> bool {
+    let .Some(box) = scene.rect_of(id) else { return false }
+    x >= box.x && y >= box.y && x < box.x + box.w && y < box.y + box.h
+}
+
+/// Does what waits for the window. Returns true if something changed.
+priv fn serve(mut s: State, mut sh: ui.Window, scene: ui.Scene<Msg>, window: u64, chores: std.sync.Channel<Chore>) -> bool
+    needs { ui.WindowHost, WinFrame, std.sys.Process, std.sys.Fs, std.sys.Env }
+{
+    if s.wants.is_empty() { return false }
+    let wants = std.mem.take(mut s.wants)
+    let now = s.now_ms
+    for want in wants {
+        match want {
+            .Visit(page) => if !browse(page) { complain(mut s, "Could not open $page.") },
+            .Clip(text) => { let _ = sh.clipboard_write(text) },
+            .Bar(button) => press_bar(window, button),
+            .Files => { let _ = chores.try_send(.Files(window)) },
+            .Folder(bot) => { let _ = chores.try_send(.Folder { window, bot }) },
+            .Show(path) => { let _ = try std.sys.Fs.make_dir_all(path); if !show_folder(path) { complain(mut s, "Could not open $path.") } },
+            .Paste(spot) => {
+                if sh.clipboard_read() is .Some(text) { s.with_area(spot) { mut area => area.insert(text, now) } }
+                else if spot == .Composer { let _ = chores.try_send(.Picture(s.own().files_dir())) }
+            },
+            .Point { spot, x, y, clicks, extend } => {
+                let size = size_of(s, spot)
+                s.with_area(spot) { mut area => area.point(x, y, clicks, extend, (size * 1.5).round(), now) { text => sh.measure_text(text, size, REGULAR, "") } }
+            },
+            .Climb { spot, down, extend } => {
+                let size = size_of(s, spot)
+                s.with_area(spot) { mut area => area.climb(down, extend, now) { text => sh.measure_text(text, size, REGULAR, "") } }
+            },
+        }
+    }
+    let _ = scene
+    true
+}
+
+priv fn size_of(s: State, spot: Spot) -> f32 { for (one, _, size) in area_ids(s) { if one == spot { return size } }; 16.0 }
+
+priv const ROWS: [(Spot, u64); 4] = [(.Composer, 9), (.Soul, 18), (.Draft, 6), (.Errand, 6)]
+
+/// Tells the fields how wide they are and keeps their carets in view. Returns true if something changed.
+priv fn settle(mut s: State, mut sh: ui.Window, scene: ui.Scene<Msg>) -> bool needs { ui.WindowHost } {
+    let changed = false
+    for (spot, id, size) in area_ids(s) {
+        let .Some(rect) = scene.rect_of(id) else { continue }
+        let area = s.area(spot)
+        let top = area.top
+        let wide = area.wide
+        area.wide = rect.w
+        let rows: u64 = 9
+        for (one, count) in ROWS { if one == spot { rows = count } }
+        area.show_caret(rows) { text => sh.measure_text(text, size, REGULAR, "") }
+        if area.top != top || area.wide != wide { changed = true; s.with_area(spot) { mut open => open.top = area.top; open.wide = area.wide } }
+        if area.focused {
+            let lines = break_lines(area.text, area.wide) { text => sh.measure_text(text, size, REGULAR, "") }
+            let row = line_of(lines, area.caret)
+            let x = rect.x + sh.measure_text(area.text[lines[row].start..area.caret], size, REGULAR, "")
+            let y = rect.y + (row - std.num.min(area.top, row)).to_f32() * (size * 1.5).round()
+            let _ = sh.set_ime_cursor(ui.ImeCursor { x, y, w: 1.0, h: (size * 1.5).round(), sel_start: area.caret.to_u32(), sel_end: area.caret.to_u32(), active: 1, pad: 0 })
+        }
+    }
+    changed
+}
+
+priv fn run_window(move first: State, assets: str, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>, chores: std.sync.Channel<Chore>, done: std.sync.Channel<Done>) -> u8
+    needs { ui.WindowHost, WinFrame, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, bloody.Board, bloody.gateway.Porch }
 {
     let state = move first
     let runner = ui.app.Runner.open<Win, Msg>()
     defer runner.close()
     let turns: u64 = 0
-    let end: f32 = 0.0
+    let place = Place {}
+    let form = ui.Id.none()
+    let window: u64 = 0
+    let next_jobs: i64 = 0
+    let clear: Vec<ui.Rect> = []
+    let moves = true
+    want_all_models(mut state, queue, looks)
     while runner.next(mut state,
         { _, mut shell =>
-            shell.window(Win.Main, "Bloody", 1040.0, 720.0)
+            shell.window_with(Win.Main, "Bloody", ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: 1280.0, h: TALL }, min: .Some(LEAST) }, capacity: 4096 })
             shell.every("live", std.time.millis(120), .Tick)
         },
         { _, s, mut v => draw(s, mut v) },
-        { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds, queue) })
+        { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds, queue, looks) })
     {
         turns += 1
+        if turns == 1 {
+            window = take_bar()
+            state.bare = window != 0
+            state.night = is_night()
+            moves = system_moves()
+            if window != 0 { set_icon(window, "$assets/bloody.ico") }
+        }
+        let changed = false
+        if mind_porch(mut state, chores) { changed = true }
+        let maximized = is_maximized(window)
+        if maximized != state.maximized { state.maximized = maximized; changed = true }
+        let front = in_front(window)
+        if front != state.focused {
+            state.focused = front
+            changed = true
+            if front { hush(window); state.unseen = [id.clone() for id in state.unseen if id != state.session]; state.night = is_night() }
+        }
+        if state.config.theme == "system" { let night = is_night(); if night != state.night { state.night = night; changed = true } }
+        if was_called(window) && !state.unseen.is_empty() || was_called(window) { changed = true }
+        let dropped = take_dropped(window)
+        if !dropped.is_empty() { attach(mut state, dropped); state.page = .Talk; changed = true }
+        if done.try_recv() is .Ok(result) {
+            match result {
+                .Files(paths) => attach(mut state, paths),
+                .Folder { path, bot } => pick_folder(mut state, path, bot),
+                .Address(there) => if !state.web.is_empty() { state.web_there = there },
+                .Nothing => {},
+            }
+            changed = true
+        }
+        for item in std.mem.take(mut state.alerts) {
+            let name = state.mate(item.bot).bot.name
+            ring(window, match item.kind { "asks" => "$name asks", "failed" => "$name got stuck", _ => "$name is done" }, item.text)
+        }
+        if state.now_ms > next_jobs && state.has_model() {
+            next_jobs = state.now_ms + 20000
+            bloody.start_jobs(queue, state.home, state.folder)
+        }
         if runner.find_slot(Win.Main) is .Some(ix) {
             if runner.take_slot(ix) is .Some(slot) {
-                let now = follow(mut slot.session.scene, mut state, end)
+                if turns == 1 {
+                    dress(mut slot.sh, assets)
+                    slot.session.invalidate()
+                }
+                slot.session.scene.prefer(if state.config.motion && moves { .Full } else { .Reduced })
+                if serve(mut state, mut slot.sh, slot.session.scene, window, chores) { changed = true }
+                if settle(mut state, mut slot.sh, slot.session.scene) { changed = true }
+                if take_right(window) is .Some((x, y)) { if menu_under(mut state, slot.session.scene, x, y) { changed = true } }
+                if state.menu is .Some(_) && state.menu_box is .None {
+                    state.menu_box = slot.session.scene.rect_of(state.menu_at)
+                    if state.menu_box is .Some(_) { changed = true }
+                }
+                let now = follow(mut slot.session.scene, mut state, place)
+                if now.end != state.at_end { state.at_end = now.end; changed = true }
+                if now != place { changed = true }
+                place = now
+                form = reveal(mut slot.session.scene, state, form)
+                state.adrift = state.page == .Talk && !state.palette && state.menu is .None && state.draft is .None && slot.session.scene.focused() == ui.Id.none()
+                let next = clear_places(slot.session.scene, state)
+                if next != clear { keep_clear(window, next); clear = move next }
+                // The first picture shows the red at the top, the next ones let it fall.
+                let falls = state.falls()
+                if falls != state.fallen { state.fallen = move falls; changed = true }
+                let panel_wide = if slot.session.scene.rect_of(panel_id()) is .Some(panel) { panel.w } else { 0.0 }
+                if panel_wide != state.panel_wide { state.panel_wide = panel_wide; changed = true }
+                let log_high = if slot.session.scene.rect_of(panel_id().child("talk").child("main").child("middle").child("log")) is .Some(log) { log.h } else { 0.0 }
+                if (log_high - state.log_high).abs() > 0.5 { state.log_high = log_high; changed = true }
+                if changed { slot.session.invalidate() }
                 runner.restore_slot(ix, move slot)
-                if now != end { runner.wake_now() }
-                end = now
             }
         }
+        if changed { runner.wake_now() }
         if turns == 1 && !runner.is_open(Win.Main) { return 2 }
     }
+    hush(window)
     0
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, bloody.Board.Memory, ui.WindowHost } {
-        let start = prepare() catch {
-            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Could not use $path."); return 1 },
-            bloody.NoHome { .. } => { std.sys.Stdio.eprintln("Set BLOODY_HOME to a folder."); return 1 },
-        }
-        let home = start.state.home.clone()
-        let config = start.config.clone()
-        let key = start.key.clone()
-        let queue = std.sync.Channel.new<bloody.Turn>(32)
-        let code: u8 = 0
-        scope {
-            let one = fork { bloody.work(queue, home, config, key) }
-            let two = fork { bloody.work(queue, home, config, key) }
-            code = run_window(start.state.clone(), queue)
-            bloody.Board.close()
-            queue.close()
-            one.join_ok()
-            two.join_ok()
-        }
-        std.sync.Channel.release(move queue)
-        if code == 2 { std.sys.Stdio.eprintln("Could not open a window.") }
-        code
+    provide { std.sys.Host, std.tasks.PoolTasks, bloody.Board.Memory, ui.WindowHost, WinFrame, bloody.gateway.Porch.Memory } {
+        // The workers read the environment too, so it has to be a copy that cannot change.
+        provide { std.sys.Env.Snapshot } { run() }
     }
+}
+
+priv fn run() -> u8
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks
+        bloody.Board, ui.WindowHost, WinFrame, bloody.gateway.Porch
+    }
+{
+    let start = prepare() catch {
+        std.sys.IoError { path, .. } => { report("Could not use $path."); return 1 },
+        bloody.NoHome { .. } => { report("Set BLOODY_HOME to a folder."); return 1 },
+    }
+    let home = start.home.clone()
+    let folder = start.folder.clone()
+    let assets = "${bloody.find_web()}/assets"
+    let queue = std.sync.Channel.new<bloody.Turn>(32)
+    let looks = std.sync.Channel.new<bloody.Look>(16)
+    let chores = std.sync.Channel.new<Chore>(4)
+    let done = std.sync.Channel.new<Done>(8)
+    let code: u8 = 0
+    scope {
+        let one = fork { bloody.work(queue, home) }
+        let two = fork { bloody.work(queue, home) }
+        let three = fork { bloody.work(queue, home) }
+        let four = fork { bloody.look_up(looks, home) }
+        let helper_a = fork { bloody.help_out() }
+        let helper_b = fork { bloody.help_out() }
+        let helper_c = fork { bloody.help_out() }
+        let porch = fork { bloody.gateway.keep_porch(home, folder, queue, looks) }
+        let five = fork { do_chores(chores, done) }
+        code = run_window(move start, assets, queue, looks, chores, done)
+        bloody.Board.close()
+        queue.close()
+        looks.close()
+        chores.close()
+        one.join_ok()
+        two.join_ok()
+        three.join_ok()
+        four.join_ok()
+        helper_a.join_ok()
+        helper_b.join_ok()
+        helper_c.join_ok()
+        five.join_ok()
+        porch.join_ok()
+    }
+    std.sync.Channel.release(move queue)
+    std.sync.Channel.release(move looks)
+    std.sync.Channel.release(move chores)
+    std.sync.Channel.release(move done)
+    if code == 2 { report("Could not open a window.") }
+    code
 }

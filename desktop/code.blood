@@ -1,0 +1,117 @@
+/// A square code that the camera of a phone reads as an address.
+namespace bloody.desktop
+
+/// How many small squares are in a row. This is version 5 of the QR code, with the least repair data.
+pub const CODE_SIDE: u64 = 37
+
+priv const ROOM: u64 = 108
+priv const REPAIR: u64 = 26
+/// The longest text that fits.
+priv const LONGEST: u64 = 106
+
+/// Multiplies in the field of 256 numbers that the code counts in.
+priv fn times(a: u32, b: u32) -> u32 {
+    let sum: u32 = 0
+    let left = a
+    let right = b
+    while right > 0 {
+        if right & 1 == 1 { sum ^= left }
+        left <<= 1
+        if left > 255 { left ^= 0x11D }
+        right >>= 1
+    }
+    sum
+}
+
+/// The bytes that let a camera read a code with a dirty spot.
+priv fn repair_bytes(data: Vec<u32>) -> Vec<u32> {
+    let shape: Vec<u32> = [if i == REPAIR - 1 { 1u32 } else { 0u32 } for i in 0..REPAIR]
+    let root: u32 = 1
+    for _ in 0..REPAIR {
+        for j in 0..REPAIR { shape[j] = times(shape[j], root) ^ (if j + 1 < REPAIR { shape[j + 1] } else { 0u32 }) }
+        root = times(root, 2)
+    }
+    let rest: Vec<u32> = [0u32 for _ in 0..REPAIR]
+    for byte in data {
+        let lead = byte ^ rest[0]
+        for j in 0..REPAIR { rest[j] = (if j + 1 < REPAIR { rest[j + 1] } else { 0u32 }) ^ times(shape[j], lead) }
+    }
+    rest
+}
+
+priv struct Sheet { dark: Vec<bool>, taken: Vec<bool> }
+
+priv fn Sheet.set(mut sheet: Sheet, x: u64, y: u64, dark: bool) {
+    sheet.dark[y * CODE_SIDE + x] = dark
+    sheet.taken[y * CODE_SIDE + x] = true
+}
+
+/// Squares inside each other around a middle, as far as they are on the sheet.
+priv fn Sheet.rings(mut sheet: Sheet, x: u64, y: u64, reach: u64, light: u64, edge: u64) {
+    for down in 0..reach * 2 + 1 {
+        for right in 0..reach * 2 + 1 {
+            if x + right < reach || y + down < reach { continue }
+            let px = x + right - reach
+            let py = y + down - reach
+            if px >= CODE_SIDE || py >= CODE_SIDE { continue }
+            let far = std.num.max(if right > reach { right - reach } else { reach - right }, if down > reach { down - reach } else { reach - down })
+            sheet.set(px, py, far != light && far != edge)
+        }
+    }
+}
+
+/// The squares of the code for `text`, row by row. Empty if the text is too long.
+pub fn code_of(text: str) -> Vec<bool> {
+    if text.len() > LONGEST { return [] }
+    // Four bits say "bytes", eight say how many, then comes the text.
+    let bits: Vec<bool> = [false, true, false, false]
+    let put = std.bytes.of_str(text)
+    for i in 0..8u64 { bits.push(text.len() >> (7 - i) & 1 == 1) }
+    for byte in put { for i in 0..8u64 { bits.push(byte.to_u64() >> (7 - i) & 1 == 1) } }
+    while bits.len() < ROOM * 8 && (bits.len() % 8 != 0 || bits.len() < text.len() * 8 + 16) { bits.push(false) }
+    let data: Vec<u32> = []
+    for i in 0..bits.len() / 8 {
+        let byte: u32 = 0
+        for j in 0..8u64 { byte = byte << 1 | (if bits[i * 8 + j] { 1u32 } else { 0u32 }) }
+        data.push(byte)
+    }
+    let pad = false
+    while data.len() < ROOM { data.push(if pad { 0x11u32 } else { 0xECu32 }); pad = !pad }
+    for byte in repair_bytes(data) { data.push(byte) }
+
+    let last = CODE_SIDE - 1
+    let sheet = Sheet { dark: [false for _ in 0..CODE_SIDE * CODE_SIDE], taken: [false for _ in 0..CODE_SIDE * CODE_SIDE] }
+    for i in 0..CODE_SIDE { sheet.set(6, i, i % 2 == 0); sheet.set(i, 6, i % 2 == 0) }
+    sheet.rings(3, 3, 4, 2, 4)
+    sheet.rings(last - 3, 3, 4, 2, 4)
+    sheet.rings(3, last - 3, 4, 2, 4)
+    sheet.rings(30, 30, 2, 1, 9)
+    // Fifteen bits, twice: the least repair data, and the pattern of a chess board below.
+    let format: u64 = 0x77C4
+    for i in 0..15u64 {
+        let on = format >> i & 1 == 1
+        if i < 6 { sheet.set(8, i, on) } else if i < 8 { sheet.set(8, i + 1, on) } else if i == 8 { sheet.set(7, 8, on) } else { sheet.set(14 - i, 8, on) }
+        if i < 8 { sheet.set(last - i, 8, on) } else { sheet.set(8, CODE_SIDE - 15 + i, on) }
+    }
+    sheet.set(8, CODE_SIDE - 8, true)
+
+    // Up and down in columns of two, from the right.
+    let at: u64 = 0
+    let column = last
+    loop {
+        for step in 0..CODE_SIDE {
+            for side in 0..2u64 {
+                let x = column - side
+                let up = (column + 1) & 2 == 0
+                let y = if up { last - step } else { step }
+                if sheet.taken[y * CODE_SIDE + x] { continue }
+                let on = at < data.len() * 8 && data[at / 8] >> (7 - at % 8).to_u32() & 1 == 1
+                at += 1
+                sheet.dark[y * CODE_SIDE + x] = on != ((x + y) % 2 == 0)
+            }
+        }
+        if column < 3 { break }
+        column -= if column == 8 { 3 } else { 2 }
+    }
+    sheet.dark
+}

@@ -1,0 +1,943 @@
+/// What happens after a click or a key. Nothing here draws.
+namespace bloody.desktop
+
+/// What the window remembers for the next start.
+@derive(std.Json)
+priv struct Recent { bot: str = "", side: bool = true, folders: Vec<str> = [] }
+
+pub fn load_recent(mut s: State) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(s.home.recent_path()) ?? ""
+    let recent = std.json.decode<Recent>(text) ?? Recent {}
+    s.bot = if recent.bot.is_empty() { bloody.FIRST_BOT.clone() } else { recent.bot.clone() }
+    s.side = recent.side
+    s.folders = [folder.clone() for folder in recent.folders if std.sys.Fs.exists(folder) ?? false]
+}
+
+priv fn save_recent(s: State) needs { std.sys.Fs } {
+    let recent = Recent { bot: s.bot.clone(), side: s.side, folders: s.folders.clone() }
+    // Losing this only changes where the next start begins.
+    let _ = try std.sys.Fs.write_atomic(s.home.recent_path(), "${std.json.encode(recent)}\n")
+}
+
+pub fn tell(mut s: State, text: str, move undo: Undo = .Nothing) { s.toast = .Some(Toast { text: text.clone(), until_ms: s.now_ms + (if undo is .Nothing { 4000 } else { 8000 }), undo: move undo }) }
+pub fn complain(mut s: State, text: str) { s.toast = .Some(Toast { text: text.clone(), until_ms: s.now_ms + 12000, bad: true }) }
+
+pub fn load_mates(mut s: State) needs { std.sys.Fs } {
+    let mates: Vec<Mate> = []
+    for bot in bloody.list_bots(s.home) { mates.push(Mate { bot: bot.clone(), sessions: bloody.list_sessions(s.home.of(bot.id)) ?? [] }) }
+    s.mates = move mates
+    let known = false
+    for mate in s.mates { if mate.bot.id == s.bot { known = true } }
+    if known { return }
+    // The bot is gone, and nothing that was open about it may end up in another one.
+    s.bot = bloody.FIRST_BOT.clone()
+    s.session = ""
+    s.turns = []
+    s.page = .Talk
+    drop_forms(mut s)
+}
+
+/// Tells open browsers that something changed. The window itself knows already.
+priv fn touch(mut s: State) needs { bloody.Board } {
+    let up_to_date = bloody.Board.touches() == s.touches
+    bloody.Board.touch()
+    if up_to_date { s.touches = bloody.Board.touches() }
+}
+
+priv fn drop_forms(mut s: State) { s.soul = .None; s.note = .None; s.job = .None; s.new_rule = .None; s.renames = "" }
+
+priv const SHOWN: u64 = 30
+
+/// Reads the open session again.
+pub fn load_session(mut s: State) needs { std.sys.Fs } {
+    if s.session.is_empty() { s.turns = []; s.before = 0; s.changes = []; s.show_changes = false; return }
+    let entries = bloody.load_entries(s.own(), s.session) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not read $path."); return } }
+    if s.sent is .Some(entry) {
+        // The worker writes the message itself. Until then it is only here.
+        let there = false
+        for i in 0..entries.len() { if entries[i].is_prompt() && entries[i].at_ms >= entry.at_ms - 2000 && entries[i].text == entry.text { there = true } }
+        if there { s.sent = .None } else { entries.push(entry.clone()) }
+    }
+    let count = bloody.count_turns(entries)
+    if s.before + SHOWN * 2 < count || s.before > count { s.before = if count > SHOWN { count - SHOWN } else { 0 } }
+    s.turns = bloody.turn_views(entries, s.live, s.before)
+    s.changes = bloody.list_changes(s.own(), s.session, s.folder) ?? []
+    if s.changes.is_empty() && !asks_change(s) { s.show_changes = false }
+}
+
+priv fn asks_change(s: State) -> bool { if s.question() is .Some(open) { !open.question.diff.lines.is_empty() } else { false } }
+
+pub fn look(mut s: State) needs { bloody.Board } {
+    s.live = bloody.Board.view(s.session)
+    s.running = bloody.Board.running()
+}
+
+/// Reads what the page of the open bot shows.
+pub fn load_bot_page(mut s: State) needs { std.sys.Fs } {
+    s.notes = bloody.list_notes(s.own(), .Own) ?? []
+    s.jobs = bloody.load_jobs(s.own()) ?? []
+    s.skills = bloody.list_skills(s.home) ?? []
+    s.soul_text = bloody.soul_text(s.own()) ?? ""
+}
+
+priv fn load_settings(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    s.rules = bloody.load_rules(s.home) ?? []
+    s.user_notes = bloody.list_notes(s.home, .User) ?? []
+    s.work_notes = bloody.list_notes(s.home, .Work) ?? []
+    s.skills = bloody.list_skills(s.home) ?? []
+    s.account.keys = bloody.key_state(s.home, s.config, s.account.choice) ?? bloody.KeyState {}
+}
+
+/// Asks for the models of a provider, unless they are known.
+pub fn want_models(mut s: State, choice: bloody.Choice, again: bool, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>) needs { bloody.Board } {
+    if choice.provider.is_empty() { return }
+    if !again && bloody.Board.catalog(choice) is .Some(known) { if known.loading || !known.models.is_empty() { return } }
+    bloody.want_catalog(looks, choice)
+    take_catalogs(mut s)
+}
+
+/// The providers whose models a person can pick: all that have a key, and a server without one.
+pub fn ready_choices(s: State) -> Vec<bloody.Choice> {
+    let choices: Vec<bloody.Choice> = []
+    let add: Vec<bloody.Choice> = [s.config.choice()]
+    for mate in s.mates { if !mate.bot.model.is_empty() { add.push(bloody.Choice { provider: mate.bot.provider.clone(), base_url: mate.bot.base_url.clone() }) } }
+    for catalog in s.catalogs { if !catalog.models.is_empty() { add.push(catalog.choice.clone()) } }
+    for choice in add {
+        let plain = if choice.provider == "openai" { bloody.Choice { provider: "responses" } } else { choice.clone() }
+        if !choices.contains(plain) && !(plain.provider == "compatible" && !s.has_model()) { choices.push(move plain) }
+    }
+    choices
+}
+
+priv fn take_catalogs(mut s: State) needs { bloody.Board } {
+    let next: Vec<bloody.Catalog> = []
+    let wanted: Vec<bloody.Choice> = [bloody.Choice { provider: provider.id.clone() } for provider in bloody.providers() if provider.id != "compatible"]
+    for choice in ready_choices(s) { if !wanted.contains(choice) { wanted.push(choice.clone()) } }
+    if !wanted.contains(s.account.choice) { wanted.push(s.account.choice.clone()) }
+    for choice in wanted { if bloody.Board.catalog(choice) is .Some(catalog) { next.push(catalog.clone()) } }
+    if next != s.catalogs { s.catalogs = move next }
+}
+
+/// Every provider with a key gets its list, so that a model is one click away.
+pub fn want_all_models(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>) needs { std.sys.Fs, std.sys.Env, bloody.Board } {
+    for provider in bloody.providers() {
+        let choice = bloody.Choice { provider: provider.id.clone() }
+        if provider.id == "compatible" { continue }
+        if (bloody.key_state(s.home, s.config, choice) ?? bloody.KeyState {}).present() { want_models(mut s, choice, false, queue, looks) }
+    }
+    if s.config.provider == "compatible" && s.has_model() { want_models(mut s, s.config.choice(), false, queue, looks) }
+    for choice in ready_choices(s) { want_models(mut s, choice, false, queue, looks) }
+}
+
+pub fn panel_id() -> ui.Id { ui.key("root").child("body").child("frame").child("panel") }
+
+/// Where a person says what to do instead.
+priv fn instead_id() -> ui.Id { panel_id().child("talk").child("main").child("foot").child("ask").child("card").child("instead").child("field") }
+
+/// Where a person types a message.
+pub fn composer_id(s: State) -> ui.Id {
+    let talk = panel_id().child("talk")
+    if s.session.is_empty() { talk.child("start").child("composer-place").child("field").child("composer").child("write").child("area") } else { talk.child("main").child("foot").child("composer").child("write").child("area") }
+}
+
+priv fn keep_unsent(mut s: State) {
+    let key = "${s.bot}/${s.session}"
+    if s.composer.is_blank() && s.files.is_empty() && s.redo is .None { let _ = s.unsent.remove(key) } else { s.unsent.insert(key, Unsent { text: s.composer.text.clone(), files: s.files.clone(), redo: s.redo.clone() }) }
+}
+
+priv fn take_unsent(mut s: State) {
+    let kept = s.unsent.lookup("${s.bot}/${s.session}") ?? Unsent { text: "", files: [] }
+    write_down(mut s, kept.text, kept.files)
+    s.redo = kept.redo.clone()
+    s.typing = false
+}
+
+priv fn write_down(mut s: State, text: str, files: Vec<bloody.Attached>) {
+    // The field keeps the keyboard, so nobody tells it again that it has it.
+    s.composer = Area { wide: s.composer.wide, focused: s.composer.focused, touched_ms: s.now_ms, ..Area.with(text) }
+    s.files = files.clone()
+}
+
+/// Puts a message into the field to change it. What is in there already comes back afterwards.
+priv fn begin_redo(mut s: State, text: str, files: Vec<bloody.Attached>, waited: Option<bloody.Waiting>, mut cmds: ui.Cmds<Msg>) needs { bloody.Board } {
+    if s.redo is .Some(_) { end_redo(mut s, true) }
+    s.redo = .Some(Redo { waited: waited.clone(), text: s.composer.text.clone(), files: s.files.clone() })
+    write_down(mut s, text, files)
+    cmds.focus(composer_id(s))
+}
+
+/// Brings back what was in the field before. `unchanged` also lets the old message wait again.
+priv fn end_redo(mut s: State, unchanged: bool) needs { bloody.Board } {
+    let .Some(open) = s.redo else { return }
+    let redo = open.clone()
+    s.redo = .None
+    if unchanged { if redo.waited is .Some(message) { bloody.Board.put_back(s.session, message); look(mut s) } }
+    write_down(mut s, redo.text, redo.files)
+}
+
+/// Closes what is open on a page, and saves what is written there. Only Escape and "Cancel" throw it away.
+priv fn close_forms(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    save_name(mut s)
+    if s.note is .Some(note) { if !note.text.trim().is_empty() && note.text.trim() != note.old { save_note(mut s); if s.note is .None { tell(mut s, "Note saved") } } }
+    if s.job is .Some(_) { leave_job(mut s) }
+    if s.new_rule is .Some(text) { if !text.trim().is_empty() { save_rule(mut s); tell(mut s, "Rule saved") } }
+    let text = if s.soul is .Some(open) { open.text.trim() } else { s.soul_text.clone() }
+    if text != s.soul_text { if save_soul(mut s, text) { tell(mut s, "Instructions saved") } }
+    drop_forms(mut s)
+}
+
+/// Saves the new name of a session or a bot, if there is one.
+priv fn save_name(mut s: State) needs { std.sys.Fs } {
+    if s.renames.is_empty() { return }
+    let id = std.mem.take(mut s.renames)
+    let name = s.rename.trim()
+    if id == WHAT_FOR { change_bot(mut s) { mut bot => bot.job = name.clone() }; return }
+    if name.is_empty() { return }
+    if s.info(id) is .Some(_) { let _ = try bloody.rename_session(s.own(), id, name); load_mates(mut s) }
+    else { change_bot(mut s) { mut bot => bot.name = name.clone() } }
+}
+
+priv fn save_rule(mut s: State) needs { std.sys.Fs } {
+    let text = (s.new_rule ?? "").trim()
+    s.new_rule = .None
+    if !text.is_empty() { change_rules(mut s) { mut rules => rules.push(bloody.Rule { text: text.clone() }) } }
+}
+
+/// Saves the open job. If something about it is wrong, it stays open and says so.
+priv fn save_job(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(open) = s.job else { return }
+    let edited = open.clone()
+    let job = bloody.Job { text: edited.text.text.trim(), ..edited.job.clone() }
+    let problem = ""
+    if is_job_day(job.days) { job.at = std.num.parse_u64(edited.clock.trim()) catch { _ => { problem = "Say how many minutes after the hour."; 0 } } }
+    else { match bloody.parse_clock(edited.clock) { .Some(at) => job.at = at, .None => problem = "Write a time such as 08:00." } }
+    if problem.is_empty() { problem = bloody.job_problem(job) }
+    if problem.is_empty() {
+        try { bloody.save_job(s.own(), job, bloody.local_now(), bloody.new_session_id())?; s.job = .None } catch { std.sys.IoError { path, .. } => { problem = "Could not write $path." } }
+    }
+    if !problem.is_empty() { edited.problem = move problem; s.job = .Some(move edited) }
+    load_bot_page(mut s)
+}
+
+/// Saves the open job if something was written, on the way to another place.
+priv fn leave_job(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(edit) = s.job else { return }
+    let text = edit.text.text.trim()
+    let same = text.is_empty()
+    for job in s.jobs { if job.id == edit.job.id && job.text == text && job.days == edit.job.days && bloody.clock_text(job.at) == edit.clock { same = true } }
+    if same { s.job = .None; return }
+    save_job(mut s)
+    if s.job is .Some(left) { let why = left.problem.clone(); s.job = .None; complain(mut s, "The job was not saved. $why") } else { tell(mut s, "Job saved") }
+}
+
+priv fn save_soul(mut s: State, text: str) -> bool needs { std.sys.Fs } {
+    try { bloody.save_soul(s.own(), text.trim())? } catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return false } }
+    s.soul = .None
+    load_bot_page(mut s)
+    true
+}
+
+priv fn go_talk(mut s: State, bot: str, session: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
+    keep_unsent(mut s)
+    close_forms(mut s)
+    let other = bot != s.bot
+    s.bot = bot.clone()
+    s.session = session.clone()
+    s.page = .Talk
+    s.sent = .None
+    s.unfolded = []
+    s.show_changes = false
+    s.file = ""
+    s.before = 0
+    s.instead = ""
+    s.sure = ""
+    s.unseen = [id.clone() for id in s.unseen if id != session]
+    let own = s.open_bot().folder
+    let folder = if s.info(session) is .Some(info) { info.folder.clone() } else { "" }
+    if folder.is_empty() { folder = if !own.is_empty() { own.clone() } else if !s.folders.is_empty() { s.folders[0].clone() } else { s.started_in.clone() } }
+    s.folder = move folder
+    look(mut s)
+    load_session(mut s)
+    take_unsent(mut s)
+    s.follow = true
+    s.at_end = true
+    if other { save_recent(s) }
+    cmds.focus(composer_id(s))
+}
+
+priv fn send(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
+    let text = s.composer.text.trim()
+    if (text.is_empty() && s.files.is_empty()) || !s.has_model() { return }
+    if text.is_empty() { text = "Look at ${if s.files.len() == 1 { "this file" } else { "these files" }}." }
+    let place: u64 = 0
+    let again = false
+    if s.redo is .Some(redo) { if redo.waited is .Some(message) { place = message.id } else { again = true } }
+    send_text(mut s, text, s.files.clone(), queue, looks, place, again)
+    let wide = s.composer.wide
+    s.composer = Area { wide, focused: s.composer.focused, touched_ms: s.now_ms }
+    s.files = []
+    end_redo(mut s, false)
+    s.typing = s.typing && !s.composer.is_blank()
+    let _ = s.unsent.remove("${s.bot}/${s.session}")
+    cmds.focus(composer_id(s))
+}
+
+priv fn send_text(mut s: State, text: str, files: Vec<bloody.Attached>, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>, place: u64 = 0, again: bool = false) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
+    if s.session.is_empty() { s.session = bloody.new_session_id() }
+    let waits = s.live.busy
+    let problem = bloody.send(queue, s.home, bloody.Turn { bot: s.bot.clone(), session: s.session.clone(), text: text.clone(), files: files.clone(), workspace: s.folder.clone(), place, again })
+    if !problem.is_empty() { complain(mut s, problem); return }
+    if !waits { s.sent = .Some(bloody.Entry { speaker: .User, at_ms: std.sys.Clock.wall().ns / 1000000, text: text.clone(), files: files.clone(), folder: s.folder.clone() }) }
+    keep_folder(mut s, s.folder.clone())
+    look(mut s)
+    load_session(mut s)
+    s.follow = true
+}
+
+priv fn keep_folder(mut s: State, folder: str) needs { std.sys.Fs } {
+    if !s.folders.is_empty() && s.folders[0] == folder { return }
+    let next: Vec<str> = [folder.clone()]
+    for old in s.folders { if !same_folder(old, folder) && next.len() < 8 { next.push(old.clone()) } }
+    s.folders = move next
+    save_recent(s)
+}
+
+pub fn attach(mut s: State, paths: Vec<str>) {
+    for path in paths {
+        if path.is_empty() || s.files.any({ file => file.path == path }) { continue }
+        s.files.push(bloody.Attached { path: path.clone(), name: folder_name(path), picture: bloody.picture_type(path) })
+    }
+}
+
+pub fn pick_folder(mut s: State, path: str, bot: bool) needs { std.sys.Fs } {
+    if bot { change_bot(mut s) { mut open => open.folder = path.clone() } } else { s.folder = path.clone(); keep_folder(mut s, path) }
+}
+
+priv fn change_bot(mut s: State, change: |mut bloody.Bot| -> ()) needs { std.sys.Fs } {
+    let bot = s.open_bot()
+    change(mut bot)
+    try { bloody.save_bot(s.home, bot)? } catch { e => { complain(mut s, e.explain()); return } }
+    load_mates(mut s)
+}
+
+priv fn change_config(mut s: State, change: |mut bloody.Config| -> ()) needs { std.sys.Fs } {
+    let config = bloody.Config.load(s.home) catch { e => { complain(mut s, e.explain()); return } }
+    change(mut config)
+    try { config.save(s.home)? } catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
+    s.config = move config
+}
+
+priv fn write_rules(mut s: State, move rules: Vec<bloody.Rule>) needs { std.sys.Fs } {
+    try { bloody.save_rules(s.home, rules)? } catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
+    s.rules = move rules
+}
+
+priv fn decide(mut s: State, id: u64, choice: str) needs { std.sys.Fs, bloody.Board } {
+    let done = bloody.decide(s.home, s.session, id, choice, s.instead) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
+    if done { s.instead = "" }
+    s.menu = .None
+    look(mut s)
+    load_session(mut s)
+    s.follow = true
+}
+
+priv fn show_provider(mut s: State, choice: bloody.Choice, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>) needs { std.sys.Fs, std.sys.Env, bloody.Board } {
+    s.account = Account { choice: choice.clone(), address: if choice.base_url.is_empty() { if s.config.provider == "compatible" { s.config.base_url.clone() } else { "http://127.0.0.1:11434/v1" } } else { choice.base_url.clone() } }
+    s.account.keys = bloody.key_state(s.home, s.config, choice) ?? bloody.KeyState {}
+    s.search = ""
+    if s.account.keys.present() { want_models(mut s, choice, false, queue, looks) }
+    take_catalogs(mut s)
+}
+
+priv fn connect(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>) needs { std.sys.Fs, std.sys.Env, bloody.Board } {
+    let choice = s.account.choice.clone()
+    if choice.provider == "compatible" { choice.base_url = s.account.address.trim() }
+    let problem = if choice.provider == "compatible" { bloody.address_problem(choice.base_url) } else if s.account.key.trim().is_empty() { "Paste a key first." } else { "" }
+    if s.account.trying { return }
+    if problem.is_empty() && !s.account.key.trim().is_empty() {
+        problem = bloody.want_try(looks, choice, s.account.key)
+        if problem.is_empty() {
+            s.account.choice = move choice
+            s.account.trying = true
+            s.account.problem = ""
+            take_catalogs(mut s)
+            return
+        }
+    }
+    if !problem.is_empty() { s.account.problem = move problem; return }
+    let keys = bloody.key_state(s.home, s.config, choice) ?? bloody.KeyState {}
+    s.account = Account { choice: choice.clone(), address: s.account.address.clone(), keys: move keys }
+    want_models(mut s, choice, true, queue, looks)
+}
+
+priv fn pick_model(mut s: State, whose: Whose, choice: bloody.Choice, id: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let first = !s.has_model()
+    match whose {
+        .Open => change_bot(mut s) { mut bot => bot.provider = choice.provider.clone(); bot.base_url = choice.base_url.clone(); bot.model = id.clone() },
+        .Every => {
+            try { s.config = bloody.choose_model(s.home, choice, id)? } catch {
+                std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return },
+                e => { complain(mut s, e.explain()); return },
+            }
+        },
+        .Small => change_config(mut s) { mut config => config.small_provider = if id.is_empty() { "" } else { choice.provider.clone() }; config.small_model = id.clone() },
+        .Draft => if s.draft is .Some(draft) { s.draft = .Some(Draft { choice: choice.clone(), model: id.clone(), ..draft.clone() }) },
+    }
+    s.menu = .None
+    s.search = ""
+    if first && s.page == .Talk { cmds.focus(composer_id(s)) }
+}
+
+/// Runs what an open menu or the search offers at this place.
+priv fn take_item(mut s: State, at: u64, mut cmds: ui.Cmds<Msg>) {
+    if at >= s.items.len() { return }
+    let msg = s.items[at].msg.clone()
+    if s.palette { s.palette = false; s.search = "" }
+    cmds.send(move msg)
+}
+
+pub fn open_menu(mut s: State, menu: Menu, at: ui.Id) {
+    s.menu = .Some(menu.clone())
+    s.menu_at = at
+    s.items = items(s)
+    for i in 0..s.items.len() { if s.items[i].on { s.cursor = i } }
+}
+
+pub fn close_menu(mut s: State) { s.menu = .None; s.menu_box = .None; s.search = ""; s.items = []; s.cursor = 0 }
+
+priv fn edit(mut s: State, spot: Spot, event: AreaEvent, mut cmds: ui.Cmds<Msg>) {
+    // An open menu takes the arrows, whatever has the caret.
+    if s.menu is .Some(_) && event is .Key { key, .. } {
+        if key == .Up || key == .Down { cmds.send(.Move(key == .Down)); return }
+    }
+    // With nothing written, Ctrl Z is about what was just deleted.
+    if event is .Key { key, mods } {
+        if spot == .Composer && s.composer.text.is_empty() && s.can_undo() && ui.edit_key(key, mods) is .Undo { cmds.send(.Undo); return }
+    }
+    let now = s.now_ms
+    let need = match spot {
+        .Composer => s.composer.take(event, now),
+        .Soul => if s.soul is .Some(open) { let area = open.clone(); let need = area.take(event, now); s.soul = .Some(move area); need } else { Need.Nothing },
+        .Draft => if s.draft is .Some(open) { let draft = open.clone(); let need = draft.soul.take(event, now); s.draft = .Some(move draft); need } else { Need.Nothing },
+        .Errand => if s.job is .Some(open) { let job = open.clone(); let need = job.text.take(event, now); s.job = .Some(move job); need } else { Need.Nothing },
+    }
+    if event is .Point { x, y, clicks, extend } { s.wants.push(.Point { spot, x, y, clicks, extend }) }
+    match need {
+        .Nothing => {},
+        .Copy | .Cut => {
+            let chosen = s.area(spot).chosen()
+            if !chosen.is_empty() {
+                s.wants.push(.Clip(chosen))
+                if need == .Cut { s.with_area(spot) { mut area => area.insert("", now) } }
+            }
+        },
+        .Paste => s.wants.push(.Paste(spot)),
+        .Up | .Down => {
+            let extend = if event is .Key { mods, .. } { mods.shift } else { false }
+            s.wants.push(.Climb { spot, down: need == .Down, extend })
+        },
+    }
+    if spot == .Composer { follow_mention(mut s) }
+}
+
+pub fn State.area(s: State, spot: Spot) -> Area {
+    match spot {
+        .Composer => s.composer.clone(),
+        .Soul => s.soul.clone() ?? Area {},
+        .Draft => if s.draft is .Some(draft) { draft.soul.clone() } else { Area {} },
+        .Errand => if s.job is .Some(job) { job.text.clone() } else { Area {} },
+    }
+}
+
+pub fn State.with_area(mut s: State, spot: Spot, change: |mut Area| -> ()) {
+    match spot {
+        .Composer => change(mut s.composer),
+        .Soul => if s.soul is .Some(open) { let area = open.clone(); change(mut area); s.soul = .Some(move area) },
+        .Draft => if s.draft is .Some(open) { let draft = open.clone(); change(mut draft.soul); s.draft = .Some(move draft) },
+        .Errand => if s.job is .Some(open) { let job = open.clone(); change(mut job.text); s.job = .Some(move job) },
+    }
+}
+
+/// Opens the list of bots after an "@", and closes it again.
+priv fn follow_mention(mut s: State) {
+    let open = if s.menu is .Some(menu) { menu is .Mention } else { false }
+    let found = if s.composer.mention() is .Some(at) { !mention_items(s, at.1).is_empty() } else { false }
+    if found && s.menu is .None { s.menu = .Some(.Mention); s.menu_at = composer_id(s); s.menu_box = .None; s.cursor = 0 }
+    if !found && open { close_menu(mut s) }
+}
+
+priv fn start_note(mut s: State, move note: NoteEdit, mut cmds: ui.Cmds<Msg>, page: str) needs { std.sys.Fs, std.sys.Clock } {
+    if s.note is .Some(_) { save_note(mut s) }
+    s.note = .Some(move note)
+    let _ = page
+    cmds.focus(note_id(s))
+}
+
+/// Which bot's notebook a note is in, "" for one that every bot reads.
+priv fn State.book_home(s: State, book: bloody.Notebook) -> bloody.Home { if book is .Own { s.own() } else { s.home.clone() } }
+
+priv fn load_notes(mut s: State) needs { std.sys.Fs } {
+    s.notes = bloody.list_notes(s.own(), .Own) ?? []
+    s.user_notes = bloody.list_notes(s.home, .User) ?? []
+    s.work_notes = bloody.list_notes(s.home, .Work) ?? []
+}
+
+priv fn save_note(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(open) = s.note else { return }
+    let note = NoteEdit { book: open.book, old: open.old.clone(), text: open.text.trim() }
+    if !note.text.is_empty() && note.text != note.old {
+        let home = s.book_home(note.book)
+        try {
+            if note.old.is_empty() { bloody.remember(home, note.book, note.text, bloody.today())? } else { bloody.change_note(home, note.book, note.old, note.text, bloody.today())? }
+        } catch { e => { complain(mut s, e.explain()); return } }
+    }
+    s.note = .None
+    load_notes(mut s)
+}
+
+priv fn take_back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
+    let .Some(toast) = s.toast else { return }
+    let undo = toast.undo.clone()
+    s.toast = .None
+    match undo {
+        .Nothing => {},
+        .Session { bot, id } => { let _ = try bloody.restore_session(s.home.of(bot), id); load_mates(mut s); go_talk(mut s, bot, id, mut cmds) },
+        .Bot { id, place } => {
+            try { bloody.restore_bot(s.home, id, place)? } catch { e => { complain(mut s, e.explain()); return } }
+            load_mates(mut s)
+            go_talk(mut s, id, "", mut cmds)
+        },
+        .Note { book, bot, text, day } => { let _ = try bloody.remember(if book is .Own { s.home.of(bot) } else { s.home.clone() }, book, text, day); load_notes(mut s) },
+        .Job { bot, job } => { let _ = try bloody.save_job(s.home.of(bot), job, bloody.local_now(), job.id); load_bot_page(mut s) },
+        .Rule { rule, at } => {
+            let rules: Vec<bloody.Rule> = []
+            for i in 0..s.rules.len() { if i == at { rules.push(rule.clone()) }; rules.push(s.rules[i].clone()) }
+            if at >= s.rules.len() { rules.push(rule.clone()) }
+            write_rules(mut s, move rules)
+        },
+    }
+}
+
+/// Keeps a bot that was begun for the next time.
+priv fn close_draft(mut s: State) {
+    if s.draft is .Some(draft) { s.put_by = if draft.name.trim().is_empty() && draft.soul.is_blank() { .None } else { .Some(Draft { problem: "", ..draft.clone() }) } }
+    s.draft = .None
+}
+
+/// Closes what lies on top, one thing at a time.
+priv fn back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, bloody.Board } {
+    if s.palette { s.palette = false; s.search = ""; s.items = []; s.cursor = 0; cmds.focus(composer_id(s)) }
+    else if s.menu is .Some(_) { close_menu(mut s); if s.page == .Talk { cmds.focus(composer_id(s)) } }
+    else if s.draft is .Some(_) { close_draft(mut s) }
+    else if !s.renames.is_empty() { s.renames = "" }
+    else if s.note is .Some(_) { s.note = .None }
+    else if s.new_rule is .Some(_) { s.new_rule = .None }
+    else if s.job is .Some(_) { s.job = .None }
+    else if s.soul is .Some(_) { s.soul = .None }
+    else if s.account.change { s.account.change = false; s.account.key = "" }
+    else if s.page != .Talk { s.page = .Talk; cmds.focus(composer_id(s)) }
+    else if s.covers() { s.show_changes = false }
+    else if s.question() is .Some(open) { decide(mut s, open.id, "no") }
+    else if s.redo is .Some(_) { end_redo(mut s, true); cmds.focus(composer_id(s)) }
+    else if s.live.busy { bloody.Board.stop(s.session) }
+    else if s.show_changes { s.show_changes = false }
+}
+
+priv fn turn_text(s: State, id: str) -> str { for turn in s.turns { if turn.id == id { return turn.answer_text.clone() } }; "" }
+
+priv fn is_job_day(days: str) -> bool { days == "hourly" }
+
+/// Reads the news, and rings only if nobody looks. Returns true if a session has a new name.
+priv fn read_news(mut s: State) -> bool needs { bloody.Board } {
+    let named = false
+    for item in bloody.Board.news(s.news) {
+        s.news = item.id
+        if item.kind == "named" { named = true; continue }
+        let looks = s.focused && s.page == .Talk && item.session == s.session
+        if looks { continue }
+        if item.kind != "asks" && !s.has_unseen(item.session) { s.unseen.push(item.session.clone()) }
+        if s.config.notify && !s.focused { s.alerts.push(item.clone()) }
+    }
+    named
+}
+
+/// A browser changed something. What a person types here right now stays.
+priv fn read_again(mut s: State) needs { std.sys.Fs, std.sys.Env, bloody.Board } {
+    if !s.session.is_empty() && s.sent is .None && !s.live.busy {
+        load_mates(mut s)
+        if !s.session.is_empty() && s.info(s.session) is .None {
+            let gone = s.session.clone()
+            s.session = ""
+            s.redo = .None
+            load_session(mut s)
+            tell(mut s, "This session was deleted in a browser", .Session { bot: s.bot.clone(), id: gone })
+        }
+    }
+    if (try bloody.Config.load(s.home)) is .Ok(config) { s.config = config.clone() }
+    if s.page == .Bot { load_bot_page(mut s) }
+    if s.page == .Settings { load_settings(mut s) }
+    if !s.session.is_empty() && s.sent is .None { load_session(mut s) }
+}
+
+priv fn tick(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bloody.Board } {
+    s.now_ms = std.sys.Clock.wall().ns / 1000000
+    if s.toast is .Some(toast) { if s.now_ms > toast.until_ms { s.toast = .None } }
+    take_catalogs(mut s)
+    if s.account.trying && !s.catalog(s.account.choice).loading {
+        let refused = s.catalog(s.account.choice).refused.clone()
+        s.account.trying = false
+        if refused.is_empty() {
+            s.account = Account { choice: s.account.choice.clone(), address: s.account.address.clone(), keys: bloody.key_state(s.home, s.config, s.account.choice) ?? bloody.KeyState {} }
+        } else { s.account.problem = refused; s.account.change = true }
+    }
+    if s.palette { let found = bloody.Board.found(); if !found.loading && found.query == s.search.trim() { s.hits = found.hits.clone() } }
+    let running = bloody.Board.running()
+    let next = bloody.Board.view(s.session)
+    let fresh = running.len() != s.running.len()
+    if running != s.running { s.running = move running }
+    if read_news(mut s) { fresh = true }
+    let touches = bloody.Board.touches()
+    if touches != s.touches { s.touches = touches; fresh = true; read_again(mut s) }
+    if next != s.live {
+        let was = s.live.asks.len()
+        s.live = move next
+        load_session(mut s)
+        // A change to look at opens the comparison by itself.
+        if s.live.asks.len() > was && !s.typing { s.typing = !s.composer.is_blank() && s.composer.focused }
+        if s.live.asks.is_empty() { s.typing = false }
+        if s.live.asks.len() > was && asks_change(s) && (s.panel_wide == 0.0 || s.panel_wide >= SPLIT) { if !s.show_changes { s.showed_changes = true }; s.show_changes = true; s.file = "" }
+        if s.showed_changes && !s.live.busy { s.showed_changes = false; s.show_changes = false }
+        if s.sent is .None && s.info(s.session) is .None { fresh = true }
+    }
+    if fresh || s.running.any({ turn => s.info(turn.session) is .None }) { load_mates(mut s) }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, bloody.Board }
+{
+    match msg.clone() {
+        .Tick => { tick(mut s, queue, looks); if s.adrift { s.adrift = false; cmds.focus(if s.question() is .Some(_) && !s.typing { instead_id() } else if s.has_model() { composer_id(s) } else { key_id(s) }) }; if s.palette || s.menu is .Some(_) { s.items = items(s) } ; return },
+        .Edit { spot, event } => { edit(mut s, spot, event, mut cmds); if s.menu is .Some(_) { s.items = items(s) }; return },
+        _ => {},
+    }
+    // A question for a second press lasts until something else is pressed.
+    let sure = std.mem.take(mut s.sure)
+    // A new name counts once the person does something else.
+    if !s.renames.is_empty() { match msg { .Renamed { .. } | .SaveName | .Back | .Enter | .Yes => {}, _ => save_name(mut s) } }
+    match msg.clone() {
+        .GoBot(id) => if id == s.bot && s.page == .Talk && s.session.is_empty() { cmds.focus(composer_id(s)) } else { go_talk(mut s, id, "", mut cmds) },
+        .GoSession { bot, id } => go_talk(mut s, bot, id, mut cmds),
+        .Fresh => { close_draft(mut s); go_talk(mut s, s.bot.clone(), "", mut cmds) },
+        .EditBot(id) => {
+            close_menu(mut s)
+            if id != s.bot { go_talk(mut s, id, "", mut cmds) }
+            close_forms(mut s)
+            load_bot_page(mut s)
+            s.page = .Bot
+        },
+        .GoSettings(tab) => {
+            close_menu(mut s)
+            close_forms(mut s)
+            s.page = .Settings
+            s.tab = tab
+            if s.account.choice.provider.is_empty() { show_provider(mut s, bloody.current_choice(s.home), queue, looks) }
+            load_settings(mut s)
+            want_all_models(mut s, queue, looks)
+        },
+        .Side => { s.side = !s.side; save_recent(s) },
+        .Back => back(mut s, mut cmds),
+        .Move(down) => if !s.items.is_empty() { s.cursor = (s.cursor + (if down { 1 } else { s.items.len() - 1 })) % s.items.len() },
+        .Enter => {
+            if s.palette || s.menu is .Some(_) { take_item(mut s, s.cursor, mut cmds) }
+            else if s.draft is .Some(_) { cmds.send(.Create) }
+            else if !s.renames.is_empty() { cmds.send(.SaveName) }
+            else if s.note is .Some(_) { save_note(mut s) }
+            else if s.new_rule is .Some(_) { cmds.send(.SaveRule) }
+            else if s.job is .Some(_) { cmds.send(.SaveJob) }
+            else if s.page != .Settings && s.picks_model() {
+                let catalog = s.catalog(s.account.choice)
+                let query = s.search.trim()
+                if query.is_empty() { return }
+                let id = query.clone()
+                for info in catalog.models { if matches("${info.name} ${info.id}", query) { id = info.id.clone(); break } }
+                cmds.send(.PickModel { whose: .Every, choice: catalog.choice.clone(), id })
+            }
+            else if s.page == .Settings || !s.has_model() { if !s.account.key.is_empty() || s.account.choice.provider == "compatible" { connect(mut s, queue, looks) } }
+            else if s.page == .Talk {
+                if s.question() is .Some(open) && !(s.typing && s.composer.focused) { if !s.instead.trim().is_empty() { decide(mut s, open.id, "no") } }
+                else { send(mut s, queue, looks, mut cmds) }
+            }
+        },
+        .Yes => {
+            if s.draft is .Some(_) { cmds.send(.Create) }
+            else if s.soul is .Some(_) { cmds.send(.SaveSoul) }
+            else if s.job is .Some(_) { cmds.send(.SaveJob) }
+            else if s.question() is .Some(open) { decide(mut s, open.id, "once") }
+            else if s.page == .Talk { send(mut s, queue, looks, mut cmds) }
+        },
+        .Tick | .Edit { .. } => {},
+
+        .Attach => s.wants.push(.Files),
+        .Detach(at) => s.files = [s.files[i].clone() for i in 0..s.files.len() if i != at],
+        .Picked(files) => { attach(mut s, files); cmds.focus(composer_id(s)) },
+        .ClipFiles(files) => attach(mut s, files),
+        .PickedFolder { path, bot } => cmds.send(.PickFolder { path, bot }),
+        .Pasted { spot, text } => { let now = s.now_ms; s.with_area(spot) { mut area => area.insert(text, now) }; if spot == .Composer { follow_mention(mut s) } },
+        .Send => send(mut s, queue, looks, mut cmds),
+        .Stop => { bloody.Board.stop(s.session); look(mut s) },
+        .Unqueue { id, edit } => {
+            if bloody.Board.unqueue(s.session, id) is .Some(message) {
+                if edit { begin_redo(mut s, message.text, message.files, .Some(message.clone()), mut cmds) }
+            }
+            look(mut s)
+        },
+        .SendNow(id) => if bloody.Board.unqueue(s.session, id) is .Some(message) { send_text(mut s, message.text, message.files, queue, looks) },
+        .Suggest(text) => { let now = s.now_ms; s.composer.anchor = 0; s.composer.caret = s.composer.text.len(); s.composer.insert(text, now); cmds.focus(composer_id(s)) },
+        .DropEdit => { end_redo(mut s, true); cmds.focus(composer_id(s)) },
+
+        .Unfold(id) => {
+            let kept = [open.clone() for open in s.unfolded if open != id]
+            if kept.len() == s.unfolded.len() { kept.push(id.clone()) }
+            s.unfolded = move kept
+            s.hold = "stay"
+        },
+        .Earlier => { s.hold = "keep"; s.before = if s.before > SHOWN { s.before - SHOWN } else { 0 }; let entries = bloody.load_entries(s.own(), s.session) ?? []; s.turns = bloody.turn_views(entries, s.live, s.before) },
+        .ToEnd => s.follow = true,
+        .CopyText(text) => { s.wants.push(.Clip(text)); tell(mut s, "Copied"); if s.toast is .Some(toast) { s.toast = .Some(Toast { until_ms: s.now_ms + 1800, ..toast.clone() }) } },
+        .CopyAnswer(id) => cmds.send(.CopyText(turn_text(s, id))),
+        .Again => if !s.turns.is_empty() && !s.live.busy {
+            let last = s.turns[s.turns.len() - 1].clone()
+            send_text(mut s, last.text, last.files, queue, looks, 0, true)
+        },
+        .EditLast => if !s.turns.is_empty() {
+            let last = s.turns[s.turns.len() - 1].clone()
+            begin_redo(mut s, last.text, last.files, .None, mut cmds)
+        },
+        .GoOn => if !s.live.busy { send_text(mut s, "Go on.", [], queue, looks) },
+        .UndoTurn => cmds.send(.UndoAll),
+        .Visit(page) => s.wants.push(.Visit(page)),
+        .Bar(button) => s.wants.push(.Bar(button)),
+        .ShowFolder => s.wants.push(.Show(s.folder.clone())),
+
+        .Decide { id, choice } => decide(mut s, id, choice),
+        .Instead(text) => s.instead = text.clone(),
+        .Changes => { s.showed_changes = false; s.show_changes = !s.show_changes; if s.show_changes { load_session(mut s) } },
+        .OpenFile(path) => s.file = path.clone(),
+        .UndoFile(path) => {
+            let left = bloody.undo_changes(s.own(), s.session, path) catch { std.sys.IoError { path: at, .. } => { complain(mut s, "Could not write $at."); return } }
+            load_session(mut s)
+            if left.is_empty() { tell(mut s, "Put back ${bloody.short_path(s.folder, path)}") } else { complain(mut s, "${folder_name(path)} was changed since, so it stays as it is.") }
+        },
+        .UndoAll => if sure == "undo" {
+            let count = s.changes.len()
+            let left = bloody.undo_changes(s.own(), s.session, "") catch { std.sys.IoError { path: at, .. } => { complain(mut s, "Could not write $at."); return } }
+            load_session(mut s)
+            if left.is_empty() { tell(mut s, "Put back $count ${if count == 1 { "file" } else { "files" }}") }
+            else { complain(mut s, "${left.len()} ${if left.len() == 1 { "file was" } else { "files were" }} changed since and stay as they are.") }
+        } else { s.sure = "undo" },
+
+        .Open { menu, at } => {
+            let same = if s.menu is .Some(open) { open == menu } else { false }
+            close_menu(mut s)
+            if !same {
+                if menu is .Model { .. } { want_all_models(mut s, queue, looks) }
+                open_menu(mut s, menu, at)
+                if menu is .Model { .. } { cmds.focus(ui.key("root").child("menu").child("place").child("box").child("top").child("search")) }
+            }
+        },
+        .CloseMenu => { close_menu(mut s); if s.palette { s.palette = false } },
+        .Search(text) => { s.search = text.clone(); s.cursor = 0; if s.palette { if text.trim().len() > 1 { bloody.want_search(looks, text.trim()) } else { s.hits = [] } } },
+        .Point(at) => s.cursor = at,
+        .Take(at) => take_item(mut s, at, mut cmds),
+        .PickModel { whose, choice, id } => { pick_model(mut s, whose, choice, id, mut cmds); load_mates(mut s) },
+        .PickMode { whose, mode } => {
+            match whose {
+                .Open => change_bot(mut s) { mut bot => bot.approvals = mode.clone() },
+                .Draft => if s.draft is .Some(draft) { s.draft = .Some(Draft { approvals: mode.clone(), ..draft.clone() }) },
+                _ => change_config(mut s) { mut config => config.approvals = mode.clone() },
+            }
+            close_menu(mut s)
+        },
+        .PickFolder { path, bot } => { close_menu(mut s); pick_folder(mut s, path, bot); if !bot { cmds.focus(composer_id(s)) } },
+        .AskFolder(bot) => { close_menu(mut s); s.wants.push(.Folder(bot)) },
+        .ToggleSkill(name) => change_bot(mut s) { mut bot =>
+            let left = [skill.clone() for skill in bot.skills_off if skill != name]
+            if left.len() == bot.skills_off.len() { left.push(name.clone()) }
+            bot.skills_off = move left
+        },
+        .Mention(name) => {
+            if s.composer.mention() is .Some(at) { s.composer.anchor = at.0; s.composer.insert("@$name ", s.now_ms) }
+            close_menu(mut s)
+        },
+        .ReloadModels => for choice in ready_choices(s) { want_models(mut s, choice, true, queue, looks) },
+        .Palette => {
+            close_menu(mut s)
+            s.palette = !s.palette
+            s.hits = []
+            if s.palette { cmds.focus(ui.key("root").child("palette").child("place").child("box").child("head").child("search")) }
+        },
+
+        .Rename(id) => { close_menu(mut s); s.renames = id.clone(); s.rename = if id == WHAT_FOR { s.mate(s.bot).bot.job.clone() } else if s.info(id) is .Some(info) { info.title.clone() } else { s.mate(id).bot.name.clone() }; cmds.focus(rename_id(s, id)) },
+        .Renamed(text) => s.rename = text.clone(),
+        .SaveName => save_name(mut s),
+        .DeleteSession(id) => {
+            close_menu(mut s)
+            if s.turn_of(id) is .Some(_) { complain(mut s, "Stop the session first."); return }
+            let bot = s.bot.clone()
+            try { bloody.delete_session(s.own(), id)? } catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not delete $path."); return } }
+            if id == s.session { go_talk(mut s, bot, "", mut cmds) }
+            load_mates(mut s)
+            tell(mut s, "Session deleted", .Session { bot, id })
+        },
+
+        .NewBot => {
+            close_menu(mut s)
+            // A shape that no other bot has.
+            let shape = bloody.SHAPES[s.mates.len() % bloody.SHAPES.len()].clone()
+            for free in bloody.SHAPES { if !s.mates.any({ mate => mate.bot.shape == free }) { shape = free.clone(); break } }
+            s.draft = .Some(s.put_by.clone() ?? Draft { shape })
+            s.put_by = .None
+            cmds.focus(ui.key("root").child("dialog").child("place").child("box").child("head").child("about").child("name"))
+        },
+        .DraftName(text) => if s.draft is .Some(draft) { s.draft = .Some(Draft { name: text, problem: "", ..draft.clone() }) },
+        .DraftShape(shape) => if s.draft is .Some(draft) { s.draft = .Some(Draft { shape, ..draft.clone() }) },
+        .DraftFrom(at) => if s.draft is .Some(draft) {
+            let from = bloody.templates()[at].clone()
+            let taken = s.mates.any({ mate => mate.bot.name == from.name })
+            // Ctrl Z brings back what was written.
+            let soul = draft.soul.clone()
+            soul.anchor = 0
+            soul.caret = soul.text.len()
+            soul.insert(from.soul, s.now_ms)
+            s.draft = .Some(Draft { name: if draft.name.trim().is_empty() && !taken { from.name.clone() } else { draft.name.clone() }, shape: from.shape.clone(), job: from.job.clone(), soul, problem: "", ..draft.clone() })
+            cmds.focus(ui.key("root").child("dialog").child("place").child("box").child("soul").child("area"))
+        },
+        .Create => if s.draft is .Some(open) {
+            let draft = open.clone()
+            let soul = draft.soul.text.trim()
+            // The purpose of a starting point counts as long as its instructions do.
+            let from = bloody.templates().any({ one => one.job == draft.job && soul.contains(bloody.first_sentence(one.soul)) })
+            let job = if from { draft.job.clone() } else { bloody.first_sentence(soul) }
+            let bot = bloody.Bot { name: draft.name.trim(), shape: draft.shape.clone(), job, provider: draft.choice.provider.clone(), base_url: draft.choice.base_url.clone(), model: draft.model.clone(), approvals: draft.approvals.clone() }
+            try {
+                let made = bloody.make_bot(s.home, bot, soul, s.now_ms)?
+                s.draft = .None
+                load_mates(mut s)
+                go_talk(mut s, made.id, "", mut cmds)
+            } catch { e => { s.draft = .Some(Draft { problem: e.explain(), ..draft.clone() }) } }
+        },
+        .CloseDraft => close_draft(mut s),
+        .Shape(shape) => change_bot(mut s) { mut bot => bot.shape = shape.clone() },
+        .EditSoul => { s.soul = .Some(Area.with(s.soul_text)); cmds.focus(ui.key("root").child("body").child("frame").child("panel").child("bot").child("page").child("about").child("soul").child("area")) },
+        .SaveSoul => if s.soul is .Some(open) {
+            let text = open.text.clone()
+            let _ = save_soul(mut s, text)
+        },
+        .CopyBot(id) => {
+            close_menu(mut s)
+            try {
+                let made = bloody.copy_bot(s.home, id, s.now_ms)?
+                load_mates(mut s)
+                cmds.send(.EditBot(made.id.clone()))
+                tell(mut s, "Made ${made.name}")
+            } catch { e => { complain(mut s, e.explain()) } }
+        },
+        .DeleteBot(id) => {
+            close_menu(mut s)
+            if s.running.any({ turn => turn.bot == id }) { complain(mut s, "Stop its sessions first."); return }
+            let name = s.mate(id).bot.name
+            try {
+                let here = s.bot == id
+                if here { drop_forms(mut s) }
+                let place = bloody.delete_bot(s.home, id, s.now_ms)?
+                load_mates(mut s)
+                if here { go_talk(mut s, bloody.FIRST_BOT.clone(), "", mut cmds) }
+                tell(mut s, "$name is deleted", .Bot { id, place })
+            } catch { e => { complain(mut s, e.explain()) } }
+        },
+
+        .AddNote(book) => start_note(mut s, NoteEdit { book }, mut cmds, ""),
+        .EditNote { book, text } => start_note(mut s, NoteEdit { book, old: text.clone(), text: text.clone() }, mut cmds, ""),
+        .NoteText(text) => if s.note is .Some(note) { s.note = .Some(NoteEdit { text, ..note.clone() }) },
+        .SaveNote => save_note(mut s),
+        .DropNote => s.note = .None,
+        .Forget { book, text, day } => {
+            try { bloody.change_note(s.book_home(book), book, text, "", "")? } catch { e => { complain(mut s, e.explain()); return } }
+            load_notes(mut s)
+            tell(mut s, "Forgotten", .Note { book, bot: s.bot.clone(), text, day })
+        },
+        .AddJob => { leave_job(mut s); s.job = .Some(JobEdit {}); cmds.focus(job_id()) },
+        .EditJob(id) => { leave_job(mut s); for job in s.jobs.clone() { if job.id == id { s.job = .Some(JobEdit { job: job.clone(), clock: bloody.clock_text(job.at), text: Area.with(job.text) }); cmds.focus(job_id()) } } },
+        .JobClock(text) => if s.job is .Some(job) { s.job = .Some(JobEdit { clock: text, problem: "", ..job.clone() }) },
+        .JobDays(days) => { close_menu(mut s); if s.job is .Some(job) { s.job = .Some(JobEdit { job: bloody.Job { days: days.clone(), ..job.job.clone() }, clock: if is_job_day(days) { "0" } else if is_job_day(job.job.days) { "08:00" } else { job.clock.clone() }, ..job.clone() }) } },
+        .SaveJob => save_job(mut s),
+        .DropJob => s.job = .None,
+        .DeleteJob(id) => for job in s.jobs.clone() { if job.id == id {
+            let _ = try bloody.delete_job(s.own(), id)
+            s.job = .None
+            load_bot_page(mut s)
+            tell(mut s, "Job deleted", .Job { bot: s.bot.clone(), job: job.clone() })
+        } },
+        .ToggleJob(id) => for job in s.jobs.clone() { if job.id == id { let _ = try bloody.save_job(s.own(), bloody.Job { on: !job.on, ..job.clone() }, bloody.local_now(), id); load_bot_page(mut s) } },
+        .RunJob(id) => for job in s.jobs.clone() { if job.id == id { go_talk(mut s, s.bot.clone(), "", mut cmds); send_text(mut s, job.text, [], queue, looks) } },
+
+        .Provider(id) => { show_provider(mut s, bloody.Choice { provider: id }, queue, looks); cmds.focus(key_id(s)) },
+        .Address(text) => { s.account.address = text; s.account.problem = "" },
+        .Key(text) => { s.account.key = text; s.account.problem = "" },
+        .Connect => connect(mut s, queue, looks),
+        .ChangeKey => { s.account.change = true; s.account.key = ""; cmds.focus(key_id(s)) },
+        .Disconnect => if sure == "key" {
+            let _ = try bloody.forget_key(s.home, s.account.choice)
+            show_provider(mut s, s.account.choice.clone(), queue, looks)
+        } else { s.sure = "key" },
+        .AddRule => { s.new_rule = .Some(""); cmds.focus(rule_id()) },
+        .RuleText(text) => s.new_rule = .Some(text),
+        .SaveRule => save_rule(mut s),
+        .DropRule => s.new_rule = .None,
+        .RuleAction { at, action } => { close_menu(mut s); change_rules(mut s) { mut rules => if at < rules.len() { rules[at].action = action.clone() } } },
+        .RuleFolder { at, folder } => { close_menu(mut s); change_rules(mut s) { mut rules => if at < rules.len() { rules[at].folder = folder.clone() } } },
+        .DeleteRule(at) => if at < s.rules.len() {
+            let rule = s.rules[at].clone()
+            close_menu(mut s)
+            write_rules(mut s, [s.rules[i].clone() for i in 0..s.rules.len() if i != at])
+            tell(mut s, "Rule deleted", .Rule { rule, at })
+        },
+        .Notify => change_config(mut s) { mut config => config.notify = !config.notify },
+        .Theme(name) => change_config(mut s) { mut config => config.theme = name.clone() },
+        .TextSize(at) => change_config(mut s) { mut config => config.text_size = ["small", "normal", "large"][at].clone() },
+        .Steps(at) => change_config(mut s) { mut config => config.steps = ["hidden", "short", "full"][at].clone() },
+        .Motion(at) => change_config(mut s) { mut config => config.motion = at == 1 },
+        .Web => {
+            let on = !s.web_want
+            s.web_want = on
+            change_config(mut s) { mut config => config.web = on }
+        },
+        .WebWide => change_config(mut s) { mut config => config.web_wide = !config.web_wide },
+        .OpenSkills => s.wants.push(.Show(s.home.skills_dir())),
+        .OpenSkill { name } => s.wants.push(.Show("${s.home.skills_dir()}/$name")),
+        .Undo => take_back(mut s, mut cmds),
+        .CloseToast => s.toast = .None,
+    }
+    if changes_something(msg) { touch(mut s) }
+    if s.palette || s.menu is .Some(_) { s.items = items(s); if s.cursor >= s.items.len() { s.cursor = 0 } }
+}
+
+/// Whether other devices should look again after this.
+priv fn changes_something(msg: Msg) -> bool {
+    match msg {
+        .Unqueue { .. } | .DropEdit | .UndoFile { .. } | .UndoAll | .PickModel { .. } | .PickMode { .. } | .PickFolder { .. } | .ToggleSkill { .. } => true,
+        .SaveName | .DeleteSession { .. } | .Create | .Shape { .. } | .SaveSoul | .CopyBot { .. } | .DeleteBot { .. } => true,
+        .SaveNote | .Forget { .. } | .SaveJob | .DeleteJob { .. } | .ToggleJob { .. } | .Connect | .Disconnect => true,
+        .SaveRule | .RuleAction { .. } | .RuleFolder { .. } | .DeleteRule { .. } | .Undo => true,
+        .Notify | .Theme { .. } | .TextSize { .. } | .Steps { .. } | .Motion { .. } => true,
+        // Leaving a page saves what is written there.
+        .GoBot { .. } | .GoSession { .. } | .Fresh | .EditBot { .. } | .GoSettings { .. } | .Enter | .Back => true,
+        _ => false,
+    }
+}
+
+priv fn change_rules(mut s: State, change: |mut Vec<bloody.Rule>| -> ()) needs { std.sys.Fs } {
+    let rules = s.rules.clone()
+    change(mut rules)
+    write_rules(mut s, move rules)
+}

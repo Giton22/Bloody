@@ -1,0 +1,327 @@
+/// What lies over the pages: menus, the search, the dialog for a new bot, and messages.
+namespace bloody.desktop
+
+priv fn menu_width(menu: Menu) -> f32 {
+    match menu {
+        .Model { .. } => 340.0, .Mode { .. } => 456.0, .Folder { .. } => 420.0, .Always { .. } => 480.0, .Skills => 420.0, .RuleAction { .. } => 360.0
+        .RuleFolder { .. } => 380.0, .Mention => 340.0, .JobDays => 180.0, .Session { .. } | .Bot { .. } => 190.0,
+    }
+}
+
+/// A line in which the part that was searched for stands out.
+priv fn marked(mut v: ui.View<Msg>, key: str, text: str, query: str, look: ui.Style, rgb: u32) {
+    let found = std.text.ascii_lower_str(text).find(std.text.ascii_lower_str(query)) catch { NotFound { .. } => text.len() }
+    let start = if query.is_empty() { text.len() } else { found }
+    let end = std.num.min(start + query.len(), text.len())
+    let strong = ui.Font { ..look.font }
+    strong.face = SEMIBOLD
+    let (one, two) = (v.measure_text(text[0..start], look.font), v.measure_text(text[start..end], strong))
+    let high = look.font.size_pt * leading(REGULAR)
+    v.col(key, ui.Box { w: .Fixed(one + two + v.measure_text(text[end..text.len()], look.font)), h: .Fixed(high) }) { mut v =>
+        v.describe(0, text)
+        let _ = v.paint_text(text[0..start], ui.PaintText { at: at(0.0, 0.0, one + 20.0, high), color: paint(rgb), font: look.font })
+        let _ = v.paint_text(text[start..end], ui.PaintText { at: at(one, 0.0, two + 20.0, high), color: paint(rgb), font: strong })
+        let _ = v.paint_text(text[end..text.len()], ui.PaintText { at: at(one + two, 0.0, 700.0, high), color: paint(rgb), font: look.font })
+    }
+}
+
+/// Whether the note says where something is, so that it may not be left out.
+priv fn says_where(item: Item) -> bool { !item.note.is_empty() && (item.sign is .Some(.Search) || item.sign is .Some(.Note)) }
+
+priv fn draw_item(mut v: ui.View<Msg>, i: u64, item: Item, t: Ink, lit: bool, wide: f32, tall: f32, query: str) {
+    let look = press(t, if lit { .Some(t.raise) } else { .None }, t.raise, 9.0, 12.0)
+    v.row_at("item", i, ui.Box { h: .Fixed(tall), gap: 12.0, align: .Center, style: v.style(look) }) { mut v =>
+        v.on_click(.Take(i))
+        if item.on { v.describe(ui.SELECTED, "") }
+        let room = wide - 24.0
+        if !item.shape.is_empty() { face(mut v, "face", t, 22.0, item.shape, .Idle); room -= 34.0 }
+        else if item.sign is .Some(which) { sign(mut v, "icon", which, 16.0, t.muted); room -= 28.0 }
+        if item.on { room -= 27.0 }
+        let title = words(14.5, if item.group == " " || item.sign is .Some(_) { REGULAR } else { MEDIUM }, if item.group == " " { t.second } else { t.ink })
+        let small = words(13.0, REGULAR, t.muted)
+        // The side keeps its place unless it needs more than half.
+        let aside = if item.side.is_empty() { 0.0 } else { std.num.min(v.measure_text(item.side, small.font) + 1.0, room * 0.55) + 12.0 }
+        let left = room - aside - 12.0
+        // In the search a sentence gives way to the name of its session.
+        let kept = if says_where(item) { std.num.min(v.measure_text(item.note, small.font) + 1.0, left * 0.42) + 12.0 } else { 0.0 }
+        let name = fit(mut v, item.title, title.font, left - kept)
+        marked(mut v, "title", name, query, title, if item.group == " " { t.second } else { t.ink })
+        let used = v.measure_text(name, title.font) + 12.0
+        if !item.note.is_empty() && left - used > 30.0 { line(mut v, "note", item.note, small, left - used) }
+        v.space()
+        if !item.side.is_empty() {
+            let side = if item.sign is .Some(.Folder) { fit_path(mut v, item.side, small.font, aside - 12.0) } else { fit(mut v, item.side, small.font, aside - 12.0) }
+            v.text("side", side, v.style(small))
+        }
+        if item.on { sign(mut v, "on", .Check, 15.0, t.ink) }
+    }
+}
+
+/// An item whose note stands below its title.
+priv fn draw_tall_item(mut v: ui.View<Msg>, i: u64, item: Item, t: Ink, lit: bool, wide: f32) {
+    let look = press(t, if lit { .Some(t.raise) } else { .None }, t.raise, 9.0, 12.0)
+    v.row_at("item", i, ui.Box { h: .Fixed(54.0), gap: 12.0, align: .Center, style: v.style(look) }) { mut v =>
+        v.on_click(.Take(i))
+        if item.on { v.describe(ui.SELECTED, "") }
+        let room = wide - 24.0 - 27.0
+        v.col("about", ui.Box { w: .Fixed(room) }) { mut v =>
+            line(mut v, "title", item.title, words(14.5, MEDIUM, t.ink), room)
+            line(mut v, "note", item.note, words(13.0, REGULAR, t.muted), room)
+        }
+        if item.on { sign(mut v, "on", .Check, 15.0, t.ink) }
+    }
+}
+
+priv fn draw_items(mut v: ui.View<Msg>, s: State, t: Ink, wide: f32, tall: f32) {
+    let group = ""
+    for i in 0..s.items.len() {
+        let item = s.items[i]
+        if item.group != group {
+            group = item.group.clone()
+            if group == " " { v.col_at("cut", i, ui.Box { pad: sides(2.0, 8.0) }) { mut v => rule(mut v, "line", t) } }
+            else { v.row_at("group", i, ui.Box { h: .Fixed(if i > 0 { 37.0 } else { 31.0 }), pad: around(12.0, if i > 0 { 13.0 } else { 7.0 }, 12.0, 4.0) }) { mut v => line(mut v, "name", group, words(12.5, REGULAR, t.muted), wide - 24.0) } }
+        }
+        if is_tall(s) && item.sign is .None { draw_tall_item(mut v, i, item, t, i == s.cursor, wide) } else { draw_item(mut v, i, item, t, i == s.cursor, wide, tall, if s.palette || s.menu is .Some(.Model { .. }) { s.search.trim() } else { "" }) }
+    }
+}
+
+priv fn is_tall(s: State) -> bool { if s.menu is .Some(menu) { menu is .Mode { .. } || menu is .RuleAction { .. } || menu is .Skills } else { false } }
+
+/// How high the list is with everything in it.
+priv fn items_height(s: State, tall: f32) -> f32 {
+    let high: f32 = 0.0
+    let group = ""
+    for item in s.items {
+        if item.group != group { group = item.group.clone(); high += if group == " " { 17.0 } else if high > 0.0 { 37.0 } else { 31.0 } }
+        high += if is_tall(s) && item.sign is .None { 54.0 } else { tall }
+    }
+    high
+}
+
+/// Lies under something open, and closes it with a click.
+priv fn draw_veil(mut v: ui.View<Msg>, t: Ink, dim: bool, move msg: Msg) {
+    let still = if dim { paint(0x000000, t.veil) } else { ui.Color.clear() }
+    v.button_box("veil", "Close", .Fill, .Fill, v.style(ui.Style { font: font(0.0), bg: .Some(still), hover_bg: .Some(still), pressed_bg: .Some(still), fade_enter: dim }), move msg)
+}
+
+pub fn draw_menu(mut v: ui.View<Msg>, s: State, t: Ink) {
+    let .Some(menu) = s.menu else { return }
+    if s.items.is_empty() { return }
+    let page = v.vp()
+    // In its first frame a menu is laid out below the window: its place is not known yet, but its
+    // field can already take the keyboard.
+    let anchor = s.menu_box ?? ui.Rect { x: 0.0, y: page.h, w: 0.0, h: 0.0 }
+    let lost = s.menu_box is .None
+    let wide = std.num.min(menu_width(menu), page.w - 24.0)
+    let tall: f32 = 38.0
+    let searches = menu is .Model { .. }
+    let bars = if searches { model_usage(s) } else { [] }
+    let more: f32 = 16.0 + (if searches { 46.0 } else { 0.0 }) + (if bars.is_empty() { 0.0 } else { 62.0 })
+    let want = items_height(s, tall) + more
+    let above = anchor.y - 8.0 - 12.0
+    let below = page.h - anchor.y - anchor.h - 8.0 - 12.0
+    let up = !lost && (below < std.num.min(want, 420.0) && above > below) || (menu is .Mention && !s.session.is_empty() && above > want)
+    let high = std.num.min(std.num.min(want, if up { above } else if lost { want } else { below }), 520.0)
+    // Menus of the lower right corner line up with their right edge.
+    let left = if anchor.x + wide > page.w - 12.0 || menu is .Always { .. } { anchor.x + anchor.w - wide } else { anchor.x }
+    left = std.num.clamp(left, 12.0, page.w - wide - 12.0)
+    let top = if up { anchor.y - 8.0 - high } else { anchor.y + anchor.h + 8.0 }
+    v.stack("menu", ui.Box { h: .Fill }) { mut v =>
+        // The list of bots must not take the keyboard from the field.
+        if !(menu is .Mention) { draw_veil(mut v, t, false, .CloseMenu) }
+        v.col("place", ui.Box { w: .Fixed(left + wide), h: .Fixed(top + high), pad: around(left, top, 0.0, 0.0) }) { mut v =>
+            v.col("box", ui.Box { w: .Fixed(wide), h: .Fixed(high), style: v.style(ui.Style { blocks_input: true, ..float(t, 16.0, 8.0) }) }) { mut v =>
+                if searches {
+                    let hint = "Search ${count_models(s)} models"
+                    v.stack("top", ui.Box { h: .Fixed(40.0) }) { mut v =>
+                        entry_plain(mut v, "search", hint, s.search, t, 40.0, 14.0, true) { move text => Msg.Search(move text) }
+                        v.row("icon-place", ui.Box { h: .Fixed(40.0), align: .Center, pad: sides(12.0) }) { mut v => v.decorative(); sign(mut v, "icon", .Search, 15.0, t.muted) }
+                    }
+                    gap(mut v, "gap", 6.0)
+                }
+                v.scroll("list", ui.Box { h: .Fill }) { mut v => draw_items(mut v, s, t, wide - 16.0, tall) }
+                if !bars.is_empty() {
+                    v.row("usage", ui.Box { h: .Fixed(62.0), gap: 20.0, pad: around(12.0, 12.0, 12.0, 0.0) }) { mut v =>
+                        for i in 0..bars.len() { usage_bar(mut v, i, bars[i], t, (wide - 40.0 - 20.0 * (bars.len() - 1).to_f32()) / bars.len().to_f32()) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How much of a subscription is used, for the provider of the model in use.
+priv fn model_usage(s: State) -> Vec<bloody.UsageBar> { s.catalog(s.config_of(s.open_bot()).choice()).usage }
+
+pub fn count_models(s: State) -> u64 {
+    let count: u64 = 0
+    for choice in ready_choices(s) { count += s.catalog(choice).models.len() }
+    count
+}
+
+pub fn usage_bar(mut v: ui.View<Msg>, i: u64, bar: bloody.UsageBar, t: Ink, wide: f32) {
+    v.col_at("bar", i, ui.Box { w: .Fixed(wide), gap: 8.0 }) { mut v =>
+        v.row("head", ui.Box {}) { mut v =>
+            v.text("label", bar.label, v.style(words(13.0, REGULAR, t.second)))
+            v.space()
+            v.text("share", "${bar.percent}%", v.style(words(13.0, SEMIBOLD, t.ink)))
+        }
+        v.col("track", ui.Box { h: .Fixed(6.0) }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: at(0.0, 0.0, wide, 6.0), fill: paint(t.raise), radius: 3.0 })
+            let _ = v.paint_rect(ui.PaintRect { at: at(0.0, 0.0, std.num.max(wide * std.num.min(bar.percent, 100).to_f32() / 100.0, 6.0), 6.0), fill: paint(if bar.percent >= 90 { t.red } else { t.ink }), radius: 3.0 })
+        }
+    }
+}
+
+/// A field without a ground of its own.
+pub fn entry_plain(mut v: ui.View<Msg>, key: str, hint: str, value: str, t: Ink, h: f32, size: f32, glass: bool, send: |move str| -> Msg) {
+    let clear = ui.Color.clear()
+    let look = ui.Style {
+        pad: around(if glass { 36.0 } else { 0.0 }, (h - size * 1.4667) / 2.0, 0.0, (h - size * 1.4667) / 2.0), bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear)
+        caret_ink: .Some(paint(t.red)), ..words(size, REGULAR, if value.is_empty() { t.muted } else { t.ink })
+    }
+    v.field(key, " $hint", value, ui.FieldSpec { h: .Fixed(h), style: v.style(look) }) { move text => send(move text) }
+}
+
+pub fn draw_palette(mut v: ui.View<Msg>, s: State, t: Ink) {
+    let page = v.vp()
+    let wide = std.num.min(640.0, page.w - 48.0)
+    let left = ((page.w - wide) / 2.0).round()
+    let top = std.num.min(120.0, page.h * 0.147)
+    let tall: f32 = 40.0
+    let list = std.num.min(items_height(s, tall) + 6.0, page.h - top - 120.0)
+    v.stack("palette", ui.Box { h: .Fill }) { mut v =>
+        draw_veil(mut v, t, true, .CloseMenu)
+        v.col("place", ui.Box { w: .Fixed(left + wide), h: .Hug, pad: around(left, top, 0.0, 0.0) }) { mut v =>
+            v.col("box", ui.Box { w: .Fixed(wide), style: v.style(ui.Style { blocks_input: true, ..float(t, 16.0, 8.0) }) }) { mut v =>
+                v.row("head", ui.Box { h: .Fixed(48.0), gap: 12.0, align: .Center, pad: sides(12.0) }) { mut v =>
+                    sign(mut v, "icon", .Search, 18.0, t.muted)
+                    entry_plain(mut v, "search", "Search sessions, bots and commands", s.search, t, 48.0, 17.0, false) { move text => Msg.Search(move text) }
+                    keycap(mut v, "Esc", t)
+                }
+                v.col("cut", ui.Box { pad: around(0.0, 6.0, 0.0, 8.0) }) { mut v => rule(mut v, "line", t) }
+                if s.items.is_empty() {
+                    v.row("none", ui.Box { h: .Fixed(56.0), align: .Center, pad: sides(12.0) }) { mut v => v.text("text", "Nothing found for “${s.search.trim()}”", v.style(words(14.5, REGULAR, t.muted))) }
+                } else { v.scroll("list", ui.Box { h: .Fixed(list) }) { mut v => draw_items(mut v, s, t, wide - 16.0, tall) } }
+            }
+        }
+    }
+}
+
+/// The eight shapes to pick from.
+pub fn shape_picker(mut v: ui.View<Msg>, key: str, t: Ink, on: str, size: f32, wide: f32, send: fn(str) -> Msg) {
+    let each = size + 16.0
+    let per_row = std.num.max(((wide + 6.0) / (each + 6.0)).floor().to_u64(), 1)
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        let i: u64 = 0
+        while i < bloody.SHAPES.len() {
+            let from = i
+            v.row_at("row", from, ui.Box { gap: 6.0 }) { mut v =>
+                for k in from..std.num.min(from + per_row, bloody.SHAPES.len()) {
+                    let shape = bloody.SHAPES[k]
+                    let chosen = shape == on
+                    v.stack(shape, ui.Box { w: .Fixed(each), h: .Fixed(each) }) { mut v =>
+                        let look = press(t, if chosen { .Some(t.raise) } else { .None }, t.raise, 14.0)
+                        look.font = font(0.0)
+                        if chosen { look.border_w = 2.0; look.border = .Some(paint(t.ink)); look.hover_border = .Some(paint(t.ink)) }
+                        v.button_box("button", "Shape $shape", .Fill, .Fill, v.style(look), send(shape.clone()))
+                        if chosen { v.describe(ui.SELECTED, "") }
+                        center(mut v) { mut v =>
+                            let mark = (size * 0.8).round()
+                            v.col("face", ui.Box { w: .Fixed(mark), h: .Fixed(mark) }) { mut v => paint_face(mut v, 0.0, 0.0, mark, shape, .Idle, if chosen { t.ink } else { t.muted }, t.eye) }
+                        }
+                    }
+                }
+            }
+            i += per_row
+        }
+    }
+}
+
+pub fn draw_draft(mut v: ui.View<Msg>, s: State, t: Ink) {
+    let .Some(draft) = s.draft else { return }
+    let page = v.vp()
+    let wide = std.num.min(600.0, page.w - 32.0)
+    let left = ((page.w - wide) / 2.0).round()
+    let inner = wide - 56.0
+    let tall: f32 = 616.0
+    let top = std.num.max(std.num.min(92.0, (page.h - tall) / 2.0), 16.0)
+    v.stack("dialog", ui.Box { h: .Fill }) { mut v =>
+        draw_veil(mut v, t, true, .CloseDraft)
+        v.col("place", ui.Box { w: .Fixed(left + wide), h: .Hug, pad: around(left, top, 0.0, 0.0) }) { mut v =>
+            v.scroll("box", ui.Box { w: .Fixed(wide), h: .Hug, max_h: page.h - top - 16.0, style: v.style(ui.Style { blocks_input: true, ..float(t, 20.0, 28.0) }) }) { mut v =>
+                v.row("head", ui.Box { gap: 24.0, align: .Center }) { mut v =>
+                    face(mut v, "face", t, 104.0, draft.shape, .Idle)
+                    v.col("about", ui.Box { w: .Fixed(inner - 128.0), gap: 4.0 }) { mut v =>
+                        v.text("label", "New bot", v.style(words(13.0, REGULAR, t.muted)))
+                        let clear = ui.Color.clear()
+                        let look = ui.Style { bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear), caret_ink: .Some(paint(t.red)), pad: sides(0.0, 1.0), ..words(38.0, TITLE, if draft.name.is_empty() { t.muted } else { t.ink }) }
+                        v.field("name", " Its name", draft.name, ui.FieldSpec { h: .Fixed(44.0), style: v.style(look) }) { move text => Msg.DraftName(move text) }
+                    }
+                }
+                gap(mut v, "gap-1", 22.0)
+                shape_picker(mut v, "shapes", t, draft.shape, 45.0, inner) { shape => Msg.DraftShape(shape.clone()) }
+                gap(mut v, "gap-2", 24.0)
+                v.text("ask", "What is it for?", v.style(words(14.0, SEMIBOLD, t.ink)))
+                gap(mut v, "gap-3", 8.0)
+                v.col("soul", ui.Box { style: v.style(ui.Style { bg: .Some(paint(t.panel)), radius: 12.0, border_w: 1.0, border: .Some(paint(t.line)), pad: sides(16.0, 14.0) }) }) { mut v =>
+                    draw_area(mut v, "area", draft.soul, .Draft, "Tell it what to do and how, the way you would tell a person", t, 15.0, inner - 32.0, 3, 6, s.now_ms)
+                }
+                v.row("from", ui.Box { gap: 6.0, align: .Center, pad: around(0.0, 10.0, 0.0, 20.0) }) { mut v =>
+                    v.text("label", "Or start with", v.style(words(13.0, REGULAR, t.muted)))
+                    v.spacer("gap", .Fixed(4.0), .Fixed(1.0))
+                    let from = bloody.templates()
+                    for i in 0..from.len() {
+                        v.row_at("template", i, ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, style: v.style(press(t, .Some(t.raise), t.line, 15.0, 12.0)) }) { mut v =>
+                            v.on_click(.DraftFrom(i))
+                            v.text("name", from[i].title, v.style(words(13.0, REGULAR, t.second)))
+                        }
+                    }
+                }
+                if !draft.problem.is_empty() { v.text_box("problem", draft.problem, .Fill, .Hug, v.style(words(13.5, MEDIUM, t.del))); gap(mut v, "gap-4", 12.0) }
+                rule(mut v, "cut", t)
+                v.row("foot", ui.Box { gap: 2.0, align: .Center, pad: around(0.0, 16.0, 0.0, 0.0) }) { mut v =>
+                    let model = if draft.model.is_empty() { s.model_name(s.config.choice(), s.config.model) } else { s.model_name(draft.choice, draft.model) }
+                    chip(mut v, "model", t, .Cpu, model, 170.0, .Model(.Draft), true)
+                    chip(mut v, "mode", t, .Shield, bloody.approvals_name(if draft.approvals.is_empty() { s.config.approvals } else { draft.approvals }), 120.0, .Mode(.Draft), true)
+                    v.space()
+                    let name = draft.name.trim()
+                    v.row("create", ui.Box { w: .Hug, h: .Fixed(40.0), align: .Center, style: v.style(ui.Style { opacity: if name.is_empty() { 0.5 } else { 1.0 }, ..press(t, .Some(t.white), t.second, 11.0, 20.0) }) }) { mut v =>
+                        v.on_click(.Create)
+                        line(mut v, "label", if name.is_empty() { "Create it" } else { "Create $name" }, words(15.0, SEMIBOLD, t.on_white), 180.0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A quiet button below the field of a message, with what is chosen.
+pub fn chip(mut v: ui.View<Msg>, key: str, t: Ink, which: Sign, text: str, room: f32, menu: Menu, more: bool) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(30.0), gap: 7.0, align: .Center, style: v.style(press(t, .None, t.raise, 8.0, 10.0)) }) { mut v =>
+        let id = v.scope_id()
+        v.on_click(if more { Msg.Open { menu: menu.clone(), at: id } } else { Msg.Attach })
+        sign(mut v, "icon", which, 15.0, t.muted)
+        line(mut v, "text", text, words(13.0, REGULAR, t.second), room)
+        if more { sign(mut v, "more", .Down, 12.0, t.muted) }
+    }
+}
+
+pub fn draw_toast(mut v: ui.View<Msg>, s: State, t: Ink) {
+    let .Some(toast) = s.toast else { return }
+    let page = v.vp()
+    let undo = !(toast.undo is .Nothing)
+    let room = page.w * 0.6
+    let text = fit(mut v, toast.text, font(14.0, MEDIUM), room)
+    let wide = v.measure_text(text, font(14.0, MEDIUM)) + 16.0 + 6.0 + 32.0 + (if undo { 76.0 } else { 0.0 }) + (if toast.bad { 26.0 } else { 0.0 }) + 20.0
+    let left = ((page.w - wide) / 2.0).round()
+    v.col("toast", ui.Box { w: .Fixed(left + wide), h: .Hug, pad: around(left, 14.0, 0.0, 0.0) }) { mut v =>
+        v.row("box", ui.Box { w: .Fixed(wide), h: .Fixed(44.0), gap: 8.0, align: .Center, style: v.style(ui.Style { blocks_input: true, pad: around(16.0, 0.0, 6.0, 0.0), ..float(t, 12.0, 0.0) }) }) { mut v =>
+            if toast.bad { sign(mut v, "icon", .Cross, 16.0, t.del, true) }
+            v.text("text", text, v.style(words(14.0, MEDIUM, t.ink)))
+            v.space()
+            if undo { small_button(mut v, "undo", "Undo", t, false, .Undo) }
+            icon_button(mut v, "close", "Close this message", t, .Cross, 14.0, ui.Size { w: 32.0, h: 32.0 }, t.muted, .CloseToast)
+        }
+    }
+}

@@ -1,0 +1,199 @@
+/// What the menus and the search offer. The keyboard and the pointer use the same list.
+namespace bloody.desktop
+
+/// The bots that fit what was typed after the "@".
+pub fn mention_items(s: State, typed: str) -> Vec<Item> {
+    let words = std.text.ascii_lower_str(typed)
+    [
+        Item { title: mate.bot.name.clone(), note: mate.bot.job.clone(), shape: mate.bot.shape.clone(), msg: .Mention(mate.bot.name.clone()) } for mate in s.mates
+        if mate.bot.id != s.bot && std.text.ascii_lower_str(mate.bot.name).starts_with(words) && std.text.ascii_lower_str(mate.bot.name) != words
+    ]
+}
+
+/// True if every word is somewhere in the text.
+pub fn matches(text: str, query: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    for word in bloody.query_words(query) { if !low.contains(word) { return false } }
+    true
+}
+
+pub fn provider_name(choice: bloody.Choice) -> str {
+    if choice.provider == "compatible" { return choice.base_url.replace("https://", "").replace("http://", "") }
+    if bloody.find_provider(choice.provider) is .Some(provider) { provider.name.clone() } else { choice.provider.clone() }
+}
+
+/// The model that somebody uses, as the menus know it.
+pub fn State.chosen(s: State, whose: Whose) -> (bloody.Choice, str) {
+    match whose {
+        .Every => (s.config.choice(), s.config.model.clone()),
+        .Small => (bloody.Choice { provider: s.config.small_provider.clone(), base_url: if s.config.small_provider == "compatible" { s.config.base_url.clone() } else { "" } }, s.config.small_model.clone()),
+        .Draft => if s.draft is .Some(draft) { (draft.choice.clone(), draft.model.clone()) } else { (bloody.Choice {}, "") },
+        .Open => { let bot = s.open_bot(); (bloody.Choice { provider: bot.provider.clone(), base_url: bot.base_url.clone() }, bot.model.clone()) },
+    }
+}
+
+priv fn model_items(s: State, whose: Whose) -> Vec<Item> {
+    let (choice, model) = s.chosen(whose)
+    let list: Vec<Item> = []
+    let query = s.search.trim()
+    if query.is_empty() && !s.config.model.is_empty() {
+        if whose == .Open || whose == .Draft {
+            list.push(Item { title: "The same as new bots", side: s.model_name(s.config.choice(), s.config.model), on: model.is_empty(), msg: .PickModel { whose, choice: bloody.Choice {}, id: "" } })
+        }
+        if whose == .Small { list.push(Item { title: "None", side: "Titles are the first line", on: model.is_empty(), msg: .PickModel { whose, choice: bloody.Choice {}, id: "" } }) }
+    }
+    let exact = false
+    for from in ready_choices(s) {
+        let catalog = s.catalog(from)
+        let group = provider_name(from)
+        // The one in use comes first, so that it is easy to find.
+        for info in catalog.models {
+            if info.id == query { exact = true }
+            if info.id == model && from == choice && matches("${info.name} ${info.id}", query) { list.push(Item { group: group.clone(), title: info.name.clone(), side: info.context.clone(), on: true, msg: .PickModel { whose, choice: from.clone(), id: info.id.clone() } }) }
+        }
+        for info in catalog.models {
+            if (info.id != model || from != choice) && matches("${info.name} ${info.id}", query) { list.push(Item { group: group.clone(), title: info.name.clone(), side: info.context.clone(), msg: .PickModel { whose, choice: from.clone(), id: info.id.clone() } }) }
+        }
+    }
+    if !query.is_empty() && !exact { for from in ready_choices(s) { if !s.search.contains(" ") { list.push(Item { group: "Use this ID", title: query.clone(), side: provider_name(from), msg: .PickModel { whose, choice: from.clone(), id: query.clone() } }) } } }
+    list.push(Item { group: " ", sign: .Some(.Gear), title: "Providers and keys", msg: .GoSettings(.Models) })
+    list
+}
+
+priv fn mode_items(s: State, whose: Whose) -> Vec<Item> {
+    let own = match whose { .Open => s.open_bot().approvals, .Draft => if s.draft is .Some(draft) { draft.approvals.clone() } else { "" }, _ => s.config.approvals.clone() }
+    let list: Vec<Item> = []
+    for mode in ["ask", "edits", "auto"] { list.push(Item { title: bloody.approvals_name(mode), note: bloody.approvals_note(mode), on: mode == own, msg: .PickMode { whose, mode: mode.clone() } }) }
+    if whose != .Every { list.push(Item { title: "The same as every bot", note: "Now: ${bloody.approvals_name(s.config.approvals)}", on: own.is_empty(), msg: .PickMode { whose, mode: "" } }) }
+    list
+}
+
+priv fn folder_items(s: State, bot: bool) -> Vec<Item> {
+    let now = if bot { s.open_bot().folder } else { s.folder.clone() }
+    let list: Vec<Item> = []
+    if bot { list.push(Item { title: "The last one", note: "Whatever you used before", on: now.is_empty(), msg: .PickFolder { path: "", bot } }) }
+    let known: Vec<str> = if now.is_empty() { [] } else { [now.clone()] }
+    for path in s.folders { if !known.any({ old => same_folder(old, path) }) { known.push(path.clone()) } }
+    if !known.any({ old => same_folder(old, s.started_in) }) { known.push(s.started_in.clone()) }
+    for path in known { list.push(Item { sign: .Some(.Folder), title: folder_name(path), side: near_home(path), on: same_folder(path, now), msg: .PickFolder { path: path.clone(), bot } }) }
+    list.push(Item { group: " ", sign: .Some(.Plus), title: "Another folder", msg: .AskFolder(bot) })
+    list
+}
+
+priv fn always_items(s: State, id: u64) -> Vec<Item> {
+    let .Some(open) = s.question() else { return [] }
+    let q = open.question
+    if q.kind == "change" { return [Item { title: "Every change, in this session", side: "Until you close Bloody", msg: .Decide { id, choice: "changes" } }] }
+    let list: Vec<Item> = [Item { title: "This command, in this session", msg: .Decide { id, choice: "command" } }]
+    let like = bloody.words_like(q.detail)
+    if !like.is_empty() { list.push(Item { title: "Commands like this, in ${folder_name(q.folder)}", side: "$like …", msg: .Decide { id, choice: "like" } }) }
+    list.push(Item { title: "Every command, in this session", side: "Until you close Bloody", msg: .Decide { id, choice: "commands" } })
+    list
+}
+
+priv fn job_day_items(s: State) -> Vec<Item> {
+    let now = if s.job is .Some(job) { job.job.days.clone() } else { "" }
+    let all = job_days()
+    [Item { title: name.clone(), on: days == now, msg: .JobDays(days.clone()) } for (days, name) in all]
+}
+
+pub fn job_days() -> Vec<(str, str)> {
+    [("daily", "Every day"), ("weekdays", "Weekdays"), ("hourly", "Every hour"), ("mon", "Mondays"), ("tue", "Tuesdays"), ("wed", "Wednesdays"), ("thu", "Thursdays"), ("fri", "Fridays"), ("sat", "Saturdays"), ("sun", "Sundays")]
+}
+
+/// The search over everything: sessions, bots, what was said, and what can be done.
+priv fn palette_items(s: State) -> Vec<Item> {
+    let query = s.search.trim()
+    let list: Vec<Item> = []
+    let count: u64 = 0
+    let found: Vec<(i64, Item)> = []
+    for mate in s.mates {
+        for info in mate.sessions {
+            if !matches(info.title, query) { continue }
+            let side = bloody.ago(s.now_ms, info.updated_ms, s.zone_ms)
+            if s.turn_of(info.id) is .Some(turn) { side = if turn.asks.is_empty() { "Running" } else { "Asks" } }
+            found.push((info.updated_ms, Item { group: if query.is_empty() { "Recent" } else { "Sessions" }, sign: .Some(.Note), title: info.title.clone(), note: mate.bot.name.clone(), side, msg: .GoSession { bot: mate.bot.id.clone(), id: info.id.clone() } }))
+        }
+    }
+    found.sort_by { a, b => b.0.cmp(a.0) }
+    for (_, item) in found { if count < 6 { list.push(item.clone()); count += 1 } }
+    for mate in s.mates {
+        if query.is_empty() || !matches("${mate.bot.name} ${mate.bot.job}", query) { continue }
+        list.push(Item { group: "Bots", shape: mate.bot.shape.clone(), title: mate.bot.name.clone(), note: mate.bot.job.clone(), msg: .GoBot(mate.bot.id.clone()) })
+    }
+    if query.len() > 1 {
+        let hits = bloody_hits(s)
+        for i in 0..std.num.min(hits.len(), 5) { list.push(hits[i].clone()) }
+    }
+    let todo: Vec<Item> = [
+        Item { group: "Do", sign: .Some(.Plus), title: "New session", side: "Ctrl N", msg: .Fresh }
+        Item { group: "Do", sign: .Some(.Plus), title: "New bot", msg: .NewBot }
+    ]
+    if !s.changes.is_empty() { todo.push(Item { group: "Do", sign: .Some(.File), title: "See this session’s changes", msg: .Changes }) }
+    let mode = s.config_of(s.open_bot()).approvals
+    if mode != "auto" { todo.push(Item { group: "Do", sign: .Some(.Shield), title: "Never ask in ${s.open_bot().name}’s sessions", msg: .PickMode { whose: .Open, mode: "auto" } }) }
+    if mode != "ask" { todo.push(Item { group: "Do", sign: .Some(.Shield), title: "Ask first in ${s.open_bot().name}’s sessions", msg: .PickMode { whose: .Open, mode: "ask" } }) }
+    todo.push(Item { group: "Do", sign: .Some(.Sun), title: if s.ink().eye == DARK.eye { "Use the light look" } else { "Use the dark look" }, msg: .Theme(if s.ink().eye == DARK.eye { "light" } else { "dark" }) })
+    todo.push(Item { group: "Do", sign: .Some(.Folder), title: "Open the folder ${folder_name(s.folder)}", msg: .ShowFolder })
+    for (tab, which, name) in tabs() { todo.push(Item { group: "Do", sign: .Some(which), title: "Settings, ${std.text.ascii_lower_str(name)}", side: if tab == .Models { "Ctrl ," } else { "" }, msg: .GoSettings(tab) }) }
+    let shown: u64 = 0
+    for item in todo { if matches(item.title, query) && (!query.is_empty() || shown < 4) { list.push(item.clone()); shown += 1 } }
+    list
+}
+
+priv fn bloody_hits(s: State) -> Vec<Item> {
+    let list: Vec<Item> = []
+    let seen: Vec<str> = []
+    for hit in s.hits {
+        // One line per session is enough to find it.
+        if seen.contains(hit.session) { continue }
+        seen.push(hit.session.clone())
+        let text = hit.text.clone()
+        for mark in ["**", "`", "---", " |", "| ", "|", "## "] { text = text.replace(mark, "") }
+        list.push(Item { group: "In your sessions", sign: .Some(.Search), title: "“${text.trim()}”", note: "${hit.title}, ${s.mate(hit.bot).bot.name}", side: bloody.ago(s.now_ms, hit.updated_ms, s.zone_ms), msg: .GoSession { bot: hit.bot.clone(), id: hit.session.clone() } })
+    }
+    list
+}
+
+pub fn tabs() -> Vec<(Tab, Sign, str)> {
+    [(Tab.Models, Sign.Cpu, "Models"), (.Permissions, .Shield, "Permissions"), (.Memory, .Note, "Shared memory"), (.Skills, .Skill, "Skills"), (.Look, .Sun, "Look"), (.Web, .Globe, "Web access")]
+}
+
+pub fn items(s: State) -> Vec<Item> {
+    if s.palette { return palette_items(s) }
+    let .Some(menu) = s.menu else { return [] }
+    match menu {
+        .Model(whose) => model_items(s, whose),
+        .Mode(whose) => mode_items(s, whose),
+        .Folder(bot) => folder_items(s, bot),
+        .Always(id) => always_items(s, id),
+        .JobDays => job_day_items(s),
+        .Mention => if s.composer.mention() is .Some(at) { mention_items(s, at.1) } else { [] },
+        .Skills => [Item { title: skill.name.clone(), note: skill.description.clone(), on: !s.open_bot().skills_off.contains(skill.name), msg: .ToggleSkill(skill.name.clone()) } for skill in s.skills],
+        .Session(id) => [
+            Item { sign: .Some(.Pen), title: "Rename", msg: .Rename(id.clone()) }
+            Item { sign: .Some(.Bin), title: "Delete", msg: .DeleteSession(id.clone()) }
+        ],
+        .Bot(id) => {
+            let list = [Item { sign: .Some(.Copy), title: "Copy", msg: .CopyBot(id.clone()) }]
+            if s.page != .Bot || s.bot != id { list = [Item { sign: .Some(.Gear), title: "Open its page", msg: .EditBot(id.clone()) }, list[0].clone()] }
+            if id != bloody.FIRST_BOT { list.push(Item { sign: .Some(.Bin), title: "Delete", msg: .DeleteBot(id.clone()) }) }
+            list
+        },
+        .RuleAction(at) => {
+            let now = if at < s.rules.len() { s.rules[at].action.clone() } else { "" }
+            [
+                Item { title: "Allow", note: "Runs without a question", on: now == "allow", msg: .RuleAction { at, action: "allow" } }
+                Item { title: "Ask", note: "Asks every time, whatever the bot may do", on: now == "ask", msg: .RuleAction { at, action: "ask" } }
+                Item { title: "Never", note: "No bot can run it", on: now == "never", msg: .RuleAction { at, action: "never" } }
+                Item { group: " ", sign: .Some(.Bin), title: "Delete this rule", msg: .DeleteRule(at) }
+            ]
+        },
+        .RuleFolder(at) => {
+            let now = if at < s.rules.len() { s.rules[at].folder.clone() } else { "" }
+            let list = [Item { title: "Every folder", on: now.is_empty(), msg: .RuleFolder { at, folder: "" } }]
+            for path in s.folders { list.push(Item { sign: .Some(.Folder), title: folder_name(path), side: near_home(path), on: same_folder(path, now), msg: .RuleFolder { at, folder: path.clone() } }) }
+            list
+        },
+    }
+}

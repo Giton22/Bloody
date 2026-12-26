@@ -1,0 +1,316 @@
+/// A field for several lines. The toolkit's own field has one line only.
+namespace bloody.desktop
+
+/// The fields of this kind.
+@derive(Copy, Eq)
+pub enum Spot { Composer, Soul, Draft, Errand }
+
+pub struct Past { text: str, caret: u64 }
+
+pub struct Area {
+    pub text: str = "",
+    pub caret: u64 = 0,
+    /// The other end of the selection.
+    pub anchor: u64 = 0,
+    /// Text that an input method still changes.
+    pub draft: str = "",
+    pub undo: Vec<Past> = [],
+    pub redo: Vec<Past> = [],
+    /// How wide the text was when it was drawn last, to find lines in it.
+    pub wide: f32 = 0.0,
+    pub size: f32 = 16.0,
+    /// The horizontal place that Up and Down keep to, or less than 0.
+    pub goal: f32 = -1.0,
+    pub focused: bool = false,
+    /// When it was changed last, for the caret.
+    pub touched_ms: i64 = 0,
+    /// The first line in view.
+    pub top: u64 = 0,
+}
+
+pub enum AreaEvent {
+    /// The pointer went down or moved to a point. `clicks` is 0 for a move.
+    Point { x: f32, y: f32, clicks: u32, extend: bool },
+    Key { key: ui.KeyIn, mods: ui.Mods },
+    Text { text: str },
+    Draft { text: str },
+    Focus,
+    Blur,
+}
+
+/// What a key asks for that the field cannot do on its own.
+@derive(Copy, Eq)
+pub enum Need { Nothing, Copy, Cut, Paste, Up, Down }
+
+@derive(Copy, Eq)
+pub struct Line { pub start: u64, pub end: u64 }
+
+pub fn Area.with(text: str) -> Area { Area { text: text.clone(), caret: text.len(), anchor: text.len() } }
+pub fn Area.is_blank(a: Area) -> bool { a.text.trim().is_empty() }
+
+pub fn Area.range(a: Area) -> (u64, u64) { (std.num.min(a.caret, a.anchor), std.num.max(a.caret, a.anchor)) }
+pub fn Area.chosen(a: Area) -> str {
+    let (from, to) = a.range()
+    a.text[from..to].clone()
+}
+
+/// Puts `text` in the place of the selection.
+pub fn Area.insert(mut a: Area, text: str, now_ms: i64) {
+    let clean = bloody.plain(text.replace("\r\n", "\n").replace("\r", "\n"))
+    let (from, to) = a.range()
+    if clean.is_empty() && from == to { return }
+    // Typing on continues the same step back, a pause or a new word starts one.
+    let joined = clean.len() == 1 && clean != " " && clean != "\n" && from == to && now_ms - a.touched_ms < 1200 && !a.undo.is_empty()
+    if !joined { a.remember() }
+    a.text = "${a.text[0..from]}$clean${a.text[to..a.text.len()]}"
+    a.caret = from + clean.len()
+    a.anchor = a.caret
+    a.goal = -1.0
+    a.touched_ms = now_ms
+}
+
+priv fn Area.remember(mut a: Area) {
+    a.undo.push(Past { text: a.text.clone(), caret: a.caret })
+    if a.undo.len() > 100 { a.undo = [Past { text: a.undo[i].text.clone(), caret: a.undo[i].caret } for i in 1..a.undo.len()] }
+    a.redo = []
+}
+
+priv fn Area.step_back(mut a: Area, back: bool) {
+    let past = try { if back { a.undo.pop()? } else { a.redo.pop()? } } catch { NotFound { .. } => return }
+    let here = Past { text: a.text.clone(), caret: a.caret }
+    if back { a.redo.push(move here) } else { a.undo.push(move here) }
+    a.caret = std.num.min(past.caret, past.text.len())
+    a.text = past.text.clone()
+    a.anchor = a.caret
+}
+
+/// The bounds of the paragraph around `at`.
+priv fn paragraph(text: str, at: u64) -> (u64, u64) {
+    let start = at
+    while start > 0 && text.byte(start - 1) != '\n' { start -= 1 }
+    let end = at
+    while end < text.len() && text.byte(end) != '\n' { end += 1 }
+    (start, end)
+}
+
+/// Where the caret goes from `from`.
+priv fn Area.target(a: Area, from: u64, right: bool, unit: ui.CaretUnit) -> u64 {
+    if unit is .Line {
+        let (start, end) = paragraph(a.text, from)
+        return if right { end } else { start }
+    }
+    ui.edit_step(std.bytes.of_str(a.text).view_of(), 0, a.text.len(), from, right, unit)
+}
+
+/// Handles one event, apart from what needs the window: that is returned.
+pub fn Area.take(mut a: Area, event: AreaEvent, now_ms: i64) -> Need {
+    match event {
+        .Focus => { a.focused = true; a.touched_ms = now_ms },
+        .Blur => { a.focused = false; a.draft = "" },
+        .Text(text) => { a.draft = ""; a.insert(text, now_ms) },
+        .Draft(text) => { a.draft = text.clone(); a.touched_ms = now_ms },
+        .Point { .. } => {},
+        .Key { key, mods } => {
+            if key == .Space { a.insert(" ", now_ms); return .Nothing }
+            if key == .Enter { a.insert("\n", now_ms); return .Nothing }
+            if key == .Up { return .Up }
+            if key == .Down { return .Down }
+            a.goal = -1.0
+            match ui.edit_key(key, mods) {
+                .Move { unit, right, extend } => {
+                    let (from, to) = a.range()
+                    a.caret = if !extend && from != to && unit is .Grapheme { if right { to } else { from } } else { a.target(a.caret, right, unit) }
+                    if !extend { a.anchor = a.caret }
+                    a.touched_ms = now_ms
+                },
+                .Delete { unit, right } => {
+                    if a.caret == a.anchor { a.anchor = a.target(a.caret, right, unit) }
+                    // Deleting letter by letter is one step back.
+                    let (from, to) = a.range()
+                    if from == to { return .Nothing }
+                    a.remember()
+                    a.text = "${a.text[0..from]}${a.text[to..a.text.len()]}"
+                    a.caret = from
+                    a.anchor = from
+                    a.touched_ms = now_ms
+                },
+                .SelectAll => { a.anchor = 0; a.caret = a.text.len() },
+                .Copy => return .Copy,
+                .Cut => return .Cut,
+                .Paste => return .Paste,
+                .Undo => a.step_back(true),
+                .Redo => a.step_back(false),
+                _ => {},
+            }
+        },
+    }
+    .Nothing
+}
+
+/// Breaks text into lines that are at most `wide`, between words where it can.
+pub fn break_lines(text: str, wide: f32, measure: |view str| -> f32) -> Vec<Line> {
+    let lines: Vec<Line> = []
+    let start: u64 = 0
+    loop {
+        let (_, end) = paragraph(text, start)
+        if end == start || measure(text[start..end]) <= wide { lines.push(Line { start, end }) } else {
+            let from = start
+            let at = start
+            let used: f32 = 0.0
+            while at < end {
+                let next = at
+                while next < end && text.byte(next) != ' ' { next += 1 }
+                let word = measure(text[at..next])
+                if used + word > wide && at > from { lines.push(Line { start: from, end: at }); from = at; used = 0.0 }
+                // A word that is longer than a line breaks anywhere.
+                while used + word > wide && next > from + 1 {
+                    let low = from + 1
+                    let high = next
+                    while low < high {
+                        let middle = (low + high + 1) / 2
+                        if measure(text[from..text.floor_char_boundary(middle)]) <= wide { low = middle } else { high = middle - 1 }
+                    }
+                    let cut = std.num.max(text.floor_char_boundary(low), text.floor_char_boundary(from + 4))
+                    if cut <= from || cut >= next { break }
+                    lines.push(Line { start: from, end: cut })
+                    from = cut
+                    at = cut
+                    used = 0.0
+                    word = measure(text[cut..next])
+                }
+                while next < end && text.byte(next) == ' ' { next += 1 }
+                used = measure(text[from..next])
+                at = next
+            }
+            lines.push(Line { start: from, end })
+        }
+        if end >= text.len() { return lines }
+        start = end + 1
+    }
+}
+
+/// The line with this place. At a break the caret stands at the start of the next line.
+pub fn line_of(lines: Vec<Line>, at: u64) -> u64 {
+    let found: u64 = 0
+    for i in 0..lines.len() { if lines[i].start <= at { found = i } }
+    found
+}
+
+/// The place in a line that is closest to `x`.
+priv fn place_at(text: str, line: Line, x: f32, measure: |view str| -> f32) -> u64 {
+    let low = line.start
+    let high = line.end
+    while low < high {
+        let middle = (low + high + 1) / 2
+        if measure(text[line.start..text.floor_char_boundary(middle)]) <= x { low = middle } else { high = middle - 1 }
+    }
+    let left = std.num.max(text.floor_char_boundary(low), line.start)
+    if left >= line.end { return line.end }
+    let right = ui.edit_step(std.bytes.of_str(text).view_of(), 0, text.len(), left, true, .Grapheme)
+    if x - measure(text[line.start..left]) > measure(text[line.start..std.num.min(right, line.end)]) - x { std.num.min(right, line.end) } else { left }
+}
+
+/// Moves the caret to a point of the field.
+pub fn Area.point(mut a: Area, x: f32, y: f32, clicks: u32, extend: bool, pitch: f32, now_ms: i64, measure: |view str| -> f32) {
+    let lines = break_lines(a.text, a.wide, measure)
+    let row = std.num.clamp((y / pitch).floor(), 0.0, 100000.0).to_u64() + a.top
+    let line = lines[std.num.min(row, lines.len() - 1)]
+    a.caret = place_at(a.text, line, x, measure)
+    if clicks == 2 {
+        let (from, to) = ui.edit_run(std.bytes.of_str(a.text).view_of(), 0, a.text.len(), a.caret)
+        a.anchor = from
+        a.caret = to
+    } else if clicks > 2 {
+        let (from, to) = paragraph(a.text, a.caret)
+        a.anchor = from
+        a.caret = to
+    } else if !extend { a.anchor = a.caret }
+    a.goal = -1.0
+    a.touched_ms = now_ms
+}
+
+/// Moves the caret one line up or down.
+pub fn Area.climb(mut a: Area, down: bool, extend: bool, now_ms: i64, measure: |view str| -> f32) {
+    let lines = break_lines(a.text, a.wide, measure)
+    let row = line_of(lines, a.caret)
+    if a.goal < 0.0 { a.goal = measure(a.text[lines[row].start..a.caret]) }
+    if down && row + 1 == lines.len() { a.caret = a.text.len() }
+    else if !down && row == 0 { a.caret = 0 }
+    else {
+        let line = lines[if down { row + 1 } else { row - 1 }]
+        a.caret = place_at(a.text, line, a.goal, measure)
+        // The end of a broken line is the start of the next.
+        if a.caret == line.end && line.end > line.start && line.end < a.text.len() && a.text.byte(line.end) != '\n' { a.caret = a.target(a.caret, false, .Grapheme) }
+    }
+    if !extend { a.anchor = a.caret }
+    a.touched_ms = now_ms
+}
+
+/// Keeps the caret between the first and the last line in view.
+pub fn Area.show_caret(mut a: Area, rows: u64, measure: |view str| -> f32) {
+    let lines = break_lines(a.text, a.wide, measure)
+    let row = line_of(lines, a.caret)
+    if row < a.top { a.top = row }
+    if row >= a.top + rows { a.top = row + 1 - rows }
+    if lines.len() < a.top + rows { a.top = if lines.len() > rows { lines.len() - rows } else { 0 } }
+}
+
+/// Draws the field, as high as its text needs but between `least` and `most` lines.
+pub fn draw_area(mut v: ui.View<Msg>, key: str, a: Area, spot: Spot, hint: str, t: Ink, size: f32, wide: f32, least: u64, most: u64, now_ms: i64) {
+    let face = font(size)
+    let pitch = (size * 1.5).round()
+    // The draft of an input method stands at the caret.
+    let shown = if a.draft.is_empty() { a.text.clone() } else { "${a.text[0..a.caret]}${a.draft}${a.text[a.caret..a.text.len()]}" }
+    let lines = break_lines(shown, wide) { text => v.measure_text(text, face) }
+    let rows = std.num.clamp(lines.len(), least, most)
+    let top = if lines.len() > rows { std.num.min(a.top, lines.len() - rows) } else { 0 }
+    let drop = (pitch - size * leading(REGULAR)) / 2.0
+    let (from, to) = a.range()
+    let caret = a.caret + a.draft.len()
+    let at_line = line_of(lines, caret)
+    let caret_x = v.measure_text(shown[lines[at_line].start..caret], face)
+    let marks: Vec<(f32, f32, f32)> = []
+    if from < to && a.draft.is_empty() {
+        for i in top..std.num.min(top + rows, lines.len()) {
+            let (left, right) = (std.num.max(from, lines[i].start), std.num.min(to, lines[i].end))
+            if left > right || (left == right && !(to > lines[i].end && from <= lines[i].end)) { continue }
+            let x = v.measure_text(shown[lines[i].start..left], face)
+            // A break that is chosen too shows as a little more.
+            let more: f32 = if to > lines[i].end { 5.0 } else { 0.0 }
+            marks.push((x, (i - top).to_f32() * pitch, v.measure_text(shown[lines[i].start..right], face) - x + more))
+        }
+    }
+    v.col(key, ui.Box { w: .Fixed(wide), h: .Fixed(rows.to_f32() * pitch), style: v.style(ui.Style { clip_children: false }) }) { mut v =>
+        v.describe(0, a.text)
+        for (x, y, w) in marks { let _ = v.paint_rect(ui.PaintRect { at: at(x, y, w, pitch), fill: paint(if t.eye == 0x0a0a0b { 0x4a2024 } else { 0xffd0cd }) }) }
+        if a.focused && (now_ms - a.touched_ms) % 1060 < 560 && at_line >= top && at_line < top + rows {
+            let _ = v.paint_rect(ui.PaintRect { at: at(caret_x - 1.5, (at_line - top).to_f32() * pitch + 2.0, 1.5, pitch - 4.0), fill: paint(t.red) })
+        }
+        if shown.is_empty() { let _ = v.paint_text(hint, ui.PaintText { at: at(0.0, drop, wide + 40.0, size * leading(REGULAR)), color: paint(t.muted), font: face }) }
+        for i in top..std.num.min(top + rows, lines.len()) {
+            let _ = v.paint_text(shown[lines[i].start..lines[i].end], ui.PaintText { at: at(0.0, (i - top).to_f32() * pitch + drop, wide + 40.0, size * leading(REGULAR)), color: paint(t.ink), font: face })
+        }
+    }
+    v.on_input { move event => area_reply(spot, event) }
+}
+
+priv fn area_reply(spot: Spot, event: ui.InputEvent) -> ui.Reply<Msg> {
+    let what: AreaEvent = match event.kind {
+        .Down { button, clicks } => if button == .Left { AreaEvent.Point { x: event.x, y: event.y, clicks, extend: event.mods.shift } } else { return .Pass },
+        .Move => AreaEvent.Point { x: event.x, y: event.y, clicks: 0, extend: true },
+        .Text(text) => AreaEvent.Text(text.clone()),
+        .Composing { text, .. } => AreaEvent.Draft(text.clone()),
+        .Focus => AreaEvent.Focus,
+        .Blur => AreaEvent.Blur,
+        .Key { key, .. } => {
+            // Leaving, sending and every shortcut belong to the window.
+            if key == .Tab || key == .Escape { return .Pass }
+            if key == .Enter && (event.mods.cmd || event.mods.ctrl || (spot == .Composer && !event.mods.shift)) { return .Pass }
+            if (event.mods.cmd || event.mods.ctrl || event.mods.opt) && key is .Char { .. } && ui.edit_key(key, event.mods) is .Pass { return .Pass }
+            if key is .F { .. } || key is .Hotkey { .. } || key == .PageUp || key == .PageDown { return .Pass }
+            AreaEvent.Key { key, mods: event.mods }
+        },
+        _ => return .Pass,
+    }
+    .Send(.Edit { spot, event: move what })
+}

@@ -1,0 +1,232 @@
+/// Text with bold words, code, links and bots in it. The toolkit's own text looks the same from start to end.
+namespace bloody.desktop
+
+/// Words in a row on one line that look the same.
+priv struct Run { text: str, kind: str, to: str, x: f32, w: f32, line: u64 }
+
+pub struct Flow { runs: Vec<Run> = [], pub lines: u64 = 1, pub wide: f32 = 0.0 }
+
+/// How a paragraph looks.
+@derive(Copy)
+pub struct Prose { pub size: f32, pub pitch: f32, pub rgb: u32, pub bold: bool = false }
+
+priv fn code_size(p: Prose) -> f32 { p.size * 0.88 }
+
+priv fn font_of(p: Prose, kind: str) -> ui.Font {
+    match kind {
+        "code" => font(code_size(p), MONO),
+        "bold" | "bot" => font(p.size, PROSE_BOLD),
+        _ => font(p.size, if p.bold { PROSE_BOLD } else { PROSE }),
+    }
+}
+
+/// The space before and after a piece that stands on a plate.
+priv fn plate(kind: str) -> (f32, f32) { match kind { "code" => (6.0, 6.0), "bot" => (27.0, 8.0), _ => (0.0, 0.0) } }
+
+/// How many bytes of `text` fit in `room`, at least one character.
+priv fn fitting(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> u64 {
+    let low: u64 = 0
+    let high = text.len()
+    while low < high {
+        let middle = (low + high + 1) / 2
+        if v.measure_text(text[0..text.floor_char_boundary(middle)], font) <= room { low = middle } else { high = middle - 1 }
+    }
+    let cut = text.floor_char_boundary(low)
+    if cut > 0 { return cut }
+    cut = 1
+    while cut < text.len() && !text.is_char_boundary(cut) { cut += 1 }
+    cut
+}
+
+/// Breaks spans into lines that are at most `wide`.
+pub fn lay(mut v: ui.View<Msg>, spans: Vec<bloody.Span>, p: Prose, wide: f32) -> Flow {
+    let flow = Flow {}
+    let x: f32 = 0.0
+    let line: u64 = 0
+    for span in spans {
+        let face = font_of(p, span.kind)
+        let (before, after) = plate(span.kind)
+        let run = Run { text: "", kind: span.kind.clone(), to: span.to.clone(), x: x + before, w: 0.0, line }
+        let at: u64 = 0
+        let text = span.text
+        while at < text.len() {
+            if text.byte(at) == '\n' {
+                close_run(mut flow, mut run, after)
+                line += 1
+                run = Run { text: "", kind: span.kind.clone(), to: span.to.clone(), x: before, w: 0.0, line }
+                at += 1
+                continue
+            }
+            let end = at
+            // Spaces belong to the word before them.
+            while end < text.len() && text.byte(end) != ' ' && text.byte(end) != '\n' { end += 1 }
+            let solid = v.measure_text(text[at..end], face)
+            let used = run.x + run.w
+            if used + solid + after > wide && (used > before || solid + before + after <= wide) && used > 0.0 && !(run.text.is_empty() && run.x == before) {
+                close_run(mut flow, mut run, after)
+                line += 1
+                run = Run { text: "", kind: span.kind.clone(), to: span.to.clone(), x: before, w: 0.0, line }
+                used = before
+            }
+            if used + solid + after > wide {
+                // One word that is wider than a line breaks anywhere.
+                let cut = fitting(mut v, text[at..end], face, wide - used - after)
+                run.text.push(text[at..at + cut])
+                run.w += v.measure_text(text[at..at + cut], face)
+                at += cut
+                if at < end {
+                    close_run(mut flow, mut run, after)
+                    line += 1
+                    run = Run { text: "", kind: span.kind.clone(), to: span.to.clone(), x: before, w: 0.0, line }
+                }
+                continue
+            }
+            while end < text.len() && text.byte(end) == ' ' { end += 1 }
+            run.text.push(text[at..end])
+            run.w += v.measure_text(text[at..end], face)
+            at = end
+        }
+        x = run.x + run.w + (if run.text.is_empty() { -before } else { after })
+        close_run(mut flow, mut run, after)
+    }
+    flow.lines = line + 1
+    flow
+}
+
+priv fn close_run(mut flow: Flow, mut run: Run, after: f32) {
+    if run.text.is_empty() { return }
+    flow.wide = std.num.max(flow.wide, run.x + run.w + after)
+    flow.runs.push(Run { text: run.text.clone(), kind: run.kind.clone(), to: run.to.clone(), x: run.x, w: run.w, line: run.line })
+    run.text = ""
+}
+
+pub fn Flow.high(flow: Flow, p: Prose) -> f32 { flow.lines.to_f32() * p.pitch }
+
+/// Paints the lines on the open group, from (x, y). Links are drawn by `links`.
+pub fn paint_flow(mut v: ui.View<Msg>, flow: Flow, p: Prose, t: Ink, x: f32, y: f32) {
+    let rise = ascent(PROSE) * p.size + (p.pitch - leading(PROSE) * p.size) / 2.0
+    for run in flow.runs {
+        let top = y + run.line.to_f32() * p.pitch
+        let left = x + run.x
+        if run.kind == "code" {
+            let size = code_size(p)
+            let _ = v.paint_rect(ui.PaintRect { at: at(left - 6.0, top + rise - size * 1.005 - 2.0, run.w + 12.0, size * 1.3 + 4.0), fill: paint(t.raise), radius: 6.0 })
+        } else if run.kind == "bot" {
+            let _ = v.paint_rect(ui.PaintRect { at: at(left - 27.0, top + (p.pitch - 24.0) / 2.0, run.w + 35.0, 24.0), fill: paint(t.line), radius: 7.0 })
+            paint_face(mut v, left - 21.0, top + (p.pitch - 15.0) / 2.0, 15.0, run.to, .Idle, t.ink, t.eye)
+        } else if run.kind == "link" {
+            let _ = v.paint_rect(ui.PaintRect { at: at(left, top + rise + 3.0, run.w, 1.0), fill: paint(t.muted) })
+        }
+    }
+    for run in flow.runs {
+        let face = font_of(p, run.kind)
+        let own = if run.kind == "code" { ascent(MONO) * code_size(p) } else { ascent(PROSE) * p.size }
+        let _ = v.paint_text(run.text, ui.PaintText { at: at(x + run.x, y + run.line.to_f32() * p.pitch + rise - own, run.w + 40.0, face.size_pt * leading(if run.kind == "code" { MONO } else { PROSE })), color: paint(p.rgb), font: face })
+    }
+}
+
+/// Draws one paragraph in a group of its own.
+pub fn prose(mut v: ui.View<Msg>, key: str, spans: Vec<bloody.Span>, p: Prose, t: Ink, wide: f32) {
+    let flow = lay(mut v, spans, p, wide)
+    let high = flow.high(p)
+    let linked = flow.runs.any({ run => run.kind == "link" && !run.to.is_empty() })
+    if !linked {
+        v.col(key, ui.Box { w: .Fixed(wide), h: .Fixed(high) }) { mut v =>
+            v.describe(0, std.text.join([span.text.clone() for span in spans], ""))
+            paint_flow(mut v, flow, p, t, 0.0, 0.0)
+        }
+        return
+    }
+    v.stack(key, ui.Box { w: .Fixed(wide), h: .Fixed(high) }) { mut v =>
+        paint_flow(mut v, flow, p, t, 0.0, 0.0)
+        for i in 0..flow.runs.len() {
+            let run = flow.runs[i]
+            if run.kind != "link" || run.to.is_empty() { continue }
+            v.col_at("link", i, ui.Box { w: .Fixed(run.x + run.w), h: .Fixed((run.line + 1).to_f32() * p.pitch), pad: around(run.x, run.line.to_f32() * p.pitch, 0.0, 0.0) }) { mut v =>
+                v.button_box("open", run.text, .Fixed(run.w), .Fixed(p.pitch), v.style(ui.Style { font: font(0.0), radius: 4.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(paint(t.ink, 0.06)), pressed_bg: .Some(paint(t.ink, 0.06)) }), .Visit(run.to.clone()))
+            }
+        }
+    }
+}
+
+/// Code: lines of coloured pieces that break anywhere. Every character is as wide as the next.
+pub fn code_flow(lines: Vec<Vec<bloody.Span>>, columns: u64) -> Vec<Vec<bloody.Span>> {
+    let out: Vec<Vec<bloody.Span>> = []
+    for line in lines {
+        let row: Vec<bloody.Span> = []
+        let used: u64 = 0
+        for span in line {
+            let text = span.text.replace("\t", "    ")
+            let from: u64 = 0
+            let n: u64 = 0
+            // Counts characters, not bytes.
+            for i in 0..text.len() {
+                if !text.is_char_boundary(i) { continue }
+                if used == columns {
+                    if i > from { row.push(bloody.Span { text: text[from..i].clone(), kind: span.kind.clone() }) }
+                    out.push(std.mem.take(mut row))
+                    from = i
+                    used = 0
+                }
+                used += 1
+                n += 1
+            }
+            if from < text.len() { row.push(bloody.Span { text: text[from..text.len()].clone(), kind: span.kind.clone() }) }
+        }
+        out.push(move row)
+    }
+    out
+}
+
+priv fn code_ink(t: Ink, kind: str, plain: u32) -> u32 { match kind { "key" => t.code, "dim" => t.muted, "add" => t.add, "del" => t.del, _ => plain } }
+
+/// Draws lines of code. Their height is `pitch` each.
+pub fn code_lines(mut v: ui.View<Msg>, key: str, rows: Vec<Vec<bloody.Span>>, t: Ink, plain: u32, size: f32, pitch: f32) {
+    let face = font(size, MONO)
+    let drop = (pitch - size * leading(MONO)) / 2.0
+    v.col(key, ui.Box { h: .Fixed(rows.len().to_f32() * pitch) }) { mut v =>
+        v.describe(0, std.text.join([std.text.join([span.text.clone() for span in row], "") for row in rows], "\n"))
+        for i in 0..rows.len() {
+            let x: f32 = 0.0
+            for span in rows[i] {
+                let w = v.measure_text(span.text, face)
+                let _ = v.paint_text(span.text, ui.PaintText { at: at(x, i.to_f32() * pitch + drop, w + 40.0, size * leading(MONO)), color: paint(code_ink(t, span.kind, plain)), font: face })
+                x += w
+            }
+        }
+    }
+}
+
+/// How many characters of code fit next to each other.
+pub fn code_columns(mut v: ui.View<Msg>, size: f32, wide: f32) -> u64 {
+    std.num.max((wide / std.num.max(v.measure_text("0", font(size, MONO)), 1.0)).floor().to_u64(), 8)
+}
+
+/// Splits a message at the bots that it names.
+pub fn named(text: str, bots: Vec<bloody.Bot>) -> Vec<bloody.Span> {
+    let spans: Vec<bloody.Span> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != '@' || (i > 0 && text.byte(i - 1) != ' ' && text.byte(i - 1) != '\n') { i += 1; continue }
+        let end = i + 1
+        let best: Option<bloody.Bot> = .None
+        for bot in bots {
+            let stop = i + 1 + bot.name.len()
+            if stop > text.len() || stop <= end || !text.is_char_boundary(stop) || std.text.ascii_lower_str(text[i + 1..stop].clone()) != std.text.ascii_lower_str(bot.name) { continue }
+            if stop < text.len() && is_letter(text.byte(stop)) { continue }
+            end = stop
+            best = .Some(bot.clone())
+        }
+        if best is .Some(bot) {
+            if i > from { spans.push(bloody.Span { text: text[from..i].clone() }) }
+            spans.push(bloody.Span { text: bot.name.clone(), kind: "bot", to: bot.shape.clone() })
+            from = end
+            i = end
+        } else { i += 1 }
+    }
+    if from < text.len() { spans.push(bloody.Span { text: text[from..text.len()].clone() }) }
+    spans
+}
+
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b >= 128 }
