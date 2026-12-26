@@ -18,7 +18,7 @@ Bloody is young, and has been run on Windows 11 only.
 - **Undo.** Every file that a session changed, moved or deleted is listed, with a way back for one or for all. Go back to any earlier message and take the files along, or fork the session there and try it another way.
 - **Nothing gets lost.** What you were writing is still there after a restart, with its files. A message that waited for its turn waits on until you send it.
 - **Together.** Write `@Scout` in a message, and Scout helps with it in the same session.
-- **By itself.** Give a bot a job for every hour, every day or some weekdays. It runs while Bloody is open.
+- **By itself.** Give a bot a job for every hour, every day, some weekdays or any other times, in the folder it is for. Its page says what the job did last, and the start page shows what happened while you were away. On Windows, Bloody can stay next to the clock when you close the window, so that jobs go on.
 - **Everywhere.** The window, a browser, a phone and the terminal show the same bots and sessions.
 
 ## Build

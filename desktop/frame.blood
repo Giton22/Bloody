@@ -54,6 +54,8 @@ pub extern service WinFrame {
     @target(os = "windows")
     priv fn zoomed(window: u64) -> i32 = "IsZoomed";
     @target(os = "windows")
+    priv fn small(window: u64) -> i32 = "IsIconic";
+    @target(os = "windows")
     priv fn into_client(window: u64, @ptr mut point: [i32]) -> i32 = "ScreenToClient";
     @target(os = "windows")
     priv fn client(window: u64, @ptr mut rect: [i32]) -> i32 = "GetClientRect";
@@ -79,6 +81,16 @@ pub extern service WinFrame {
     priv fn flash(window: u64, invert: i32) -> i32 = "FlashWindow";
     @target(os = "windows")
     priv fn notify(message: u32, mut data: Notice) -> i32 = "Shell_NotifyIconW";
+    @target(os = "windows")
+    priv fn new_menu() -> u64 = "CreatePopupMenu";
+    @target(os = "windows")
+    priv fn add_line(menu: u64, flags: u32, id: u64, @ptr text: [u16]) -> i32 = "AppendMenuW";
+    @target(os = "windows")
+    priv fn ask_menu(menu: u64, flags: u32, x: i32, y: i32, reserved: i32, window: u64, rect: u64) -> i32 = "TrackPopupMenu";
+    @target(os = "windows")
+    priv fn drop_menu(menu: u64) -> i32 = "DestroyMenu";
+    @target(os = "windows")
+    priv fn let_front(process: u32) -> i32 = "AllowSetForegroundWindow";
     @target(os = "windows")
     priv fn stock_icon(module: u64, name: u64) -> u64 = "LoadIconW";
     @target(os = "windows")
@@ -163,6 +175,58 @@ priv fn tell_pointer(window: u64, at: [i32; 2]) needs { WinFrame } {
     if std.os.target() is .Windows { let _ = WinFrame.pass_on(window, 0x200, 0, l) }
 }
 
+/// SWP_HIDEWINDOW and SWP_SHOWWINDOW, and nothing else about the window changes.
+priv const HIDE: u32 = 0x97
+priv const SHOW: u32 = 0x47
+
+/// Shows the window again. `about` says that it is because of what the notification told.
+priv fn show_again(window: u64, about: bool) needs { WinFrame } {
+    if std.os.target() is .Windows {
+        if about { let _ = WinFrame.put(window, wide_text("BloodyNotice")[..], 1) }
+        if WinFrame.get(window, wide_text("BloodyHidden")[..]) != 0 {
+            let _ = WinFrame.put(window, wide_text("BloodyHidden")[..], 0)
+            let _ = WinFrame.place(window, 0, 0, 0, 0, 0, SHOW)
+        }
+        // A maximized window stays as big as it is.
+        if WinFrame.small(window) != 0 { let _ = WinFrame.post(window, 0x112, 0xf120, 0) }
+        let _ = WinFrame.to_front(window)
+    }
+}
+
+/// Whether closing the window only hides it.
+pub fn let_stay(window: u64, on: bool) needs { WinFrame } {
+    if std.os.target() is .Windows { if window != 0 { let _ = WinFrame.put(window, wide_text("BloodyStay")[..], if on { 1 } else { 0 }) } }
+}
+
+/// A number for a folder with settings, never 0.
+priv fn home_mark(home: str) -> u64 {
+    let mark: u64 = 7
+    let low = std.text.ascii_lower_str(home.replace("\\", "/"))
+    for i in 0..low.len() { mark = (mark * 131 + low.byte(i).to_u64()) % 1000000007 }
+    mark + 1
+}
+
+/// Says whose window this is, so that a second start finds it.
+pub fn sign_window(window: u64, home: str) needs { WinFrame } {
+    if std.os.target() is .Windows { if window != 0 { let _ = WinFrame.put(window, wide_text("BloodyHome")[..], home_mark(home)) } }
+}
+
+/// Shows the window of a Bloody that runs already with the same settings. False if there is none.
+pub fn wake_other(home: str) -> bool needs { WinFrame } {
+    if std.os.target() is .Windows {
+        let class = wide_text("BloodUiWindowClass")
+        let window = WinFrame.find(0, 0, class[..], 0)
+        while window != 0 {
+            if WinFrame.get(window, wide_text("BloodyHome")[..]) == home_mark(home) {
+                let _ = WinFrame.let_front(0xffffffff)
+                return WinFrame.post(window, NOTICE_MESSAGE, 1, 0x202) != 0
+            }
+            window = WinFrame.find(0, window, class[..], 0)
+        }
+    }
+    false
+}
+
 @target(os: "windows")
 @c_fn("bloody_frame_proc")
 pub fn frame_proc(window: u64, message: u32, w: u64, l: i64, id: u64, data: u64) -> i64 needs { WinFrame } {
@@ -209,12 +273,35 @@ pub fn frame_proc(window: u64, message: u32, w: u64, l: i64, id: u64, data: u64)
         let _ = WinFrame.put(window, wide_text("BloodyDrop")[..], w)
         return 0
     }
-    // The icon of a notification: a click on either opens the window.
+    // WM_CLOSE: Bloody stays next to the clock, if the person wants that.
+    if message == 0x10 && WinFrame.get(window, wide_text("BloodyStay")[..]) != 0 {
+        let _ = WinFrame.place(window, 0, 0, 0, 0, 0, HIDE)
+        let _ = WinFrame.put(window, wide_text("BloodyHidden")[..], 1)
+        let data = notice(window, "", "")
+        data.flags = 7
+        let _ = WinFrame.notify(0, mut data)
+        return 0
+    }
+    // The icon next to the clock, or a notification: a click on either opens the window.
     if message == NOTICE_MESSAGE {
-        if (l & 0xffff) == 0x405 || (l & 0xffff) == 0x202 {
-            let _ = WinFrame.put(window, wide_text("BloodyNotice")[..], 1)
-            let _ = WinFrame.post(window, 0x112, 0xf120, 0)
+        let what = l & 0xffff
+        if what == 0x405 || what == 0x202 { show_again(window, what == 0x405) }
+        // The right button: open or quit.
+        if what == 0x205 {
+            let at: [i32; 2] = [0; 2]
+            let _ = WinFrame.cursor(mut at[..])
+            let menu = WinFrame.new_menu()
+            let _ = WinFrame.add_line(menu, 0, 1, wide_text("Open Bloody")[..])
+            let _ = WinFrame.add_line(menu, 0, 2, wide_text("Quit")[..])
+            // Without this, a click somewhere else would not close the menu.
             let _ = WinFrame.to_front(window)
+            let chosen = WinFrame.ask_menu(menu, 0x182, at[0], at[1], 0, window, 0)
+            let _ = WinFrame.drop_menu(menu)
+            if chosen == 1 { show_again(window, false) }
+            if chosen == 2 {
+                let _ = WinFrame.put(window, wide_text("BloodyStay")[..], 0)
+                let _ = WinFrame.post(window, 0x10, 0, 0)
+            }
         }
         return 0
     }

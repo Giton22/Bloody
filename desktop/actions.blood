@@ -100,9 +100,10 @@ pub fn look(mut s: State) needs { bloody.Board } {
 }
 
 /// Reads what the page of the open bot shows.
-pub fn load_bot_page(mut s: State) needs { std.sys.Fs } {
+pub fn load_bot_page(mut s: State) needs { std.sys.Fs, bloody.Board } {
     s.notes = bloody.list_notes(s.own(), .Own) ?? []
     s.jobs = bloody.load_jobs(s.own()) ?? []
+    s.job_runs = [bloody.last_run(s.own(), job) for job in s.jobs]
     s.skills = bloody.list_skills(s.home) ?? []
     s.soul_text = bloody.soul_text(s.own()) ?? ""
 }
@@ -234,7 +235,7 @@ priv fn bring_back(mut s: State, was: bloody.Unsent, mut cmds: ui.Cmds<Msg>) nee
 }
 
 /// Closes what is open on a page, and saves what is written there. Only Escape and "Cancel" throw it away.
-priv fn close_forms(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn close_forms(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
     save_name(mut s)
     if s.note is .Some(note) { if !note.text.trim().is_empty() && note.text.trim() != note.old { save_note(mut s); if s.note is .None { tell(mut s, "Note saved") } } }
     if s.job is .Some(_) { leave_job(mut s) }
@@ -263,7 +264,7 @@ priv fn save_rule(mut s: State) needs { std.sys.Fs } {
 }
 
 /// Saves the open job. If something about it is wrong, it stays open and says so.
-priv fn save_job(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn save_job(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
     let .Some(open) = s.job else { return }
     let edited = open.clone()
     let job = bloody.Job { text: edited.text.text.trim(), ..edited.job.clone() }
@@ -279,17 +280,17 @@ priv fn save_job(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Random
 }
 
 /// Saves the open job if something was written, on the way to another place.
-priv fn leave_job(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn leave_job(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
     let .Some(edit) = s.job else { return }
     let text = edit.text.text.trim()
     let same = text.is_empty()
-    for job in s.jobs { if job.id == edit.job.id && job.text == text && job.days == edit.job.days && job_clock(job) == edit.clock { same = true } }
+    for job in s.jobs { if job.id == edit.job.id && job.text == text && job.days == edit.job.days && job.folder == edit.job.folder && job_clock(job) == edit.clock { same = true } }
     if same { s.job = .None; return }
     save_job(mut s)
     if s.job is .Some(left) { let why = left.problem.clone(); s.job = .None; complain(mut s, "The job was not saved. $why") } else { tell(mut s, "Job saved") }
 }
 
-priv fn save_soul(mut s: State, text: str) -> bool needs { std.sys.Fs } {
+priv fn save_soul(mut s: State, text: str) -> bool needs { std.sys.Fs, bloody.Board } {
     try { bloody.save_soul(s.own(), text.trim())? } catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return false } }
     s.soul = .None
     load_bot_page(mut s)
@@ -349,11 +350,11 @@ priv fn send(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
 }
 
 /// False if the message was not taken, and then the person knows why.
-priv fn send_text(mut s: State, text: str, files: Vec<bloody.Attached>, folder: str, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>, place: u64 = 0, again: bool = false, back_to: i64 = 0) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
+priv fn send_text(mut s: State, text: str, files: Vec<bloody.Attached>, folder: str, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>, place: u64 = 0, again: bool = false, back_to: i64 = 0, job: str = "") -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
     let place_of = if folder.is_empty() { s.folder.clone() } else { folder.clone() }
     let session = if s.session.is_empty() { bloody.new_session_id() } else { s.session.clone() }
     let waits = s.live.busy
-    let problem = bloody.send(queue, s.home, bloody.Turn { bot: s.bot.clone(), session: session.clone(), text: text.clone(), files: files.clone(), workspace: place_of.clone(), place, again, back_to })
+    let problem = bloody.send(queue, s.home, bloody.Turn { bot: s.bot.clone(), session: session.clone(), text: text.clone(), files: files.clone(), workspace: place_of.clone(), place, again, back_to, job: job.clone() })
     if !problem.is_empty() { complain(mut s, problem); return false }
     s.session = move session
     if !waits { s.sent = .Some(bloody.Entry { speaker: .User, at_ms: std.sys.Clock.wall().ns / 1000000, text: text.clone(), files: files.clone(), folder: place_of.clone() }) }
@@ -388,8 +389,12 @@ pub fn checked(mut s: State, files: Vec<bloody.Attached>) {
     for file in files { for i in 0..s.files.len() { if s.files[i].path == file.path && s.files[i].state.is_empty() { s.files[i] = file.clone() } } }
 }
 
-pub fn pick_folder(mut s: State, path: str, bot: bool) needs { std.sys.Fs } {
-    if bot { change_bot(mut s) { mut open => open.folder = path.clone() } } else { s.folder = path.clone(); keep_folder(mut s, path) }
+pub fn pick_folder(mut s: State, path: str, whose: Works) needs { std.sys.Fs } {
+    match whose {
+        .Here => { s.folder = path.clone(); keep_folder(mut s, path) },
+        .Bot => change_bot(mut s) { mut open => open.folder = path.clone() },
+        .Job => if s.job is .Some(open) { s.job = .Some(JobEdit { job: bloody.Job { folder: path.clone(), ..open.job.clone() }, ..open.clone() }) },
+    }
 }
 
 priv fn change_bot(mut s: State, change: |mut bloody.Bot| -> ()) needs { std.sys.Fs } {
@@ -660,7 +665,11 @@ priv fn job_clock(job: bloody.Job) -> str { if is_job_day(job.days) { "${job.at}
 priv fn read_news(mut s: State) -> bool needs { std.sys.Fs, bloody.Board } {
     let named = false
     let news = bloody.Board.news(s.news)
-    if !news.is_empty() { load_matters(mut s) }
+    if !news.is_empty() {
+        load_matters(mut s)
+        // What a job said last stands on the page of its bot.
+        if s.page == .Bot { load_bot_page(mut s) }
+    }
     for item in news {
         s.news = item.id
         if item.kind == "named" { named = true; continue }
@@ -707,7 +716,11 @@ priv fn tick(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
     let running = bloody.Board.running()
     let next = bloody.Board.view(s.session)
     let fresh = running.len() != s.running.len()
-    if running != s.running { s.running = move running; load_matters(mut s) }
+    if running != s.running {
+        s.running = move running
+        load_matters(mut s)
+        if s.page == .Bot { load_bot_page(mut s) }
+    }
     if read_news(mut s) { fresh = true }
     let touches = bloody.Board.touches()
     if touches != s.touches { s.touches = touches; fresh = true; read_again(mut s); load_matters(mut s) }
@@ -731,8 +744,11 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
     match msg.clone() {
         .Tick => {
             tick(mut s, queue, looks)
-            if std.mem.take(mut s.called) { if s.alerted is .Some(item) { cmds.send(.GoSession { bot: item.bot.clone(), id: item.session.clone() }) } }
- if s.adrift { s.adrift = false; cmds.focus(if s.question() is .Some(_) && !s.typing { instead_id() } else if s.has_model() { composer_id(s) } else { key_id(s) }) }; if s.palette || s.menu is .Some(_) { s.items = items(s) } ; return },
+            if std.mem.take(mut s.called) { if s.alerted is .Some(item) { if s.matters.any({ one => one.session == item.session }) { cmds.send(.GoSession { bot: item.bot.clone(), id: item.session.clone() }) } } }
+            if s.adrift { s.adrift = false; cmds.focus(if s.question() is .Some(_) && !s.typing { instead_id() } else if s.has_model() { composer_id(s) } else { key_id(s) }) }
+            if s.palette || s.menu is .Some(_) { s.items = items(s) }
+            return
+        },
         .Edit { spot, event } => { edit(mut s, spot, event, mut cmds); if s.menu is .Some(_) { s.items = items(s) }; return },
         _ => {},
     }
@@ -830,7 +846,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         },
         .Picked(files) => { attach(mut s, files); cmds.focus(composer_id(s)) },
         .ClipFiles(files) => attach(mut s, files),
-        .PickedFolder { path, bot } => cmds.send(.PickFolder { path, bot }),
+        .PickedFolder { path, whose } => cmds.send(.PickFolder { path, whose }),
         .Pasted { spot, text } => { let now = s.now_ms; s.with_area(spot) { mut area => area.insert(text, now) }; if spot == .Composer { follow_mention(mut s) } },
         .Send => send(mut s, queue, looks, mut cmds),
         .Stop => { bloody.Board.stop(s.session); look(mut s) },
@@ -926,8 +942,8 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             }
             close_menu(mut s)
         },
-        .PickFolder { path, bot } => { close_menu(mut s); pick_folder(mut s, path, bot); if !bot { cmds.focus(composer_id(s)) } },
-        .AskFolder(bot) => { close_menu(mut s); s.wants.push(.Folder(bot)) },
+        .PickFolder { path, whose } => { close_menu(mut s); pick_folder(mut s, path, whose); if whose == .Here { cmds.focus(composer_id(s)) } },
+        .AskFolder(whose) => { close_menu(mut s); s.wants.push(.Folder(whose)) },
         .ToggleSkill(name) => change_bot(mut s) { mut bot =>
             let left = [skill.clone() for skill in bot.skills_off if skill != name]
             if left.len() == bot.skills_off.len() { left.push(name.clone()) }
@@ -1095,7 +1111,11 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             tell(mut s, "Job deleted", .Job { bot: s.bot.clone(), job: job.clone() })
         } },
         .ToggleJob(id) => for job in s.jobs.clone() { if job.id == id { let _ = try bloody.save_job(s.own(), bloody.Job { on: !job.on, ..job.clone() }, bloody.local_now(), id); load_bot_page(mut s) } },
-        .RunJob(id) => for job in s.jobs.clone() { if job.id == id { go_talk(mut s, s.bot.clone(), "", mut cmds); let _ = send_text(mut s, job.text, [], job.folder, queue, looks) } },
+        .RunJob(id) => for job in s.jobs.clone() { if job.id == id {
+            let folder = if job.folder.is_empty() { s.open_bot().folder } else { job.folder.clone() }
+            go_talk(mut s, s.bot.clone(), "", mut cmds)
+            let _ = send_text(mut s, job.text, [], folder, queue, looks, 0, false, 0, job.id)
+        } },
 
         .Provider(id) => { show_provider(mut s, bloody.Choice { provider: id }, queue, looks); cmds.focus(key_id(s)) },
         .Address(text) => { s.account.address = text; s.account.problem = "" },
@@ -1118,6 +1138,10 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             close_menu(mut s)
             write_rules(mut s, [s.rules[i].clone() for i in 0..s.rules.len() if i != at])
             tell(mut s, "Rule deleted", .Rule { rule, at })
+        },
+        .Tray => {
+            change_config(mut s) { mut config => config.tray = !config.tray }
+            if s.config.tray { tell(mut s, "Bloody stays next to the clock when you close the window") }
         },
         .Notify => change_config(mut s) { mut config => config.notify = !config.notify },
         .Theme(name) => change_config(mut s) { mut config => config.theme = name.clone() },

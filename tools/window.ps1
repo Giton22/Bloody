@@ -8,6 +8,8 @@
 #   look NAME      saves TRIAL/NAME.png        shot NAME      the same with every pixel of the screen
 #   press X Y      right X Y      double X Y   hover X Y      drag X Y X2 Y2      wheel X Y LINES (minus is down)
 #   type TEXT      key NAME, such as Enter, Escape, Tab, Down, ctrl+k, ctrl+Enter, shift+Left
+#   close          the close button, which may only hide the window      clock     a click on the icon next to the clock
+#   seen           says whether the window is there
 #   size W H       wait MILLISECONDS           drop PATH      drops a file on the window
 param([Parameter(Mandatory)][string]$Verb, [Parameter(Mandatory)][string]$Trial, [Parameter(ValueFromRemainingArguments)][string[]]$Actions)
 $ErrorActionPreference = 'Stop'
@@ -22,6 +24,8 @@ public static class W {
  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out R r);
  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int hh, uint f);
+ [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+ [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool SetPropW(IntPtr h, string name, IntPtr v);
  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool on);
  [DllImport("user32.dll")] public static extern bool SetKeyboardState(byte[] s);
  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, IntPtr p);
@@ -82,7 +86,8 @@ $h = [IntPtr]$run.window
 $app = Get-Process -Id $run.app -ErrorAction Ignore
 
 if ($Verb -eq 'stop') {
-  if ($app) { [void][W]::PostMessageW($h, 0x10, 0, 0); if (!$app.WaitForExit(6000)) { 'did not close by itself'; $app.Kill() } else { "closed" } }
+  # Closing may only hide the window, so this says first that it is meant.
+  if ($app) { [void][W]::SetPropW($h, 'BloodyStay', 0); [void][W]::PostMessageW($h, 0x10, 0, 0); if (!$app.WaitForExit(6000)) { 'did not close by itself'; $app.Kill() } else { "closed" } }
   Stop-Process -Id $run.model -ErrorAction Ignore; Remove-Item $note; Get-Content "$Trial/window.err"; exit
 }
 if (!$app) { "the window is gone"; Get-Content "$Trial/window.err"; exit 1 }
@@ -102,6 +107,9 @@ foreach ($action in $Actions) {
   switch ($name) {
     'look' { Save-Picture "$Trial/$rest.png" (1 / $k) }
     'shot' { Save-Picture "$Trial/$rest.png" 1 }
+    'close' { [void][W]::PostMessageW($h, 0x10, 0, 0); Start-Sleep -m 700; $app.Refresh() }
+    'clock' { [void][W]::PostMessageW($h, 0x8042, 1, 0x202); Start-Sleep -m 700 }
+    'seen' { if ([W]::IsWindowVisible($h)) { 'the window is there' } else { 'the window is hidden' } }
     'wait' { Start-Sleep -m ([int]$rest) }
     'hover' { Mouse 0x200 0 @a; Start-Sleep -m 150 }
     'press' { Mouse 0x200 0 @a; Mouse 0x201 1 @a; Mouse 0x202 0 @a; Start-Sleep -m 150 }

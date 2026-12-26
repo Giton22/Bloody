@@ -522,11 +522,13 @@ pub fn run_claimed(home: Home, first: Turn)
     loop {
         // Whoever closes Bloody in the middle of it finds this in the list. The end takes its place.
         keep_ended(home, Ended { bot: own.bot_id(), session: turn.session.clone(), at_ms: std.sys.Clock.wall().ns / 1000000, kind: "cut", text: "Bloody closed in the middle of it." })
+        if !turn.job.is_empty() { let _ = try job_began(own, turn.job, turn.session, std.sys.Clock.wall().ns / 1000000) }
         let started = false
         let used = Config {}
         let state = "failed"
         let unfinished = false
         let error = try {
+            if turn.by_itself && !(std.sys.Fs.exists(turn.workspace) ?? false) { fail CallFailed { why: "The folder ${turn.workspace} is not there any more." } }
             let config = bot_config(own) catch { e => fail CallFailed { why: e.explain() } }
             if turn.once is .Some(once) { config = config.for_bot(Bot { provider: once.choice.provider.clone(), base_url: once.choice.base_url.clone(), model: once.model.clone() }) }
             used = config.clone()
@@ -549,10 +551,13 @@ pub fn run_claimed(home: Home, first: Turn)
         let said = answer_of(steps)
         let quiet = turn.by_itself && std.text.ascii_lower_str(said.trim()).starts_with("nothing to report")
         if state != "done" { Board.hold_back(turn.session) }
-        if state == "stopped" || quiet { if !Board.closing() { let _ = see(home, turn.session) } } else { keep_ended(home, ending_of(own.bot_id(), turn.session, std.sys.Clock.wall().ns / 1000000, state, error, unfinished, said, turn.by_itself)) }
+        let end = ending_of(own.bot_id(), turn.session, std.sys.Clock.wall().ns / 1000000, state, error, unfinished, said, turn.by_itself)
+        // Closing Bloody stops it too, and then the job says that it was cut short.
+        if !(state == "stopped" && Board.closing()) { let _ = try job_ended(own, turn.session, if quiet { "quiet" } else if state == "stopped" { state } else { end.kind }, end.text) }
+        if state == "stopped" || quiet { if !Board.closing() { let _ = see(home, turn.session) } } else { keep_ended(home, end) }
         let next = Board.finish(turn.session, "", state == "done" && !unfinished, std.sys.Clock.wall().ns / 1000000)
         if next is .Some(waiting) {
-            turn = Turn { text: waiting.text.clone(), files: waiting.files.clone(), by_itself: false, once: .None, workspace: if waiting.folder.is_empty() { turn.workspace.clone() } else { waiting.folder.clone() }, ..turn.clone() }
+            turn = Turn { text: waiting.text.clone(), files: waiting.files.clone(), by_itself: false, job: "", once: .None, workspace: if waiting.folder.is_empty() { turn.workspace.clone() } else { waiting.folder.clone() }, ..turn.clone() }
             continue
         }
         if state == "failed" { Board.tell(own.bot_id(), turn.session, "failed", error) }
@@ -632,7 +637,7 @@ pub fn start_jobs(queue: std.sync.Channel<Turn>, home: Home, workspace: str) nee
         let own = home.of(bot.id)
         for job in claim_jobs(own, local_now()) ?? [] {
             let folder = if !job.folder.is_empty() { job.folder.clone() } else if !bot.folder.is_empty() { bot.folder.clone() } else { workspace.clone() }
-            let wrong = send(queue, home, Turn { bot: bot.id.clone(), session: if !job.into.is_empty() && has_session(own, job.into) { job.into.clone() } else { new_session_id() }, text: job.text.clone(), workspace: folder, by_itself: true })
+            let wrong = send(queue, home, Turn { bot: bot.id.clone(), session: if !job.into.is_empty() && has_session(own, job.into) { job.into.clone() } else { new_session_id() }, text: job.text.clone(), workspace: folder, by_itself: true, job: job.id.clone() })
             // It is still due then, so the next look at the clock tries again.
             if !wrong.is_empty() { let _ = try hand_back_job(own, job) }
         }

@@ -69,9 +69,10 @@ function modeItems({ whose }) {
   return list;
 }
 
-const setFolder = (whose, path) => { if (whose === "bot") saveBot(openBot().id, { folder: path }); else { S.folder = path; render(); } };
+const setFolder = (whose, path) => { if (whose === "job") { S.edit.job.folder = path; render(); } else if (whose === "bot") saveBot(openBot().id, { folder: path }); else { S.folder = path; render(); } };
 function folderItems({ whose }) {
-  const now = (whose === "bot" ? openBot().folder : S.folder).replaceAll("\\", "/"), list = [];
+  const now = (whose === "job" ? S.edit?.job?.folder ?? "" : whose === "bot" ? openBot().folder : S.folder).replaceAll("\\", "/"), list = [];
+  if (whose === "job") list.push({ title: "Its usual folder", note: `Now: ${openBot().folder || "the last one that you used"}`, on: !now, act: () => setFolder(whose, "") });
   if (whose === "bot") list.push({ title: "The last one", side: "Whatever you used before", on: !now, act: () => setFolder(whose, "") });
   for (const path of folders()) list.push({ icon: "folder", title: folderName(path), side: path, on: path.toLowerCase() === now.toLowerCase(), act: () => setFolder(whose, path) });
   list.push({ group: " ", icon: "plus", title: "Another folder", act: () => askFolder(now || S.folder, (path) => setFolder(whose, path)) });
@@ -101,7 +102,7 @@ const ITEMS = {
     const bot = openBot();
     return (S.bot?.skills ?? []).map((skill) => { const on = !bot.skills_off.includes(skill.name); return { title: skill.name, note: skill.description, on, stays: true, act: () => { const { menu } = S; saveBot(bot.id, { skills_off: on ? [...bot.skills_off, skill.name] : bot.skills_off.filter((one) => one !== skill.name) }); S.menu = menu; } }; });
   },
-  days: () => (S.edit?.job?.day ? [["once", "Once"], ...DAYS] : DAYS).map(([id, title]) => ({ title, on: S.edit?.job?.days === id, act: () => { S.edit.job.days = id; } })),
+  days: () => [...(S.edit?.job?.day ? [["once", "Once"]] : []), ...DAYS, ...(S.edit?.job?.every ? [["other", S.edit.when]] : [])].map(([id, title]) => ({ title, on: S.edit?.job?.days === id, act: () => { S.edit.job.days = id; } })),
   later: ({ turn }) => (S.talk?.later ?? []).map((day) => ({ title: day.title, side: day.when, act: () => remind({ session: S.route.id, turn, kind: "reminder", title: S.talk.title, day: day.day }) })),
   "rule-action": ({ index }) => {
     const now = S.settings.rules[index]?.action;
@@ -147,7 +148,7 @@ function place(node) {
   const box = anchor.isConnected ? anchor.getBoundingClientRect() : node.last;
   if (!box) return;
   node.last = box;
-  const wide = Math.min(WIDTH[kind] ?? 300, S.wide - 24), above = box.top - 20, below = S.high - box.bottom - 20;
+  const wide = Math.min(kind === "days" && S.edit?.job?.every ? 320 : WIDTH[kind] ?? 300, S.wide - 24), above = box.top - 20, below = S.high - box.bottom - 20;
   node.style.width = `${wide}px`;
   node.style.maxHeight = "520px";
   const want = Math.min(node.scrollHeight + [...node.children].reduce((n, kid) => n + kid.scrollHeight - kid.clientHeight, 0), 520);

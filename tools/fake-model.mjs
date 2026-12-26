@@ -8,6 +8,7 @@
 //   name my receipts        names the pictures in receipts/ of tools/seed.mjs, and leaves two alone
 //   ask: BOT TASK           gives work to another bot, several with " & " between them
 //   every day TASK          makes a job, also with "every weekday" and "every hour"
+//   cron 0 9 1 * *: TASK    makes a job for other times
 //   remember TEXT           saves a note
 //   offer NAME              offers a skill with this name
 //   fix ...                 works for a while in the project of tools/seed.mjs, and changes two files there
@@ -104,7 +105,7 @@ const papers = (results) => {
 const plan = (messages) => {
   const at = messages.findLastIndex((m) => m.role === "user");
   const content = messages[at]?.content;
-  const text = (typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join(" ")).trim();
+  const text = (typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join(" ")).trim().replace(/^It is \d\d:\d\d, and [\s\S]*?\n\n/, "");
   const done = messages.slice(at + 1).filter((m) => m.role === "assistant").length;
   const results = messages.slice(at + 1).filter((m) => m.role === "tool").map((m) => String(m.content));
   if (text.startsWith("Name this conversation")) {
@@ -124,6 +125,7 @@ const plan = (messages) => {
     if ((found = /^delete: (.+)/s.exec(text))) return { calls: [call("delete_files", { paths: found[1].split(" & "), why: "You asked for this." })] };
     if ((found = /^move: (.+)/s.exec(text))) return { calls: [call("move_files", { moves: found[1].split(" & ").map((one) => ({ from: one.split(" => ")[0], to: one.split(" => ")[1] })), why: "You asked for this." })] };
     if ((found = /^ask: (.+)/s.exec(text))) return { calls: [call("ask_bots", { errands: found[1].split(" & ").map((part) => ({ bot: part.split(" ")[0], task: part.split(" ").slice(1).join(" ") })) })] };
+    if ((found = /^cron (.+?): (.+)/s.exec(text))) return { calls: [call("add_job", { text: found[2], days: "other", at: "08:00", every: found[1] })] };
     if ((found = /^every (day|weekday|hour) (.+)/s.exec(text))) return { calls: [call("add_job", { text: found[2], days: { day: "daily", weekday: "weekdays", hour: "hourly" }[found[1]], at: "08:00" })] };
     if ((found = /^read: (.+)/s.exec(text))) return { calls: found[1].split("\n")[0].split(" & ").map((path) => call("read_document", { path })) };
     if ((found = /^offer (\S+)/.exec(text))) return { calls: [call("offer_skill", { name: found[1], description: "When a release is due.", body: "1. Read `CHANGELOG.md` and the commits since the last tag.\n2. Group them: **New**, **Better**, **Fixed**.\n3. Write one line for each, in plain words.\n4. Leave out what nobody can see.\n5. Show the text before you publish anything.\n6. Wait for a yes.\n7. Publish it." })] };

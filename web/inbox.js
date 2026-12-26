@@ -15,33 +15,39 @@ function wants({ question: q }) {
   return "asks";
 }
 
+/** What happened, in a few words that begin with the bot. */
+export function matterTitle(one) {
+  const { name } = mate(one.bot).bot;
+  return { approval: () => `${name} ${wants(one.ask)}`, question: () => `${name} asks you`, failed: () => `${name} could not finish`, paused: () => `${name} ran out of steps`, cut: () => `${name} was cut short`, held: () => `Your message to ${name} was not sent` }[one.kind]?.() ?? one.title;
+}
+
 const row = (one, sign, name, about, ...kids) => h("article.matter", { key: `${one.kind}-${one.session}-${one.ask?.id ?? one.number}`, class: one.kind },
   h("div.sign-of", {}, sign), h("div.inside", {}, h("header", {}, h("h3.cut", {}, name), h("small.cut", {}, [about, one.at_ms && ago(one.at_ms)].filter(Boolean).join(" · "))), kids));
 const open = (one) => button({ class: "word open", onclick: () => goSession(one.owner, one.session) }, "Open", icon("right", 13));
 
 function approval(one, first) {
   const { bot } = mate(one.bot), { ask } = one, q = ask.question, diff = q.diff.lines.length > 0, said = wants(ask);
-  return row(one, face(bot.shape, 30, "asks"), `${bot.name} ${said}`, one.title, said === "asks" && h("p", {}, q.title), q.why && h("p", {}, q.why), diff ? h("div.change", {}, diffView(q.diff)) : q.items.length ? itemList(q) : q.detail && h("pre", {}, q.detail),
+  return row(one, face(bot.shape, 30, "asks"), matterTitle(one), one.title, said === "asks" && h("p", {}, q.title), q.why && h("p", {}, q.why), diff ? h("div.change", {}, diffView(q.diff)) : q.items.length ? itemList(q) : q.detail && h("pre", {}, q.detail),
     h("div.facts", {}, diff && h("span.add", {}, `+${q.diff.added}`), diff && q.diff.removed > 0 && h("span.del", {}, `−${q.diff.removed}`), q.sum && h("span.sum", {}, q.sum), q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), q.note && h("span", {}, icon("undo", 14), q.note), q.because && !(q.note && q.because.startsWith("This bot asks")) && h("span", {}, icon("shield", 14), q.because)),
     h("div.acts", {}, button({ class: "small yes", onclick: () => answerMatter(one, "once") }, answers(ask), first && !phone() && h("kbd", {}, "Ctrl Enter")), small(q.no || "Don’t", () => answerMatter(one, "no")), one.like && word(`Always allow “${one.like}” here`, () => answerMatter(one, "like")), h("span.grow"), open(one)));
 }
 
 function question(one) {
   const { bot } = mate(one.bot), text = S.replies[one.session] ?? "";
-  return row(one, face(bot.shape, 30, "done"), `${bot.name} asks you`, one.title, h("p.said-so", {}, one.text),
+  return row(one, face(bot.shape, 30, "done"), matterTitle(one), one.title, h("p.said-so", {}, one.text),
     h("form.reply", { onsubmit: (event) => { event.preventDefault(); replyTo(one); } }, h("input", { value: text, placeholder: `Answer ${bot.name}`, "aria-label": `Answer ${bot.name}`, autocomplete: "off", enterkeyhint: "send", oninput: (event) => { S.replies[one.session] = event.target.value; render(); } }), text.trim() ? button({ class: "small main", type: "submit" }, "Send") : !phone() && h("kbd", {}, "Enter")),
     h("div.acts", {}, h("span.grow"), word("Mark seen", () => seeMatter(one)), open(one)));
 }
 
 function failed(one) {
   const { bot } = mate(one.bot), key = /key/i.test(one.text), other = one.other, again = one.happened ? "Continue" : "Try again";
-  return row(one, face(bot.shape, 30, "stuck"), `${bot.name} could not finish`, one.title, h("p", {}, [one.text || "Nobody said why.", one.happened].filter(Boolean).join(" ")),
+  return row(one, face(bot.shape, 30, "stuck"), matterTitle(one), one.title, h("p", {}, [one.text || "Nobody said why.", one.happened].filter(Boolean).join(" ")),
     h("div.acts", {}, key && small("Change key", () => goSettings("models"), true), other && small(`${again} with ${modelName({ provider: other.choice.provider, base_url: other.choice.base_url }, other.model)}`, () => retry(one, other), !key), small(again, () => retry(one), !key && !other), h("span.grow"), word("Mark seen", () => seeMatter(one)), open(one)));
 }
 
-const paused = (one) => row(one, face(mate(one.bot).bot.shape, 30, one.kind === "cut" ? "idle" : "done"), `${mate(one.bot).bot.name} ${one.kind === "cut" ? "was cut short" : "ran out of steps"}`, one.title, h("p", {}, [one.text, one.happened].filter(Boolean).join(" ")), h("div.acts", {}, small("Go on", () => replyTo(one, "Go on."), true), h("span.grow"), word("Mark seen", () => seeMatter(one)), open(one)));
+const paused = (one) => row(one, face(mate(one.bot).bot.shape, 30, one.kind === "cut" ? "idle" : "done"), matterTitle(one), one.title, h("p", {}, [one.text, one.happened].filter(Boolean).join(" ")), h("div.acts", {}, small("Go on", () => replyTo(one, "Go on."), true), h("span.grow"), word("Mark seen", () => seeMatter(one)), open(one)));
 
-const held = (one) => row(one, face(mate(one.bot).bot.shape, 30, "idle"), `Your message to ${mate(one.bot).bot.name} was not sent`, one.title, h("p.said-so", {}, one.text), h("div.acts", {}, small("Send now", () => sendHeld(one), true), small("Leave it out", () => dropHeld(one)), h("span.grow"), open(one)));
+const held = (one) => row(one, face(mate(one.bot).bot.shape, 30, "idle"), matterTitle(one), one.title, h("p.said-so", {}, one.text), h("div.acts", {}, small("Send now", () => sendHeld(one), true), small("Leave it out", () => dropHeld(one)), h("span.grow"), open(one)));
 
 const done = (one) => row(one, one.by_itself ? icon("clock", 22) : face(mate(one.bot).bot.shape, 30, "done"), one.title, one.by_itself ? `${mate(one.bot).bot.name}, by itself` : mate(one.bot).bot.name, one.text && h("p", {}, one.text), h("div.acts", {}, small("Open", () => goSession(one.owner, one.session)), word("Mark seen", () => seeMatter(one))));
 

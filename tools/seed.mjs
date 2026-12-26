@@ -57,6 +57,7 @@ const session = (bot, title, asked, answered, ago, steps = [], state = "done", b
     { speaker: "Note", at_ms: at, title },
   ];
   put(join(bot === "bloody" ? home : join(home, "bots", bot), "sessions", `${id}.jsonl`), lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
+  return { session: id, ran_ms: at - 48000 };
 };
 const month = [22, 48, 31, 9, 4, 58, 76, 40, 63, 28, 6, 12, 44, 92, 70, 36, 55, 8, 3, 47, 66, 118];
 const looked = [
@@ -79,17 +80,20 @@ session("bloody", "Why is startup slow", "Why does the window take so long to sh
 session("bloody", "Name the settings page", "Find a better name for the page with the settings.", "Settings is the best name. People look for that word, so I kept it and changed the one link that said Preferences.", 4 * day, [tool("search_files", "Preferences", 100), tool("edit_file", "web/app.js", 30, { added: 1, removed: 1 })]);
 session("bloody", "Plan the January trip", "Plan three days in Vienna in January.", "Here is a plan with short walks, because it will be cold.\n\n- **Friday**: arrive, coffee, the old town\n- **Saturday**: two museums that are next to each other\n- **Sunday**: the palace, then the train", 6 * day, [], "done", month.slice(14, 22).map((count, i) => [13 - i, count]));
 session("bloody", "Compare two monitors", "Which of these two monitors is better for text?", "The 27 inch one. It has more pixels per inch, so letters are sharper.", 14 * day, [], "failed", month.slice(0, 14).map((count, i) => [27 - i, count]));
-session("patch", "Check against Blood 0.0.23", "Does the project still build with Blood 0.0.23?", "Yes. Two warnings are new, and both are about unused names.", 4 * hour, [tool("run_command", "blood check core cli gateway desktop", 21000, { output: "ok: check" })]);
+const built = session("patch", "Check against Blood 0.0.23", "Does the project still build with Blood 0.0.23?", "Yes. Two warnings are new, and both are about unused names.", 4 * hour, [tool("run_command", "blood check core cli gateway desktop", 21000, { output: "ok: check" })]);
 session("patch", "Errors in the middle of a stream", "What happens if the provider fails halfway through an answer?", "The text so far stays, and the reason stands below it.", 5 * day);
 session("patch", "Faster builds", "Make the builds faster.", "Building one program at a time is faster than all at once, because they share the same store.", 23 * day);
 session("scout", "What changed in Blood 0.0.23", "What is new in Blood 0.0.23?", "Three things matter for this project:\n\n1. Views can be borrowed for longer.\n2. The window redraws only what changed.\n3. Builds are about a third faster.", hour);
 session("scout", "Compare session formats", "How do other tools store their sessions?", "Most write one line per message, so the session file is one line per message here too.", 9 * day);
 
+// They ran already, so none starts by itself while somebody looks around.
+const today = `${date(0)} 23:59`;
 put(join(home, "jobs.json"), [
-  { id: "a1", text: "Look at the open pull requests and tell me which ones wait for me", days: "weekdays", at: 510, on: true, folder: work },
+  { id: "a1", text: "Look at the open pull requests and tell me which ones wait for me", days: "weekdays", at: 510, on: true, folder: work, last: today },
   { id: "a2", text: "Say if a disk is almost full", days: "sun", at: 1080, on: false },
 ]);
-put(join(home, "bots", "patch", "jobs.json"), [{ id: "b1", text: "Run the tests and tell me only if one fails", days: "weekdays", at: 480, on: true, folder: work }]);
+put(join(home, "bots", "patch", "jobs.json"), [{ id: "b1", text: "Run the tests and tell me only if one fails", days: "weekdays", at: 480, on: true, folder: work, last: today, ...built, outcome: "done", said: "Two warnings are new, and both are about unused names." },
+  { id: "b2", text: "Look for files that grew a lot", days: "other", every: "0 9 1 * *", on: true, last: today, session: "", ran_ms: now - 26 * day, outcome: "failed", said: "The provider's rate limit was reached. Try again in a moment." }]);
 put(join(home, "bots", "patch", "memory", "MEMORY.md"), `- Builds must run one after another, or they stop each other (${date(day)})\n- Blood tests run per folder, the whole suite takes too long (${date(24 * day)})\n`);
 put(join(home, "memory", "MEMORY.md"), `- The build folder can be deleted, it is made again (${date(day)})\n- Settings is called Settings (${date(4 * day)})\n`);
 

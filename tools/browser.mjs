@@ -120,7 +120,7 @@ if (verb === "open") {
   rmSync(place, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   mkdirSync(place, { recursive: true });
   const [address, size = "1280x820"] = rest;
-  const child = spawn(EDGE, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${join(place, "profile")}`, "--no-first-run", "--disable-extensions", "--hide-scrollbars", `--window-size=${size.split("@")[0].replace("x", ",")}`, "about:blank"], { detached: true, stdio: "ignore" });
+  const child = spawn(EDGE, ["--headless=new", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${join(place, "profile")}`, "--no-first-run", "--disable-extensions", "--hide-scrollbars", `--window-size=${size.split("@")[0].replace("x", ",")}`, "about:blank"], { detached: true, stdio: "ignore" });
   child.unref();
   const file = join(place, "profile", "DevToolsActivePort");
   for (let i = 0; i < 100 && !existsSync(file); i++) await sleep(100);

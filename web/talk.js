@@ -1,7 +1,7 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ago, agoWords, area, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
 import { S, again, edit, fork, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, suggest, takeOffer, openSource, saveAs, shrink, toCalendar, remind, dropPlan } from "/app.js";
-import { inboxRow } from "/inbox.js";
+import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
 
 // ---------- The field for messages
@@ -99,10 +99,18 @@ function gist(one) {
 /** Work of a bot in the sessions of others: [the turn, whose session, its title]. */
 export const helps = (bot) => S.running.filter((turn) => turn.bot === bot && (info(turn.session)?.bot ?? bot) !== bot).map((turn) => [turn, mate(info(turn.session).bot).bot, info(turn.session).title]);
 
-function pickUp(row, most) {
+/** What the bots did while nobody looked: the end of jobs, questions, and what went wrong. */
+const awayNews = () => matters().filter((one) => one.kind !== "held");
+function away(news, shown) {
+  return h("div.again.away", { key: "away" }, h("div.over", {}, h("h2.grow", {}, "While you were away"), button({ class: "word", onclick: goWaiting }, news.length > shown ? `See all ${news.length}` : "See all")),
+    news.slice(0, shown).map((one) => { const { bot } = mate(one.bot), mood = { approval: "asks", failed: "stuck", cut: "idle" }[one.kind] ?? "done"; return button({ key: `${one.kind}-${one.session}`, class: "pick", onclick: () => goSession(one.owner, one.session) }, h("span.sign-of", {}, one.by_itself && one.kind === "done" ? icon("clock", 16) : face(bot.shape, 20, mood)), h("b.cut", {}, matterTitle(one)), h("span.what.cut", {}, one.kind === "approval" ? (one.ask.question.kind === "run" ? one.ask.question.detail : one.title) : one.text), one.kind === "approval" && h("i.dot"), h("small", {}, one.at_ms ? ago(one.at_ms) : "")); }));
+}
+
+function pickUp(row, most, told = []) {
   const others = helps(row.bot.id);
   if (!row.sessions.length && !others.length) return h("div.again", {}, h("div.over", {}, "Something to begin with"), (IDEAS[row.bot.job] ?? ["Look around this folder and tell me what is in it", "Find files that I can delete", "Remember how I like to work"]).map((idea) => button({ class: "pick", onclick: () => suggest(idea) }, h("b", {}, idea))));
-  const steps = row.days.reduce((a, b) => a + b, 0), order = [...row.sessions.filter((one) => turnOf(one.id)), ...row.sessions.filter((one) => !turnOf(one.id))];
+  const steps = row.days.reduce((a, b) => a + b, 0), fresh = row.sessions.filter((one) => !told.includes(one.id)), order = [...fresh.filter((one) => turnOf(one.id)), ...fresh.filter((one) => !turnOf(one.id))];
+  if (!order.length && !others.length) return undefined;
   return h("div.again", {}, h("div.over", {}, h("span.grow", {}, "Pick up again"), steps > 0 && `28 days, ${count(steps, "step")}`),
     others.map(([turn, owner, title]) => button({ key: `help-${turn.session}`, class: `pick ${turn.asks ? "asks" : ""}`, onclick: () => goSession(owner.id, turn.session) }, h("b.cut", {}, `For ${owner.name}`), h("span.what.cut", {}, turn.asks || title), h("i.dot"), h("small", {}, turn.asks ? "Asks" : lasts(turn.began_ms)))),
     order.slice(0, Math.max(most - others.length, 0)).map((one) => { const { turn, what, note } = gist(one); return button({ key: one.id, class: `pick ${turn?.asks ? "asks" : ""}`, onclick: () => goSession(row.bot.id, one.id) }, h("b.cut", {}, one.title), h("span.what.cut", {}, what), turn && h("i.dot"), h("small", {}, note)); }));
@@ -112,10 +120,10 @@ export function start() {
   const row = mate(S.route.bot), steps = row.days.reduce((a, b) => a + b, 0), wide = S.wide - (S.side ? 264 : 16), high = S.high - 16;
   const deep = Math.min(Math.max(262 + (high - 804) * 0.55, 116), 380);
   const days = [...(steps ? row.days : quiet(28, 19)), 0], small = wide < 568;
-  const room = high - deep - 104 - 82 - 122 - 70;
+  const news = awayNews(), all = high - deep - 104 - 82 - 122 - 70, shown = Math.min(news.length, 3, Math.max(Math.floor(all / 40), 0)), room = all - (shown && 54 + 40 * shown);
   return h("div.start", { key: `start-${row.bot.id}` }, drips(wide, deep, days, { shape: row.bot.shape, mood: "idle", size: 84, key: "drips" }),
     !S.side && h("div.show-side", {}, iconButton("side", "Show the sidebar, Ctrl B", () => { S.side = true; render(); })),
-    h("div.column", { style: `padding-top: ${deep + 104}px` }, h("h1", { class: small ? "smaller" : "" }, "What needs doing?"), composer(true), room >= 40 && pickUp(row, Math.min(Math.floor(room / 40), 5))));
+    h("div.column", { style: `padding-top: ${deep + 104}px` }, h("h1", { class: small ? "smaller" : "" }, "What needs doing?"), composer(true), shown > 0 && away(news, shown), room >= 40 && pickUp(row, Math.min(Math.floor(room / 40), 5), news.slice(0, shown).map((one) => one.session))));
 }
 
 /** A phone begins with every bot. */

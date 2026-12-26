@@ -368,7 +368,7 @@ async function pulse() {
     if (S.route.page === "waiting" && !document.hidden) continue;
     ring(item);
   }
-  if (touched) await sync(); else if (stale) await loadHome();
+  if (touched) await sync(); else if (stale) { await loadHome(); if (S.route.page === "bot") await loadBot(); }
   const open = S.route.page === "talk" && S.route.id;
   if (open && (turnOf(open) || S.talk?.busy || S.sent)) await loadTalk(S.talk ? Math.max(S.talk.count - 1, S.talk.from) : undefined);
 }

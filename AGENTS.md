@@ -17,7 +17,9 @@
 10. `offer_date` keeps an event or a reminder in `plans.json` until the person decides. A reminder is a job with the days "once" that goes on `into` its session.
 11. `core/inbox.blood` makes the list of what waits for the person. A turn leaves a file in `ended/` when it begins, which says that it was cut short, and its end takes the place of that. `see` removes the file when somebody looks, so every front end agrees on what is new. `Turn.once` gives one turn another model than the settings say. A failed turn that already changed files or ran commands is never sent again: `retry_turn` goes on from there, and `TurnView.happened` says what was done.
 
-`core/bots.blood` has the bots, `core/jobs.blood` what they do by themselves. A `Home` opened with `of(bot)` points at the files of that bot.
+`core/jobs.blood` has what bots do by themselves. `slot_of` names the last time a job was due, and `last` the one it ran for, so a missed job runs once and a day whose clock changes runs none twice. A job with the days "other" keeps a cron line in `every`, which the person reads in words and never has to write. Its turn carries `Turn.job`, and `job_began` and `job_ended` keep what came out of it.
+
+`core/bots.blood` has the bots. A `Home` opened with `of(bot)` points at the files of that bot.
 
 ## Models and keys
 
@@ -33,6 +35,7 @@
 - `state.blood` holds the state and the messages, `actions.blood` answers them, and the other files only draw. Slow things go through `chores.blood`.
 - `items.blood` says what the menus and the search offer. The keyboard and the pointer use the same list.
 - `frame.blood` holds the Windows calls. Bloody draws its own title bar, and what takes clicks at the top has to be told to `keep_clear`. Other systems keep their bar.
+- With `Config.tray`, `WM_CLOSE` hides the window and Bloody goes on next to the clock. A second start finds the first by `sign_window` and shows it with `wake_other`.
 - `bloody-desktop` has no terminal, so printed text is lost. Show a start-up error with `report`.
 - `porch.blood` runs the gateway inside the window while Web access is on. After a change in the window call `touch`, so that browsers hear of it.
 

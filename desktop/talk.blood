@@ -33,7 +33,7 @@ priv fn draw_composer(mut v: ui.View<Msg>, s: State, t: Ink, wide: f32, least: u
             let tight = wide < 560.0
             v.row("left", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
                 chip(mut v, "attach", t, .Clip, if tight { "" } else { "Attach" }, 60.0, .Mention, false)
-                chip(mut v, "folder", t, .Folder, if wide < 480.0 { "" } else { folder_name(s.folder) }, if tight { 90.0 } else { 150.0 }, .Folder(false), true)
+                chip(mut v, "folder", t, .Folder, if wide < 480.0 { "" } else { folder_name(s.folder) }, if tight { 90.0 } else { 150.0 }, .Folder(.Here), true)
                 chip(mut v, "mode", t, .Shield, if tight { "" } else { bloody.approvals_name(config.approvals) }, 110.0, .Mode(.Open), true)
             }
             v.space()
@@ -126,13 +126,49 @@ priv fn draw_start(mut v: ui.View<Msg>, s: State, t: Ink, wide: f32, high: f32) 
         }
         v.col("composer-place", ui.Box { w: .Fixed(left + column + 12.0), pad: around(left - 12.0, top + (if column < 520.0 { 62.0 } else { 82.0 }), 0.0, 0.0) }) { mut v =>
             v.col("field", ui.Box { pad: sides(12.0) }) { mut v => draw_composer(mut v, s, t, column, 2) }
-            draw_again(mut v, s, mate, steps, t, column, high - top - 82.0 - 122.0)
+            let room = high - top - 82.0 - 122.0
+            let news = [one.clone() for one in s.waiting_list() if one.kind != "held"]
+            let shown = std.num.min(news.len(), if room < 110.0 { 0 } else { std.num.min(((room - 70.0) / 40.0).to_u64(), 3) })
+            if shown > 0 { draw_away(mut v, s, news, shown, t, column); room -= 54.0 + 40.0 * shown.to_f32() }
+            draw_again(mut v, s, mate, steps, t, column, room, [one.session.clone() for one in news[0..shown]])
         }
     }
 }
 
-/// The latest sessions, with what came of them.
-priv fn draw_again(mut v: ui.View<Msg>, s: State, mate: Mate, steps: u64, t: Ink, column: f32, room: f32) {
+/// What the bots did while nobody looked: the end of jobs, questions, and what went wrong.
+priv fn draw_away(mut v: ui.View<Msg>, s: State, news: Vec<bloody.Matter>, shown: u64, t: Ink, column: f32) {
+    v.row("away", ui.Box { h: .Fixed(54.0), align: .Center, pad: around(12.0, 22.0, 4.0, 2.0) }) { mut v =>
+        v.text("label", "While you were away", v.style(words(13.0, REGULAR, t.muted)))
+        v.describe_heading()
+        v.space()
+        plain_word(mut v, "all", if news.len() > shown { "See all ${news.len()}" } else { "See all" }, t, .GoWaiting)
+    }
+    v.col("news", ui.Box { w: .Fixed(column + 24.0) }) { mut v =>
+        for i in 0..shown {
+            let one = news[i]
+            let bot = s.mate(one.bot).bot
+            let ask = one.kind == "approval"
+            v.row_at("news", i, ui.Box { h: .Fixed(40.0), gap: 12.0, align: .Center, style: v.style(press(t, .None, t.card, 10.0, 12.0)) }) { mut v =>
+                v.on_click(.GoSession { bot: one.owner.clone(), id: one.session.clone() })
+                v.row("sign", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center }) { mut v =>
+                    if one.by_itself && one.kind == "done" { sign(mut v, "icon", .Clock, 16.0, t.second) }
+                    else { face(mut v, "face", t, 20.0, bot.shape, match one.kind { "approval" => .Asks, "failed" => .Stuck, "cut" => .Idle, _ => .Done }) }
+                }
+                let title = fit(mut v, matter_title(one, bot.name), font(15.0, MEDIUM), column * 0.5)
+                v.text("title", title, v.style(words(15.0, MEDIUM, t.ink)))
+                let note = if one.at_ms > 0 { bloody.ago(s.now_ms, one.at_ms, s.zone_ms) } else { "" }
+                let what = if one.ask is .Some(open) { if open.question.kind == "run" { bloody.one_line(open.question.detail, 200) } else { one.title.clone() } } else { one.text.clone() }
+                line(mut v, "what", what, words(15.0, REGULAR, t.muted), column - v.measure_text(title, font(15.0, MEDIUM)) - v.measure_text(note, font(13.0, REGULAR)) - 72.0)
+                v.space()
+                if ask { dot(mut v, "dot", 10.0, t.red) }
+                v.text("note", note, v.style(words(13.0, REGULAR, t.muted)))
+            }
+        }
+    }
+}
+
+/// The latest sessions, with what came of them. `told` are the ones that stand above already.
+priv fn draw_again(mut v: ui.View<Msg>, s: State, mate: Mate, steps: u64, t: Ink, column: f32, room: f32, told: Vec<str>) {
     let helps = s.helps(mate.bot.id)
     if mate.sessions.is_empty() && helps.is_empty() { draw_ideas(mut v, mate.bot, t, column, room); return }
     let rows = std.num.min(((room - 70.0) / 40.0).floor(), 5.0)
@@ -143,8 +179,9 @@ priv fn draw_again(mut v: ui.View<Msg>, s: State, mate: Mate, steps: u64, t: Ink
         if steps > 0 { v.text("steps", "28 days, ${thousands(steps)} ${if steps == 1 { "step" } else { "steps" }}", v.style(words(13.0, REGULAR, t.muted))) }
     }
     // What waits for the person comes first.
-    let order = [info.clone() for info in mate.sessions if s.turn_of(info.id) is .Some(_)]
-    for info in mate.sessions { if s.turn_of(info.id) is .None { order.push(info.clone()) } }
+    let order = [info.clone() for info in mate.sessions if s.turn_of(info.id) is .Some(_) && !told.contains(info.id)]
+    for info in mate.sessions { if s.turn_of(info.id) is .None && !told.contains(info.id) { order.push(info.clone()) } }
+    if order.is_empty() && helps.is_empty() { return }
     v.col("rows", ui.Box { w: .Fixed(column + 24.0) }) { mut v =>
         // Its work for others is in their sessions.
         for i in 0..helps.len() {
