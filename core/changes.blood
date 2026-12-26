@@ -127,6 +127,11 @@ pub fn load_changes(home: Home, session: str) -> Vec<Change> needs { std.sys.Fs 
     std.json.decode<Vec<Change>>(text) ?? []
 }
 
+priv fn save_changes(home: Home, session: str, list: Vec<Change>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(home.changes_dir())?
+    std.sys.Fs.write_atomic(changes_path(home, session)?, std.json.encode(list))?
+}
+
 /// Remembers a file before a turn writes `after` to it. Only the first version of each turn counts.
 pub fn note_change(home: Home, session: str, turn: i64, path: str, before: Option<str>, after: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let list = load_changes(home, session)?
@@ -135,8 +140,7 @@ pub fn note_change(home: Home, session: str, turn: i64, path: str, before: Optio
         if list[i].path == path && list[i].turn == turn { list[i].after = after.clone(); known = true }
     }
     if !known { list.push(Change { path: path.clone(), existed: before is .Some(_), before: before.clone() ?? "", after: after.clone(), turn }) }
-    std.sys.Fs.make_dir_all(home.changes_dir())?
-    std.sys.Fs.write_atomic(changes_path(home, session)?, std.json.encode(list))?
+    save_changes(home, session, list)?
 }
 
 /// The part of `path` below `folder`, with `/` between names, or all of it.
@@ -176,30 +180,30 @@ pub fn list_changes(home: Home, session: str, folder: str) -> Vec<FileChange> ne
 }
 
 /// Puts one file, or all of them if `path` is "", back to what it was before the session, or before one turn
-/// of it. A file that somebody changed since, or that cannot be read, stays as it is. Returns the paths that stayed.
-pub fn undo_changes(home: Home, session: str, path: str, turn: i64 = 0) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+/// of it. With `later` it takes back that turn and all after it. A file that somebody changed since, or that cannot be read, stays as it is. Returns the paths that stayed.
+pub fn undo_changes(home: Home, session: str, path: str, turn: i64 = 0, later: bool = false) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let all = load_changes(home, session)?
     let stayed: Vec<str> = []
     let seen: Vec<str> = []
     let undone: Vec<bool> = [false for _ in all]
     for i in 0..all.len() {
         let change = all[i]
-        if (!path.is_empty() && change.path != path) || (turn != 0 && change.turn != turn) || seen.contains(change.path) { continue }
+        if (!path.is_empty() && change.path != path) || (if later { change.turn < turn } else { turn != 0 && change.turn != turn }) || seen.contains(change.path) { continue }
         seen.push(change.path.clone())
         let last = i
         for k in i..all.len() { if all[k].path == change.path { last = k } }
         let safe = match look_at(change.path) {
             // A later turn may have built on what this one did.
-            .Text(text) => text == change.before || (text == all[last].after && (turn == 0 || last == i)),
+            .Text(text) => text == change.before || (text == all[last].after && (turn == 0 || later || last == i)),
             .Gone => true,
             .Unreadable => false,
         }
         if !safe { stayed.push(change.path.clone()); continue }
         if change.existed { std.sys.Fs.write_atomic(change.path, change.before)? }
         else if look_at(change.path) is .Text(_) { std.sys.Fs.remove(change.path)? }
-        for k in i..all.len() { if all[k].path == change.path && (turn == 0 || k == i) { undone[k] = true } }
+        for k in i..all.len() { if all[k].path == change.path && (turn == 0 || later || k == i) { undone[k] = true } }
     }
     let kept = [all[i].clone() for i in 0..all.len() if !undone[i]]
-    std.sys.Fs.write_atomic(changes_path(home, session)?, std.json.encode(kept))?
+    save_changes(home, session, kept)?
     stayed
 }

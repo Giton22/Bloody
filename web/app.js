@@ -122,7 +122,7 @@ export const busy = () => Boolean(S.talk?.busy || (S.sent && S.route.id));
  * its own for it. `held` says that we are on such a step, `leaving` that we are on the way off it.
  */
 let held = Boolean(history.state?.over), leaving = 0, after_leaving;
-const over = () => phone() && Boolean((S.menu && S.menu.kind !== "mention") || S.palette || S.ask || S.draft || S.skill || S.source || S.drawer || S.edit?.kind === "rename" || (S.showChanges && S.route.id));
+const over = () => phone() && Boolean((S.menu && S.menu.kind !== "mention") || S.palette || S.ask || S.draft || S.skill || S.source || S.rewind || S.drawer || S.edit?.kind === "rename" || (S.showChanges && S.route.id));
 function hold() {
   if (leaving || S.locked) return;
   if (over() && !held) { history.pushState({ over: true }, "", location.hash); held = true; }
@@ -136,7 +136,7 @@ function popped() {
   if (was && !held && over()) { closeTop(); render(); return; }
   S.menu = S.palette = S.ask = undefined;
   if (S.draft) closeDraft();
-  S.skill = S.source = undefined;
+  S.skill = S.source = S.rewind = undefined;
   arrive();
 }
 
@@ -394,14 +394,16 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
   if (!hasModel()) return false;
   const own = text === S.text.trim(), { bot, id } = S.route, waits = busy(), redo = own ? S.redo : undefined, { talk } = S;
   again ||= Boolean(redo && !redo.waited);
+  // It takes the place of this message and of everything after it.
+  const from = again && talk ? (redo?.turn ?? talk.turns.at(-1)?.at_ms) : 0, back = again && !waits ? filesSince(from) : [];
   if (own) { S.text = redo?.text ?? ""; S.files = redo?.files ?? []; S.redo = undefined; if (redo) S.folder = redo.folder; keepDraft(); }
   // The last message and what came of it make room for the new one.
-  if (again && talk && !waits) S.talk = { ...talk, turns: talk.turns.slice(0, -1) };
+  if (again && talk && !waits) S.talk = { ...talk, turns: talk.turns.filter((turn) => turn.at_ms < from) };
   if (!waits) S.sent = { id, text: text || `Look at ${files.length === 1 ? "this file" : "these files"}.`, files, at_ms: Date.now() };
   S.follow = true;
   render();
   let done;
-  try { done = await call("/api/do/send", { bot, session: id, text, files: plain(files), folder, number: redo?.waited ?? 0, again }); }
+  try { done = await call("/api/do/send", { bot, session: id, text, files: plain(files), folder, number: redo?.waited ?? 0, again, turn: from }); }
   catch (problem) {
     S.sent = undefined;
     if (S.route.id !== id || S.route.bot !== bot) { complain(problem.message); return false; }
@@ -413,6 +415,7 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
   }
   write("folder", S.folder);
   if (S.sent) S.sent.id = done.id;
+  if (back.length) tell(`Put ${some(back)} back first`);
   if (!id && S.route.bot === bot && !S.route.id) go(`/${bot}/s/${done.id}`); else loadTalk();
   loadHome().catch(() => {});
   return true;
@@ -475,7 +478,56 @@ export async function sendWaiting(id) {
 }
 export const focusWrite = () => { render(); requestAnimationFrame(() => { const node = document.getElementById("write"); node?.focus(); node?.setSelectionRange(node.value.length, node.value.length); }); };
 export const again = () => { const last = S.talk?.turns.at(-1); if (last && !busy()) send(last.text, last.files, true); };
-export const editLast = () => { const last = S.talk?.turns.at(-1); if (last && !S.redo) change(last.text, last.files, {}); };
+export async function edit(turn) {
+  if (S.redo) await cancelRedo();
+  const last = S.talk?.turns.at(-1)?.id === turn.id, back = filesSince(turn.at_ms);
+  change(turn.text, turn.files, { turn: turn.at_ms, says: `Replaces ${last ? "your last message and its answer" : "this message and everything after it"}${back.length ? `, and puts ${some(back)} back` : ""}` });
+}
+
+// ---------- Going back
+
+const nameOf = (path) => path.replaceAll("\\", "/").split("/").pop();
+const some = (files) => (files.length === 1 ? nameOf(files[0]) : `${files.length} files`);
+/** The files that this turn and those after it changed. */
+export const filesSince = (at) => (S.talk?.changed ?? []).filter((file) => file.turns.some((turn) => turn >= at)).map((file) => file.path);
+export const keptName = () => `${S.talk.title.replace(/ · before rewind$/, "")} · before rewind`;
+/** Goes back to before a message. It asks only if files change with it. */
+export async function rewind(turn, sure = false) {
+  if (!sure && filesSince(turn.at_ms).length) { S.rewind = turn; render(); return; }
+  S.rewind = undefined;
+  if (S.redo) await cancelRedo();
+  const { bot, id } = S.route, done = await act("rewind", { bot, session: id, turn: turn.at_ms });
+  if (!done) return;
+  await loadTalk();
+  loadHome().catch(() => {});
+  if (S.route.id !== id) return;
+  const free = !S.text.trim() && !S.files.length;
+  if (free) { S.text = done.text; S.files = done.files; S.folder = done.folder || S.folder; }
+  S.follow = true;
+  focusWrite();
+  tell(`Went back${done.restored.length ? `, ${some(done.restored)} ${done.restored.length === 1 ? "is" : "are"} as before` : ""}${done.left.length ? `. ${some(done.left)} ${done.left.length === 1 ? "was" : "were"} changed since and ${done.left.length === 1 ? "stays" : "stay"}` : ""}`, async () => {
+    if (!(await act("return", { bot, session: id, old: done.id }))) return;
+    if (S.route.id === id && free && S.text === done.text) { S.text = ""; S.files = []; }
+    await loadHome();
+    if (S.route.id === id) loadTalk();
+  });
+}
+/** Goes on from before a message in a second session. The first one stays as it is. */
+export async function fork(turn) {
+  const { bot, id } = S.route, done = await act("fork", { bot, session: id, turn: turn.at_ms });
+  if (!done) return;
+  await loadHome();
+  if (done.id) goSession(bot, done.id); else goBot(bot);
+  tell("Forked. Both sessions work on the same files");
+  bringBack({ text: turn.text, files: turn.files });
+}
+/** Shows every step of a turn, and what it changed. */
+export function review(turn) {
+  S.unfolded.add(`${turn.id}-work`);
+  if (S.talk.changed.some((file) => file.turns.includes(turn.at_ms))) { S.showChanges = true; S.openedChanges = false; S.file = ""; loadChanges(); }
+  S.follow = false;
+  render();
+}
 export const earlier = async () => { const log = document.getElementById("log"), below = log.scrollHeight - log.scrollTop; await loadTalk(Math.max(0, S.talk.from - 30)); requestAnimationFrame(() => requestAnimationFrame(() => (log.scrollTop = log.scrollHeight - below))); };
 export function unfold(id) { if (!S.unfolded.delete(id)) S.unfolded.add(id); S.follow = false; S.atEnd = false; render(); }
 
@@ -499,7 +551,7 @@ export async function replyTo(one, words) {
   if (!text) return;
   if (await work(one, "send", { text, folder: folderOf(one) }, `Sent to ${mate(one.bot).bot.name}`)) delete S.replies[one.session];
 }
-export const retry = (one, other) => work(one, "retry", other ? { ...other.choice, model: other.model } : {}, other ? `Trying again with ${modelName(other.choice, other.model)}` : "Trying again");
+export const retry = (one, other) => work(one, "retry", other ? { ...other.choice, model: other.model } : {}, other ? `${one.happened ? "Goes on" : "Trying again"} with ${modelName(other.choice, other.model)}` : one.happened ? `${mate(one.bot).bot.name} goes on` : "Trying again");
 export const seeMatter = (one) => work(one, "seen", {});
 export async function seeAll() { S.home.matters = S.home.matters.filter((one) => one.kind !== "done"); render(); await act("seen"); loadHome().catch(() => {}); }
 export async function dropHeld(one) {
@@ -736,6 +788,7 @@ function closeTop() {
   else if (S.ask) S.ask = undefined;
   else if (S.draft) closeDraft();
   else if (S.source) S.source = undefined;
+  else if (S.rewind) S.rewind = undefined;
   else if (S.skill) S.skill = undefined;
   else if (S.edit) S.edit = undefined;
   else if (S.drawer) S.drawer = false;
@@ -810,14 +863,14 @@ function keys(event) {
       if (one && one.ask.id === top.id && Date.now() - top.since > 700) answerMatter(one, "once");
       return;
     }
-    if (S.draft) { event.preventDefault(); makeBot(); } else if (S.skill) { event.preventDefault(); takeOffer(S.skill.offer, S.skill); } else if (ask && !S.palette && !S.menu && !S.ask && !S.source && !S.drawer) { event.preventDefault(); decide(ask.id, S.instead.trim() ? "no" : "once"); }
+    if (S.draft) { event.preventDefault(); makeBot(); } else if (S.skill) { event.preventDefault(); takeOffer(S.skill.offer, S.skill); } else if (ask && !S.palette && !S.menu && !S.ask && !S.source && !S.rewind && !S.drawer) { event.preventDefault(); decide(ask.id, S.instead.trim() ? "no" : "once"); }
     else if (S.route.page === "talk" && S.talk?.turns.at(-1)?.unfinished && !busy() && !S.text.trim() && !S.files.length && !S.palette && !S.menu && !S.ask && !S.drawer) { event.preventDefault(); send("Go on.", []); }
     return;
   }
   // With nothing written, Ctrl Z is about what was just deleted.
   if (mod && key === "z" && !event.shiftKey && S.toast?.undo && !document.activeElement?.value) { event.preventDefault(); const { undo } = S.toast; S.toast = undefined; render(); undo(); return; }
   // Typing anywhere goes to the field for messages.
-  if (!mod && !event.altKey && event.key.length === 1 && event.key !== " " && S.route.page === "talk" && !S.menu && !S.palette && !S.draft && !S.skill && !S.source && !S.ask && !/^(input|textarea|select)$/i.test(document.activeElement?.tagName ?? "")) document.getElementById("write")?.focus();
+  if (!mod && !event.altKey && event.key.length === 1 && event.key !== " " && S.route.page === "talk" && !S.menu && !S.palette && !S.draft && !S.skill && !S.source && !S.rewind && !S.ask && !/^(input|textarea|select)$/i.test(document.activeElement?.tagName ?? "")) document.getElementById("write")?.focus();
 }
 
 export function unlock(text) {

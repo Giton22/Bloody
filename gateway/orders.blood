@@ -64,9 +64,29 @@ priv fn start(site: Site, order: Order) -> Outcome needs { std.sys.Fs, std.sys.C
     // Another device may have deleted it. A reply must not begin it anew without its past.
     if !order.session.is_empty() && !bloody.Board.view(order.session).busy && (bloody.load_entries(site.home.of(order.bot), order.session) ?? []).is_empty() { fail Refused { why: "This session was deleted.", status: 410 } }
     let session = if order.session.is_empty() { bloody.new_session_id() } else { order.session.clone() }
-    let wrong = Turns.send(bloody.Turn { bot: order.bot.clone(), session: session.clone(), text, files: order.files.clone(), workspace: folder, place: order.number, again: order.again, once: once_of(site, order)? })
+    let wrong = Turns.send(bloody.Turn { bot: order.bot.clone(), session: session.clone(), text, files: order.files.clone(), workspace: folder, place: order.number, again: order.again, back_to: order.turn, once: once_of(site, order)? })
     if !wrong.is_empty() { fail Refused { why: wrong, status: 503 } }
     Outcome { id: session }
+}
+
+/// Goes back in a session, or starts a second one from there.
+priv fn go_from(site: Site, what: str, order: Order) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } fails { Refused, std.sys.IoError } {
+    let own = site.home.of(order.bot)
+    let entries = bloody.load_entries(own, order.session)?
+    if entries.is_empty() { fail Refused { why: "This session was deleted.", status: 410 } }
+    if what != "return" && !entries.any({ entry => entry.is_prompt() && entry.at_ms == order.turn }) { fail Refused { why: "This message is not there any more.", status: 409 } }
+    if what == "fork" {
+        let id = bloody.new_session_id()
+        return Outcome { id: if bloody.fork_session(own, order.session, order.turn, id)? { id } else { "" } }
+    }
+    if bloody.Board.view(order.session).busy { fail Refused { why: "Stop the session first.", status: 409 } }
+    if what == "return" {
+        if !bloody.valid_session_id(order.old) || bloody.Board.view(order.old).busy { fail Refused { why: "The session went on since, so it stays as it is.", status: 409 } }
+        let .Some(left) = bloody.return_from(own, order.session, order.old)? else { fail Refused { why: "The session went on since, so it stays as it is.", status: 409 } }
+        return Outcome { left }
+    }
+    let done = bloody.go_back(own, order.session, order.turn, now_ms(), true)?
+    Outcome { id: done.copy.clone(), text: done.text.clone(), files: done.files.clone(), folder: done.folder.clone(), restored: done.restored.clone(), left: done.stayed.clone() }
 }
 
 /// Changes one setting that every bot shares.
@@ -156,6 +176,7 @@ pub fn carry_out(site: Site, what: str, order: Order) -> Outcome
         "put-back" => bloody.Board.put_back(order.session, bloody.Waiting { id: order.number, text: order.text.clone(), files: order.files.clone(), folder: order.folder.clone(), held: order.held }),
         "let-go" => bloody.Board.let_go(order.session, order.number),
         "undo" => return Outcome { left: bloody.undo_changes(own, order.session, order.path, order.turn)? },
+        "rewind" | "return" | "fork" => return go_from(site, what, order)?,
         "rename-session" => if !order.text.trim().is_empty() { bloody.rename_session(own, order.session, order.text.trim())? },
         "delete-session" => {
             if bloody.Board.view(order.session).busy { fail Refused { why: "Stop the session first.", status: 409 } }

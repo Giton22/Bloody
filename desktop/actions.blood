@@ -44,7 +44,7 @@ pub fn touch(mut s: State) needs { bloody.Board } {
     if up_to_date { s.touches = bloody.Board.touches() }
 }
 
-priv fn drop_forms(mut s: State) { s.soul = .None; s.skill = .None; s.source = .None; s.note = .None; s.job = .None; s.new_rule = .None; s.renames = "" }
+priv fn drop_forms(mut s: State) { s.soul = .None; s.skill = .None; s.source = .None; s.rewind = 0; s.note = .None; s.job = .None; s.new_rule = .None; s.renames = "" }
 
 priv const SHOWN: u64 = 30
 
@@ -213,7 +213,7 @@ priv fn end_redo(mut s: State, unchanged: bool) needs { bloody.Board } {
 /// Puts away what was changed in a message, and offers it back if that was some work.
 priv fn drop_redo(mut s: State, mut cmds: ui.Cmds<Msg>) needs { bloody.Board } {
     let .Some(open) = s.redo else { return }
-    let was = if open.waited is .Some(message) { message.text.clone() } else if s.turns.is_empty() { "" } else { s.turns[s.turns.len() - 1].text.clone() }
+    let was = if open.waited is .Some(message) { message.text.clone() } else if turn_at(s, open.turn) is .Some(turn) { turn.text.clone() } else { "" }
     let now = unsent_now(s)
     end_redo(mut s, true)
     if !now.text.trim().is_empty() && now.text.trim() != was.trim() { tell(mut s, "Your change is put away", .Words { was: now }) }
@@ -308,6 +308,7 @@ priv fn go_talk(mut s: State, bot: str, session: str, mut cmds: ui.Cmds<Msg>) ne
     s.file = ""
     s.before = 0
     s.instead = ""
+    s.tapped = 0
     s.sure = ""
     see_open(mut s)
     let own = s.open_bot().folder
@@ -329,10 +330,13 @@ priv fn send(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
     if text.is_empty() { text = "Look at ${if s.files.len() == 1 { "this file" } else { "these files" }}." }
     let place: u64 = 0
     let again = false
-    if s.redo is .Some(redo) { if redo.waited is .Some(message) { place = message.id } else { again = true } }
+    let back_to: i64 = 0
+    if s.redo is .Some(redo) { if redo.waited is .Some(message) { place = message.id } else { again = true; back_to = redo.turn } }
+    let files = if again && !s.live.busy && back_to != 0 { bloody.files_since(s.changes, back_to) } else { [] }
     let from = s.session.clone()
     // What could not be sent stays where it was written.
-    if !send_text(mut s, text, s.files.clone(), s.folder.clone(), queue, looks, place, again) { return }
+    if !send_text(mut s, text, s.files.clone(), s.folder.clone(), queue, looks, place, again, back_to) { return }
+    if !files.is_empty() { tell(mut s, "Put ${some_files(files)} back first") }
     let wide = s.composer.wide
     s.composer = Area { wide, focused: s.composer.focused, touched_ms: s.now_ms }
     s.files = []
@@ -344,11 +348,11 @@ priv fn send(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
 }
 
 /// False if the message was not taken, and then the person knows why.
-priv fn send_text(mut s: State, text: str, files: Vec<bloody.Attached>, folder: str, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>, place: u64 = 0, again: bool = false) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
+priv fn send_text(mut s: State, text: str, files: Vec<bloody.Attached>, folder: str, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>, place: u64 = 0, again: bool = false, back_to: i64 = 0) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
     let place_of = if folder.is_empty() { s.folder.clone() } else { folder.clone() }
     let session = if s.session.is_empty() { bloody.new_session_id() } else { s.session.clone() }
     let waits = s.live.busy
-    let problem = bloody.send(queue, s.home, bloody.Turn { bot: s.bot.clone(), session: session.clone(), text: text.clone(), files: files.clone(), workspace: place_of.clone(), place, again })
+    let problem = bloody.send(queue, s.home, bloody.Turn { bot: s.bot.clone(), session: session.clone(), text: text.clone(), files: files.clone(), workspace: place_of.clone(), place, again, back_to })
     if !problem.is_empty() { complain(mut s, problem); return false }
     s.session = move session
     if !waits { s.sent = .Some(bloody.Entry { speaker: .User, at_ms: std.sys.Clock.wall().ns / 1000000, text: text.clone(), files: files.clone(), folder: place_of.clone() }) }
@@ -600,6 +604,7 @@ priv fn take_back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.
             write_rules(mut s, move rules)
         },
         .Words(was) => bring_back(mut s, was, mut cmds),
+        .Back { bot, session, copy, text } => come_back(mut s, bot, session, copy, text, mut cmds),
         .Held { session, message } => { bloody.Board.put_back(session, message); load_matters(mut s) },
     }
 }
@@ -625,6 +630,7 @@ priv fn back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.C
     else if s.menu is .Some(_) { close_menu(mut s); if s.page == .Talk { cmds.focus(composer_id(s)) } }
     else if s.draft is .Some(_) { close_draft(mut s) }
     else if s.source is .Some(_) { s.source = .None }
+    else if s.rewind != 0 { s.rewind = 0; cmds.focus(composer_id(s)) }
     else if s.skill is .Some(_) { s.skill = .None }
     else if !s.renames.is_empty() { s.renames = "" }
     else if s.note is .Some(_) { s.note = .None }
@@ -774,6 +780,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             if s.palette || s.menu is .Some(_) { take_item(mut s, s.cursor, mut cmds) }
             else if s.draft is .Some(_) { cmds.send(.Create) }
             else if s.source is .Some(_) { s.source = .None }
+            else if s.rewind != 0 { cmds.send(.Rewind { at: s.rewind, sure: true }) }
             else if s.skill is .Some(_) { cmds.send(.SaveSkill) }
             else if !s.renames.is_empty() { cmds.send(.SaveName) }
             else if s.note is .Some(_) && !(s.page == .Talk && s.composer.focused) { save_note(mut s) }
@@ -798,6 +805,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .Yes => {
             if s.draft is .Some(_) { cmds.send(.Create) }
             else if s.source is .Some(_) {}
+            else if s.rewind != 0 { cmds.send(.Rewind { at: s.rewind, sure: true }) }
             else if s.skill is .Some(_) { cmds.send(.SaveSkill) }
             else if s.soul is .Some(_) { cmds.send(.SaveSoul) }
             else if s.job is .Some(_) { cmds.send(.SaveJob) }
@@ -852,13 +860,16 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .CopyAnswer(id) => cmds.send(.CopyText(turn_text(s, id))),
         .Again => if !s.turns.is_empty() && !s.live.busy {
             let last = s.turns[s.turns.len() - 1].clone()
-            let _ = send_text(mut s, last.text, last.files, "", queue, looks, 0, true)
+            let files = bloody.files_since(s.changes, last.at_ms)
+            if send_text(mut s, last.text, last.files, "", queue, looks, 0, true) && !files.is_empty() { tell(mut s, "Put ${some_files(files)} back first") }
         },
-        .EditLast => if !s.turns.is_empty() {
-            let last = s.turns[s.turns.len() - 1].clone()
-            begin_redo(mut s, last.text, last.files, .None, mut cmds)
-        },
-        .GoOn => if !s.live.busy { let _ = send_text(mut s, "Go on.", [], "", queue, looks) },
+        .Tap(at) => s.tapped = if s.tapped == at { 0 } else { at },
+        .EditTurn(at) => edit_turn(mut s, at, mut cmds),
+        .Rewind { at, sure } => rewind(mut s, at, sure, mut cmds),
+        .DropRewind => { s.rewind = 0; cmds.focus(composer_id(s)) },
+        .Fork(at) => fork_here(mut s, at, mut cmds),
+        .Review(id) => review(mut s, id),
+        .GoOn => if !s.live.busy { let _ = send_text(mut s, bloody.GO_ON, [], "", queue, looks) },
         .UndoTurn(at) => {
             let names = [folder_name(change.path) for change in s.changes if change.turns.contains(at)]
             let left = bloody.undo_changes(s.own(), s.session, "", at) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
@@ -1128,7 +1139,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
 /// Whether other devices should look again after this.
 priv fn changes_something(msg: Msg) -> bool {
     match msg {
-        .Unqueue { .. } | .DropEdit | .UndoFile { .. } | .UndoTurn { .. } | .UndoAll | .PickModel { .. } | .PickMode { .. } | .PickFolder { .. } | .ToggleSkill { .. } => true,
+        .Unqueue { .. } | .DropEdit | .Rewind { .. } | .Fork { .. } | .UndoFile { .. } | .UndoTurn { .. } | .UndoAll | .PickModel { .. } | .PickMode { .. } | .PickFolder { .. } | .ToggleSkill { .. } => true,
         .SaveName | .DeleteSession { .. } | .Create | .Shape { .. } | .SaveSoul | .CopyBot { .. } | .DeleteBot { .. } => true,
         .SaveNote | .Forget { .. } | .SaveJob | .DeleteJob { .. } | .ToggleJob { .. } | .Connect | .Disconnect => true,
         .SaveRule | .RuleAction { .. } | .RuleFolder { .. } | .DeleteRule { .. } | .Undo => true,

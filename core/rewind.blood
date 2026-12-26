@@ -1,0 +1,131 @@
+/// Going back in a session: to before a message, back again, or on from there in a second session.
+namespace bloody
+
+/// What going back did.
+@derive(std.Json, Eq)
+pub struct Rewound {
+    /// The session that keeps everything that was cut off, or "" if nothing had to be kept.
+    pub copy: str = "",
+    /// The message, to send it in other words.
+    pub text: str = "",
+    pub files: Vec<Attached> = [],
+    pub folder: str = "",
+    /// Files that are as they were before the message, and files that somebody changed since.
+    pub restored: Vec<str> = [],
+    pub stayed: Vec<str> = [],
+}
+
+/// What stands behind the name of a session that keeps what was cut off.
+priv const KEPT: str = " · before rewind"
+priv const TRY: str = " · try "
+
+/// The name of a session without what this file added to it.
+priv fn base_title(title: str) -> str {
+    let base = if title.ends_with(KEPT) { title[0..title.len() - KEPT.len()].clone() } else { title.clone() }
+    let pieces = base.split(TRY)
+    let last = pieces.pop() ?? ""
+    let number: Option<u64> = try std.num.parse_u64(last)
+    if !pieces.is_empty() && number is .Some(_) { std.text.join(pieces, TRY) } else { base }
+}
+
+/// The name of the session that keeps what is cut off from the one named `title`.
+pub fn kept_name(title: str) -> str { "${base_title(title)}$KEPT" }
+
+/// Where the message with the time `at` stands, or the last one if `at` is 0.
+priv fn find_prompt(entries: Vec<Entry>, at: i64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..entries.len() { if entries[i].is_prompt() && (at == 0 || entries[i].at_ms == at) { found = .Some(i); if at != 0 { break } } }
+    found
+}
+
+priv fn prompt_times(entries: Vec<Entry>) -> Vec<i64> { [entry.at_ms for entry in entries if entry.is_prompt()] }
+
+/// The files that going back to before the message `at` would change, as they are named below the folder.
+pub fn files_since(changes: Vec<FileChange>, at: i64) -> Vec<str> { [one.label.clone() for one in changes if one.turns.any({ turn => turn >= at })] }
+
+/// Takes a message away with everything after it, and puts back the files that changed since. What is cut off
+/// stays in a session of its own, unless `keep` is false and it was one turn that touched no file.
+pub fn go_back(home: Home, session: str, at: i64, now_ms: i64, keep: bool) -> Rewound needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = load_entries(home, session)?
+    let .Some(cut) = find_prompt(entries, at) else { fail std.sys.IoError { kind: .NotFound, path: session.clone() } }
+    let prompt = entries[cut]
+    let changes = load_changes(home, session)?
+    let done = Rewound { text: prompt.text.clone(), files: prompt.files.clone(), folder: prompt.folder.clone() }
+    let touched: Vec<str> = []
+    for change in changes { if change.turn >= prompt.at_ms && !touched.contains(change.path) { touched.push(change.path.clone()) } }
+    let title = describe(session, entries).title.clone()
+    let turns = count_turns(entries)
+    let later = turns - count_turns([entries[i].clone() for i in 0..cut])
+    if keep || later > 1 || !touched.is_empty() {
+        // Sessions sort by their ID, so the copy stands next to the one that it came from.
+        done.copy = "${session[0..std.num.min(session.len(), 40)]}-b$now_ms"
+        let all = entries.clone()
+        all.push(Entry { speaker: .Note, title: kept_name(title) })
+        append_entries(home, done.copy, all)?
+        save_changes(home, done.copy, changes)?
+    }
+    if !touched.is_empty() {
+        done.stayed = undo_changes(home, session, "", prompt.at_ms, true)?
+        done.restored = [path.clone() for path in touched if !done.stayed.contains(path)]
+    }
+    let left = [entries[i].clone() for i in 0..cut]
+    // A name that came later stays, and so does the first one if somebody goes back all the way.
+    for i in cut..entries.len() { if !entries[i].title.is_empty() && (keep || turns > 1) { left.push(Entry { speaker: .Note, title: entries[i].title.clone() }) } }
+    if keep && cut == 0 { left.push(Entry { speaker: .Note, at_ms: now_ms, title }) }
+    write_entries(home, session, left)?
+    done
+}
+
+/// Whether nothing was said since going back, neither there nor in the session that keeps the rest.
+priv fn can_return(now: Vec<Entry>, kept: Vec<Entry>) -> bool {
+    let (here, there) = (prompt_times(now), prompt_times(kept))
+    if here.len() >= there.len() || kept.is_empty() || !kept[kept.len() - 1].title.ends_with(KEPT) { return false }
+    for i in 0..here.len() { if here[i] != there[i] { return false } }
+    true
+}
+
+/// Undoes `go_back`: the messages come back, and the files are as they were after them. Returns the paths that
+/// somebody changed in between, or `.None` if the session went on since.
+pub fn return_from(home: Home, session: str, copy: str) -> Option<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let now = load_entries(home, session)?
+    let kept = load_entries(home, copy)?
+    if session == copy || !can_return(now, kept) { return .None }
+    let open = load_changes(home, session)?
+    let changes = load_changes(home, copy)?
+    let stayed: Vec<str> = []
+    let seen: Vec<str> = []
+    for i in 0..changes.len() {
+        let first = changes[i]
+        // The session still knows a change that was not taken back.
+        if seen.contains(first.path) || open.any({ one => one.path == first.path && one.turn == first.turn }) { continue }
+        seen.push(first.path.clone())
+        let after = first.after.clone()
+        for one in changes { if one.path == first.path { after = one.after.clone() } }
+        let same = match look_at(first.path) { .Text(text) => first.existed && text == first.before, .Gone => !first.existed, .Unreadable => false }
+        if same { std.sys.Fs.write_atomic(first.path, after)? } else { stayed.push(first.path.clone()) }
+    }
+    let _ = kept.pop() ?? Entry { speaker: .Note }
+    write_entries(home, session, kept)?
+    save_changes(home, session, changes)?
+    std.sys.Fs.remove(session_path(home, copy)?)?
+    if std.sys.Fs.exists(changes_path(home, copy)?)? { std.sys.Fs.remove(changes_path(home, copy)?)? }
+    .Some(stayed)
+}
+
+/// Makes the session `id` with everything before the message `at`, to try another way from there. Files stay as
+/// they are. False if nothing stands before the message, so that a new session does the same.
+pub fn fork_session(home: Home, session: str, at: i64, id: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = load_entries(home, session)?
+    let .Some(cut) = find_prompt(entries, at) else { fail std.sys.IoError { kind: .NotFound, path: session.clone() } }
+    if cut == 0 { return false }
+    let base = base_title(describe(session, entries).title)
+    let number: u64 = 2
+    for info in list_sessions(home)? {
+        let start = "$base$TRY"
+        if info.title.starts_with(start) { number = std.num.max(number, (std.num.parse_u64(info.title[start.len()..info.title.len()]) ?? 1) + 1) }
+    }
+    let copied = [entries[i].clone() for i in 0..cut]
+    copied.push(Entry { speaker: .Note, title: "$base$TRY$number" })
+    append_entries(home, id, copied)?
+    true
+}

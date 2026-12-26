@@ -1,0 +1,111 @@
+namespace bloody
+
+/// A session of three turns in /work. The second and the third turn change files.
+priv fn worked(home: Home) needs { std.sys.Fs } fails { std.sys.IoError } {
+    home.prepare()?
+    std.sys.Fs.make_dir_all("/work")?
+    for (at, text) in [(1i64, "look around"), (3, "fix the list"), (5, "the flag is overkill")] {
+        append_entries(home, "s-1", [Entry { speaker: .User, at_ms: at, text: text.clone(), folder: "/work" }, Entry { speaker: .Agent, at_ms: at + 1, text: "Did it." }])?
+    }
+    for (turn, path, before, text) in [(3i64, "/work/a", "1", "2"), (3, "/work/new", "", "new"), (5, "/work/a", "2", "3")] {
+        note_change(home, "s-1", turn, path, if before.is_empty() { .None } else { .Some(before.clone()) }, text)?
+        std.sys.write_text(path, text)?
+    }
+}
+
+priv fn texts(home: Home, session: str) -> Vec<str> needs { std.sys.Fs } { [entry.text.clone() for entry in load_entries(home, session) ?? [] if entry.is_prompt()] }
+priv fn named_as(home: Home, session: str) -> str needs { std.sys.Fs } { describe(session, load_entries(home, session) ?? []).title.clone() }
+
+test "going back takes files along and keeps the rest in a session of its own" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        worked(home)?
+        let done = go_back(home, "s-1", 3, 90, true)?
+        assert done.text == "fix the list" && done.folder == "/work" && done.stayed.is_empty()
+        assert done.restored == ["/work/a", "/work/new"]
+        assert std.sys.Fs.read_text("/work/a")? == "1" && !std.sys.Fs.exists("/work/new")?
+        assert texts(home, "s-1") == ["look around"] && list_changes(home, "s-1", "/work")?.is_empty()
+        assert texts(home, done.copy).len() == 3 && named_as(home, done.copy) == "Look around · before rewind"
+        assert named_as(home, "s-1") == "Look around"
+        // And all of it again.
+        assert return_from(home, "s-1", done.copy)? is .Some(left) && left.is_empty()
+        assert std.sys.Fs.read_text("/work/a")? == "3" && std.sys.Fs.read_text("/work/new")? == "new"
+        assert texts(home, "s-1").len() == 3 && named_as(home, "s-1") == "Look around" && !has_session(home, done.copy)
+        assert list_changes(home, "s-1", "/work")?.len() == 2
+        assert files_since(list_changes(home, "s-1", "/work")?, 5) == ["a"]
+    }
+}
+
+test "going back leaves a file alone that somebody changed since" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        worked(home)?
+        std.sys.write_text("/work/a", "mine")?
+        let done = go_back(home, "s-1", 5, 90, true)?
+        assert done.stayed == ["/work/a"] && done.restored.is_empty() && std.sys.Fs.read_text("/work/a")? == "mine"
+        assert return_from(home, "s-1", done.copy)? is .Some(left) && left.is_empty() && std.sys.Fs.read_text("/work/a")? == "mine"
+        let next = go_back(home, "s-1", 3, 91, true)?
+        std.sys.write_text("/work/new", "other")?
+        assert return_from(home, "s-1", next.copy)? is .Some(left) && left == ["/work/new"] && std.sys.Fs.read_text("/work/new")? == "other"
+    }
+}
+
+test "there is no way back once the session went on" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        worked(home)?
+        let done = go_back(home, "s-1", 5, 90, true)?
+        append_entries(home, "s-1", [Entry { speaker: .User, at_ms: 95, text: "something else" }])?
+        assert return_from(home, "s-1", done.copy)? is .None && texts(home, "s-1").len() == 3 && has_session(home, done.copy)
+        // Going back all the way keeps the name and an empty session.
+        let all = go_back(home, "s-1", 1, 99, true)?
+        assert texts(home, "s-1").is_empty() && named_as(home, "s-1") == "Look around" && list_sessions(home)?[0].id == "s-1" && list_sessions(home)?[0].last.is_empty()
+        assert named_as(home, all.copy) == "Look around · before rewind" && texts(home, all.copy).len() == 3
+        assert (try go_back(home, "s-1", 1, 99, true)) is .Err(_)
+    }
+}
+
+test "another try keeps the old one only if it is worth it" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        worked(home)?
+        append_entries(home, "s-1", [Entry { speaker: .User, at_ms: 7, text: "thanks" }, Entry { speaker: .Agent, at_ms: 8, text: "Any time." }])?
+        assert go_back(home, "s-1", 0, 90, false)?.copy.is_empty() && texts(home, "s-1").len() == 3
+        let done = go_back(home, "s-1", 0, 91, false)?
+        assert !done.copy.is_empty() && done.restored == ["/work/a"] && std.sys.Fs.read_text("/work/a")? == "2"
+        assert std.sys.Fs.exists("/work/new")?
+    }
+}
+
+test "a session goes on from a message in a second one" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        worked(home)?
+        assert !fork_session(home, "s-1", 1, "s-2")? && !has_session(home, "s-2")
+        assert fork_session(home, "s-1", 5, "s-2")? && fork_session(home, "s-2", 3, "s-3")?
+        assert texts(home, "s-2") == ["look around", "fix the list"] && named_as(home, "s-2") == "Look around · try 2"
+        assert texts(home, "s-3") == ["look around"] && named_as(home, "s-3") == "Look around · try 3"
+        assert texts(home, "s-1").len() == 3 && std.sys.Fs.read_text("/work/a")? == "3"
+    }
+}
+
+test "a turn that did not finish says what it did already" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        worked(home)?
+        let steps: Vec<Step> = [
+            Step { id: "1", name: "edit_file", path: "/work/a", over: true }, Step { id: "2", name: "edit_file", path: "/work/a", over: true }
+            Step { id: "3", name: "edit_file", path: "/work/b", over: true, failed: true }, Step { id: "4", name: "run_command", over: true, failed: true, output: DECLINED }
+            Step { id: "5", name: HELP, over: true, inner: [Step { id: "6", name: "run_command", over: true, failed: true, output: "Stopped" }] }
+        ]
+        append_entries(home, "s-1", [Entry { speaker: .User, at_ms: 8, text: "more" }, Entry { speaker: .Note, at_ms: 9, end: .Some(TurnEnd { state: "failed", steps: move steps }) }])?
+        let turns = turn_views(load_entries(home, "s-1")?, LiveView {})
+        assert turns[3].happened == "It changed 1 file and ran 1 command. The last command may have done only a part of its work." && turns[0].happened.is_empty()
+        // So it goes on from there, and nothing is done twice.
+        assert retry_turn(home, FIRST_BOT, "s-1", "/work", .None) is .Some(turn) && turn.text == GO_ON && !turn.again
+        // Bloody closed in the middle: only the changes are known.
+        append_entries(home, "s-9", [Entry { speaker: .User, at_ms: 1, text: "write it" }])?
+        note_change(home, "s-9", 1, "/work/c", .None, "c")?
+        assert happened_to(home, "s-9", turn_views(load_entries(home, "s-9")?, LiveView {})[0]) == "It changed 1 file."
+    }
+}

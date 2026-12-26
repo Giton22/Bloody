@@ -34,12 +34,12 @@ function question(one) {
 }
 
 function failed(one) {
-  const { bot } = mate(one.bot), key = /key/i.test(one.text), other = one.other;
-  return row(one, face(bot.shape, 30, "stuck"), `${bot.name} could not finish`, one.title, h("p", {}, one.text || "Nobody said why."),
-    h("div.acts", {}, key && small("Change key", () => goSettings("models"), true), other && small(`Try again with ${modelName({ provider: other.choice.provider, base_url: other.choice.base_url }, other.model)}`, () => retry(one, other), !key), small("Try again", () => retry(one), !key && !other), h("span.grow"), word("Mark seen", () => seeMatter(one)), open(one)));
+  const { bot } = mate(one.bot), key = /key/i.test(one.text), other = one.other, again = one.happened ? "Continue" : "Try again";
+  return row(one, face(bot.shape, 30, "stuck"), `${bot.name} could not finish`, one.title, h("p", {}, [one.text || "Nobody said why.", one.happened].filter(Boolean).join(" ")),
+    h("div.acts", {}, key && small("Change key", () => goSettings("models"), true), other && small(`${again} with ${modelName({ provider: other.choice.provider, base_url: other.choice.base_url }, other.model)}`, () => retry(one, other), !key), small(again, () => retry(one), !key && !other), h("span.grow"), word("Mark seen", () => seeMatter(one)), open(one)));
 }
 
-const paused = (one) => row(one, face(mate(one.bot).bot.shape, 30, one.kind === "cut" ? "idle" : "done"), `${mate(one.bot).bot.name} ${one.kind === "cut" ? "was cut short" : "ran out of steps"}`, one.title, h("p", {}, one.text), h("div.acts", {}, small("Go on", () => replyTo(one, "Go on."), true), h("span.grow"), word("Mark seen", () => seeMatter(one)), open(one)));
+const paused = (one) => row(one, face(mate(one.bot).bot.shape, 30, one.kind === "cut" ? "idle" : "done"), `${mate(one.bot).bot.name} ${one.kind === "cut" ? "was cut short" : "ran out of steps"}`, one.title, h("p", {}, [one.text, one.happened].filter(Boolean).join(" ")), h("div.acts", {}, small("Go on", () => replyTo(one, "Go on."), true), h("span.grow"), word("Mark seen", () => seeMatter(one)), open(one)));
 
 const held = (one) => row(one, face(mate(one.bot).bot.shape, 30, "idle"), `Your message to ${mate(one.bot).bot.name} was not sent`, one.title, h("p.said-so", {}, one.text), h("div.acts", {}, small("Send now", () => sendHeld(one), true), small("Leave it out", () => dropHeld(one)), h("span.grow"), open(one)));
 

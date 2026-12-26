@@ -1,0 +1,125 @@
+/// Going back in a session, and on from an earlier message in a second one.
+namespace bloody.desktop
+
+priv fn turn_at(s: State, at: i64) -> Option<bloody.TurnView> { for turn in s.turns { if turn.at_ms == at { return .Some(turn.clone()) } }; .None }
+
+/// "a.txt" for one file, "3 files" for more.
+priv fn some_files(paths: Vec<str>) -> str { if paths.len() == 1 { folder_name(paths[0]) } else { "${paths.len()} files" } }
+
+/// Puts an earlier message into the field, to send it in other words.
+priv fn edit_turn(mut s: State, at: i64, mut cmds: ui.Cmds<Msg>) needs { bloody.Board } {
+    let .Some(turn) = turn_at(s, at) else { return }
+    let last = s.turns[s.turns.len() - 1].at_ms == at
+    let files = bloody.files_since(s.changes, at)
+    begin_redo(mut s, turn.text, turn.files, .None, mut cmds)
+    let says = "Replaces ${if last { "your last message and its answer" } else { "this message and everything after it" }}${if files.is_empty() { "" } else { ", and puts ${some_files(files)} back" }}"
+    if s.redo is .Some(redo) { s.redo = .Some(bloody.Redo { turn: at, says, ..redo.clone() }) }
+}
+
+/// Goes back to before a message. It asks only if files change with it.
+priv fn rewind(mut s: State, at: i64, sure: bool, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
+    if !sure && !bloody.files_since(s.changes, at).is_empty() { s.rewind = at; return }
+    s.rewind = 0
+    if s.live.busy || turn_at(s, at) is .None { return }
+    if s.redo is .Some(_) { end_redo(mut s, true) }
+    let session = s.session.clone()
+    let done = bloody.go_back(s.own(), session, at, std.sys.Clock.wall().ns / 1000000, true) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
+    load_mates(mut s)
+    load_session(mut s)
+    let free = s.composer.is_blank() && s.files.is_empty()
+    if free { write_down(mut s, done.text, done.files) }
+    if !done.folder.is_empty() { s.folder = done.folder.clone() }
+    s.follow = true
+    let put = if done.restored.is_empty() { "" } else { ", ${some_files(done.restored)} ${if done.restored.len() == 1 { "is" } else { "are" }} as before" }
+    let left = if done.stayed.is_empty() { "" } else { ". ${some_files(done.stayed)} ${if done.stayed.len() == 1 { "was changed since and stays" } else { "were changed since and stay" }}" }
+    tell(mut s, "Went back$put$left", .Back { bot: s.bot.clone(), session, copy: done.copy, text: if free { done.text } else { "" } })
+    cmds.focus(composer_id(s))
+}
+
+/// Takes going back back.
+priv fn come_back(mut s: State, bot: str, session: str, copy: str, text: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
+    let busy = bloody.Board.view(session).busy || bloody.Board.view(copy).busy
+    let left: Option<Vec<str>> = if busy { .None } else { bloody.return_from(s.home.of(bot), session, copy) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } } }
+    let .Some(files) = left else { complain(mut s, "The session went on since, so it stays as it is."); return }
+    if s.bot == bot && s.session == session && !text.is_empty() && s.composer.text == text { write_down(mut s, "", []) }
+    load_mates(mut s)
+    go_talk(mut s, bot, session, mut cmds)
+    if !files.is_empty() { complain(mut s, "${some_files(files)} ${if files.len() == 1 { "was changed since and stays as it is" } else { "were changed since and stay as they are" }}.") }
+}
+
+/// Goes on from before a message in a second session.
+priv fn fork_here(mut s: State, at: i64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
+    let .Some(turn) = turn_at(s, at) else { return }
+    let id = bloody.new_session_id()
+    let made = bloody.fork_session(s.own(), s.session, at, id) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
+    let folder = s.folder.clone()
+    load_mates(mut s)
+    go_talk(mut s, s.bot.clone(), if made { id } else { "" }, mut cmds)
+    let was = unsent_now(s)
+    write_down(mut s, turn.text, turn.files)
+    s.redo = .None
+    s.folder = move folder
+    if was.text.trim().is_empty() && was.files.is_empty() { tell(mut s, "Forked. Both sessions work on the same files") } else { tell(mut s, "Your draft made room", .Words { was }) }
+}
+
+/// Shows every step of a turn, and what it changed.
+priv fn review(mut s: State, id: str) needs { std.sys.Fs, std.sys.Clock } {
+    let at: i64 = 0
+    for turn in s.turns { if turn.id == id { at = turn.at_ms } }
+    let key = "$id-work"
+    if !s.is_unfolded(key) { s.unfolded.push(key) }
+    s.follow = false
+    if s.changes.any({ change => change.turns.contains(at) }) { s.showed_changes = false; s.show_changes = true; s.file = ""; load_session(mut s) }
+}
+
+/// What can be done from a message. It shows up when the pointer is over the message.
+priv fn draw_tools_of(mut v: ui.View<Msg>, s: State, turn: bloody.TurnView, t: Ink) {
+    if !s.live.busy {
+        tool(mut v, "edit", "Edit", .Pen, t, .EditTurn(turn.at_ms))
+        tool(mut v, "rewind", "Rewind to here", .Undo, t, .Rewind { at: turn.at_ms, sure: false })
+    }
+    tool(mut v, "fork", "Fork from here", .Fork, t, .Fork(turn.at_ms))
+}
+
+priv fn tool(mut v: ui.View<Msg>, key: str, label: str, which: Sign, t: Ink, move msg: Msg) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center, style: v.style(press(t, .None, t.raise, 8.0, 8.0)) }) { mut v =>
+        v.on_click(move msg)
+        let rgb = if v.hover_within(v.scope_id()) { t.ink } else { t.muted }
+        sign(mut v, "icon", which, 14.0, rgb)
+        v.text("label", label, v.style(words(13.0, REGULAR, rgb)))
+    }
+}
+
+priv fn ran_command(pieces: Vec<bloody.Piece>) -> bool {
+    pieces.any({ piece => match piece { .Do(did) => did.tool == "run_command", .Help { pieces: inner, .. } => ran_command(inner), _ => false } })
+}
+
+/// Going back takes files along, so it says which ones.
+pub fn draw_rewind(mut v: ui.View<Msg>, s: State, t: Ink) {
+    if s.rewind == 0 { return }
+    let page = v.vp()
+    let wide = std.num.min(440.0, page.w - 32.0)
+    let left = ((page.w - wide) / 2.0).round()
+    let names = bloody.files_since(s.changes, s.rewind)
+    let ran = s.turns.any({ turn => turn.at_ms >= s.rewind && ran_command(turn.work) })
+    v.stack("rewind", ui.Box { h: .Fill }) { mut v =>
+        draw_veil(mut v, t, true, .DropRewind)
+        v.stack("place", ui.Box { w: .Fixed(left + wide), h: .Hug, pad: around(left, std.num.min(120.0, page.h * 0.147), 0.0, 0.0) }) { mut v =>
+            draw_floor(mut v)
+            v.col("box", ui.Box { w: .Fixed(wide), gap: 14.0, style: v.style(ui.Style { blocks_input: true, ..float(t, 20.0, 24.0) }) }) { mut v =>
+                v.text("title", "Rewind to before this message?", v.style(words(19.0, HEAD, t.ink)))
+                v.text("which", if names.len() == 1 { "This file goes back to how it was:" } else { "These ${names.len()} files go back to how they were:" }, v.style(words(15.0, REGULAR, t.second)))
+                v.col("paths", ui.Box {}) { mut v =>
+                    for i in 0..std.num.min(names.len(), 6) { v.row_at("path", i, ui.Box { h: .Fixed(24.0), align: .Center }) { mut v => line(mut v, "text", names[i], words(13.0, MONO, t.ink), wide - 48.0) } }
+                    if names.len() > 6 { v.row("more", ui.Box { h: .Fixed(24.0), align: .Center }) { mut v => v.text("text", "and ${names.len() - 6} more", v.style(words(13.0, REGULAR, t.muted))) } }
+                }
+                v.text_box("kept", "${if ran { "What commands did stays as it is. " } else { "" }}What was said since is kept in “${bloody.kept_name(s.title())}”, so nothing is lost.", .Fill, .Hug, v.style(words(15.0, REGULAR, t.second)))
+                v.row("acts", ui.Box { gap: 8.0, pad: around(0.0, 6.0, 0.0, 0.0) }) { mut v =>
+                    v.space()
+                    small_button(mut v, "cancel", "Cancel", t, false, .DropRewind)
+                    small_button(mut v, "yes", "Rewind", t, true, .Rewind { at: s.rewind, sure: true })
+                }
+            }
+        }
+    }
+}

@@ -360,7 +360,7 @@ pub fn clip(text: str, limit: u64) -> str {
 /// What runs commands here, by the name that people know.
 pub const SHELL: str = if std.os.target() is .Windows { "PowerShell" } else { "sh" }
 
-priv fn shell(command: str, workspace: str, timeout_seconds: u64) -> std.sys.Command {
+priv fn shell(command: str, workspace: str) -> std.sys.Command {
     let cmd = if std.os.target() is .Windows {
         let shell = std.sys.command("powershell.exe")
         // Windows PowerShell prints in the OEM code page and redirects to UTF-16 files unless told otherwise.
@@ -372,23 +372,62 @@ priv fn shell(command: str, workspace: str, timeout_seconds: u64) -> std.sys.Com
         shell
     }
     cmd.cwd = workspace.clone()
-    cmd.timeout_ns = timeout_seconds * 1000000000
     cmd
 }
 
 priv fn text_value(text: str) -> std.json.Value { .Str(text.clone()) }
 priv fn count_value(n: u64) -> std.json.Value { .Number(std.json.Number { text: "$n" }) }
 
+/// What came of a command.
+priv struct Ran { code: Option<u8> = .None, stdout: std.bytes.Bytes, stderr: std.bytes.Bytes, timed_out: bool = false, truncated: bool = false, stopped: bool = false }
+
+/// Runs a command, and ends it with everything that it started as soon as the person stops the turn.
+priv fn run_watched(command: std.sys.Command, seconds: u64, limit: u64) -> Ran needs { std.sys.Process, std.sys.Clock, Front } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() })?
+    let ran = Ran { stdout: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new() }
+    let start = std.sys.Clock.wall().ns
+    let open = true
+    let ended = false
+    while open {
+        // Reading also keeps the other pipe from filling up.
+        let quiet = false
+        let got = child.read_stdout_within(mut ran.stdout, 80000000) catch { std.sys.IoError { kind, .. } => { if kind == .TimedOut { quiet = true } else { open = false }; 0 } }
+        if got == 0 && !quiet { open = false }
+        // Something that it left running may keep the pipe, but nobody has to wait for that.
+        if quiet {
+            let end = child.try_wait() catch { std.sys.IoError { .. } => .None }
+            // One more look, for what it wrote just before its end.
+            if ended { open = false }
+            ended = end.is_some()
+        }
+        if ran.stdout.len() > limit { ran.truncated = true }
+        if Front.cancelled() { ran.stopped = true }
+        if std.sys.Clock.wall().ns - start > seconds.to_i64() * 1000000000 { ran.timed_out = true }
+        if ran.truncated || ran.stopped || ran.timed_out { open = false }
+    }
+    while ran.stderr.len() < limit { if (child.read_stderr_within(mut ran.stderr, 20000000) ?? 0) == 0 { break } }
+    // It can close its output and still work on.
+    while !(ran.truncated || ran.stopped || ran.timed_out) {
+        let end = child.wait_within(80000000) catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        if end is .Some(exit) { if exit is .Code(code) { ran.code = .Some(code) }; break }
+        ran.stopped = Front.cancelled()
+        ran.timed_out = std.sys.Clock.wall().ns - start > seconds.to_i64() * 1000000000
+    }
+    child.abort()
+    ran
+}
+
 priv fn run_command(desk: Desk, input: CommandInput) -> std.json.Value
-    needs { std.sys.Fs, std.sys.Process, Front } fails { Refused }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front } fails { Refused }
 {
     let timeout = std.num.clamp(input.timeout_seconds, 1, 600)
     permit(desk, Question { tool: "run_command", kind: "run", title: "Run this command?", why: input.why.clone(), detail: input.command.clone(), shell: SHELL.clone(), timeout_s: timeout })?
-    let done = std.sys.run_bytes(shell(input.command, desk.workspace, timeout), 4000000) catch {
+    let done = run_watched(shell(input.command, desk.workspace), timeout, 4000000) catch {
         std.sys.IoError { .. } => fail Refused { why: "The shell did not start. Check that ${desk.workspace} still exists." },
     }
+    if done.stopped { fail Refused { why: STOPPED } }
     let out = std.json.object()
-    if done.status is .Code(code) { out.push("exit_code", count_value(code.to_u64())) }
+    if done.code is .Some(code) { out.push("exit_code", count_value(code.to_u64())) }
     out.push("stdout", text_value(clip(std.text.from_utf8_lossy(done.stdout), OUTPUT_LIMIT)))
     if !done.stderr.is_empty() { out.push("stderr", text_value(clip(std.text.from_utf8_lossy(done.stderr), OUTPUT_LIMIT))) }
     if done.timed_out { out.push("timed_out", .Bool(true)) }

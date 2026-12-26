@@ -1,6 +1,6 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ago, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, loadBot, loadHome, makeBot, mate, modelName, moodOf, phone, rename, render, saveBot, saveJob, saveNote, saveRules, setting, showProvider, takeOffer, tell, tryCommand, turnOf, turnPage, unlock } from "/app.js";
+import { S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, makeBot, mate, modelName, moodOf, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, setting, showProvider, takeOffer, tell, tryCommand, turnOf, turnPage, unlock } from "/app.js";
 import { inbox, inboxRow } from "/inbox.js";
 import { DAYS, TABS, chosen, countModels, folderDialog, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { approvalsName, approvalsNote, chip, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
@@ -269,6 +269,18 @@ function renameDialog() {
   return h("div.over-all.top", { key: "rename" }, h("div.veil.dim", { onclick: shut }), h("div.dialog", { role: "dialog", "aria-label": "Rename" }, h("h2", {}, "Name of the session"), field({ value: e.text, "aria-label": "Name of the session", ref: focused, oninput: (event) => { e.text = event.target.value; }, onkeydown: enter(put) }), h("div.acts", {}, h("span.grow"), small("Cancel", shut), small("Rename", put, true))));
 }
 
+/** Going back in a session takes files along, so it says which ones. */
+function rewindDialog() {
+  const turn = S.rewind;
+  if (!turn) return undefined;
+  const shut = () => { S.rewind = undefined; render(); }, files = S.talk.changed.filter((file) => file.turns.some((at) => at >= turn.at_ms)), after = S.talk.turns.filter((one) => one.at_ms >= turn.at_ms);
+  const ran = (pieces) => pieces.some((piece) => piece.Do?.did.tool === "run_command" || (piece.Help && ran(piece.Help.pieces)));
+  return h("div.over-all.top", { key: "rewind" }, h("div.veil.dim", { onclick: shut }), h("div.dialog.asks-first", { role: "alertdialog", "aria-label": "Rewind to before this message?" }, h("h2", {}, "Rewind to before this message?"),
+    h("p", {}, files.length === 1 ? "This file goes back to how it was:" : `These ${files.length} files go back to how they were:`), h("ul.paths", {}, files.slice(0, 6).map((file) => h("li.cut", {}, file.label)), files.length > 6 && h("li", {}, `and ${files.length - 6} more`)),
+    h("p", {}, `${after.some((one) => ran(one.work)) ? "What commands did stays as it is. " : ""}What was said since is kept in “${keptName()}”, so nothing is lost.`),
+    h("div.acts", {}, h("span.grow"), small("Cancel", shut), button({ class: "small main", ref: focused, onclick: () => rewind(turn, true) }, "Rewind"))));
+}
+
 function toast() {
   const t = S.toast;
   if (!t) return undefined;
@@ -279,7 +291,7 @@ function toast() {
 export function page() {
   if (S.locked) return locked();
   if (!S.home) return h("div.wait", { key: "wait" }, S.away && h("p", {}, "Cannot reach Bloody. Is it still open on your computer?"));
-  const small = phone(), { page: which, id } = S.route, top = [renameDialog(), draft(), skillDialog(), sourceDialog(), folderDialog(), palette(), menu(), toast(), S.away && h("div.toast.away", { key: "away", role: "status" }, h("i.dot"), "Cannot reach Bloody. Trying again")];
+  const small = phone(), { page: which, id } = S.route, top = [renameDialog(), rewindDialog(), draft(), skillDialog(), sourceDialog(), folderDialog(), palette(), menu(), toast(), S.away && h("div.toast.away", { key: "away", role: "status" }, h("i.dot"), "Cannot reach Bloody. Trying again")];
   if (!hasModel()) { if (!S.settings || !S.account) import("/app.js").then((app) => { if (!S.asking) { S.asking = true; app.loadSettings().finally(() => { S.asking = false; }); } }); return [h("main.panel.alone", { key: "panel" }, setup()), ...top]; }
   const inner = which === "waiting" ? inbox() : which === "settings" ? settings() : which === "bot" ? botPage() : which === "home" ? phoneHome() : id ? session() : small ? phoneBotStart() : start();
   return [!small && S.side && sidebar(), small && S.drawer && h("div.drawer", { key: "drawer" }, h("div.veil.dim", { onclick: () => { S.drawer = false; render(); } }), sidebar()), h("main.panel", { key: "panel", class: !small && !S.side ? "alone" : "" }, inner), ...top];

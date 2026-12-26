@@ -16,6 +16,7 @@
 //   slow ...                answers a word at a time
 //   markdown                answers with every kind of block
 //   Which ...               answers with a question back
+//   break: PATH OLD => NEW  changes a file, then the connection ends
 //   fail                    ends in the middle of the answer
 // Anything else gets a short answer. The model "thinking" refuses a conversation whose thoughts are missing,
 // as DeepSeek does. The key "bad" is refused.
@@ -111,6 +112,7 @@ const plan = (messages) => {
     if ((found = /^run: (.+)/s.exec(text))) return { calls: [call("run_command", { command: found[1], why: "You asked for this command." })] };
     if ((found = /^write: (\S+)/.exec(text))) return { calls: [call("write_file", { path: found[1], content: "one\ntwo\nthree\n", why: "You asked for this file." })] };
     if ((found = /^edit: (\S+) (.+?) => (.*)/s.exec(text))) return { calls: [call("edit_file", { path: found[1], old: found[2], new: found[3], why: "You asked for this change." })] };
+    if ((found = /^break: (\S+) (.+?) => (.*)/s.exec(text))) return { calls: [call("edit_file", { path: found[1], old: found[2], new: found[3], why: "You asked for this change." })] };
     if ((found = /^ask: (.+)/s.exec(text))) return { calls: [call("ask_bots", { errands: found[1].split(" & ").map((part) => ({ bot: part.split(" ")[0], task: part.split(" ").slice(1).join(" ") })) })] };
     if ((found = /^every (day|weekday|hour) (.+)/s.exec(text))) return { calls: [call("add_job", { text: found[2], days: { day: "daily", weekday: "weekdays", hour: "hourly" }[found[1]], at: "08:00" })] };
     if ((found = /^read: (.+)/s.exec(text))) return { calls: found[1].split("\n")[0].split(" & ").map((path) => call("read_document", { path })) };
@@ -120,7 +122,7 @@ const plan = (messages) => {
   if (/^read: /.test(text) && results.length) return { say: results.map((one) => { try { const { text, link_to_a_page } = JSON.parse(one); return `${link_to_a_page ?? ""} begins with: ${text.slice(0, 200).replace(/\s+/g, " ")}`; } catch { return one.slice(0, 300); } }).join("\n\n") };
   if (text === "markdown") return { say: sample };
   if (/^which /i.test(text)) return { say: "The 27 inch shows more code at once, and the 24 inch has the better colours.\n\nDo you want it for coding only, or also for photos?" };
-  if (text === "fail") return { say: "This answer ends in the", fail: true };
+  if (text === "fail" || text.startsWith("break: ")) return { say: "This answer ends in the", fail: true };
   if (results.length) return { say: /declined|instead/i.test(results.at(-1)) ? "Then I leave it as it is." : `Done. ${results.at(-1).slice(0, 300)}` };
   return { say: `You said: ${text}` };
 };

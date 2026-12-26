@@ -144,6 +144,8 @@ pub struct TurnView {
     /// "live", "asks", "done", "stopped", "cut" if Bloody closed in the middle of it, or "failed".
     pub state: str = "done",
     pub error: str = "",
+    /// What was done already when it ended early, such as "It changed 2 files and ran 1 command.", or "".
+    pub happened: str = "",
     /// Such as "Worked for 48s, 9 steps", or "" if there was no work.
     pub took: str = "",
     pub model: str = "",
@@ -616,6 +618,7 @@ priv fn turn_view(entries: Vec<Entry>, start: u64, end: u64, id: str, live: Live
         // Another program works on it, or it was cut short.
         if steps.is_empty() || !steps[steps.len() - 1].name.is_empty() { turn.state = "cut" }
     }
+    if turn.state != "done" { turn.happened = happened_in(steps) }
     // What came after the last tool is the answer.
     if !steps.is_empty() && steps[steps.len() - 1].name.is_empty() {
         let last = steps.pop() ?? Step { id: "" }
@@ -625,6 +628,40 @@ priv fn turn_view(entries: Vec<Entry>, start: u64, end: u64, id: str, live: Live
     turn.work = pieces_of(steps, false, [], "")
     turn.learned = learned_in(steps, "")
     turn
+}
+
+/// Adds up what the steps changed: the files, and how many commands ran.
+priv fn count_deeds(steps: Vec<Step>, mut files: Vec<str>, mut commands: u64) {
+    for step in steps {
+        if !step.path.is_empty() && !step.failed && !files.contains(step.path) { files.push(step.path.clone()) }
+        if step.name == "run_command" && declined(step) is .None { commands += 1 }
+        count_deeds(step.inner, mut files, mut commands)
+    }
+}
+
+/// Whether a command was still at work when the turn ended.
+priv fn broke_off(steps: Vec<Step>) -> bool { steps.any({ step => (step.name == "run_command" && step.failed && step.output == STOPPED) || broke_off(step.inner) }) }
+
+priv fn happened_words(files: u64, commands: u64, broke: bool) -> str {
+    let changed = "changed $files ${if files == 1 { "file" } else { "files" }}"
+    let ran = "ran $commands ${if commands == 1 { "command" } else { "commands" }}"
+    let all = if files > 0 && commands > 0 { "It $changed and $ran." } else if files > 0 { "It $changed." } else if commands > 0 { "It $ran." } else { return "" }
+    if broke { "$all The last command may have done only a part of its work." } else { all }
+}
+
+/// What a turn did, for one that did not finish.
+priv fn happened_in(steps: Vec<Step>) -> str {
+    let files: Vec<str> = []
+    let commands: u64 = 0
+    count_deeds(steps, mut files, mut commands)
+    happened_words(files.len(), commands, broke_off(steps))
+}
+
+/// The same for a turn of this session. One that was cut short had no time to write down its steps, but its
+/// changes are known.
+pub fn happened_to(home: Home, session: str, turn: TurnView) -> str needs { std.sys.Fs } {
+    if turn.state != "cut" || !turn.happened.is_empty() { return turn.happened.clone() }
+    happened_words([1u64 for one in load_changes(home, session) ?? [] if one.turn == turn.at_ms].len(), 0, false)
 }
 
 pub fn book_words(book: str) -> str { match book { "user" => "About you", "work" => "About your work", _ => "Its own memory" } }
@@ -647,6 +684,7 @@ pub fn dress_turns(home: Home, session: str, turns: Vec<TurnView>) -> Vec<TurnVi
     let files: Vec<str> = []
     let books: Map<str, Vec<Note>> = Map.new()
     for i in 0..dressed.len() {
+        if dressed[i].state == "cut" { dressed[i].happened = happened_to(home, session, dressed[i]) }
         let kept: Vec<Learned> = []
         for one in dressed[i].learned {
             let own = if one.bot.is_empty() { home.clone() } else { home.of(one.bot) }

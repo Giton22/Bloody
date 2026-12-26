@@ -1,6 +1,6 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ago, agoWords, area, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
-import { S, again, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, editLast, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, suggest, takeOffer, openSource, saveAs, shrink, toCalendar, remind, dropPlan } from "/app.js";
+import { S, again, edit, fork, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, suggest, takeOffer, openSource, saveAs, shrink, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
 
@@ -66,7 +66,7 @@ function composer(tall) {
     ? button({ class: "round lit", "aria-label": "Stop", title: "Stop, Esc", onclick: stop }, h("i.square"))
     : button({ class: `round ${ready ? "lit" : ""}`, disabled: !ready, "aria-label": works ? "Send when this is done" : "Send", title: works ? "Send when this is done, Enter" : "Send, Enter", onclick: () => send() }, icon("up", narrow ? 19 : 17, { heavy: true }));
   const write = area({ key: "write", id: "write", class: "write", value: S.text, placeholder: hint, "aria-label": "Message", style: tall && !narrow ? "min-height: 48px" : "", enterkeyhint: "enter", oninput: (event) => { S.text = event.target.value; follow(event.target); render(); }, onkeydown: typed, onclick: (event) => { follow(event.target); render(); } });
-  const redo = S.redo && h("div.redo", { key: "redo" }, icon("pen", 14), h("span.cut.grow", {}, S.redo.waited ? "Changes a message that waits" : "Replaces your last message and its answer"), button({ class: "small", onclick: cancelRedo }, "Cancel", !narrow && !S.talk?.asks.length && h("kbd", {}, "Esc")));
+  const redo = S.redo && h("div.redo", { key: "redo" }, icon("pen", 14), h("span.cut.grow", {}, S.redo.waited ? "Changes a message that waits" : S.redo.says), button({ class: "small", onclick: cancelRedo }, "Cancel", !narrow && !S.talk?.asks.length && h("kbd", {}, "Esc")));
   // On a phone one line is enough until somebody types more than that.
   if (slim) return h("div.composer.slim", { key: "composer" }, redo, fileChips(S.files, true), h("div.one", {}, iconButton("clip", "Attach", pickFiles, 20), write, round));
   return h("div.composer", { key: "composer", onclick: (event) => { if (event.target === event.currentTarget) focusWrite(); } }, redo, fileChips(S.files, true), write,
@@ -218,7 +218,10 @@ function named(text) {
 
 function mine(turn) {
   const long = turn.text.length > 900 || turn.text.split("\n").length > 14, open = S.unfolded.has(turn.id);
-  return h("div.mine", {}, turn.by_itself && h("small", {}, "Did this by itself"), fileChips(turn.files), h("div.bubble", {}, h("div", { class: long && !open ? "folded" : "" }, named(turn.text)), long && !open && button({ class: "word", onclick: () => unfold(turn.id) }, "Show all of it")));
+  const free = !busy(), tool = (name, text, does) => button({ class: "tool", onclick: () => { S.tapped = ""; does(turn); } }, icon(name, 14), text);
+  // A mouse finds these by moving over the message, a finger by a tap on it.
+  const tools = turn.at_ms > 0 && (free || !S.sent) && h("div.tools-of", { role: "group", "aria-label": "This message" }, free && tool("pen", "Edit", edit), free && tool("undo", "Rewind to here", (one) => rewind(one)), tool("fork", "Fork from here", fork));
+  return h("div.mine", { class: S.tapped === turn.id ? "tapped" : "", onclick: (event) => { if (matchMedia("(hover: none)").matches && !event.target.closest("button, a")) { S.tapped = S.tapped === turn.id ? "" : turn.id; render(); } } }, turn.by_itself && h("small", {}, "Did this by itself"), fileChips(turn.files), h("div.bubble", {}, h("div", { class: long && !open ? "folded" : "" }, named(turn.text)), long && !open && button({ class: "word", onclick: () => unfold(turn.id) }, "Show all of it")), tools);
 }
 
 /** The way back from what one turn changed, if it changed something. */
@@ -230,13 +233,14 @@ function undoOf(turn) {
 function ending(turn, last) {
   const free = last && !busy();
   if (turn.state === "failed") {
-    const key = /key/i.test(turn.error);
+    const key = /key/i.test(turn.error), did = turn.happened, model = small("Use another model", (event) => openMenu(event, { kind: "model", whose: "bot" }));
     return h("div.trouble", {}, icon("x", 18, { heavy: true }), h("div", {}, h("b", {}, "This did not work"), h("p", {}, turn.error ? `${turn.error} Your message is still here.` : "Nobody said why. Your message is still here."),
-      free && h("div.acts", {}, key ? small("Change key", () => goSettings("models"), true) : small("Try again", again, true), key && small("Try again", again), small("Use another model", (event) => openMenu(event, { kind: "model", whose: "bot" })))));
+      did && h("p.so-far", {}, did),
+      free && h("div.acts", {}, key && small("Change key", () => goSettings("models"), true), did ? [small("Continue from here", () => send("Go on.", []), !key), small("Review what happened", () => review(turn)), small("Start over", again)] : small("Try again", again, !key), model)));
   }
-  if (turn.state === "stopped" || turn.state === "cut") return h("div.stopped", {}, h("p", {}, turn.state === "cut" ? "Cut short, because Bloody closed" : "Stopped by you"), free && h("div.acts", {}, small("Go on", () => send("Go on.", []), true), undoOf(turn)));
+  if (turn.state === "stopped" || turn.state === "cut") return h("div.stopped", {}, h("p", {}, turn.state === "cut" ? "Cut short, because Bloody closed" : "Stopped by you"), turn.happened && h("p.so-far", {}, turn.happened), free && h("div.acts", {}, small("Go on", () => send("Go on.", []), true), undoOf(turn)));
   return [turn.error && h("p.quiet", {}, turn.error), turn.unfinished && free && h("div.acts.go-on", {}, small("Go on", () => send("Go on.", []), true), !phone() && h("kbd", {}, "Ctrl Enter")), !turn.answer_text && !turn.error && h("p.quiet", {}, "Done, without a word"),
-    h("div.after", {}, iconButton("copy", "Copy the answer", () => copyText(turn.answer_text), 15), free && iconButton("retry", "Try again", again, 15), free && iconButton("pen", "Edit your message", editLast, 15), last && !turn.plans.some((one) => one.plan.kind === "reminder") && iconButton("clock", "Follow this up", (event) => openMenu(event, { kind: "later", turn: turn.at_ms }), 15), h("small", {}, `${turn.model ? `${modelName(configOf(openBot()), turn.model)}, ` : ""}${turn.spent ? `${turn.spent}, ` : ""}${agoWords(turn.ended_ms)}`))];
+    h("div.after", {}, iconButton("copy", "Copy the answer", () => copyText(turn.answer_text), 15), free && iconButton("retry", "Try again", again, 15), free && iconButton("pen", "Edit your message", () => edit(turn), 15), last && !turn.plans.some((one) => one.plan.kind === "reminder") && iconButton("clock", "Follow this up", (event) => openMenu(event, { kind: "later", turn: turn.at_ms }), 15), h("small.cut", {}, `${turn.model ? `${modelName(configOf(openBot()), turn.model)}, ` : ""}${turn.spent ? `${turn.spent}, ` : ""}${agoWords(turn.ended_ms)}`))];
 }
 
 /** What a turn saved to a notebook. */
