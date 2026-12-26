@@ -1,6 +1,6 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
-import { ago, agoWords, area, button, count, drips, face, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
-import { S, again, attach, bots, busy, cancelRedo, configOf, copyText, decide, earlier, editLast, focusWrite, goBot, goPage, goSession, goSettings, info, loadChanges, mate, modelName, moodOf, openBot, phone, render, roomy, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, suggest } from "/app.js";
+import { ago, agoWords, area, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
+import { S, again, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, editLast, focusWrite, forget, goBot, goPage, goSession, goSettings, info, loadChanges, mate, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, suggest, takeOffer } from "/app.js";
 import { newBot, openMenu } from "/menus.js";
 
 // ---------- The field for messages
@@ -225,6 +225,24 @@ function ending(turn, last) {
     h("div.after", {}, iconButton("copy", "Copy the answer", () => copyText(turn.answer_text), 15), free && iconButton("retry", "Try again", again, 15), free && iconButton("pen", "Edit your message", editLast, 15), h("small", {}, `${turn.model ? `${modelName(configOf(openBot()), turn.model)}, ` : ""}${turn.spent ? `${turn.spent}, ` : ""}${agoWords(turn.ended_ms)}`))];
 }
 
+/** What a turn saved to a notebook. */
+function learned(one, turn) {
+  const e = S.edit, bot = one.bot || S.route.bot;
+  if (e?.kind === "note" && e.at === turn.id && e.old === one.text) {
+    const put = () => saveNote(one.book, one.text, e.text), shut = () => { S.edit = undefined; render(); };
+    return h("form.learned.edits", { key: `learned-${one.text}`, onsubmit: (event) => { event.preventDefault(); put(); } }, icon("note", 15), h("input.field", { value: e.text, "aria-label": "Note", enterkeyhint: "done", ref: focused, oninput: (event) => { e.text = event.target.value; }, onkeydown: (event) => { if (event.key === "Escape") { event.stopPropagation(); shut(); } } }), small("Save", put, true), small("Cancel", shut));
+  }
+  return h("div.learned", { key: `learned-${one.text}` }, icon("note", 15), h("p", {}, h("span", {}, `Remembered in ${one.place}: `), one.text), button({ class: "word", onclick: () => { S.edit = { kind: "note", at: turn.id, bot, book: one.book, old: one.text, text: one.text }; render(); } }, "Edit"), button({ class: "word", onclick: () => forget(one.book, { text: one.text, day: "" }, bot) }, "Undo"));
+}
+
+/** A skill that the bot would like to keep. Nobody has to answer. */
+function offered({ offer, preview, replaces }) {
+  const key = `offer-${offer.name}`, open = S.unfolded.has(key), long = preview.length > 6;
+  return h("section.offer", { key, "aria-label": "A skill to save" }, h("h3", {}, "Save this as a skill?"), h("p", {}, `${offer.description.replace(/[.\s]+$/, "")}.${replaces ? ` It replaces the skill ${offer.name} that you have.` : ""}`),
+    h("div.preview.said", {}, h("small", {}, offer.name), passages(open || !long ? preview : preview.slice(0, 4)), long && button({ class: "word", onclick: () => unfold(key) }, open ? "Show less" : "Show all of it")),
+    h("div.acts", {}, small("Save skill", () => takeOffer(offer), true), small("Edit first", () => { S.skill = { offer, name: offer.name, description: offer.description, body: offer.body }; render(); }), h("span.grow"), button({ class: "word", onclick: () => dropOffer(offer) }, "Not now")));
+}
+
 function turnView(turn, last) {
   const live = turn.state === "live", asks = turn.state === "asks", done = !live && !asks, steps = S.home.config.steps, key = `${turn.id}-work`;
   const shows = !done || steps === "full" || S.unfolded.has(key), end = turn.work.at(-1);
@@ -236,7 +254,7 @@ function turnView(turn, last) {
       done && turn.took && steps !== "full" && button({ class: "took", "aria-expanded": String(shows), onclick: () => unfold(key) }, turn.took, icon(shows ? "down" : "right", 13)),
       shows && turn.work.length > 0 && h("div.steps", {}, pieces(work)),
       live && !moves && h("div.thinks", {}, turn.work.length ? "Thinks" : `Thinks, ${lasts(S.talk?.began_ms || turn.at_ms)}`),
-      h("div.said", {}, passages(turn.answer, true)), done && ending(turn, last)));
+      h("div.said", {}, passages(turn.answer, true)), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && ending(turn, last)));
 }
 
 // ---------- A question that waits for the person

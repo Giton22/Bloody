@@ -68,14 +68,18 @@ priv fn read_note(line: str) -> Note {
     Note { text }
 }
 
-/// Adds one note. Saving the same note twice changes nothing.
-pub fn remember(home: Home, book: Notebook, note: str, day: str) needs { std.sys.Fs } fails { MemoryError } {
+/// A note as its notebook keeps it.
+pub fn clean_note(note: str) -> str { read_note(note_line(note, "2000-01-01")).text }
+
+/// Adds one note. Saving the same note twice changes nothing, and then the answer is false.
+pub fn remember(home: Home, book: Notebook, note: str, day: str) -> bool needs { std.sys.Fs } fails { MemoryError } {
     let line = note_line(note, day)
     let clean = read_note(line).text
     let text = load_notebook(home, book)?
-    for old in text.lines() { if read_note(old).text == clean { return } }
+    for old in text.lines() { if read_note(old).text == clean { return false } }
     if text.len() + line.len() + 1 > MEMORY_LIMIT { fail .Full(MEMORY_LIMIT) }
     save_notebook(home, book, "$text$line\n")?
+    true
 }
 
 /// Removes every note that contains `part` and says how many there were.
@@ -109,6 +113,34 @@ pub fn change_note(home: Home, book: Notebook, old: str, text: str, day: str) ne
     if !found { fail .NoMatch }
     if kept.len() > MEMORY_LIMIT { fail .Full(MEMORY_LIMIT) }
     save_notebook(home, book, kept)?
+    if !text.trim().is_empty() { note_rewording(home, Rewording { book: book.path(home), was: old.clone(), now: clean_note(text) }) }
+}
+
+/// Old words of a note and the ones that a person put in their place, so that a session can show the new ones.
+@derive(std.Json, Eq)
+pub struct Rewording { pub book: str, pub was: str, pub now: str }
+
+priv const REWORDING_LIMIT: u64 = 200
+
+priv fn load_rewordings(home: Home) -> Vec<Rewording> needs { std.sys.Fs } {
+    std.json.decode<Vec<Rewording>>(read_or_empty(home.reworded_path()) ?? "") ?? []
+}
+
+priv fn note_rewording(home: Home, one: Rewording) needs { std.sys.Fs } {
+    if one.was == one.now { return }
+    // Whoever goes back to old words must not send the reader in a circle.
+    let kept = load_rewordings(home).filter { old => old.book != one.book || (old.was != one.was && old.was != one.now) }
+    kept.push(one.clone())
+    let from = if kept.len() > REWORDING_LIMIT { kept.len() - REWORDING_LIMIT } else { 0 }
+    // It only makes an old session nicer to read, so the note itself counts as saved without it.
+    save_json(home.reworded_path(), kept.slice(from, kept.len())) catch { std.sys.IoError { .. } => {} }
+}
+
+/// The words that a note has today.
+pub fn words_now(home: Home, book: Notebook, text: str) -> str needs { std.sys.Fs } {
+    let now = text.clone()
+    for one in load_rewordings(home) { if one.was == now && one.book == book.path(home) { now = one.now.clone() } }
+    now
 }
 
 /// One sentence for the person or the model.

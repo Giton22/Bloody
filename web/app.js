@@ -116,7 +116,7 @@ export const busy = () => Boolean(S.talk?.busy || (S.sent && S.route.id));
  * its own for it. `held` says that we are on such a step, `leaving` that we are on the way off it.
  */
 let held = Boolean(history.state?.over), leaving = 0, after_leaving;
-const over = () => phone() && Boolean((S.menu && S.menu.kind !== "mention") || S.palette || S.ask || S.draft || S.drawer || S.edit?.kind === "rename" || (S.showChanges && S.route.id));
+const over = () => phone() && Boolean((S.menu && S.menu.kind !== "mention") || S.palette || S.ask || S.draft || S.skill || S.drawer || S.edit?.kind === "rename" || (S.showChanges && S.route.id));
 function hold() {
   if (leaving || S.locked) return;
   if (over() && !held) { history.pushState({ over: true }, "", location.hash); held = true; }
@@ -130,6 +130,7 @@ function popped() {
   if (was && !held && over()) { closeTop(); render(); return; }
   S.menu = S.palette = S.ask = undefined;
   if (S.draft) closeDraft();
+  S.skill = undefined;
   arrive();
 }
 
@@ -210,7 +211,7 @@ function finish({ bot }) {
   S.edit = undefined;
   const text = edit.text?.trim();
   if (edit.kind === "soul" && edit.text !== edit.was) act("save-soul", { bot, text: edit.text }).then((done) => done && tell("Instructions saved"));
-  if (edit.kind === "note" && text && text !== edit.old) act("save-note", { bot, choice: edit.book, old: edit.old, text }).then((done) => done && tell("Note saved"));
+  if (edit.kind === "note" && text && text !== edit.old) act("save-note", { bot: edit.bot ?? bot, choice: edit.book, old: edit.old, text }).then((done) => done && tell("Note saved"));
   if (edit.kind === "rule" && text && !hasRule(text)) act("save-rules", { rules: [...S.settings.rules, { text, action: "allow", folder: "" }] }).then((done) => done && tell("Rule saved"));
   if (edit.kind === "job" && edit.job.text.trim() && JSON.stringify(jobOf(edit)) !== edit.was) act("save-job", { bot, job: jobOf(edit) }).then((done) => done && tell("Job saved"));
   if (edit.kind === "name" && text && text !== mate(bot).bot.name) saveBot(bot, { name: text });
@@ -545,17 +546,33 @@ export async function deleteBot(id) {
   tell(`${name} is deleted`, async () => { await act("restore-bot", { bot: id, path: gone.id }); await loadHome(); goBot(id); });
 }
 export async function setting(choice, text) { S.home.config[choice] = choice === "motion" || choice === "notify" ? text === "on" : text; S.menu = undefined; render(); await act("set", { choice, text }); await loadHome(); }
-export const reloadNotes = () => (S.route.page === "settings" ? loadSettings() : loadBot());
+export const reloadNotes = () => (S.route.page === "talk" ? loadTalk(S.talk?.from) : S.route.page === "settings" ? loadSettings() : loadBot());
 export async function saveNote(book, old, text) {
-  if (text.trim() && text.trim() !== old && !(await act("save-note", { bot: S.route.bot, choice: book, old, text }))) return;
+  const changed = text.trim() && text.trim() !== old;
+  if (changed && !(await act("save-note", { bot: S.edit?.bot ?? S.route.bot, choice: book, old, text }))) return;
   S.edit = undefined;
   await reloadNotes(); render();
+  if (changed && S.route.page === "talk") tell("Note saved");
 }
-export async function forget(book, note) {
-  const { bot } = S.route;
+export async function forget(book, note, bot = S.route.bot) {
   if (!(await act("save-note", { bot, choice: book, old: note.text, text: "" }))) return;
   await reloadNotes();
   tell("Forgotten", async () => { await act("save-note", { bot, choice: book, text: note.text, day: note.day }); reloadNotes(); });
+}
+/** Saves the skill that a bot offered, as it is or as the person changed it. */
+export async function takeOffer(offer, { name, description, body } = offer) {
+  try {
+    const done = await call("/api/do/take-offer", { bot: S.route.bot, old: offer.name, skill: { ...offer, name, description, body } });
+    S.skill = undefined;
+    tell(`Saved the skill ${done.id}`);
+    loadTalk(S.talk?.from);
+  } catch (problem) { if (S.skill) { S.skill.problem = problem.message; render(); } else complain(problem.message); }
+}
+export async function dropOffer(offer) {
+  const { bot } = S.route;
+  if (!(await act("drop-offer", { bot, session: offer.session, old: offer.name }))) return;
+  loadTalk(S.talk?.from);
+  tell("Not saved", async () => { await act("put-offer", { bot, skill: offer }); loadTalk(S.talk?.from); });
 }
 export const hasRule = (text) => S.settings.rules.some((rule) => !rule.folder && rule.text.toLowerCase() === text.trim().replace(/\s+/g, " ").toLowerCase());
 /** Asks what the rules say about a command. Nothing runs. */
@@ -627,6 +644,7 @@ function closeTop() {
   else if (S.palette) S.palette = undefined;
   else if (S.ask) S.ask = undefined;
   else if (S.draft) closeDraft();
+  else if (S.skill) S.skill = undefined;
   else if (S.edit) S.edit = undefined;
   else if (S.drawer) S.drawer = false;
   else if (S.showChanges && S.route.id && !roomy()) S.showChanges = S.openedChanges = false;
@@ -690,14 +708,14 @@ function keys(event) {
   if (key === "escape") { if (back()) event.preventDefault(); return; }
   if (mod && key === "enter") {
     const ask = S.route.page === "talk" && S.talk?.asks[0];
-    if (S.draft) { event.preventDefault(); makeBot(); } else if (ask && !S.palette && !S.menu && !S.ask && !S.drawer) { event.preventDefault(); decide(ask.id, S.instead.trim() ? "no" : "once"); }
+    if (S.draft) { event.preventDefault(); makeBot(); } else if (S.skill) { event.preventDefault(); takeOffer(S.skill.offer, S.skill); } else if (ask && !S.palette && !S.menu && !S.ask && !S.drawer) { event.preventDefault(); decide(ask.id, S.instead.trim() ? "no" : "once"); }
     else if (S.route.page === "talk" && S.talk?.turns.at(-1)?.unfinished && !busy() && !S.text.trim() && !S.files.length && !S.palette && !S.menu && !S.ask && !S.drawer) { event.preventDefault(); send("Go on.", []); }
     return;
   }
   // With nothing written, Ctrl Z is about what was just deleted.
   if (mod && key === "z" && !event.shiftKey && S.toast?.undo && !document.activeElement?.value) { event.preventDefault(); const { undo } = S.toast; S.toast = undefined; render(); undo(); return; }
   // Typing anywhere goes to the field for messages.
-  if (!mod && !event.altKey && event.key.length === 1 && event.key !== " " && S.route.page === "talk" && !S.menu && !S.palette && !S.draft && !S.ask && !/^(input|textarea|select)$/i.test(document.activeElement?.tagName ?? "")) document.getElementById("write")?.focus();
+  if (!mod && !event.altKey && event.key.length === 1 && event.key !== " " && S.route.page === "talk" && !S.menu && !S.palette && !S.draft && !S.skill && !S.ask && !/^(input|textarea|select)$/i.test(document.activeElement?.tagName ?? "")) document.getElementById("write")?.focus();
 }
 
 export function unlock(text) {

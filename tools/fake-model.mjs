@@ -7,6 +7,7 @@
 //   ask: BOT TASK           gives work to another bot, several with " & " between them
 //   every day TASK          makes a job, also with "every weekday" and "every hour"
 //   remember TEXT           saves a note
+//   offer NAME              offers a skill with this name
 //   fix ...                 works for a while in the project of tools/seed.mjs, and changes two files there
 //   free up space ...       looks around, then wants to delete a folder
 //   endless                 looks around until it has no steps left
@@ -94,6 +95,7 @@ const plan = (messages) => {
     if ((found = /^edit: (\S+) (.+?) => (.*)/s.exec(text))) return { calls: [call("edit_file", { path: found[1], old: found[2], new: found[3], why: "You asked for this change." })] };
     if ((found = /^ask: (.+)/s.exec(text))) return { calls: [call("ask_bots", { errands: found[1].split(" & ").map((part) => ({ bot: part.split(" ")[0], task: part.split(" ").slice(1).join(" ") })) })] };
     if ((found = /^every (day|weekday|hour) (.+)/s.exec(text))) return { calls: [call("add_job", { text: found[2], days: { day: "daily", weekday: "weekdays", hour: "hourly" }[found[1]], at: "08:00" })] };
+    if ((found = /^offer (\S+)/.exec(text))) return { calls: [call("offer_skill", { name: found[1], description: "When a release is due.", body: "1. Read `CHANGELOG.md` and the commits since the last tag.\n2. Group them: **New**, **Better**, **Fixed**.\n3. Write one line for each, in plain words.\n4. Leave out what nobody can see.\n5. Show the text before you publish anything.\n6. Wait for a yes.\n7. Publish it." })] };
     if ((found = /^remember (.+)/s.exec(text))) return { calls: [call("remember", { book: "user", text: found[1] })] };
   }
   if (text === "markdown") return { say: sample };

@@ -160,7 +160,7 @@ pub fn tool_list(others: bool) -> Vec<genai.Tool> {
             schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#,
         },
         genai.Tool {
-            name: "save_skill", description: "Save a procedure that worked, so you can repeat it later. Replaces a skill with the same name.",
+            name: "save_skill", description: "Save a procedure, because the person asked for it. Replaces a skill with the same name. Use offer_skill if it is your idea.",
             schema: r#"{"type":"object","properties":{"name":{"type":"string","description":"Lowercase words joined by hyphens"},"description":{"type":"string","description":"When to use it"},"body":{"type":"string","description":"Steps in Markdown"}},"required":["name","description","body"],"additionalProperties":false}"#,
         },
         genai.Tool {
@@ -169,6 +169,10 @@ pub fn tool_list(others: bool) -> Vec<genai.Tool> {
         },
     ]
     if others {
+        tools.push(genai.Tool {
+            name: "offer_skill", description: "Offer to save a procedure that worked and may come up again. The person sees it below your answer and decides whenever they want, so do not ask about it.",
+            schema: r#"{"type":"object","properties":{"name":{"type":"string","description":"Lowercase words joined by hyphens"},"description":{"type":"string","description":"When to use it"},"body":{"type":"string","description":"Steps in Markdown"}},"required":["name","description","body"],"additionalProperties":false}"#,
+        })
         tools.push(genai.Tool {
             name: "add_job", description: "Do something by yourself at set times from now on. Use it when the person wants something done regularly.",
             schema: r#"{"type":"object","properties":{"text":{"type":"string","minLength":1,"description":"What to do, as a message to yourself"},"days":{"type":"string","enum":["daily","weekdays","hourly","mon","tue","wed","thu","fri","sat","sun"]},"at":{"type":"string","description":"The local time, such as 08:00. For hourly, 00:15 means a quarter past every hour."}},"required":["text","days","at"],"additionalProperties":false}"#,
@@ -477,7 +481,7 @@ priv fn done() -> std.json.Value {
     out.finish()
 }
 
-priv fn notebook(name: str) -> Notebook { match name { "user" => .User, "work" => .Work, _ => .Own } }
+pub fn notebook(name: str) -> Notebook { match name { "user" => .User, "work" => .Work, _ => .Own } }
 
 priv fn read_input<T: std.Json>(call: genai.ToolCall) -> T fails { Refused } {
     std.json.decode<T>(call.arguments) catch { bad => fail Refused { why: "Invalid arguments. Check `${bad.field ?? "the JSON"}`." } }
@@ -541,8 +545,8 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
         "ask_bots" => ask_bots(desk, call)?,
         "remember" => {
             let input = read_input<NoteInput>(call)?
-            remember(desk.home, notebook(input.book), input.text, today()) catch { e => fail Refused { why: e.explain() } }
-            done()
+            let fresh = remember(desk.home, notebook(input.book), input.text, today()) catch { e => fail Refused { why: e.explain() } }
+            if fresh { done() } else { let out = std.json.object(); out.push("ok", .Bool(true)); out.push("known", .Bool(true)); out.finish() }
         },
         "forget" => {
             let input = read_input<NoteInput>(call)?
@@ -565,6 +569,15 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
             save_skill(desk.home, input.name, input.description, input.body) catch {
                 std.sys.IoError { path, .. } => fail Refused { why: "Could not write $path." },
             }
+            done()
+        },
+        "offer_skill" => {
+            let input = read_input<SkillInput>(call)?
+            let offer = SkillOffer { session: desk.session.clone(), turn: desk.turn, name: skill_name(input.name), description: input.description.trim(), body: input.body.trim() }
+            let wrong = offer.problem()
+            if !wrong.is_empty() { fail Refused { why: wrong } }
+            if (read_skill(desk.home, offer.name) ?? "") == skill_file(offer.name, offer.description, offer.body) { fail Refused { why: "This skill is saved already." } }
+            put_offer(desk.home, offer) catch { std.sys.IoError { path, .. } => fail Refused { why: "Could not write $path." } }
             done()
         },
         "search_sessions" => {
@@ -621,6 +634,7 @@ pub layer DeskTools(desk: Desk): genai.Tools needs { std.sys.Fs, std.sys.Process
         step.over = true
         step.ms = std.num.max(std.sys.Clock.wall().ns / 1000000 - start, 0).to_u64()
         step.added = (value.get("lines_added") ?? .Null).as_u64() ?? 0
+        if call.name == "remember" && !failed && value.get_view("known") is .None { let input = std.json.decode<NoteInput>(call.arguments) ?? NoteInput { text: "" }; step.note = clean_note(input.text); step.book = input.book.clone() }
         step.removed = (value.get("lines_removed") ?? .Null).as_u64() ?? 0
         Front.on_step(desk.branch, step)
         json

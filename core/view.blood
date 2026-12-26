@@ -107,6 +107,26 @@ pub enum Piece {
     Help { id: str, bot: str, task: str, state: str, time: str, at_ms: i64, pieces: Vec<Piece> },
 }
 
+/// Something that a turn saved to a notebook, and that is still there.
+@derive(std.Json, Eq)
+pub struct Learned {
+    /// The notebook as the tools know it, and in words.
+    pub book: str,
+    pub place: str,
+    pub text: str,
+    /// The bot that saved it.
+    pub bot: str = "",
+}
+
+/// A skill that waits for a yes, as a person sees it.
+@derive(std.Json, Eq)
+pub struct OfferView {
+    pub offer: SkillOffer,
+    pub preview: Vec<Passage> = [],
+    /// A skill with this name is there already.
+    pub replaces: bool = false,
+}
+
 /// A message and everything that came of it.
 @derive(std.Json, Eq)
 pub struct TurnView {
@@ -131,6 +151,8 @@ pub struct TurnView {
     pub unfinished: bool = false,
     /// Such as "13k tokens, $$0.02", or "".
     pub spent: str = "",
+    pub learned: Vec<Learned> = [],
+    pub offers: Vec<OfferView> = [],
     pub ended_ms: i64 = 0,
 }
 
@@ -286,6 +308,7 @@ pub fn tool_title(name: str, running: bool) -> str {
         "remember" => ("Remembering", "Remembered"),
         "forget" => ("Forgetting", "Forgot"),
         "read_skill" => ("Reading the skill", "Read the skill"),
+        "offer_skill" => ("Offering a skill", "Offered the skill"),
         "save_skill" => ("Saving the skill", "Saved the skill"),
         "search_sessions" => ("Searching old sessions", "Searched old sessions"),
         "add_job" => ("Planning", "Planned"),
@@ -541,7 +564,41 @@ priv fn turn_view(entries: Vec<Entry>, start: u64, end: u64, id: str, live: Live
         turn.answer = passages(turn.answer_text)
     }
     turn.work = pieces_of(steps, false, [], "")
+    turn.learned = learned_in(steps, "")
     turn
+}
+
+pub fn book_words(book: str) -> str { match book { "user" => "About you", "work" => "About your work", _ => "Its own memory" } }
+
+priv fn learned_in(steps: Vec<Step>, bot: str) -> Vec<Learned> {
+    let found: Vec<Learned> = []
+    for step in steps {
+        if !step.note.is_empty() { found.push(Learned { book: step.book.clone(), place: book_words(step.book), text: step.note.clone(), bot: bot.clone() }) }
+        for inner in learned_in(step.inner, step.bot) { found.push(inner.clone()) }
+    }
+    found
+}
+
+/// Adds what the files of the bot know: the skills that it offers. A note has the words of today, and one that is gone is left out.
+pub fn dress_turns(home: Home, session: str, turns: Vec<TurnView>) -> Vec<TurnView> needs { std.sys.Fs } {
+    let offers = [one.clone() for one in load_offers(home) if one.session == session]
+    let dressed = turns.clone()
+    let books: Map<str, Vec<Note>> = Map.new()
+    for i in 0..dressed.len() {
+        let kept: Vec<Learned> = []
+        for one in dressed[i].learned {
+            let own = if one.bot.is_empty() { home.clone() } else { home.of(one.bot) }
+            let key = "${one.bot}/${one.book}"
+            if !books.contains(key) { books.insert(key.clone(), list_notes(own, notebook(one.book)) ?? []) }
+            let known = books.lookup(key) ?? []
+            let text = if known.any({ note => note.text == one.text }) { one.text.clone() } else { words_now(own, notebook(one.book), one.text) }
+            if known.any({ note => note.text == text }) { kept.push(Learned { text, ..one.clone() }) }
+        }
+        dressed[i].learned = move kept
+        let done = dressed[i].state != "live" && dressed[i].state != "asks"
+        dressed[i].offers = [OfferView { offer: one.clone(), preview: passages(one.body), replaces: !(read_skill(home, one.name) ?? "").is_empty() } for one in offers if done && one.turn == dressed[i].at_ms]
+    }
+    dressed
 }
 
 /// When something was, as short as a list needs it: "now", "5m", "2h", "Tue" or "12 Dec". `zone_ms` is how

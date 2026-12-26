@@ -1,6 +1,6 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ago, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, forget, fresh, go, goBot, goPage, goSession, goSettings, hasDraft, hasModel, hasRule, info, jobOf, loadBot, loadHome, makeBot, mate, modelName, moodOf, phone, rename, render, saveBot, saveJob, saveNote, saveRules, setting, showProvider, tell, tryCommand, turnOf, unlock } from "/app.js";
+import { S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, forget, fresh, go, goBot, goPage, goSession, goSettings, hasDraft, hasModel, hasRule, info, jobOf, loadBot, loadHome, makeBot, mate, modelName, moodOf, phone, rename, render, saveBot, saveJob, saveNote, saveRules, setting, showProvider, takeOffer, tell, tryCommand, turnOf, unlock } from "/app.js";
 import { DAYS, TABS, chosen, countModels, folderDialog, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { approvalsName, approvalsNote, chip, helps, phoneBotStart, phoneHome, session, start } from "/talk.js";
 
@@ -237,6 +237,16 @@ function draft() {
     h("div.dialog-foot", {}, chip("cpu", modelName(config, config.model), (event) => openMenu(event, { kind: "model", whose: "draft" }), true, "model"), chip("shield", approvalsName(config.approvals), (event) => openMenu(event, { kind: "mode", whose: "draft" })), h("span.grow"), button({ class: "create", disabled: !text || d.busy, onclick: makeBot }, h("span.cut", {}, text ? `Create ${text}` : "Create it")))));
 }
 
+/** An offered skill, to change it before it is saved. */
+function skillDialog() {
+  const d = S.skill;
+  if (!d) return undefined;
+  const shut = () => { S.skill = undefined; render(); }, put = () => takeOffer(d.offer, d), type = (name) => (event) => { d[name] = event.target.value; d.problem = ""; render(); };
+  return h("div.over-all.top", { key: "skill" }, h("div.veil.dim", { onclick: shut }), h("div.dialog.skill", { role: "dialog", "aria-label": "Edit the skill" }, h("h2", {}, "Edit the skill"),
+    h("label", {}, "Name", field({ value: d.name, autocapitalize: "off", ref: focused, oninput: type("name"), onkeydown: enter(put) })), h("label", {}, "When to use it", field({ value: d.description, oninput: type("description"), onkeydown: enter(put) })), h("label", {}, "What to do", area({ class: "field", value: d.body, oninput: type("body") })),
+    d.problem && h("p.bad", {}, d.problem), h("div.acts", {}, h("span.grow"), small("Cancel", shut), small("Save skill", put, true))));
+}
+
 function renameDialog() {
   const e = S.edit;
   if (e?.kind !== "rename" || (S.side && !phone())) return undefined;
@@ -254,7 +264,7 @@ function toast() {
 export function page() {
   if (S.locked) return locked();
   if (!S.home) return h("div.wait", { key: "wait" }, S.away && h("p", {}, "Cannot reach Bloody. Is it still open on your computer?"));
-  const small = phone(), { page: which, id } = S.route, top = [renameDialog(), draft(), folderDialog(), palette(), menu(), toast(), S.away && h("div.toast.away", { key: "away", role: "status" }, h("i.dot"), "Cannot reach Bloody. Trying again")];
+  const small = phone(), { page: which, id } = S.route, top = [renameDialog(), draft(), skillDialog(), folderDialog(), palette(), menu(), toast(), S.away && h("div.toast.away", { key: "away", role: "status" }, h("i.dot"), "Cannot reach Bloody. Trying again")];
   if (!hasModel()) { if (!S.settings || !S.account) import("/app.js").then((app) => { if (!S.asking) { S.asking = true; app.loadSettings().finally(() => { S.asking = false; }); } }); return [h("main.panel.alone", { key: "panel" }, setup()), ...top]; }
   const inner = which === "settings" ? settings() : which === "bot" ? botPage() : which === "home" ? phoneHome() : id ? session() : small ? phoneBotStart() : start();
   return [!small && S.side && sidebar(), small && S.drawer && h("div.drawer", { key: "drawer" }, h("div.veil.dim", { onclick: () => { S.drawer = false; render(); } }), sidebar()), h("main.panel", { key: "panel", class: !small && !S.side ? "alone" : "" }, inner), ...top];

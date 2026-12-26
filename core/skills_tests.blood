@@ -1,0 +1,63 @@
+/// What a bot learns in front of the person: notes that it saved, and skills that it offers.
+namespace bloody
+
+priv fn calling(name: str, input: str) -> genai.ToolCall { genai.ToolCall { id: "c-$name", name: name.clone(), arguments: input.clone() } }
+
+/// Collects the steps of a turn, and answers no question.
+priv shareable service Steps { fn all() -> Vec<Step> }
+
+priv layer Watching: Front, Steps {
+    let seen: std.sync.Mutex<Vec<Step>> = std.sync.Mutex.new([])
+    fn approve(_question: Question) -> Verdict { Verdict { allow: false } }
+    fn on_step(_branch: str, step: Step) { seen.with { mut steps => add_step(mut steps, "", step, 0) } }
+    fn all() -> Vec<Step> { seen.with { steps => steps.clone() } }
+}
+
+test "a name that a person writes becomes one that a skill can have" {
+    for (text, name) in [("Release notes", "release-notes"), ("  Tidy up: commits! ", "tidy-up-commits"), ("already-fine", "already-fine"), ("...", "")] { assert skill_name(text) == name }
+    assert SkillOffer { name: "a", description: "x", body: "y" }.problem().is_empty()
+    assert !SkillOffer { name: "a", description: "", body: "y" }.problem().is_empty() && !SkillOffer { name: "a", description: "x" }.problem().is_empty()
+}
+
+test "an offered skill waits without a question, and is saved as the person wants it" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, Watching, NoOthers } {
+        let home = Home { root: "/home/bloody" }
+        home.prepare()?
+        let desk = Desk { home: home.clone(), workspace: "/work", session: "s-1", base: home.clone(), turn: 7 }
+        let _ = run_tool(desk, calling("offer_skill", r#"{"name":"Release notes","description":"When a release is due.","body":"1. Read the log"}"#)) catch { Refused { why } => { assert why.is_empty(); return } }
+        let offers = load_offers(home)
+        assert offers.len() == 1 && offers[0].name == "release-notes" && list_skills(home)?.is_empty()
+        // It stands below its own turn, and in no other session.
+        let turns: Vec<TurnView> = [TurnView { id: "turn-0", at_ms: 3 }, TurnView { id: "turn-1", at_ms: 7 }]
+        let dressed = dress_turns(home, "s-1", turns)
+        assert dressed[0].offers.is_empty() && dressed[1].offers.len() == 1 && !dressed[1].offers[0].replaces
+        assert dress_turns(home, "s-2", turns)[1].offers.is_empty()
+        let saved = take_offer(home, SkillOffer { name: "Our release", body: "1. Read all of it", ..offers[0].clone() }, "release-notes")?
+        assert saved.name == "our-release" && read_skill(home, "our-release")?.contains("all of it") && load_offers(home).is_empty()
+    }
+}
+
+test "a saved note is shown below its turn until somebody takes it away" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, Watching, NoOthers } {
+        let home = Home { root: "/home/bloody" }
+        home.prepare()?
+        let desk = Desk { home: home.clone(), workspace: "/work", session: "s-1", base: home.clone() }
+        provide { DeskTools(desk) } {
+            for text in ["Prefers PowerShell", "Prefers PowerShell"] { let _ = genai.Tools.execute(calling("remember", "{\"book\":\"user\",\"text\":\"$text\"}"))? }
+        }
+        let steps = Steps.all()
+        // The second time nothing was new, so an "Undo" there would take an older note away.
+        assert steps[steps.len() - 1].note.is_empty()
+        let kept = Step { id: "a", name: "remember", over: true, note: "Prefers PowerShell", book: "user" }
+        let said: Vec<Entry> = [Entry { speaker: .User, at_ms: 1, text: "Hi" }, Entry { speaker: .Note, at_ms: 2, end: .Some(TurnEnd { steps: [kept] }) }]
+        let turns = dress_turns(home, "s-1", turn_views(said, LiveView {}))
+        assert turns[0].learned.len() == 1 && turns[0].learned[0].place == "About you" && turns[0].learned[0].text == "Prefers PowerShell"
+        // Other words change in the session too, also after a way back.
+        for (old, new) in [("Prefers PowerShell", "Likes PowerShell"), ("Likes PowerShell", "Uses PowerShell"), ("Uses PowerShell", "Likes PowerShell")] {
+            change_note(home, .User, old, new, "2026-12-26")?
+            assert dress_turns(home, "s-1", turn_views(said, LiveView {}))[0].learned[0].text == new
+        }
+        change_note(home, .User, "Likes PowerShell", "", "")?
+        assert dress_turns(home, "s-1", turn_views(said, LiveView {}))[0].learned.is_empty()
+    }
+}

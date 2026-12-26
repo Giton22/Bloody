@@ -11,6 +11,7 @@
 5. `core/view.blood` turns saved entries and live steps into what a person sees: Markdown, names of tools, times. The window, the browser and the terminal draw the same, so change wording there. `Tail` holds the open turn, so the window draws it many times a second without reading the session again.
 6. `note_change` keeps the old text of a file before a tool changes it. `undo_changes` puts it back, for one turn or for all, unless somebody else changed the file since.
 7. `core/unsent.blood` keeps drafts of the window in `unsent.json` and messages that wait in `waiting.json`. The browser keeps its own drafts. After a stop, a failure or a restart a waiting message is `held`: it goes only when the person says so. Never send one by itself.
+8. What a bot learns stands below its answer. `remember` puts the note into its step, and `offer_skill` keeps a skill in `offers.json` until the person saves or drops it. `dress_turns` adds both to the turns, with the words that a note has today. Nothing there asks a question or holds a turn up.
 
 `core/bots.blood` has the bots, `core/jobs.blood` what they do by themselves. A `Home` opened with `of(bot)` points at the files of that bot.
 

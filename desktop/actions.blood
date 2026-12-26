@@ -44,7 +44,7 @@ priv fn touch(mut s: State) needs { bloody.Board } {
     if up_to_date { s.touches = bloody.Board.touches() }
 }
 
-priv fn drop_forms(mut s: State) { s.soul = .None; s.note = .None; s.job = .None; s.new_rule = .None; s.renames = "" }
+priv fn drop_forms(mut s: State) { s.soul = .None; s.skill = .None; s.note = .None; s.job = .None; s.new_rule = .None; s.renames = "" }
 
 priv const SHOWN: u64 = 30
 
@@ -61,7 +61,7 @@ pub fn load_session(mut s: State) needs { std.sys.Fs } {
     }
     let count = bloody.count_turns(entries)
     if s.before + SHOWN * 2 < count || s.before > count { s.before = if count > SHOWN { count - SHOWN } else { 0 } }
-    s.turns = bloody.turn_views(entries, s.live, s.before)
+    s.turns = bloody.dress_turns(s.own(), s.session, bloody.turn_views(entries, s.live, s.before))
     s.tail = if s.sent is .None && !s.turns.is_empty() { bloody.Tail.of(s.session, file, entries) } else { bloody.Tail {} }
     read_changes(mut s)
 }
@@ -490,6 +490,7 @@ priv fn edit(mut s: State, spot: Spot, event: AreaEvent, mut cmds: ui.Cmds<Msg>)
         .Composer => s.composer.take(event, now),
         .Soul => if s.soul is .Some(open) { let area = open.clone(); let need = area.take(event, now); s.soul = .Some(move area); need } else { Need.Nothing },
         .Draft => if s.draft is .Some(open) { let draft = open.clone(); let need = draft.soul.take(event, now); s.draft = .Some(move draft); need } else { Need.Nothing },
+        .Skill => if s.skill is .Some(open) { let edit = open.clone(); edit.problem = ""; let need = edit.body.take(event, now); s.skill = .Some(move edit); need } else { Need.Nothing },
         .Errand => if s.job is .Some(open) { let job = open.clone(); let need = job.text.take(event, now); s.job = .Some(move job); need } else { Need.Nothing },
     }
     if event is .Point { x, y, clicks, extend } { s.wants.push(.Point { spot, x, y, clicks, extend }) }
@@ -517,6 +518,7 @@ pub fn State.area(s: State, spot: Spot) -> Area {
         .Soul => s.soul.clone() ?? Area {},
         .Draft => if s.draft is .Some(draft) { draft.soul.clone() } else { Area {} },
         .Errand => if s.job is .Some(job) { job.text.clone() } else { Area {} },
+        .Skill => if s.skill is .Some(edit) { edit.body.clone() } else { Area {} },
     }
 }
 
@@ -526,6 +528,7 @@ pub fn State.with_area(mut s: State, spot: Spot, change: |mut Area| -> ()) {
         .Soul => if s.soul is .Some(open) { let area = open.clone(); change(mut area); s.soul = .Some(move area) },
         .Draft => if s.draft is .Some(open) { let draft = open.clone(); change(mut draft.soul); s.draft = .Some(move draft) },
         .Errand => if s.job is .Some(open) { let job = open.clone(); change(mut job.text); s.job = .Some(move job) },
+        .Skill => if s.skill is .Some(open) { let edit = open.clone(); change(mut edit.body); s.skill = .Some(move edit) },
     }
 }
 
@@ -555,15 +558,16 @@ priv fn load_notes(mut s: State) needs { std.sys.Fs } {
 
 priv fn save_note(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
     let .Some(open) = s.note else { return }
-    let note = NoteEdit { book: open.book, old: open.old.clone(), text: open.text.trim() }
+    let note = NoteEdit { text: open.text.trim(), ..open.clone() }
     if !note.text.is_empty() && note.text != note.old {
-        let home = s.book_home(note.book)
+        let home = if note.bot.is_empty() { s.book_home(note.book) } else { s.home.of(note.bot) }
         try {
-            if note.old.is_empty() { bloody.remember(home, note.book, note.text, bloody.today())? } else { bloody.change_note(home, note.book, note.old, note.text, bloody.today())? }
+            if note.old.is_empty() { let _ = bloody.remember(home, note.book, note.text, bloody.today())? } else { bloody.change_note(home, note.book, note.old, note.text, bloody.today())? }
         } catch { e => { complain(mut s, e.explain()); return } }
     }
     s.note = .None
     load_notes(mut s)
+    if !note.turn.is_empty() { load_session(mut s); if note.text != note.old && !note.text.is_empty() { tell(mut s, "Note saved") } }
 }
 
 priv fn take_back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
@@ -578,7 +582,8 @@ priv fn take_back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.
             load_mates(mut s)
             go_talk(mut s, id, "", mut cmds)
         },
-        .Note { book, bot, text, day } => { let _ = try bloody.remember(if book is .Own { s.home.of(bot) } else { s.home.clone() }, book, text, day); load_notes(mut s) },
+        .Note { book, bot, text, day } => { let _ = try bloody.remember(if book is .Own { s.home.of(bot) } else { s.home.clone() }, book, text, day); load_notes(mut s); if s.page == .Talk { load_session(mut s) } },
+        .Offer { bot, offer } => { let _ = try bloody.put_offer(s.home.of(bot), offer); load_session(mut s) },
         .Job { bot, job } => { let _ = try bloody.save_job(s.home.of(bot), job, bloody.local_now(), job.id); load_bot_page(mut s) },
         .Rule { rule, at } => {
             let rules: Vec<bloody.Rule> = []
@@ -588,6 +593,15 @@ priv fn take_back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.
         },
         .Words(was) => bring_back(mut s, was, mut cmds),
     }
+}
+
+/// Saves a skill that the open bot offered as `was`.
+priv fn take_offer(mut s: State, offer: bloody.SkillOffer, was: str) needs { std.sys.Fs } {
+    let saved = bloody.take_offer(s.own(), offer, was) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
+    s.skill = .None
+    s.skills = bloody.list_skills(s.home) ?? []
+    load_session(mut s)
+    tell(mut s, "Saved the skill ${saved.name}")
 }
 
 /// Keeps a bot that was begun for the next time.
@@ -601,6 +615,7 @@ priv fn back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, bloody.Bo
     if s.palette { s.palette = false; s.search = ""; s.items = []; s.cursor = 0; cmds.focus(composer_id(s)) }
     else if s.menu is .Some(_) { close_menu(mut s); if s.page == .Talk { cmds.focus(composer_id(s)) } }
     else if s.draft is .Some(_) { close_draft(mut s) }
+    else if s.skill is .Some(_) { s.skill = .None }
     else if !s.renames.is_empty() { s.renames = "" }
     else if s.note is .Some(_) { s.note = .None }
     else if s.new_rule is .Some(_) { s.new_rule = .None }
@@ -731,8 +746,9 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .Enter => {
             if s.palette || s.menu is .Some(_) { take_item(mut s, s.cursor, mut cmds) }
             else if s.draft is .Some(_) { cmds.send(.Create) }
+            else if s.skill is .Some(_) { cmds.send(.SaveSkill) }
             else if !s.renames.is_empty() { cmds.send(.SaveName) }
-            else if s.note is .Some(_) { save_note(mut s) }
+            else if s.note is .Some(_) && !(s.page == .Talk && s.composer.focused) { save_note(mut s) }
             else if s.new_rule is .Some(_) { cmds.send(.SaveRule) }
             else if s.job is .Some(_) { cmds.send(.SaveJob) }
             else if s.page != .Settings && s.picks_model() {
@@ -752,6 +768,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         },
         .Yes => {
             if s.draft is .Some(_) { cmds.send(.Create) }
+            else if s.skill is .Some(_) { cmds.send(.SaveSkill) }
             else if s.soul is .Some(_) { cmds.send(.SaveSoul) }
             else if s.job is .Some(_) { cmds.send(.SaveJob) }
             // It answers only a question that the person sees.
@@ -793,7 +810,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             s.unfolded = move kept
             s.hold = "stay"
         },
-        .Earlier => { s.hold = "keep"; s.before = if s.before > SHOWN { s.before - SHOWN } else { 0 }; let entries = bloody.load_entries(s.own(), s.session) ?? []; s.turns = bloody.turn_views(entries, s.live, s.before) },
+        .Earlier => { s.hold = "keep"; s.before = if s.before > SHOWN { s.before - SHOWN } else { 0 }; let entries = bloody.load_entries(s.own(), s.session) ?? []; s.turns = bloody.dress_turns(s.own(), s.session, bloody.turn_views(entries, s.live, s.before)) },
         .ToEnd => s.follow = true,
         .CopyText(text) => { s.wants.push(.Clip(text)); tell(mut s, "Copied"); if s.toast is .Some(toast) { s.toast = .Some(Toast { until_ms: s.now_ms + 1800, ..toast.clone() }) } },
         .CopyAnswer(id) => cmds.send(.CopyText(turn_text(s, id))),
@@ -967,6 +984,33 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             load_notes(mut s)
             tell(mut s, "Forgotten", .Note { book, bot: s.bot.clone(), text, day })
         },
+        .EditLearned { turn, one } => start_note(mut s, NoteEdit { book: bloody.notebook(one.book), old: one.text.clone(), text: one.text.clone(), turn, bot: one.bot.clone() }, mut cmds, ""),
+        .ForgetLearned(one) => {
+            let bot = if one.bot.is_empty() { s.bot.clone() } else { one.bot.clone() }
+            let book = bloody.notebook(one.book)
+            try { bloody.change_note(s.home.of(bot), book, one.text, "", "")? } catch { e => { complain(mut s, e.explain()); return } }
+            load_notes(mut s)
+            load_session(mut s)
+            tell(mut s, "Forgotten", .Note { book, bot, text: one.text.clone(), day: bloody.today() })
+        },
+        .TakeOffer(name) => if s.offer(name) is .Some(offer) { take_offer(mut s, offer, name) },
+        .EditOffer(name) => if s.offer(name) is .Some(offer) {
+            s.skill = .Some(SkillEdit { offer: offer.clone(), name: offer.name.clone(), description: offer.description.clone(), body: Area.with(offer.body) })
+            cmds.focus(ui.key("root").child("skill").child("place").child("box").child("name"))
+        },
+        .DropOffer(name) => if s.offer(name) is .Some(offer) {
+            try { bloody.drop_offer(s.own(), offer.session, name)? } catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
+            load_session(mut s)
+            tell(mut s, "Not saved", .Offer { bot: s.bot.clone(), offer: offer.clone() })
+        },
+        .SkillName(text) => if s.skill is .Some(edit) { s.skill = .Some(SkillEdit { name: text, problem: "", ..edit.clone() }) },
+        .SkillWhen(text) => if s.skill is .Some(edit) { s.skill = .Some(SkillEdit { description: text, problem: "", ..edit.clone() }) },
+        .SaveSkill => if s.skill is .Some(edit) {
+            let offer = bloody.SkillOffer { name: bloody.skill_name(edit.name), description: edit.description.trim(), body: edit.body.text.trim(), ..edit.offer.clone() }
+            let wrong = offer.problem()
+            if wrong.is_empty() { let was = edit.offer.name.clone(); take_offer(mut s, offer, was) } else { s.skill = .Some(SkillEdit { problem: wrong, ..edit.clone() }) }
+        },
+        .DropSkill => s.skill = .None,
         .AddJob => { leave_job(mut s); s.job = .Some(JobEdit {}); cmds.focus(job_id()) },
         .EditJob(id) => { leave_job(mut s); for job in s.jobs.clone() { if job.id == id { s.job = .Some(JobEdit { job: job.clone(), clock: job_clock(job), text: Area.with(job.text) }); cmds.focus(job_id()) } } },
         .JobClock(text) => if s.job is .Some(job) { s.job = .Some(JobEdit { clock: text, problem: "", ..job.clone() }) },
