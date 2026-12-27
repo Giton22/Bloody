@@ -17,6 +17,8 @@ pub struct Change {
     /// The first folder that had to be made for it.
     pub made: str = "",
     pub size: u64 = 0,
+    /// How the file keeps its letters, if it is an old one. See `Words`.
+    pub charset: str = "",
 }
 
 /// One line of a comparison. `mark` is "+", "-", " " or "…" where lines were left out.
@@ -191,7 +193,7 @@ priv fn save_changes(home: Home, session: str, list: Vec<Change>) needs { std.sy
 }
 
 /// Remembers a file before a turn writes `after` to it. Only the first version of each turn counts.
-pub fn note_change(home: Home, session: str, turn: i64, path: str, before: Option<str>, after: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn note_change(home: Home, session: str, turn: i64, path: str, before: Option<str>, after: str, charset: str = "") needs { std.sys.Fs } fails { std.sys.IoError } {
     let list = load_changes(home, session)?
     let known = false
     for n in 0..list.len() {
@@ -200,7 +202,7 @@ pub fn note_change(home: Home, session: str, turn: i64, path: str, before: Optio
         if list[i].moves() && (relocated(path, list[i].path, "") is .Some(_) || relocated(path, list[i].moved, "") is .Some(_)) { break }
         if !list[i].moves() && list[i].path == path && list[i].turn == turn { list[i].after = after.clone(); known = true; break }
     }
-    if !known { list.push(Change { path: path.clone(), existed: before is .Some(_), before: before.clone() ?? "", after: after.clone(), turn }) }
+    if !known { list.push(Change { path: path.clone(), existed: before is .Some(_), before: before.clone() ?? "", after: after.clone(), turn, charset: charset.clone() }) }
     save_changes(home, session, list)?
 }
 
@@ -228,8 +230,8 @@ pub fn short_path(folder: str, path: str) -> str {
 /// What is at a path right now.
 priv enum Present { Text { text: str }, Gone, Unreadable }
 
-priv fn look_at(path: str) -> Present needs { std.sys.Fs } {
-    try { Present.Text(std.sys.Fs.read_text(path)?) } catch {
+priv fn look_at(path: str, charset: str) -> Present needs { std.sys.Fs } {
+    try { Present.Text(if charset.is_empty() { std.sys.Fs.read_text(path)? } else { exact_words(path, charset)? }) } catch {
         std.sys.IoError { kind, .. } => if kind == .NotFound || kind == .NotDir { Present.Gone } else { Present.Unreadable },
         _ => Present.Unreadable,
     }
@@ -290,7 +292,7 @@ pub fn list_changes(home: Home, session: str, folder: str) -> Vec<FileChange> ne
             continue
         }
         let first = all[at]
-        let (now, state) = match look_at(thing.place) {
+        let (now, state) = match look_at(thing.place, first.charset) {
             .Text(text) => (text.clone(), if thing.binned { "deleted" } else if away { "moved" } else if first.existed { "changed" } else { "new" }),
             .Gone => ("", "gone"),
             // Nobody knows what is in there, so there is nothing to compare.
@@ -359,7 +361,7 @@ pub fn undo_changes(home: Home, session: str, path: str, turn: i64 = 0, later: b
             continue
         }
         let blocked = held.any({ place => relocated(one.path, place, "") is .Some(_) })
-        let safe = match look_at(one.path) {
+        let safe = match look_at(one.path, one.charset) {
             // A later turn may have built on what this one did.
             .Text(text) => text == first[i] || (!blocked && (text == one.after || settled.contains(one.path))),
             .Gone => !blocked,
@@ -367,9 +369,9 @@ pub fn undo_changes(home: Home, session: str, path: str, turn: i64 = 0, later: b
         }
         if safe {
             try {
-                if one.existed { std.sys.Fs.make_dir_all(std.path.parent(one.path) ?? "")?; std.sys.Fs.write_atomic(one.path, one.before)? }
-                else if look_at(one.path) is .Text(_) { std.sys.Fs.remove(one.path)? }
-            } catch { std.sys.IoError { .. } => safe = false }
+                if one.existed { std.sys.Fs.make_dir_all(std.path.parent(one.path) ?? "")?; write_words(one.path, one.before, one.charset)? }
+                else if look_at(one.path, one.charset) is .Text(_) { std.sys.Fs.remove(one.path)? }
+            } catch { _ => safe = false }
         }
         if !safe { if !stayed.contains(one.path) { stayed.push(one.path.clone()) }; held.push(one.path.clone()); continue }
         settled.push(one.path.clone())
@@ -398,8 +400,9 @@ priv fn redo_changes(changes: Vec<Change>, open: Vec<Change>) -> Vec<str> needs 
                 done = true
             }
         } else {
-            done = known || match look_at(one.path) { .Text(text) => one.existed && text == one.before, .Gone => !one.existed, .Unreadable => false }
-            if done { std.sys.Fs.write_atomic(one.path, one.after)?; settled.push(one.path.clone()) }
+            done = known || match look_at(one.path, one.charset) { .Text(text) => one.existed && text == one.before, .Gone => !one.existed, .Unreadable => false }
+            if done { write_words(one.path, one.after, one.charset) catch { _ => done = false } }
+            if done { settled.push(one.path.clone()) }
         }
         if !done && !stayed.contains(one.path) { stayed.push(one.path.clone()) }
     }
