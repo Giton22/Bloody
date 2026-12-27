@@ -45,7 +45,7 @@ function failed(one) {
     h("div.acts", {}, key && small("Change key", () => goSettings("models"), true), other && small(`${again} with ${modelName({ provider: other.choice.provider, base_url: other.choice.base_url }, other.model)}`, () => retry(one, other), !key), small(again, () => retry(one), !key && !other), h("span.grow"), word("Mark seen", () => seeMatter(one)), open(one)));
 }
 
-const paused = (one) => row(one, face(mate(one.bot).bot.shape, 30, one.kind === "cut" ? "idle" : "done"), matterTitle(one), one.title, h("p", {}, [one.text, one.happened].filter(Boolean).join(" ")), h("div.acts", {}, small("Go on", () => replyTo(one, "Go on."), true), h("span.grow"), word("Mark seen", () => seeMatter(one)), open(one)));
+const paused = (one) => row(one, face(mate(one.bot).bot.shape, 30, one.kind === "cut" ? "idle" : "done"), matterTitle(one), one.title, h("p", {}, [one.text, one.happened].filter(Boolean).join(" ")), h("div.acts", {}, one.check && small("Check what happened", () => replyTo(one, one.check), true), small("Go on", () => replyTo(one, "Go on."), !one.check), h("span.grow"), word("Mark seen", () => seeMatter(one)), open(one)));
 
 const held = (one) => row(one, face(mate(one.bot).bot.shape, 30, "idle"), matterTitle(one), one.title, h("p.said-so", {}, one.text), h("div.acts", {}, small("Send now", () => sendHeld(one), true), small("Leave it out", () => dropHeld(one)), h("span.grow"), open(one)));
 

@@ -113,7 +113,7 @@ const ended = () => matters().filter((one) => one.kind !== "approval" && one.kin
 export const isUnseen = (id) => ended().some((one) => one.session === id);
 export function moodOf(row) {
   const turns = S.running.filter((turn) => turn.bot === row.bot.id);
-  if (turns.some((turn) => turn.asks)) return "asks";
+  if (turns.some((turn) => turn.asks) || S.home.matters.some((one) => one.kind === "approval" && one.bot === row.bot.id)) return "asks";
   if (turns.length) return "live";
   if (S.home.paused) return "sleep";
   if (!row.sessions.length) return row.bot.id === S.route.bot ? "idle" : "sleep";
@@ -581,7 +581,9 @@ export async function decide(id, choice) {
   if (S.showChanges && !roomy()) S.showChanges = false;
   if (typing) focusWrite(); else render();
   if (more && !phone()) requestAnimationFrame(() => requestAnimationFrame(() => S.typing || document.getElementById("instead")?.focus()));
-  const answered = await act("decide", { session: S.route.id, number: id, choice, text });
+  const late = q && isLate(id), step = q?.step, turn = S.talk?.turns.at(-1)?.at_ms, bot = S.route.bot;
+  const answered = await act("decide", { bot, session: S.route.id, number: id, choice, text });
+  if (answered && late && choice === "no" && !text) tell("It will not be done", () => ruleStep(bot, was.session, turn, step, ""));
   if (answered && choice === "place") tell(`${folderName(q.place)} is one of ${mate(q.asker).bot.name}’s places now`, () => setPlace(q.place, "drop", q.asker));
   if (answered === undefined && asked && S.route.id === was.session && S.talk && !S.talk.asks.some((ask) => ask.id === id)) {
     // The answer did not arrive, so the question is still open, and what was said with it is still here.
@@ -757,6 +759,15 @@ export async function replyTo(one, words) {
   if (!text) return;
   if (await work(one, "send", { text, folder: folderOf(one) }, `Sent to ${mate(one.bot).bot.name}`)) delete S.replies[one.session];
 }
+/** What the person says about a step that Bloody closed in the middle of. "" takes it back. */
+export async function ruleStep(bot, session, turn, step, choice) {
+  if (!(await act("rule-step", { bot, session, turn, old: step, choice }))) return;
+  if (choice) tell("It will not run again", () => ruleStep(bot, session, turn, step, ""));
+  if (S.route.id === session) loadTalk();
+  loadHome().catch(() => {});
+}
+/** The same as `is_late` in core/trace.blood. */
+const isLate = (id) => id >= 1e15;
 export const retry = (one, other) => work(one, "retry", other ? { ...other.choice, model: other.model } : {}, other ? `${one.happened ? "Goes on" : "Trying again"} with ${modelName(other.choice, other.model)}` : one.happened ? `${mate(one.bot).bot.name} goes on` : "Trying again");
 export const seeMatter = (one) => work(one, "seen", {});
 export async function seeAll() { S.home.matters = S.home.matters.filter((one) => one.kind !== "done"); render(); await act("seen"); loadHome().catch(() => {}); }

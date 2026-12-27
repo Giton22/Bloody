@@ -123,6 +123,8 @@ pub shareable service Front {
     fn reach(_ask: ServerCall, _branch: str) -> ServerReply { ServerReply { why: "It does not run." } }
     /// Counts a yes to these sites for the rest of the session, however it came.
     fn let_in(_sites: Vec<str>) {}
+    /// Something that changes things may happen now. It is written down first.
+    fn begins(_question: Question) {}
     /// A bot looked at something outside, and whether that worked.
     fn tried(_one: Attempt) {}
 }
@@ -187,6 +189,8 @@ pub struct Desk {
     pub reins: Reins = Reins {},
     /// What the person wrote here and told the bot for good, in small letters.
     pub named: str = "",
+    /// The session has steps that nobody knows the end of.
+    pub unclear: bool = false,
 }
 
 priv const READ_LIMIT: u64 = 60000
@@ -222,7 +226,7 @@ priv struct JobInput { text: str, days: str = "daily", at: str = "08:00", every:
 priv struct HelpInput { errands: Vec<Errand> }
 
 /// A tool failure the model can read and recover from.
-priv struct Refused { why: str }
+pub struct Refused { pub why: str }
 
 priv const WHY: str = r#""why":{"type":"string","description":"One short sentence for the person, in the language they write in: why, and what cannot be undone"}"#
 
@@ -394,26 +398,35 @@ priv fn permit(desk: Desk, move question: Question) needs { std.sys.Fs, Front } 
 priv fn ask_first(desk: Desk, move question: Question) -> Verdict needs { std.sys.Fs, Front } fails { Refused } {
     // The person may write a rule in the middle of a turn, so they are read each time.
     let rules = load_rules(desk.home) catch { std.sys.IoError { path, .. } => fail Refused { why: "The person's rules in $path cannot be read, so nothing may run." } }
+    // What it is about, in full, before anything happens.
+    question.folder = if question.kind == "site" || question.kind == "press" || question.kind == "hand" || question.kind == "github" || question.kind == "tool" || question.kind == "outside" { "" } else { desk.workspace.clone() }
+    question.bot = desk.helper.clone()
+    question.branch = desk.branch.clone()
+    question.step = desk.step.clone()
+    question.asker = desk.home.bot_id()
+    // A yes from before does not count for something that may have happened already.
+    let again = mind_unclear(desk, question)?
     let judged = if question.kind == "run" { weigh(rules, question.detail, desk.workspace) } else { Judgement { ruling: .Open } }
     match judged.ruling {
         .Never => fail Refused { why: "The person's rules never allow this command. Do not look for a way around it." },
-        .Allow => return Verdict { allow: true },
+        .Allow => if again is .None { Front.begins(question); return Verdict { allow: true } },
         .Ask => question.strict = true,
         .Open => {},
     }
-    if !question.strict && question.kind != "press" && (desk.mode == "auto" || (desk.mode == "edits" && question.kind == "change")) { return Verdict { allow: true } }
+    if !question.strict && question.kind != "press" && (desk.mode == "auto" || (desk.mode == "edits" && question.kind == "change")) && again is .None { Front.begins(question); return Verdict { allow: true } }
+    if again is .Some(_) { question.strict = true; question.because = "Bloody closed while this ran, and nobody knows whether it was done" }
     question.because = if !question.because.is_empty() { question.because.clone() }
         else if !judged.because.is_empty() { judged.because.clone() }
         else if question.kind == "run" { "This bot asks before every command" }
         else if question.kind == "change" { "This bot asks before every change" }
         else if question.kind == "delete" { "This bot asks before it deletes anything" }
         else { "" }
-    question.folder = if question.kind == "site" || question.kind == "press" || question.kind == "hand" || question.kind == "github" || question.kind == "tool" || question.kind == "outside" { "" } else { desk.workspace.clone() }
-    question.bot = desk.helper.clone()
-    question.branch = desk.branch.clone()
-    question.step = desk.step.clone()
-    question.asker = desk.home.bot_id()
-    Front.approve(question)
+    let verdict = Front.approve(question)
+    if verdict.allow {
+        if again is .Some(one) { let _ = try rule_on(desk.base, desk.session, Spoken { turn: one.turn, step: one.step.clone(), say: "yes" }, desk.turn) }
+        Front.begins(question)
+    }
+    verdict
 }
 
 priv fn name_of(path: str) -> str { std.path.file_name(path.replace("\\", "/")) ?? path.clone() }

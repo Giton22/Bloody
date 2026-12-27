@@ -62,6 +62,7 @@ pub fn load_session(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
     let count = bloody.count_turns(entries)
     if s.before + SHOWN * 2 < count || s.before > count { s.before = if count > SHOWN { count - SHOWN } else { 0 } }
     s.turns = bloody.dress_turns(s.own(), s.session, bloody.turn_views(entries, s.live, s.before))
+    s.live = bloody.with_late(s.live, s.turns)
     mark_found(mut s, entries)
     s.tail = if s.sent is .None && !s.turns.is_empty() { bloody.Tail.of(s.session, file, entries) } else { bloody.Tail {} }
     read_changes(mut s)
@@ -97,7 +98,7 @@ priv fn follow_turn(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
 priv fn asks_change(s: State) -> bool { if s.question() is .Some(open) { !open.question.diff.lines.is_empty() } else { false } }
 
 pub fn look(mut s: State) needs { bloody.Board } {
-    s.live = bloody.Board.view(s.session)
+    s.live = bloody.with_late(bloody.Board.view(s.session), s.turns)
     s.running = bloody.Board.running()
     // Somebody answered in a browser, or it was over by itself. What was being written stays.
     if !s.instead.trim().is_empty() && s.instead_for != 0 && !s.live.asks.any({ ask => ask.id == s.instead_for }) {
@@ -121,7 +122,7 @@ priv fn take_untold(mut s: State) needs { bloody.Board } {
             tell(mut s, "${s.open_bot().name} did not hear this, so it is back in the message field")
         }
     }
-    s.live = bloody.Board.view(s.session)
+    s.live = bloody.with_late(bloody.Board.view(s.session), s.turns)
 }
 
 /// Words for a question that nobody asks any more become a message.
@@ -516,13 +517,13 @@ priv fn write_rules(mut s: State, move rules: Vec<bloody.Rule>) needs { std.sys.
     s.rules = move rules
 }
 
-priv fn decide(mut s: State, id: u64, choice: str) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
+priv fn decide(mut s: State, id: u64, choice: str, queue: std.sync.Channel<bloody.Turn>) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
     mind_files(mut s, id, choice)
     end_remark(mut s)
     let takes = choice == "no" && s.asks_about_lines()
     let instead = if takes { bloody.with_remarks(s.instead, s.remarks) } else { s.instead.clone() }
     let gets = if s.question() is .Some(open) { if choice == "place" { open.question.clone() } else { bloody.Question { tool: "", title: "" } } } else { bloody.Question { tool: "", title: "" } }
-    let done = bloody.decide(s.home, s.session, id, choice, instead) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
+    let done = if bloody.is_late(id) { answer_late(mut s, s.open_bot().id, s.session, choice, instead, queue) } else { bloody.decide(s.home, s.session, id, choice, instead) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } } }
     if done {
         if !gets.place.is_empty() { load_mates(mut s); tell(mut s, "${folder_name(gets.place)} is one of ${s.mate(gets.asker).bot.name}’s places now", .NoPlace { bot: gets.asker.clone(), folder: gets.place.clone() }) }
         let said = std.mem.take(mut s.instead).trim()
@@ -753,6 +754,7 @@ priv fn take_back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.
         .Files { bot, session, paths, turn } => bring_files_back(mut s, bot, session, paths, turn),
         .Held { session, message } => { bloody.Board.put_back(session, message); load_matters(mut s) },
         .NoPlace { bot, folder } => drop_place(mut s, bot, folder),
+        .Said { bot, session, turn, step } => speak(mut s, bot, session, turn, step, ""),
         .Place { bot, place } => set_place(mut s, bot, place),
         .Program(id) => change_reach(mut s, .On(id), ""),
         .Tools { server, bot, was } => undo_tools(mut s, server, bot, was),
@@ -795,7 +797,7 @@ priv fn back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.C
     else if s.remark is .Some(_) { s.remark = .None; cmds.focus(after_remark(s)) }
     else if s.covers() { s.show_changes = false }
     else if s.page_covers() { shut_page(mut s) }
-    else if s.question() is .Some(open) { decide(mut s, open.id, "no") }
+    else if s.question() is .Some(open) { cmds.send(.Decide { id: open.id, choice: "no" }) }
     else if s.redo is .Some(_) { drop_redo(mut s, mut cmds) }
     else if s.live.busy { bloody.Board.stop(s.session) }
     else if s.show_changes { s.show_changes = false }
@@ -872,7 +874,7 @@ priv fn tick(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
     if s.palette { let found = bloody.Board.found(); if !found.loading && found.query == s.search.trim() { s.hits = found.hits.clone() } }
     s.paused = bloody.Board.paused()
     let running = bloody.Board.running()
-    let next = bloody.Board.view(s.session)
+    let next = bloody.with_late(bloody.Board.view(s.session), s.turns)
     let fresh = running.len() != s.running.len()
     if running != s.running {
         s.running = move running
@@ -977,7 +979,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             s.page = .Waiting
             load_matters(mut s)
         },
-        .Settle { session, id, choice } => settle_ask(mut s, session, id, choice),
+        .Settle { session, id, choice } => settle_ask(mut s, session, id, choice, queue),
         .ReplyText { session, text } => type_reply(mut s, session, text),
         .Reply { session, text } => { let _ = send_there(mut s, session, text, [], "", queue) },
         .Retry { session, other } => retry_there(mut s, session, other, queue),
@@ -1020,7 +1022,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             else if s.page == .Talk {
                 if s.find is .Some(_) && !s.composer.focused && s.instead.trim().is_empty() { find_next(mut s, true) }
                 else if s.remark is .Some(_) && !(s.composer.focused && (s.typing || s.question() is .None)) && s.instead.trim().is_empty() { cmds.send(.KeepRemark) }
-                else if s.question() is .Some(open) && !(s.typing && s.composer.focused) { if s.says_instead() { decide(mut s, open.id, "no") } }
+                else if s.question() is .Some(open) && !(s.typing && s.composer.focused) { if s.says_instead() { decide(mut s, open.id, "no", queue) } }
                 else { send(mut s, queue, looks, mut cmds) }
             }
         },
@@ -1032,10 +1034,10 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             else if s.soul is .Some(_) { cmds.send(.SaveSoul) }
             else if s.aim is .Some(_) && !s.composer.focused { cmds.send(.SaveGoal) }
             else if s.job is .Some(_) { cmds.send(.SaveJob) }
-            else if s.page == .Waiting && !s.palette && s.menu is .None && s.renames.is_empty() { if s.reply_of(s.reply_at).trim().is_empty() { settle_top(mut s) } else { cmds.send(.Enter) } }
+            else if s.page == .Waiting && !s.palette && s.menu is .None && s.renames.is_empty() { if s.reply_of(s.reply_at).trim().is_empty() { settle_top(mut s, queue) } else { cmds.send(.Enter) } }
             // It answers only a question that the person sees.
             else if s.page != .Talk || s.palette || s.menu is .Some(_) || !s.renames.is_empty() { cmds.send(.Enter) }
-            else if s.question() is .Some(open) { decide(mut s, open.id, if s.says_instead() { "no" } else { "once" }) }
+            else if s.question() is .Some(open) { decide(mut s, open.id, if s.says_instead() { "no" } else { "once" }, queue) }
             else if s.composer.is_blank() && s.files.is_empty() && s.remarks.is_empty() && s.remark is .None && s.redo is .None && !s.live.busy && !s.turns.is_empty() && s.turns[s.turns.len() - 1].unfinished { cmds.send(.GoOn) }
             else { send(mut s, queue, looks, mut cmds) }
         },
@@ -1117,7 +1119,9 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .ShowPath(path) => s.wants.push(.Open(path.clone())),
         .ShowFolder => s.wants.push(.Show(s.folder.clone())),
 
-        .Decide { id, choice } => decide(mut s, id, choice),
+        .Decide { id, choice } => decide(mut s, id, choice, queue),
+        .CheckStep(words) => if !s.live.busy { let _ = send_text(mut s, words, [], "", queue, looks) },
+        .DropStep { turn, step } => speak(mut s, s.open_bot().id, s.session, turn, step, "no"),
         .Instead(text) => { s.instead = text.clone(); if s.question() is .Some(open) { s.instead_for = open.id } },
         .StopHelp(id) => { let _ = bloody.Board.stop_help(s.session, id); look(mut s) },
         .GoOnWith { id, bot } => go_on_with(mut s, id, bot, mut cmds),

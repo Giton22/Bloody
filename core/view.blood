@@ -83,7 +83,7 @@ pub struct Did {
     pub title: str,
     pub label: str = "",
     pub output: str = "",
-    /// "live", "asks", "done", "failed", or "declined" after a "no" from the person.
+    /// "live", "asks", "done", "failed", "declined" after a "no" from the person, or "stopped" if Bloody closed.
     pub state: str = "done",
     /// What the person said instead, with "declined".
     pub instead: str = "",
@@ -174,6 +174,10 @@ pub struct TurnView {
     pub next_label: str = "",
     pub next_ask: str = "",
     pub ended_ms: i64 = 0,
+    /// The question that was open when Bloody closed, if this is the last turn and nobody answered it since.
+    pub ask: Option<Question> = .None,
+    /// The steps that nobody knows the end of.
+    pub unclear: Vec<Unclear> = [],
     /// Everything before this turn is folded for the bot.
     pub fold: Option<Fold> = .None,
 }
@@ -468,7 +472,9 @@ pub fn declined(step: Step) -> Option<str> {
 }
 
 /// What stands before the label of a step that the person said no to.
-pub fn declined_title(name: str) -> str { if name == "run_command" || name == "use_page" { "You said no to" } else if is_server_tool(name) { "You said no to ${server_title(name)}" } else { "You said no to ${std.text.ascii_lower_str(tool_title(name, true))}" } }
+pub fn declined_title(name: str) -> str { led("You said no to", name) }
+
+priv fn led(lead: str, name: str) -> str { if name == "run_command" || name == "use_page" { lead.clone() } else if is_server_tool(name) { "$lead ${server_title(name)}" } else { "$lead ${std.text.ascii_lower_str(tool_title(name, true))}" } }
 
 /// A tool's JSON result as text for a person, and whether it went wrong.
 priv fn output_of(json: str) -> (str, bool) {
@@ -631,6 +637,11 @@ priv fn pieces_of(steps: Vec<Step>, live: bool, asks: Vec<Approval>, branch: str
             pieces.push(.Do { did: Did { title: declined_title(step.name), label: if step.label == PRESSES { "pressing a button" } else { did.label.clone() }, state: "declined", instead: one_line(words, 200), output: "", time: "", waited: "", ..did.clone() } })
             continue
         }
+        if step.failed && (step.output == UNKNOWN || step.output == NOT_YET) {
+            let asked = step.output == NOT_YET
+            pieces.push(.Do { did: Did { title: if asked { led("Did not get to", step.name) } else { tool_title(step.name, false) }, state: "stopped", output: "", time: "", waited: if asked { "" } else { UNKNOWN.clone() }, ..did.clone() } })
+            continue
+        }
         // Reads in a row become one line, unless one of them went wrong.
         let seen: Vec<str> = [step.label.clone()]
         let total = step.ms
@@ -658,6 +669,11 @@ pub fn turn_views(entries: Vec<Entry>, live: LiveView, from: u64 = 0) -> Vec<Tur
         let end = if k + 1 < starts.len() { starts[k + 1] } else { entries.len() }
         turns.push(turn_view(entries, starts[k], end, "turn-$k", if k + 1 == starts.len() { live.clone() } else { LiveView {} }))
         if fold is .Some(one) && one.turns == k { turns[k - from].fold = fold.clone() }
+    }
+    if !turns.is_empty() && !live.busy {
+        let last = turns.len() - 1
+        if late_ask(entries) is .Some((_, q)) { turns[last].ask = .Some(q.clone()) }
+        turns[last].unclear = [one.clone() for one in unclear_in(entries) if one.turn == turns[last].at_ms && one.say.is_empty()]
     }
     for i in 0..turns.len() { if proven_in(entries, turns[i].at_ms) is .Some(again) { put_proofs(mut turns[i], again.proofs, again.at_ms) } }
     turns
@@ -775,7 +791,7 @@ priv fn turn_view(entries: Vec<Entry>, start: u64, end: u64, id: str, live: Live
 priv fn count_deeds(steps: Vec<Step>, mut files: Vec<str>, mut commands: u64) {
     for step in steps {
         if !step.path.is_empty() && !step.failed && !files.contains(step.path) { files.push(step.path.clone()) }
-        if step.name == "run_command" && declined(step) is .None { commands += 1 }
+        if step.name == "run_command" && declined(step) is .None && step.output != NOT_YET && step.output != UNKNOWN { commands += 1 }
         // Their output has a line for each file.
         if (step.name == "move_files" || step.name == "delete_files") && !step.failed { for line in step.output.split("\n") { if !files.contains(line) { files.push(line.clone()) } } }
         count_deeds(step.inner, mut files, mut commands)

@@ -31,11 +31,38 @@ priv fn matter_of(s: State, session: str, kind: str = "") -> Option<bloody.Matte
     .None
 }
 
+/// Answers a question from before the last start. A yes goes on with the turn.
+pub fn answer_late(mut s: State, bot: str, session: str, choice: str, instead: str, queue: std.sync.Channel<bloody.Turn>) -> bool needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
+    let asked = bloody.late_ask(bloody.load_entries(s.home.of(bot), session) ?? [])
+    let turn = bloody.answer_late(s.home, bot, session, choice, instead) catch {
+        std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return false }
+        bloody.Refused { why } => { complain(mut s, why); return false }
+    }
+    if turn is .Some(next) {
+        let problem = bloody.send(queue, s.home, next)
+        if !problem.is_empty() { complain(mut s, problem); return false }
+    } else if asked is .Some((at, question)) { tell(mut s, "It will not be done", .Said { bot: bot.clone(), session: session.clone(), turn: at, step: question.step.clone() }) }
+    true
+}
+
+/// Keeps what the person says about a step, or takes it back with "".
+pub fn speak(mut s: State, bot: str, session: str, turn: i64, step: str, say: str) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
+    try { bloody.speak(s.home, bot, session, bloody.Spoken { turn, step: step.clone(), say: say.clone() }, s.now_ms)? } catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
+    if !say.is_empty() { tell(mut s, "It will not run again", .Said { bot: bot.clone(), session: session.clone(), turn, step: step.clone() }) }
+    load_session(mut s)
+    load_matters(mut s)
+}
+
 /// Answers a question that a bot asked in any session.
-pub fn settle_ask(mut s: State, session: str, id: u64, choice: str) needs { std.sys.Fs, bloody.Board } {
+pub fn settle_ask(mut s: State, session: str, id: u64, choice: str, queue: std.sync.Channel<bloody.Turn>) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
     let found: Option<bloody.Matter> = .None
     for one in s.matters { if one.ask is .Some(ask) { if ask.id == id { found = .Some(one.clone()) } } }
     let .Some(one) = found else { return }
+    if bloody.is_late(id) {
+        if answer_late(mut s, one.owner, session, choice, "", queue) && choice != "no" { tell(mut s, "Allowed, ${s.mate(one.bot).bot.name} goes on") }
+        load_matters(mut s)
+        return
+    }
     let done = bloody.decide(s.home, session, id, choice, "") catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
     let name = s.mate(one.bot).bot.name
     let kind = if one.ask is .Some(ask) { ask.question.kind.clone() } else { "" }
@@ -48,12 +75,12 @@ pub fn settle_ask(mut s: State, session: str, id: u64, choice: str) needs { std.
 }
 
 /// Ctrl Enter allows what stands at the top. Two quick presses must not allow something that nobody has read.
-pub fn settle_top(mut s: State) needs { std.sys.Fs, bloody.Board } {
+pub fn settle_top(mut s: State, queue: std.sync.Channel<bloody.Turn>) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
     if s.top_ask == 0 || s.now_ms < s.top_since + 700 { return }
     let session = ""
     for one in s.matters { if one.ask is .Some(ask) { if ask.id == s.top_ask { session = one.session.clone() } } }
     let id = s.top_ask
-    settle_ask(mut s, session, id, "once")
+    settle_ask(mut s, session, id, "once", queue)
 }
 
 /// Sends words into a session that is not open.

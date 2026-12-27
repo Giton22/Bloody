@@ -1,6 +1,6 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ago, agoWords, area, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
-import { beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
+import { ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
 import { isShown, shot, shots } from "/shown.js";
@@ -267,7 +267,7 @@ function ending(turn, last) {
       did && h("p.so-far", {}, did),
       free && h("div.acts", {}, key && small("Change key", () => goSettings("models"), true), did ? [small("Continue from here", () => send("Go on.", []), !key), small("Review what happened", () => review(turn)), small("Start over", again)] : small("Try again", again, !key), model)));
   }
-  if (turn.state === "stopped" || turn.state === "cut") return h("div.stopped", {}, h("p", {}, turn.state === "cut" ? turn.error || "Cut short, because Bloody closed" : turn.error || "Stopped by you"), turn.happened && h("p.so-far", {}, turn.happened), free && h("div.acts", {}, small("Go on", () => send("Go on.", []), true), undoOf(turn)));
+  if (turn.state === "stopped" || turn.state === "cut") return h("div.stopped", {}, h("p", {}, turn.state === "cut" ? turn.error || "Cut short, because Bloody closed" : turn.error || "Stopped by you"), turn.happened && h("p.so-far", {}, turn.happened), free && turn.unclear.map(unclear), free && !turn.ask && h("div.acts", {}, small("Go on", () => send("Go on.", []), !turn.unclear.length), undoOf(turn)));
   return [turn.error && h("p.quiet", {}, turn.error), turn.unfinished && free && h("div.acts.go-on", {}, small("Go on", () => send("Go on.", []), true), !phone() && h("kbd", {}, "Ctrl Enter")), !turn.answer_text && !turn.error && h("p.quiet", {}, "Done, without a word"),
     h("div.after", {}, iconButton("copy", "Copy the answer", () => copyText(turn.answer_text), 15), free && iconButton("retry", "Try again", again, 15), free && iconButton("pen", "Edit your message", () => edit(turn), 15), last && !turn.plans.some((one) => one.plan.kind === "reminder") && iconButton("clock", "Follow this up", (event) => openMenu(event, { kind: "later", turn: turn.at_ms }), 15), h("small.cut", {}, `${turn.model ? `${modelName(configOf(openBot()), turn.model)}, ` : ""}${turn.spent ? `${turn.spent}, ` : ""}${agoWords(turn.ended_ms)}`))];
 }
@@ -288,6 +288,13 @@ function planned({ plan, when, files }) {
   if (plan.kind === "event") return h("section.plan", { key, "aria-label": "A date" }, icon("clock", 16), h("div.grow", {}, h("b", {}, plan.title), h("p", {}, more)), small("Add to calendar", () => toCalendar(plan)), iconButton("x", "Leave it out", () => dropPlan(plan), 13));
   if (plan.job) return h("div.learned", { key }, icon("clock", 15), h("p", {}, h("span", {}, "Comes back to you: "), plan.title, h("span", {}, `, ${when}`)), button({ class: "word", onclick: () => dropPlan(plan) }, "Undo"));
   return h("section.plan", { key, "aria-label": "A reminder" }, icon("clock", 16), h("div.grow", {}, h("b", {}, "Follow this up?"), h("p", {}, `${plan.title}. ${when}${files.length ? `, with ${files.length === 1 ? files[0] : count(files.length, "file")}` : ""}.`)), small("Remind me", () => remind(plan)), iconButton("x", "Leave it out", () => dropPlan(plan), 13));
+}
+
+/** A step that Bloody closed in the middle of. Nothing does it again by itself. */
+function unclear(one) {
+  const { bot, id } = S.route;
+  return h("section.plan.unclear", { key: `unclear-${one.step}`, "aria-label": "A step with an unknown outcome" }, icon("clock", 16), h("div.grow", {}, h("b", {}, "Outcome unknown"), h("p", {}, "Bloody closed while this ran, so nobody knows whether it was done"), h("code", {}, one.label),
+    h("div.acts", {}, small("Check what happened", () => send(one.check, []), true), small("Don’t run it again", () => ruleStep(bot, id, one.turn, one.step, "no")))));
 }
 
 /** A goal that the bot would keep the session for. */
