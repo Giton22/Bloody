@@ -3,6 +3,7 @@ import { ago, agoWords, area, button, count, drips, face, focused, folderName, h
 import { settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
+import { askFirst, firsts, wantsFirst } from "/firsts.js";
 import { isShown, shot, shots } from "/shown.js";
 
 // ---------- The field for messages
@@ -123,7 +124,7 @@ function away(news, shown) {
 
 function pickUp(row, most, told = []) {
   const others = helps(row.bot.id), goals = (row.goals ?? []).filter((one) => one.goal.state === "open"), goalIn = (id) => goals.find((one) => one.goal.session === id);
-  if (!row.sessions.length && !others.length) return h("div.again", {}, h("div.over", {}, "Something to begin with"), (IDEAS[row.bot.job] ?? ["Look around this folder and tell me what is in it", "Find files that I can delete", "Remember how I like to work"]).map((idea) => button({ class: "pick", onclick: () => suggest(idea) }, h("b", {}, idea))));
+  if (!row.sessions.length && !others.length) return h("div.again", {}, h("div.over", {}, h("span.grow", {}, "Something to begin with"), button({ class: "word", onclick: askFirst }, "Set up one useful thing")), (IDEAS[row.bot.job] ?? ["Look around this folder and tell me what is in it", "Find files that I can delete", "Remember how I like to work"]).map((idea) => button({ class: "pick", onclick: () => suggest(idea) }, h("b", {}, idea))));
   const steps = row.days.reduce((a, b) => a + b, 0), fresh = row.sessions.filter((one) => !told.includes(one.id)), quietOnes = fresh.filter((one) => !turnOf(one.id)), order = [...fresh.filter((one) => turnOf(one.id)), ...goals.map(({ goal }) => quietOnes.find((one) => one.id === goal.session)).filter(Boolean), ...quietOnes.filter((one) => !goalIn(one.id))];
   if (!order.length && !others.length) return undefined;
   return h("div.again", {}, h("div.over", {}, h("span.grow", {}, "Pick up again"), steps > 0 && `28 days, ${count(steps, "step")}`),
@@ -133,12 +134,12 @@ function pickUp(row, most, told = []) {
 
 export function start() {
   const row = mate(S.route.bot), steps = row.days.reduce((a, b) => a + b, 0), wide = pageWide(), high = S.high - 16;
-  const deep = Math.min(Math.max(262 + (high - 804) * 0.55, 116), 380);
+  const asks = wantsFirst(), deep = Math.min(Math.max((asks ? 236 : 262) + (high - 804) * 0.55, 116), 380);
   const days = [...(steps ? row.days : quiet(28, 19)), 0], small = wide < 568;
-  const news = awayNews(), all = high - deep - 104 - 82 - 122 - 70, shown = Math.min(news.length, 3, Math.max(Math.floor(all / 40), 0)), room = all - (shown && 54 + 40 * shown);
+  const news = asks ? [] : awayNews(), all = high - deep - 104 - 82 - 122 - 70, shown = Math.min(news.length, 3, Math.max(Math.floor(all / 40), 0)), room = all - (shown && 54 + 40 * shown);
   return h("div.start", { key: `start-${row.bot.id}` }, drips(wide, deep, days, { shape: row.bot.shape, mood: "idle", size: 84, key: "drips" }),
     !docked() && h("div.show-side", {}, iconButton("side", "Show the sidebar, Ctrl B", showSide)),
-    h("div.column", { style: `padding-top: ${deep + 104}px` }, h("h1", { class: small ? "smaller" : "" }, "What needs doing?"), composer(true), shown > 0 && away(news, shown), room >= 40 && pickUp(row, Math.min(Math.floor(room / 40), 5), news.slice(0, shown).map((one) => one.session))));
+    h("div.column", { style: `padding-top: ${deep + 104}px` }, h("h1", { class: `${small ? "smaller" : ""} ${asks ? "asks" : ""}` }, asks ? "What would save you time this week?" : "What needs doing?"), asks ? firsts() : composer(true), shown > 0 && away(news, shown), !asks && room >= 40 && pickUp(row, Math.min(Math.floor(room / 40), 5), news.slice(0, shown).map((one) => one.session))));
 }
 
 /** A phone begins with every bot. */
@@ -146,13 +147,13 @@ export function phoneHome() {
   const row = mate(S.route.bot), days = row.days.reduce((a, b) => a + b, 0) ? row.days.slice(-12) : quiet(12, 7);
   if (!Math.max(...days)) days.splice(0, 12, ...quiet(12, 7));
   return h("div.phone-start", { key: "home" }, drips(S.wide, Math.min(178, S.high * 0.21), days, { shape: row.bot.shape, mood: "idle", size: 76, solid: 50, bar: 96, key: `drips-${row.bot.id}` }),
-    h("div.scroll", {}, h("h1", {}, "What needs doing?"), matters().length > 0 && inboxRow(goWaiting),
-      bots().map((one) => {
+    h("div.scroll", {}, h("h1", {}, wantsFirst() ? "What would save you time this week?" : "What needs doing?"), wantsFirst() && firsts(true), matters().length > 0 && inboxRow(goWaiting),
+      !wantsFirst() && bots().map((one) => {
         const last = one.sessions.find((s) => turnOf(s.id)) ?? one.sessions[0], turn = S.running.find((t) => t.bot === one.bot.id), mood = moodOf(one), now = last && gist(last);
         return button({ key: one.bot.id, class: "who", onclick: () => (turn ? goSession(info(turn.session)?.bot ?? one.bot.id, turn.session) : goBot(one.bot.id)) }, face(one.bot.shape, 40, mood),
           h("span.about", {}, h("b.cut", {}, one.bot.name), h("span.cut", {}, turn ? turn.asks || `Works on ${info(turn.session)?.title ?? "it"}` : now ? now.what : one.bot.job || "Nothing to do yet")), h("small", { class: mood === "asks" ? "asks" : "" }, turn?.asks ? "Asks" : turn ? lasts(turn.began_ms) : now?.note));
       }),
-      button({ class: "who new", onclick: newBot }, h("span.ring", {}, icon("plus", 18)), h("span.about", {}, h("b", {}, "New bot")))),
+      !wantsFirst() && button({ class: "who new", onclick: newBot }, h("span.ring", {}, icon("plus", 18)), h("span.about", {}, h("b", {}, "New bot")))),
     h("div.foot", {}, composer()), h("div.corner", {}, iconButton("search", "Search", () => { S.palette = { text: "", at: 0, hits: [] }; render(); }, 20), iconButton("gear", "Settings", () => goSettings(), 20)));
 }
 

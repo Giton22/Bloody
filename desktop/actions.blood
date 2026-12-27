@@ -376,6 +376,7 @@ pub fn go_talk(mut s: State, bot: str, session: str, mut cmds: ui.Cmds<Msg>) nee
     let left: Undo = .Nothing
     if s.terms.brief && !s.session.is_empty() && (session != s.session || bot != s.bot) && (bloody.leave_session(s.own(), s.session) ?? false) { left = .Left { bot: s.bot.clone(), id: s.session.clone() } }
     let other = bot != s.bot
+    if other || !session.is_empty() || s.first is .Some(_) { s.first = .None }
     s.bot = bot.clone()
     s.session = session.clone()
     s.page = .Talk
@@ -482,6 +483,7 @@ pub fn pick_folder(mut s: State, path: str, whose: Works) needs { std.sys.Fs, bl
         .Here => { s.folder = path.clone(); keep_folder(mut s, path) },
         .Bot => change_bot(mut s) { mut open => open.folder = path.clone() },
         .Place => set_place(mut s, s.bot.clone(), bloody.Place { folder: path.clone() }),
+        .First => look_first(mut s, path),
         .Job => if s.job is .Some(open) { s.job = .Some(JobEdit { job: bloody.Job { folder: path.clone(), ..open.job.clone() }, ..open.clone() }) },
     }
 }
@@ -744,7 +746,8 @@ priv fn take_back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.
         .Goal { bot, session, was } => { let _ = try { if was is .Some(goal) { bloody.put_goal(s.home.of(bot), goal)? } else { bloody.drop_goal(s.home.of(bot), session)? } }; load_mates(mut s) },
         .Cheaper { bot, job, was } => { let _ = try bloody.settle_cheaper(s.home.of(bot), job, was); load_session(mut s); load_bot_page(mut s) },
         .Offer { bot, offer } => { let _ = try bloody.put_offer(s.home.of(bot), offer); load_session(mut s) },
-        .Job { bot, job } => { let _ = try bloody.save_job(s.home.of(bot), job, bloody.local_now(), job.id); load_bot_page(mut s) },
+        .Job { bot, job } => { let _ = try bloody.save_job(s.home.of(bot), job, bloody.local_now(), job.id); load_bot_page(mut s); weekly_again(mut s, job.id, true) },
+        .NoJob { bot, id } => { let _ = try bloody.delete_job(s.home.of(bot), id); load_bot_page(mut s); weekly_again(mut s, id, false) },
         .Rule { rule, at } => {
             let rules: Vec<bloody.Rule> = []
             for i in 0..s.rules.len() { if i == at { rules.push(rule.clone()) }; rules.push(s.rules[i].clone()) }
@@ -794,6 +797,7 @@ priv fn back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.C
     else if s.job is .Some(_) { s.job = .None }
     else if s.soul is .Some(_) { s.soul = .None }
     else if s.account.change { s.account.change = false; s.account.key = "" }
+    else if s.page == .Talk && s.wants_first() && (if s.first is .Some(open) { !open.id.is_empty() } else { false }) { first_back(mut s) }
     else if s.page != .Talk { s.page = .Talk; cmds.focus(composer_id(s)) }
     else if s.find is .Some(_) { stop_find(mut s); cmds.focus(composer_id(s)) }
     else if s.remark is .Some(_) { s.remark = .None; cmds.focus(after_remark(s)) }
@@ -1021,6 +1025,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             }
             else if s.page == .Settings && s.tab != .Models {}
             else if s.page == .Settings || !s.has_model() { if !s.account.key.is_empty() || s.account.choice.provider == "compatible" { connect(mut s, queue, looks) } }
+            else if s.page == .Talk && s.wants_first() { if s.first is .Some(open) { if open.id == "prices" { cmds.send(.First(if (if open.found is .Some(look) { look.ready } else { false }) { .Go } else { .Look })) } } }
             else if s.page == .Talk {
                 if s.find is .Some(_) && !s.composer.focused && s.instead.trim().is_empty() { find_next(mut s, true) }
                 else if s.remark is .Some(_) && !(s.composer.focused && (s.typing || s.question() is .None)) && s.instead.trim().is_empty() { cmds.send(.KeepRemark) }
@@ -1108,6 +1113,25 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .Ask(text) => if !s.live.busy { let _ = send_text(mut s, text, [], "", queue, looks) },
         .ProveAgain(turn) => if s.proving == 0 { s.proving = turn; s.wants.push(.Prove(turn)) },
         .ShowProof(path) => s.wants.push(.OpenProof(path.clone())),
+        .First(what) => match what {
+            .All => { go_talk(mut s, s.bot.clone(), "", mut cmds); s.first = .Some(FirstStep {}) },
+            .Pick(id) => {
+                s.first = .Some(FirstStep { id: id.clone() })
+                if bloody.find_first(id) is .Some(one) { if !one.pages { look_first(mut s, "") } }
+            },
+            .Another => s.wants.push(.Folder(.First)),
+            .Type(text) => if s.first is .Some(open) { s.first = .Some(FirstStep { typed: text, found: .None, ..open.clone() }) },
+            .Look => if s.first is .Some(open) { if !open.typed.trim().is_empty() { let typed = open.typed.clone(); look_first(mut s, typed) } },
+            .Weekly => first_weekly(mut s),
+            .Back => first_back(mut s),
+            .Skip => { s.first = .None; s.first_off = true; cmds.focus(composer_id(s)) },
+            .Go => if s.first is .Some(open) {
+                if open.found is .Some(look) {
+                    let folder = if look.id == "prices" { s.folder.clone() } else { look.place.clone() }
+                    if look.ready && send_text(mut s, look.text, [], folder, queue, looks) { s.folder = folder; s.first = .None; cmds.focus(composer_id(s)) }
+                }
+            },
+        },
         .GoOn => if !s.live.busy { let _ = send_text(mut s, bloody.GO_ON, [], "", queue, looks) },
         .UndoTurn(at) => {
             let words = back_words([change.clone() for change in s.changes if change.turns.contains(at)])
@@ -1515,6 +1539,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .Undo => take_back(mut s, mut cmds),
         .CloseToast => s.toast = .None,
     }
+    check_first(mut s)
     if changes_something(msg) { touch(mut s) }
     if s.palette || s.menu is .Some(_) { s.items = items(s); if s.cursor >= s.items.len() { s.cursor = 0 } }
 }
@@ -1524,7 +1549,7 @@ priv fn changes_something(msg: Msg) -> bool {
     match msg {
         .Unqueue { .. } | .DropEdit | .Rewind { .. } | .Fork { .. } | .GoOnWith { .. } | .UndoFile { .. } | .UndoTurn { .. } | .UndoAll | .PickModel { .. } | .PickMode { .. } | .PickFolder { .. } | .ToggleSkill { .. } => true,
         .SettleCheaper { .. } | .SaveGoal | .TakeGoal | .TurnGoal { .. } | .DropGoal { .. } | .SaveName | .DeleteSession { .. } | .Create | .Shape { .. } | .SaveSoul | .CopyBot { .. } | .DeleteBot { .. } | .BringGone { .. } | .DropGone { .. } => true,
-        .Reach { .. } | .SetHub { .. } | .SetPlace { .. } | .DropPlace { .. } | .SaveNote | .Forget { .. } | .SaveJob | .DeleteJob { .. } | .ToggleJob { .. } | .Connect | .Disconnect => true,
+        .Reach { .. } | .SetHub { .. } | .SetPlace { .. } | .DropPlace { .. } | .SaveNote | .Forget { .. } | .SaveJob | .First { .. } | .DeleteJob { .. } | .ToggleJob { .. } | .Connect | .Disconnect => true,
         .SaveRule | .RuleAction { .. } | .RuleFolder { .. } | .DeleteRule { .. } | .Undo => true,
         .Notify | .Theme { .. } | .TextSize { .. } | .Steps { .. } | .Motion { .. } => true,
         // Leaving a page saves what is written there.

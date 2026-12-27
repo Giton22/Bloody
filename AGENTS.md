@@ -40,6 +40,8 @@
 
 `core/cheaper.blood` lets a job do without a model. A bot names what to look at in a `Lookout`, which has fixed kinds and is never a script, and nothing changes before the person takes it (`settle_cheaper`). `run_claimed` calls `look_first` before a run: nothing new ends the run without a session, news or trouble go to the bot with the text of the job. What the bot last heard of lies in `watches/`. Another text of the job drops the offer. A job also hears its own last answer (`last_told`), so that it need not search for it.
 
+`core/firsts.blood` has the first useful things of the start page: what each one needs, the look at that place in plain lines (`first_look`), the message that begins it and the weekly job. Nothing is sent before the person presses the button, and a new one is an entry in `firsts` with its message.
+
 `core/pause.blood` stops all bots with a file, `paused.json`, so that every process obeys the same pause. `send` and `start_jobs` refuse while it is there. A turn that it ended has the state "cut" with an error of its own, and nothing goes on by itself afterwards.
 
 `core/proof.blood` makes the lines below an answer when a turn closes, from the recorded steps and from looking at the files. The tool `check_work` only names what to look at. Every sentence of a checked line is written there, and the words of a bot only ever stand under “Not checked”. `check_again` adds a note to the session, and the last one counts.
@@ -70,7 +72,7 @@
 
 ## The browser
 
-- `app.js` holds the state and talks to the gateway, `talk.js`, `inbox.js`, `shown.js`, `menus.js`, `servers.js` and `pages.js` draw, and `kit.js` has the small parts. There is no build step.
+- `app.js` holds the state and talks to the gateway, `talk.js`, `firsts.js`, `inbox.js`, `shown.js`, `menus.js`, `servers.js` and `pages.js` draw, and `kit.js` has the small parts. There is no build step.
 - The page asks for `/api/pulse` all the time. `touches` says that something changed, `began` that Bloody was started again.
 - Under 720 wide it is a phone: menus come from below, Enter makes a new line, and `hold` gives the back button something to close.
 - Under 960 the sidebar of the browser lies over the page and closes again (`docked`). Every page needs a button that shows it. Rules in `@container` stand after the rules they change, because both count the same.
