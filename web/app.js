@@ -530,13 +530,13 @@ export const stop = async () => { await act("stop", { session: S.route.id }); lo
 export async function decide(id, choice) {
   keepRemark(false);
   const takes = choice === "no" && asksAboutLines(), text = choice === "no" ? withRemarks(S.instead.trim(), takes ? S.remarks : []) : "";
-  if (takes) S.remarks = [];
   // What was typed for another answer is not lost.
   if (choice !== "no" && S.instead.trim()) S.text = [S.text.trim(), S.instead.trim()].filter(Boolean).join("\n\n");
   S.menu = undefined;
-  const { question: q } = S.talk?.asks.find((ask) => ask.id === id) ?? {};
+  const asked = S.talk?.asks.find((ask) => ask.id === id), { question: q } = asked ?? {}, was = { session: S.route.id, instead: S.instead, remarks: takes ? S.remarks : [] };
   if (q?.items.length && (choice === "once" || choice === "changes")) S.filed = { id: S.route.id, past: q.past, paths: q.items.map((one) => one.path), turn: S.talk.turns.at(-1)?.at_ms };
   if (S.talk) S.talk = { ...S.talk, asks: S.talk.asks.filter((ask) => ask.id !== id) };
+  if (takes) S.remarks = [];
   S.instead = "";
   S.follow = true;
   const typing = S.typing || !phone();
@@ -545,7 +545,13 @@ export async function decide(id, choice) {
   if (S.showChanges && !roomy()) S.showChanges = false;
   if (typing) focusWrite(); else render();
   if (more && !phone()) requestAnimationFrame(() => requestAnimationFrame(() => S.typing || document.getElementById("instead")?.focus()));
-  await act("decide", { session: S.route.id, number: id, choice, text });
+  if (await act("decide", { session: S.route.id, number: id, choice, text }) === undefined && asked && S.route.id === was.session && S.talk && !S.talk.asks.some((ask) => ask.id === id)) {
+    // The answer did not arrive, so the question is still open, and what was said with it is still here.
+    S.talk = { ...S.talk, asks: [asked, ...S.talk.asks] };
+    S.filed = undefined;
+    if (choice === "no") { S.instead = was.instead; S.remarks = [...was.remarks, ...S.remarks]; }
+    render();
+  }
   loadTalk();
 }
 export async function unqueue(id, edit) {

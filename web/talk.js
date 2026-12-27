@@ -25,8 +25,9 @@ function follow(node) {
   if (found) S.menu = { kind: "mention", at: Math.min(S.menu?.kind === "mention" ? S.menu.at : 0, found.list.length - 1), anchor: node.closest(".composer"), ...found };
   else if (S.menu?.kind === "mention") S.menu = undefined;
 }
-export function name(bot) {
-  const { from } = S.menu, node = document.getElementById("write");
+/** Writes the name of a bot in place of the "@" at `from`, and of what is typed after it. */
+export function name(bot, from) {
+  const node = document.getElementById("write");
   S.text = `${node.value.slice(0, from)}@${bot.name} ${node.value.slice(node.selectionStart)}`;
   const to = from + bot.name.length + 2;
   S.menu = undefined;
@@ -41,7 +42,7 @@ function typed(event) {
     const n = S.menu.list.length;
     if (event.key === "ArrowUp") S.menu.at = (S.menu.at + n - 1) % n;
     else if (event.key === "ArrowDown") S.menu.at = (S.menu.at + 1) % n;
-    else { name(S.menu.list[S.menu.at].bot); return; }
+    else { name(S.menu.list[S.menu.at].bot, S.menu.from); return; }
     render();
     return;
   }
@@ -359,14 +360,18 @@ function remarkRow(line) {
 /** What was moved or deleted may be a folder. */
 const countOf = (files) => count(files.length, files.some((file) => ["moved", "deleted"].includes(file.state)) ? "change" : "file");
 
+/** Too long, it loses its beginning, because the name is at its end. */
+const pathOf = (text) => h("span.path.cut", {}, h("bdi", { dir: "ltr" }, text));
+
 function changesPanel() {
   const ask = S.talk.asks[0]?.question, waits = ask?.diff.lines.length ? ask : undefined;
-  const files = [waits && { path: waits.path, label: waits.path.replaceAll("\\", "/").replace(`${(S.talk.folder || "").replaceAll("\\", "/")}/`, ""), note: "Waits for you", diff: waits.diff, waits: true }, ...(S.changes ?? []).filter((one) => one.path !== waits?.path).map((one) => ({ ...one, label: one.to ? `${one.label} → ${one.to}` : one.label, note: { new: "New", gone: "Gone", moved: one.to?.includes("/") ? "Moved" : "Renamed", deleted: "Deleted", unreadable: "Cannot be read" }[one.state] ?? "Changed" }))].filter(Boolean);
+  const files = [waits && { path: waits.path, label: waits.path.replaceAll("\\", "/").replace(`${(S.talk.folder || "").replaceAll("\\", "/")}/`, ""), note: "Waits for you", diff: waits.diff, waits: true }, ...(S.changes ?? []).filter((one) => one.path !== waits?.path).map((one) => ({ ...one, note: { new: "New", gone: "Gone", moved: one.to?.includes("/") ? "Moved" : "Renamed", deleted: "Deleted", unreadable: "Cannot be read" }[one.state] ?? "Changed" }))].filter(Boolean);
   const open = files.find((file) => file.path === S.file) ?? files[0], covers = !roomy(), shut = () => { S.showChanges = S.openedChanges = false; render(); };
+  const plain = open?.about && !open.diff.lines.length;
   const yes = (key) => button({ class: "big yes", onclick: () => decide(S.talk.asks[0].id, "once") }, answers(S.talk.asks[0]), key), no = button({ class: "big", onclick: () => decide(S.talk.asks[0].id, "no") }, saysInstead() ? "Tell it" : "Don’t");
-  return h("aside.changes", { key: "changes", class: covers ? "covers" : "", "aria-label": "Changes" }, h("header", {}, h("b", {}, "Changes"), h("span.grow", {}, countOf(files)), S.talk.changed.length > 0 && button({ class: "word", onclick: () => undo() }, icon("undo", 14), S.sure === "undo" ? "Undo all of them?" : "Undo all"), iconButton("x", "Close the changes", shut, phone() ? 18 : 14)),
-    h("div.names", {}, files.map((file) => h("div.name", { key: file.path, class: file === open ? "on" : "" }, button({ class: "open", onclick: () => { S.file = file.path; render(); } }, file.waits ? h("i.dot") : icon("check", 13), h("span.path.cut", {}, file.label), h("span", {}, file.note), file.diff.added > 0 && h("small.add", {}, `+${file.diff.added}`), file.diff.removed > 0 && h("small.del", {}, `−${file.diff.removed}`)), !file.waits && iconButton("undo", `Undo ${file.label}`, () => undo(file.path), 14)))),
-    open && h("div.lines", { key: open.path }, open.about && !open.diff.lines.length ? h("p.about", {}, open.about) : diffView(open.diff, open)),
+  return h("aside.changes", { key: "changes", class: `${covers ? "covers" : ""} ${plain ? "plain" : ""}`, "aria-label": "Changes" }, h("header", {}, h("b", {}, "Changes"), h("span.grow", {}, countOf(files)), S.talk.changed.length > 0 && button({ class: "word", onclick: () => undo() }, icon("undo", 14), S.sure === "undo" ? "Undo all of them?" : "Undo all"), iconButton("x", "Close the changes", shut, phone() ? 18 : 14)),
+    h("div.names", {}, files.map((file) => h("div.name", { key: file.path, class: `${file === open ? "on" : ""} ${file.to ? "moves" : ""}` }, button({ class: "open", onclick: () => { S.file = file.path; render(); } }, file.waits ? h("i.dot") : icon("check", 13), file.to ? h("span.both", {}, pathOf(file.label), pathOf(`→ ${file.to}`)) : pathOf(file.label), h("span", {}, file.note), file.diff.added > 0 && h("small.add", {}, `+${file.diff.added}`), file.diff.removed > 0 && h("small.del", {}, `−${file.diff.removed}`)), !file.waits && iconButton("undo", `Undo ${file.label}`, () => undo(file.path), 14)))),
+    open && h("div.lines", { key: open.path }, plain ? h("p.about", {}, open.about) : diffView(open.diff, open)),
     // The question lies below, so its answers come along.
     covers && waits && h("div.acts", {}, phone() ? [no, yes()] : [yes(!saysInstead() && h("kbd", {}, "Ctrl Enter")), no, h("span.grow"), small("Back to the question", shut)]));
 }

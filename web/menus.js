@@ -110,7 +110,7 @@ function changeRule(at, change) { saveRules(S.settings.rules.map((rule, i) => (i
 
 const ITEMS = {
   model: modelItems, goes: goesItems, mode: modeItems, folder: folderItems, always: alwaysItems,
-  mention: ({ list }) => list.map(({ bot }) => ({ title: bot.name, note: bot.job, shape: bot.shape, aside: true, act: () => name(bot) })),
+  mention: ({ list, from }) => list.map(({ bot }) => ({ title: bot.name, note: bot.job, shape: bot.shape, aside: true, act: () => name(bot, from) })),
   session: ({ id, bot }) => [
     phone() && S.route.id === id && { icon: "cpu", title: "Model", side: modelName(configOf(openBot()), configOf(openBot()).model), stays: true, act: () => { S.menu = { ...S.menu, kind: "model", whose: "bot", at: -1, search: "" }; wantAllModels(); } },
     phone() && S.route.id === id && { icon: "shield", title: "Permissions", side: approvalsName(configOf(openBot()).approvals), stays: true, act: () => { S.menu = { ...S.menu, kind: "mode", whose: "bot", at: -1 }; } },
