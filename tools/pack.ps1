@@ -44,6 +44,12 @@ $fresh = Join-Path $To 'Bloody.new.exe'
 Copy-Item (Join-Path $repo 'dist/bloody-desktop.exe') $fresh
 $version = [regex]::Match((Get-Content -Raw (Join-Path $repo 'desktop/package.blood')), 'version: "(.+?)"').Groups[1].Value
 [Pack]::Sign((Resolve-Path $fresh).Path, (Join-Path $repo 'web/assets/bloody.ico'), $version, @('FileVersion', $version, 'ProductVersion', $version, 'FileDescription', 'Bloody', 'ProductName', 'Bloody', 'InternalName', 'Bloody', 'OriginalFilename', 'Bloody.exe'))
-Copy-Item -Recurse -Force (Join-Path $repo 'web') $To
 Move-Item -Force $fresh (Join-Path $To 'Bloody.exe')
+# Only what changed, because Windows locks the typefaces of a Bloody that runs.
+$web = Join-Path $repo 'web'
+foreach ($file in Get-ChildItem -Recurse -File $web) {
+  $there = Join-Path $To "web/$([IO.Path]::GetRelativePath($web, $file.FullName))"
+  if ((Test-Path $there) -and (Get-FileHash $there).Hash -eq (Get-FileHash $file.FullName).Hash) { continue }
+  [void](New-Item -ItemType Directory -Force (Split-Path $there)); Copy-Item -Force $file.FullName $there
+}
 "$To is ready"
