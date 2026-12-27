@@ -33,7 +33,13 @@ priv layer Relay(branch: str): genai.Observer needs { Front } {
     fn cancelled() -> bool { Front.cancelled(branch) }
 }
 
-priv layer Watch(branch: str): genai.Middleware needs { Front } {
+/// Looks after what the calls of one bot use.
+priv layer Watch(branch: str, reins: Reins, config: Config): genai.Middleware needs { std.sys.Clock, Front } {
+    fn prepare(_step: u64, mut _history: Vec<genai.Message>, mut _options: genai.Options) fails { genai.Error } {
+        mind_limits(reins, branch)?
+        Front.on_call()
+    }
+    fn observe(info: genai.StepInfo) { Front.on_usage(config.choice(), config.model, info.input_tokens ?? 0, info.output_tokens ?? 0) }
     fn cancelled() -> bool { Front.cancelled(branch) }
 }
 
@@ -168,7 +174,15 @@ priv fn agent_options(home: Home, config: Config, session: str, system: str, oth
         // Models that think can take minutes.
         timeouts: genai.Timeouts { total_ms: 900000, first_chunk_ms: 180000, idle_ms: 120000 },
     }
-    genai.AgentOptions { options, max_steps: config.max_steps, recover_invalid_tools: true }
+    genai.AgentOptions { options, max_steps: MOST_CALLS, recover_invalid_tools: true }
+}
+
+/// The limits for a task that begins now.
+priv fn reins_of(home: Home, config: Config) -> Reins needs { std.sys.Fs, std.sys.Clock } {
+    let day = (load_bot(home) ?? Bot {}).day_tokens
+    let time = local_now().time
+    let midnight = std.sys.Clock.wall().ns / 1000000 - (time.hour.to_u64().to_i64() * 3600 + time.minute.to_u64().to_i64() * 60 + time.second.to_u64().to_i64()) * 1000
+    Reins { task: limits_of(config.limits), day, before: if day == 0 { 0 } else { used_since(home, midnight) } }
 }
 
 /// Who gets the conversation, or "" for a model on this computer.
@@ -191,7 +205,7 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
     let desk = Desk {
         home: home.clone(), workspace: turn.workspace.clone(), mode: config.approvals.clone(), given
         session: turn.session.clone(), base: home.clone(), turn: asked.at_ms
-        to: leaves_for(config), secrets: own_keys(home, config), alone: turn.by_itself, terms: terms_of(whole)
+        to: leaves_for(config), secrets: own_keys(home, config), alone: turn.by_itself, terms: terms_of(whole), reins: reins_of(home, config)
     }
     let entries = sift_entries(desk, unfolded(whole, config.history_chars), asked.at_ms)
     let history = to_messages(entries, compatible)
@@ -205,8 +219,7 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
     let others = [other.clone() for other in list_bots(home) if other.id != bot.id]
     let system = sift_all(desk, system_prompt(home, bot, turn.workspace, local_now(), others, desk.terms)?, "your notes and instructions", false)
     if Front.cancelled("") { fail .Cancelled }
-    let run = provide { DeskTools(desk), Watch("") } { genai.stream_agent(model, history, agent_options(home, config, turn.session, system, true))? }
-    Front.on_tokens(run.input_tokens, run.output_tokens)
+    let run = provide { DeskTools(desk), Watch("", desk.reins.clone(), config.clone()) } { genai.stream_agent(model, history, agent_options(home, config, turn.session, system, true))? }
     check_run(run)?
     append_entries(home, turn.session, from_messages(run.history, history.len(), std.sys.Clock.wall().ns / 1000000))?
     Answer {
@@ -269,12 +282,11 @@ priv fn help_once(home: Home, desk: Desk, id: str, errand: Errand) -> str
         let inner = Desk {
             home: own, workspace: desk.workspace.clone(), mode: stricter(desk.mode, config.approvals), given: desk.given.clone()
             session: desk.session.clone(), base: desk.base.clone(), turn: desk.turn, branch: id.clone(), helper: bot.id.clone()
-            to: leaves_for(config), secrets: own_keys(own, config), alone: desk.alone, terms: desk.terms.clone()
+            to: leaves_for(config), secrets: own_keys(own, config), alone: desk.alone, terms: desk.terms.clone(), reins: desk.reins.clone()
         }
         let ask: Vec<genai.Message> = [genai.Message { role: .User, text: sift_all(inner, errand.task, "the task for ${bot.name}", true) }]
         let options = agent_options(home, config, desk.session, sift_all(inner, system, "your notes and instructions", false), false)
-        let run = provide { Relay(id.clone()), NoOthers } { provide { genai.StreamCurl, DeskTools(inner), Watch(id.clone()) } { genai.stream_agent(model, ask, options)? } }
-        Front.on_tokens(run.input_tokens, run.output_tokens)
+        let run = provide { Relay(id.clone()), NoOthers } { provide { genai.StreamCurl, DeskTools(inner), Watch(id.clone(), inner.reins.clone(), config.clone()) } { genai.stream_agent(model, ask, options)? } }
         check_run(run)?
         answer_in(run)
     } catch {

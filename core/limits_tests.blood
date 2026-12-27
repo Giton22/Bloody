@@ -1,0 +1,136 @@
+namespace bloody
+
+priv struct Counted { calls: u64 = 0, more: Vec<str> = [], asked: Vec<Question> = [], failed: Map<str, u64> = Map.new(), why: str = "", heard: str = "" }
+
+/// What a test looks at afterwards.
+priv shareable service Counts {
+    fn seen() -> Counted
+}
+
+/// Counts like the board, and gives the same answer to every question.
+priv layer CountingFront(answer: Verdict, tokens: u64): Front, Counts {
+    let kept: std.sync.Mutex<Counted> = std.sync.Mutex.new(Counted {})
+    fn approve(question: Question) -> Verdict { kept.with { mut s => s.asked.push(question.clone()) }; answer.clone() }
+    fn on_call() { kept.with { mut s => s.calls += 1 } }
+    fn spent() -> Spent { kept.with { s => Spent { calls: s.calls, tokens: s.calls * tokens, more: s.more.clone() } } }
+    fn allow_more(kind: str) { kept.with { mut s => s.more.push(kind.clone()) } }
+    fn end_here(why: str) { kept.with { mut s => s.why = why.clone() } }
+    fn failed_again(mark: str) -> u64 { kept.with { mut s => { let n = (s.failed.lookup(mark) ?? 0) + 1; s.failed.insert(mark.clone(), n); n } } }
+    fn forget_failures() { kept.with { mut s => s.failed = Map.new() } }
+    fn seen() -> Counted { kept.with { s => Counted { calls: s.calls, more: s.more.clone(), asked: s.asked.clone(), why: s.why.clone() } } }
+}
+
+/// A model that calls the same tool over and over until it hears `enough` or was asked `most` times.
+priv layer RepeatingModel(call: str, enough: str, most: u64): genai.StreamTransport needs { genai.Observer } {
+    let times: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        let n = times.with { mut n => { n += 1; n } }
+        if n > most || (!enough.is_empty() && request.body.contains(enough)) {
+            stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")?
+            return
+        }
+        stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c$n\",\"type\":\"function\",\"function\":$call}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")?
+    }
+}
+
+priv const MISSING: str = r#"{"name":"read_file","arguments":"{\"path\":\"gone.txt\"}"}"#
+priv const LOOKING: str = r#"{"name":"list_files","arguments":"{\"path\":\".\"}"}"#
+
+/// What the turn answered, or how it failed.
+priv fn repeat_turn(config: Config, call: str, enough: str, most: u64) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Front }
+{
+    let model = genai.Model { provider: .Compatible("http://127.0.0.1:1/v1"), id: "test" }
+    try { provide { Relay(""), NoOthers } { provide { RepeatingModel(call, enough, most) } { run_with(test_home(), config, model, Turn { session: "s-1", text: "go", workspace: "/work" })?.text } } }
+    catch { std.sys.IoError { path, .. } => "io $path", CallFailed { why } => why, e => explain_error(e) }
+}
+
+test "a task asks when it used what it may, and only a yes gives it more" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        test_home().prepare()?
+        std.sys.Fs.make_dir_all("/work")?
+        provide { CountingFront(Verdict { allow: false }, 0) } {
+            assert repeat_turn(Config { limits: "short" }, LOOKING, "", 50) == "Stopped."
+            let seen = Counts.seen()
+            assert seen.calls == 10 && seen.asked.len() == 1 && seen.why == "Stopped by you, after 10 model calls"
+            let q = seen.asked[0]
+            assert q.kind == "limit" && q.title == "Go on after 10 model calls?" && q.sum.starts_with("10 of 10 model calls") && q.yes == "Allow more" && q.no == "Stop here"
+        }
+        provide { CountingFront(Verdict { allow: true }, 0) } {
+            assert repeat_turn(Config { limits: "short" }, LOOKING, "", 24) == "Done."
+            // 10, 20, and then the last five.
+            assert Counts.seen().calls == 25 && Counts.seen().more == ["calls", "calls"]
+        }
+        provide { CountingFront(Verdict { allow: false }, 0) } {
+            assert repeat_turn(Config { limits: "none" }, LOOKING, "", 45) == "Done." && Counts.seen().asked.is_empty()
+        }
+    }
+}
+
+test "tokens and a day have limits too" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let home = test_home()
+        home.prepare()?
+        std.sys.Fs.make_dir_all("/work")?
+        provide { CountingFront(Verdict { allow: false }, 100000) } {
+            assert repeat_turn(Config { limits: "short" }, LOOKING, "", 9) == "Stopped."
+            assert Counts.seen().asked[0].title == "Go on after 300k tokens?"
+        }
+        let bot = load_bot(home) ?? Bot { id: FIRST_BOT.clone(), name: "Bloody" }
+        save_bot(home, Bot { day_tokens: 500000, ..bot.clone() })?
+        let now = std.sys.Clock.wall().ns / 1000000
+        append_entries(home, "s-0", [Entry { speaker: .User, at_ms: now, text: "earlier" }, Entry { speaker: .Note, at_ms: now, end: .Some(TurnEnd { state: "done", input_tokens: 390000, output_tokens: 10000 }) }])?
+        assert used_since(home, now - 1000) == 400000 && used_since(home, now + 1) == 0
+        provide { CountingFront(Verdict { allow: false }, 50000) } {
+            assert repeat_turn(Config { limits: "none" }, LOOKING, "", 9) == "Stopped."
+            assert Counts.seen().calls == 2 && Counts.seen().asked[0].title == "Go on past 500k tokens today?"
+        }
+    }
+}
+
+test "the third time that the same thing fails the same way, the bot asks" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        test_home().prepare()?
+        std.sys.Fs.make_dir_all("/work")?
+        provide { CountingFront(Verdict { allow: true, way: "another" }, 0) } {
+            assert repeat_turn(Config {}, MISSING, "try another way", 9) == "Done."
+            let seen = Counts.seen()
+            assert seen.calls == 4 && seen.asked.len() == 1 && seen.asked[0].kind == "stuck" && seen.asked[0].title == "I tried the same thing 3 times" && seen.asked[0].step == "c3"
+        }
+        provide { CountingFront(Verdict { allow: false, instead: "look in /old" }, 0) } { assert repeat_turn(Config {}, MISSING, "The person says: look in /old", 9) == "Done." }
+        provide { CountingFront(Verdict { allow: true }, 0) } { assert repeat_turn(Config {}, MISSING, "", 9) == "Stopped." && Counts.seen().why == TOOK_OVER }
+        // The model hears that the person may have done it by hand.
+        assert TurnEnd { state: "stopped", error: TOOK_OVER.clone() }.report().contains("may have done this step")
+    }
+}
+
+test "a new try after a change is not the same thing again" {
+    let call = genai.ToolCall { id: "a", name: "run_command", arguments: "{\"command\":\"test\"}" }
+    assert failure_mark(call, "2 failed in 0.31s") == failure_mark(call, "2 failed in 1.07s") && failure_mark(call, "no such file") != failure_mark(call, "2 failed in 0.31s")
+    assert makes_progress("edit_file") && !makes_progress("run_command")
+}
+
+test "the board counts one turn, with what waiting took" {
+    provide { Board.Memory } {
+        assert Board.begin("b", "s-1", 1000)
+        Board.add_call("s-1")
+        Board.add_tokens("s-1", 30, 10, 5000000)
+        Board.add_wait("s-1", 4000)
+        assert Board.spent("s-1", 11000) == Spent { calls: 1, tokens: 40, ms: 6000, cost: 5 }
+        // Of two helpers that run out at the same time, one asks.
+        assert Board.hold_limit("s-1", true) && !Board.hold_limit("s-1", true) && Board.hold_limit("s-1", false) && Board.hold_limit("s-1", true)
+        assert Board.failed_again("s-1", "x") == 1 && Board.failed_again("s-1", "x") == 2 && Board.failed_again("s-1", "y") == 1
+        Board.end_here("s-1", "Stopped by you")
+        assert Board.stopping("s-1") && Board.ended_why("s-1") == "Stopped by you"
+        let _ = Board.finish("s-1", "", false, 12000)
+        assert Board.begin("b", "s-1", 20000) && Board.spent("s-1", 20000) == Spent {} && Board.failed_again("s-1", "x") == 1
+    }
+}
+
+test "what a task used, in words" {
+    let reins = Reins { task: limits_of("normal") }
+    assert spent_line(reins, Spent { calls: 7, tokens: 41200, ms: 130000, cost: 12000 }) == "7 of 30 model calls · 2 of 30 minutes · 41k tokens · about $$0.01"
+    assert spent_line(Reins {}, Spent { calls: 2, tokens: 900, ms: 60000 }) == "2 model calls · 1 minute · 900 tokens"
+    assert spent_line(reins, Spent { calls: 31, more: ["calls"] }).starts_with("31 of 60 model calls")
+    assert limits_note("long") == "Asks after 120 model calls, 3 hours or 10M tokens" && limits_of("nonsense") == limits_of("normal")
+}

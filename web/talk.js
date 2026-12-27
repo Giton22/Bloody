@@ -259,7 +259,7 @@ function ending(turn, last) {
       did && h("p.so-far", {}, did),
       free && h("div.acts", {}, key && small("Change key", () => goSettings("models"), true), did ? [small("Continue from here", () => send("Go on.", []), !key), small("Review what happened", () => review(turn)), small("Start over", again)] : small("Try again", again, !key), model)));
   }
-  if (turn.state === "stopped" || turn.state === "cut") return h("div.stopped", {}, h("p", {}, turn.state === "cut" ? turn.error || "Cut short, because Bloody closed" : "Stopped by you"), turn.happened && h("p.so-far", {}, turn.happened), free && h("div.acts", {}, small("Go on", () => send("Go on.", []), true), undoOf(turn)));
+  if (turn.state === "stopped" || turn.state === "cut") return h("div.stopped", {}, h("p", {}, turn.state === "cut" ? turn.error || "Cut short, because Bloody closed" : turn.error || "Stopped by you"), turn.happened && h("p.so-far", {}, turn.happened), free && h("div.acts", {}, small("Go on", () => send("Go on.", []), true), undoOf(turn)));
   return [turn.error && h("p.quiet", {}, turn.error), turn.unfinished && free && h("div.acts.go-on", {}, small("Go on", () => send("Go on.", []), true), !phone() && h("kbd", {}, "Ctrl Enter")), !turn.answer_text && !turn.error && h("p.quiet", {}, "Done, without a word"),
     h("div.after", {}, iconButton("copy", "Copy the answer", () => copyText(turn.answer_text), 15), free && iconButton("retry", "Try again", again, 15), free && iconButton("pen", "Edit your message", () => edit(turn), 15), last && !turn.plans.some((one) => one.plan.kind === "reminder") && iconButton("clock", "Follow this up", (event) => openMenu(event, { kind: "later", turn: turn.at_ms }), 15), h("small.cut", {}, `${turn.model ? `${modelName(configOf(openBot()), turn.model)}, ` : ""}${turn.spent ? `${turn.spent}, ` : ""}${agoWords(turn.ended_ms)}`))];
 }
@@ -324,20 +324,22 @@ export const itemList = (q) => [h("div.items", { class: q.items[0].to ? "moves" 
   one.to ? [icon("arrow", 14), h("span.becomes.cut", {}, one.to)] : [q.items.length > 1 && h("i.bar", {}, h("i", { style: `width:${Math.max(one.share, 1)}%` })), h("span.amount", {}, one.amount)]))),
   q.spared.length > 0 && h("p.spared", { key: "spared" }, `Stay as they are, because it is not sure: ${q.spared.join(" · ")}`)];
 
+/** An answer that stands next to the yes, like `Way.near` in core/tools.blood. */
+const near = (way) => way.choice === "one" || way.choice === "another";
 function askCard(ask) {
   const q = ask.question, run = q.kind === "run", diff = q.diff.lines.length > 0, who = q.bot ? mate(q.bot).bot : openBot(), narrow = phone(), inside = diff && !roomy();
   const offers = !q.strict && (run || q.kind === "change"), yes = answers(ask), no = q.no || "Don’t";
   // To try one is a step on the way, and the others are for those who look for them.
-  const ways = q.ways.map((way) => button({ key: way.choice, class: way.choice === "one" ? "big" : "always", onclick: () => decide(ask.id, way.choice) }, way.label));
+  const ways = q.ways.map((way) => button({ key: way.choice, class: near(way) ? "big" : "always", onclick: () => decide(ask.id, way.choice) }, way.label));
   const always = offers && button({ class: "always", onclick: (event) => openMenu(event, { kind: "always", ask }) }, "Always allow", icon("down", 13));
-  const instead = q.kind !== "key" && [asksAboutLines() && remarkChips(), h("form.instead", { onsubmit: (event) => { event.preventDefault(); if (saysInstead()) decide(ask.id, "no"); } }, h("input", { id: "instead", value: S.instead, placeholder: q.other || "Or say what to do instead", "aria-label": "Say what to do instead", autocomplete: "off", enterkeyhint: "send", oninput: (event) => { S.instead = event.target.value; render(); } }), saysInstead() ? button({ class: "small main", onclick: () => decide(ask.id, "no") }, "Tell it") : !narrow && h("kbd", {}, "Enter"))];
+  const instead = !["key", "limit"].includes(q.kind) && [asksAboutLines() && remarkChips(), h("form.instead", { onsubmit: (event) => { event.preventDefault(); if (saysInstead()) decide(ask.id, "no"); } }, h("input", { id: "instead", value: S.instead, placeholder: q.other || "Or say what to do instead", "aria-label": "Say what to do instead", autocomplete: "off", enterkeyhint: "send", oninput: (event) => { S.instead = event.target.value; render(); } }), saysInstead() ? button({ class: "small main", onclick: () => decide(ask.id, "no") }, "Tell it") : !narrow && h("kbd", {}, "Enter"))];
   return h("section.ask", { key: `ask-${ask.id}`, "aria-label": q.title }, !q.bot && h("i.thread"), h("div.asker", {}, face(who.shape, narrow ? 48 : 36, "asks")),
     h("h2", {}, h("span.grow", {}, q.bot ? `${who.name}: ${q.title}` : q.title), S.talk.asks.length > 1 && h("small", {}, `1 of ${S.talk.asks.length}`)), q.why && h("p", {}, q.why),
     h("div.about-it", {}, q.items.length ? itemList(q) : q.detail && !diff && h("pre", {}, q.detail), inside && diffView(q.diff),
     h("div.facts", {}, diff ? [h("span.add", {}, `+${q.diff.added}`), q.diff.removed > 0 && h("span.del", {}, `−${q.diff.removed}`), S.showChanges && !inside ? "Shown on the right" : button({ class: "word", onclick: () => { S.showChanges = true; S.file = ""; loadChanges(); render(); } }, inside ? "Show it larger" : "Show the change")]
       : [q.sum && h("span.sum", {}, q.sum), q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), q.note && h("span", {}, icon("undo", 14), q.note), run && h("span", {}, icon("term", 14), `${q.shell}${q.timeout_s ? `, stops after ${span(q.timeout_s)}` : ""}`)], q.because && h("span.because", {}, icon("shield", 14), q.because))),
     narrow ? [h("div.acts", {}, button({ class: "big", onclick: () => decide(ask.id, "no") }, no), button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes)), ways, always, instead]
-      : [h("div.acts", {}, button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes, !saysInstead() && h("kbd", {}, "Ctrl Enter")), ways.filter((_, i) => q.ways[i].choice === "one"), button({ class: "big", onclick: () => decide(ask.id, "no") }, no, h("kbd", {}, "Esc")), h("span.grow"), ways.filter((_, i) => q.ways[i].choice !== "one"), always), instead]);
+      : [h("div.acts", {}, button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes, !saysInstead() && h("kbd", {}, "Ctrl Enter")), ways.filter((_, i) => near(q.ways[i])), button({ class: "big", onclick: () => decide(ask.id, "no") }, no, h("kbd", {}, "Esc")), h("span.grow"), ways.filter((_, i) => !near(q.ways[i])), always), instead]);
 }
 
 // ---------- The files that a session changed

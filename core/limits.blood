@@ -1,0 +1,176 @@
+/// Bots that stop and ask before they cost more than the person wants, and when they turn in circles. One task is a
+/// message with everything that comes of it, so helpers use the same limits as the bot that asked them.
+namespace bloody
+
+/// How much one task may use. 0 means as much as it takes.
+@derive(Eq)
+pub struct Limits { pub calls: u64 = 0, pub minutes: u64 = 0, pub tokens: u64 = 0 }
+
+/// What a task has used until now, together with its helpers. Waiting for the person takes no time.
+@derive(Eq)
+pub struct Spent {
+    pub calls: u64 = 0,
+    pub tokens: u64 = 0,
+    pub ms: u64 = 0,
+    /// In millionths of a dollar, for the models whose price is known.
+    pub cost: u64 = 0,
+    /// What had run out each time that the person allowed more: "calls", "minutes", "tokens" or "day".
+    pub more: Vec<str> = [],
+}
+
+/// The limits of one turn.
+@derive(Eq)
+pub struct Reins {
+    pub task: Limits = Limits {},
+    /// How many tokens the bot may use in a day, or 0, and what it used today before this task.
+    pub day: u64 = 0,
+    pub before: u64 = 0,
+}
+
+/// No task goes on for longer than this many model calls without a new message, whatever its limits say.
+pub const MOST_CALLS: u64 = 1000
+
+pub fn limit_names() -> Vec<str> { ["short", "normal", "long", "none"] }
+
+pub fn valid_limits(name: str) -> bool { limit_names().contains(name) }
+
+/// A name that nobody knows gets the usual limits, never none at all.
+pub fn limits_of(name: str) -> Limits {
+    match name {
+        "short" => Limits { calls: 10, minutes: 5, tokens: 300000 },
+        "long" => Limits { calls: 120, minutes: 180, tokens: 10000000 },
+        "none" => Limits {},
+        _ => Limits { calls: 30, minutes: 30, tokens: 2000000 },
+    }
+}
+
+pub fn limits_title(name: str) -> str { match name { "short" => "Short", "long" => "Long", "none" => "No limit", _ => "Normal" } }
+
+pub fn limits_note(name: str) -> str {
+    if name == "none" { return "Works until it is done, whatever it costs" }
+    let limits = limits_of(name)
+    "Asks after ${limits.calls} model calls, ${time_words(limits.minutes)} or ${token_words(limits.tokens)} tokens"
+}
+
+/// The limits for a whole day that a person can pick, in tokens.
+pub fn day_limits() -> Vec<u64> { [0, 500000, 2000000, 10000000] }
+
+pub fn day_title(tokens: u64) -> str { if tokens == 0 { "No limit in a day" } else { "${token_words(tokens)} tokens in a day" } }
+
+priv fn time_words(minutes: u64) -> str {
+    if minutes >= 60 && minutes % 60 == 0 { if minutes == 60 { "1 hour" } else { "${minutes / 60} hours" } } else if minutes == 1 { "1 minute" } else { "$minutes minutes" }
+}
+
+/// Such as "300k" or "2M".
+pub fn token_words(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    if n < 999500 { return "${(n + 500) / 1000}k" }
+    let tenths = (n + 50000) / 100000
+    if tenths % 10 == 0 { "${tenths / 10}M" } else { "${tenths / 10}.${tenths % 10}M" }
+}
+
+/// How much there is of one thing after the person allowed more a few times.
+priv fn grown(limit: u64, kind: str, spent: Spent) -> u64 {
+    let all = limit
+    for more in spent.more { if more == kind { all += limit } }
+    all
+}
+
+/// What has run out, or "".
+pub fn run_out(reins: Reins, spent: Spent) -> str {
+    let task = reins.task
+    let kinds = [("calls", task.calls, spent.calls), ("minutes", task.minutes, spent.ms / 60000), ("tokens", task.tokens, spent.tokens), ("day", reins.day, reins.before + spent.tokens)]
+    for (kind, limit, used) in kinds { if limit > 0 && used >= grown(limit, kind, spent) { return kind.clone() } }
+    ""
+}
+
+/// What the task used, such as "7 of 30 model calls · 2 of 30 minutes · 40k tokens · about $$0.01".
+pub fn spent_line(reins: Reins, spent: Spent) -> str {
+    let calls = grown(reins.task.calls, "calls", spent)
+    let minutes = grown(reins.task.minutes, "minutes", spent)
+    let parts: Vec<str> = [if calls == 0 { "${spent.calls} model calls" } else { "${spent.calls} of $calls model calls" }]
+    // The first minute says nothing yet.
+    if spent.ms >= 60000 { parts.push(if minutes == 0 { time_words(spent.ms / 60000) } else { "${spent.ms / 60000} of ${time_words(minutes)}" }) }
+    parts.push("${token_words(spent.tokens)} tokens")
+    let cents = (spent.cost + 5000) / 10000
+    if spent.cost > 0 { parts.push(if cents == 0 { "under $$0.01" } else { "about $$${cents / 100}.${cents % 100 / 10}${cents % 10}" }) }
+    std.text.join(parts, " · ")
+}
+
+/// Asks whether the bot may go on.
+priv fn limit_question(reins: Reins, spent: Spent, kind: str) -> Question {
+    let day = kind == "day"
+    let title = match kind {
+        "calls" => "Go on after ${spent.calls} model calls?",
+        "minutes" => "Go on after ${time_words(spent.ms / 60000)}?",
+        "day" => "Go on past ${token_words(grown(reins.day, kind, spent))} tokens today?",
+        _ => "Go on after ${token_words(spent.tokens)} tokens?",
+    }
+    Question {
+        tool: "", kind: "limit", title, why: if day { "This is what the bot may use in a day, and it is not done yet." } else { "This is what one task may use, and it is not done yet." }
+        because: "You set limits on the page of the bot and under Permissions", sum: spent_line(reins, spent), yes: "Allow more", no: "Stop here", strict: true
+    }
+}
+
+/// Waits here before each call to a model, for as long as something has run out. Several helpers of a task can come
+/// at once, and only the first one asks.
+priv fn mind_limits(reins: Reins, branch: str) needs { std.sys.Clock, Front } fails { genai.Error } {
+    loop {
+        if Front.cancelled(branch) { fail .Cancelled }
+        let spent = Front.spent()
+        let kind = run_out(reins, spent)
+        if kind.is_empty() { return }
+        if Front.hold_limit(true) {
+            defer { let _ = Front.hold_limit(false) }
+            let said = Front.approve(limit_question(reins, spent, kind))
+            if Front.cancelled(branch) { fail .Cancelled }
+            if !said.allow { Front.end_here("Stopped by you, after ${spent.calls} model calls"); fail .Cancelled }
+            Front.allow_more(kind)
+        } else { std.sys.Clock.sleep(std.time.millis(100)) }
+    }
+}
+
+/// How often the same thing may fail before the bot has to ask.
+priv const TRIES: u64 = 3
+
+pub const TOOK_OVER: str = "You took over here"
+
+/// The same step that failed in the same way. Numbers in what it said, such as times, make no difference.
+priv fn failure_mark(call: genai.ToolCall, output: str) -> str {
+    let kept = std.bytes.Bytes.new()
+    for i in 0..output.len() { if !std.text.is_ascii_digit(output.byte(i)) { kept.push_byte(output.byte(i)) } }
+    "${call.name}\n${call.arguments}\n${std.enc.hex_32(std.hash.blake3(kept.view_of()))}"
+}
+
+/// Steps that change files. After one of them, the same command is a new try and not the old one again.
+priv fn makes_progress(name: str) -> bool { name == "write_file" || name == "edit_file" || name == "delete_files" || name == "move_files" }
+
+/// Counts a step that failed, and asks the person when it failed too often. Returns what the model should hear
+/// besides the result, or "".
+priv fn mind_failure(desk: Desk, call: genai.ToolCall, label: str, output: str) -> str needs { Front } fails { genai.Error } {
+    let mark = failure_mark(call, output)
+    if Front.failed_again(mark) < TRIES { return "" }
+    let spent = Front.spent()
+    let said_there = one_line(inside_names(output, desk.workspace), 300)
+    let said = Front.approve(Question {
+        tool: call.name.clone(), kind: "stuck", title: "I tried the same thing $TRIES times", why: "It failed the same way each time, so I stopped before it costs more."
+        detail: if said_there.contains(label) { said_there } else { "$label\n$said_there" }, sum: spent_line(desk.reins, spent), yes: "Take over", no: "Stop", ways: [Way { label: "Try another way", choice: "another" }]
+        other: "Or say what to try instead", bot: desk.helper.clone(), branch: desk.branch.clone(), step: call.id.clone(), strict: true
+    })
+    if Front.cancelled(desk.branch) { fail .Cancelled }
+    Front.forget_failures()
+    if !said.instead.is_empty() { return "The person says: ${said.instead}" }
+    if said.way == "another" { return "The person wants you to try another way. Do not do this again." }
+    Front.end_here(if said.allow { TOOK_OVER } else { "Stopped by you" })
+    fail .Cancelled
+}
+
+/// How many tokens the sessions of this bot used since then, without the ones that still run.
+pub fn used_since(home: Home, from: i64) -> u64 needs { std.sys.Fs } {
+    let all: u64 = 0
+    for info in list_sessions(home) ?? [] {
+        if info.updated_ms < from { continue }
+        for entry in load_entries(home, info.id) ?? [] { if entry.end is .Some(end) { if entry.at_ms >= from { all += end.input_tokens + end.output_tokens } } }
+    }
+    all
+}

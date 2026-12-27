@@ -2,7 +2,7 @@
 import { ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
 import { pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, setting, showProvider, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock } from "/app.js";
 import { inbox, inboxRow } from "/inbox.js";
-import { DAYS, TABS, chosen, countModels, folderDialog, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
+import { DAYS, TABS, chosen, countModels, folderDialog, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { shownDialog } from "/shown.js";
 import { approvalsName, approvalsNote, chip, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
 
@@ -67,7 +67,7 @@ function jobForm() {
   };
   return h("div.job-form", { key: "edit" }, area({ class: "field", value: e.job.text, placeholder: "What should it do? For example: Run the tests and tell me only if one fails", "aria-label": "What should it do", ref: focused, oninput: (event) => { e.job.text = event.target.value; render(); } }),
     h("div.acts", {}, picker(e.job.days === "once" ? "Once" : e.job.days === "other" ? e.when : DAYS.find(([id]) => id === e.job.days)?.[1] ?? "Every day", (event) => openMenu(event, { kind: "days" })), e.job.days !== "other" && h("span", {}, hourly ? "at minute" : "at"), e.job.days !== "other" && (hourly ? field({ class: "clock", type: "number", min: 0, max: 59, value: e.minute, "aria-label": "Minute", oninput: (event) => { e.minute = event.target.value; } }) : field({ class: "clock", type: "time", value: e.clock, "aria-label": "Time", oninput: (event) => { e.clock = event.target.value; } })), h("span", {}, "in"), picker(e.job.folder ? folderName(e.job.folder) : "Its usual folder", (event) => openMenu(event, { kind: "folder", whose: "job" }))),
-    h("div.acts", {}, e.job.id && button({ class: "word", onclick: () => deleteJob(e.job) }, "Delete"), h("span.grow"), small("Cancel", () => { S.edit = undefined; render(); }), small("Save", put, true)), e.problem && h("p.bad", {}, e.problem));
+    h("div.acts", {}, e.job.id && button({ class: "word", onclick: () => deleteJob(e.job) }, "Delete"), picker(e.job.limits ? `Limits: ${limitsOf(e.job.limits).title}` : "Usual limits", (event) => openMenu(event, { kind: "limits", whose: "job" })), h("span.grow"), small("Cancel", () => { S.edit = undefined; render(); }), small("Save", put, true)), e.problem && h("p.bad", {}, e.problem));
 }
 const editJob = (job, when) => { S.edit = { kind: "job", job: { days: "weekdays", at: 480, on: true, text: "", folder: "", ...job }, when, clock: clockOf(!job || job.days === "hourly" ? 480 : job.at), minute: job?.days === "hourly" ? String(job.at) : "0" }; S.edit.was = JSON.stringify(jobOf(S.edit)); render(); };
 async function runJob(job) { const { bot } = S.route, done = await act("send", { bot, text: job.text, folder: job.folder || openBot().folder || S.folder, job }); if (done) { await loadHome().catch(() => {}); goSession(bot, done.id); } }
@@ -108,6 +108,7 @@ function stateOf(mate) {
 const choices = (bot) => {
   const config = configOf(bot), all = S.bot.skills, on = all.filter((skill) => !bot.skills_off.includes(skill.name));
   return [["Model", bot.model ? "Its own, whatever the others use" : "The same as new bots", modelName(config, config.model), { kind: "model", whose: "bot" }], ["Permissions", approvalsNote(config.approvals), approvalsName(config.approvals), { kind: "mode", whose: "bot" }],
+    ["Limits", limitsOf(config.limits).note + (bot.day_tokens ? `, and after ${S.home.day_limits.find((one) => one.tokens === bot.day_tokens)?.title ?? `${bot.day_tokens} tokens in a day`}` : ""), limitsOf(config.limits).title, { kind: "limits", whose: "bot" }],
     ["Works in", "Where new sessions start", bot.folder ? folderName(bot.folder) : "The last one", { kind: "folder", whose: "bot" }], ["Skills", !all.length ? "Bots save one when something worked and may come up again" : on.length ? on.map((skill) => skill.name).join(", ") : "It uses none of them", all.length ? `${on.length} of ${all.length}` : "None yet", all.length ? { kind: "skills" } : undefined]];
 };
 const moreAbout = (bot) => button({ class: "small sign-only", "aria-label": `Copy or delete ${bot.name}`, title: `Copy or delete ${bot.name}`, onclick: (event) => openMenu(event, { kind: "bot", id: bot.id }) }, icon("dots", 16));
@@ -186,7 +187,7 @@ function permissions() {
     label("Commands", small("Add a rule", () => add(""))), listed("", "The words a command starts with, such as git push", "Command", "None. “Always allow” in a question makes one too"),
     h("div.card.try", {}, h("input.plain.mono", { value: S.trial?.text ?? "", placeholder: "Try a command to see what happens", "aria-label": "Try a command", autocapitalize: "off", autocomplete: "off", spellcheck: "false", oninput: (event) => tryCommand(event.target.value) }), S.trial?.action && h("p", { role: "status" }, h("b", {}, S.trial.action), S.trial.because)),
     label("Websites", small("Add a site", () => add("site"))), listed("site", "docs.rs, or * for every site", "Site", "None. A bot asks before it reads a site for the first time"),
-    h("div.card.alone", {}, row("Tell me when a bot waits or is done", globalThis.Notification ? "A notification, if this page is not in front" : "This browser only allows it over https", toggle("Notifications", S.home.config.notify && globalThis.Notification?.permission === "granted", notify)))];
+    h("div.card.alone", {}, row("Limits for one task", limitsOf(S.home.config.limits).note, picker(limitsOf(S.home.config.limits).title, (event) => openMenu(event, { kind: "limits", whose: "every" }))), row("Tell me when a bot waits or is done", globalThis.Notification ? "A notification, if this page is not in front" : "This browser only allows it over https", toggle("Notifications", S.home.config.notify && globalThis.Notification?.permission === "granted", notify)))];
 }
 
 function memory() {

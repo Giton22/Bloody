@@ -97,7 +97,7 @@ export const hasModel = () => !S.home || Boolean(S.home.config.model || openBot(
 /** The model and permissions that count for a bot. */
 export function configOf(bot) {
   const every = S.home.config;
-  return { model: bot.model || every.model, provider: bot.model ? bot.provider : every.provider, base_url: bot.model ? bot.base_url : every.base_url, approvals: bot.approvals || every.approvals };
+  return { model: bot.model || every.model, provider: bot.model ? bot.provider : every.provider, base_url: bot.model ? bot.base_url : every.base_url, approvals: bot.approvals || every.approvals, limits: bot.limits || every.limits };
 }
 export const sameChoice = (a, b) => a.provider === b.provider && (a.provider !== "compatible" || a.base_url === b.base_url);
 export function modelName(choice, id) {
@@ -712,7 +712,9 @@ async function work(one, what, order, said) {
   return outcome;
 }
 const folderOf = (one) => info(one.session)?.folder || S.home.workspace;
-export const answerMatter = (one, choice) => work(one, "decide", { number: one.ask.id, choice }, choice === "no" ? `Declined, ${mate(one.bot).bot.name} goes on without it` : choice === "like" ? `“${one.like}” is always allowed here now` : choice === "site" ? `${one.ask.question.ways[0].label} from now on` : `Allowed, ${mate(one.bot).bot.name} goes on`);
+/** What to say after an answer about the work itself, and not about one step of it. */
+const saidTo = (name, kind, choice) => (choice === "no" ? `${name} stops here` : choice === "another" ? `${name} tries another way` : kind === "stuck" ? `It is yours now, ${name} waits` : `${name} goes on`);
+export const answerMatter = (one, choice) => work(one, "decide", { number: one.ask.id, choice }, ["limit", "stuck"].includes(one.ask.question.kind) ? saidTo(mate(one.bot).bot.name, one.ask.question.kind, choice) : choice === "no" ? `Declined, ${mate(one.bot).bot.name} goes on without it` : choice === "like" ? `“${one.like}” is always allowed here now` : choice === "site" ? `${one.ask.question.ways[0].label} from now on` : `Allowed, ${mate(one.bot).bot.name} goes on`);
 export async function replyTo(one, words) {
   const text = words ?? (S.replies[one.session] ?? "").trim();
   if (!text) return;

@@ -17,12 +17,16 @@ pub struct Item {
 @derive(std.Json, Eq)
 pub struct Way { pub label: str, pub choice: str }
 
+/// Whether it is a usual answer that stands next to the yes, and not one for those who look for it.
+pub fn Way.near(way: Way) -> bool { way.choice == "one" || way.choice == "another" }
+
 /// Something that a person decides before it happens.
 @derive(std.Json, Eq)
 pub struct Question {
     pub tool: str,
     /// "run" for a command, "change" for a file in the folder, "delete" for files that go, "outside" for what is
-    /// not in the folder, "site" for the web, "key" for a key on its way to a model, "other" for the rest.
+    /// not in the folder, "site" for the web, "key" for a key on its way to a model, "limit" when a task used what it
+    /// may, "stuck" when the same thing failed too often, "other" for the rest.
     pub kind: str = "other",
     /// The question itself, such as "Run this command?".
     pub title: str,
@@ -84,8 +88,19 @@ pub shareable service Front {
     fn on_text(_branch: str, _delta: str) {}
     /// A step that begins, or the same step once it is over.
     fn on_step(_branch: str, _step: Step) {}
-    /// What a finished run sent to the model and got back.
-    fn on_tokens(_input: u64, _output: u64) {}
+    /// A call to a model begins, and what it used once it is over.
+    fn on_call() {}
+    fn on_usage(_choice: Choice, _model: str, _input: u64, _output: u64) {}
+    /// What the task used until now.
+    fn spent() -> Spent { Spent {} }
+    /// Takes the right to ask about a limit, or gives it back. False if somebody else has it.
+    fn hold_limit(_take: bool) -> bool { true }
+    fn allow_more(_kind: str) {}
+    /// Ends the turn, because the person said so in an answer. `_why` is what the session shows.
+    fn end_here(_why: str) {}
+    /// Counts a failure and says how often this one happened since the last `forget_failures`.
+    fn failed_again(_mark: str) -> u64 { 0 }
+    fn forget_failures() {}
     /// Whether the person stopped the turn, or only the bot that helps in `_branch`.
     fn cancelled(_branch: str) -> bool { false }
     /// What the person said about a key on its way to a provider, if somebody asked. An earlier "no" does not count for `fresh`.
@@ -138,6 +153,7 @@ pub struct Desk {
     /// Nobody is here to answer, so what looks like a key is left out at once.
     pub alone: bool = false,
     pub terms: Terms = Terms {},
+    pub reins: Reins = Reins {},
 }
 
 priv const READ_LIMIT: u64 = 60000
@@ -837,11 +853,17 @@ pub fn call_label(call: genai.ToolCall, workspace: str) -> str {
 /// What another bot was asked, for a person, who knows the folder of the session already.
 pub fn errand_label(task: str, workspace: str) -> str {
     let shown = plain(task)
+    one_line(inside_names(shown, workspace), 300)
+}
+
+/// The same text with the names of files as they are inside the folder.
+priv fn inside_names(text: str, workspace: str) -> str {
+    let shown = text.clone()
     for folder in [workspace.replace("\\", "/"), workspace.replace("/", "\\")] {
         if folder.len() < 4 { continue }
         shown = shown.replace("$folder/", "").replace("$folder\\", "")
     }
-    one_line(shown, 300)
+    shown
 }
 
 priv fn written_path(desk: Desk, call: genai.ToolCall) -> str {
@@ -877,6 +899,10 @@ pub layer DeskTools(desk: Desk): genai.Tools needs { std.sys.Fs, std.sys.Dns, st
         if call.name == "remember" && !failed && value.get_view("known") is .None { let input = std.json.decode<NoteInput>(call.arguments) ?? NoteInput { text: "" }; step.note = clean_note(input.text); step.book = input.book.clone() }
         step.removed = (value.get("lines_removed") ?? .Null).as_u64() ?? 0
         Front.on_step(desk.branch, step)
-        json
+        if !failed { if makes_progress(call.name) { Front.forget_failures() }; return json }
+        let word = mind_failure(desk, call, step.label, step.output)?
+        if word.is_empty() { return json }
+        // The model reads this right behind the result.
+        "${json[0..json.len() - 1]},\"note\":${text_value(word).encode()}}"
     }
 }

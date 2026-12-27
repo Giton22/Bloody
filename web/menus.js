@@ -87,6 +87,16 @@ function modeItems({ whose }) {
   return list;
 }
 
+const limitRows = (own, pick) => S.home.limits.map((one) => ({ title: one.title, note: one.note, on: one.name === own, act: () => pick(one.name) }));
+export const limitsOf = (name) => S.home.limits.find((one) => one.name === name) ?? S.home.limits[1];
+function limitItems({ whose }) {
+  if (whose === "job") { const { job } = S.edit, pick = (name) => { job.limits = name; render(); }; return [...limitRows(job.limits ?? "", pick), { title: "The same as its bot", note: `Now: ${limitsOf(configOf(openBot()).limits).title}`, on: !job.limits, act: () => pick("") }]; }
+  if (whose === "every") return limitRows(S.home.config.limits, (name) => setting("limits", name));
+  const bot = openBot(), pick = (name) => saveBot(bot.id, { limits: name });
+  return [...limitRows(bot.limits, pick), { title: "The same as every bot", note: `Now: ${limitsOf(S.home.config.limits).title}`, on: !bot.limits, act: () => pick("") },
+    ...S.home.day_limits.map((one) => ({ group: "All its tasks together", icon: "clock", title: one.title, on: bot.day_tokens === one.tokens, act: () => saveBot(bot.id, { day_tokens: one.tokens }) }))];
+}
+
 const setFolder = (whose, path) => { if (whose === "job") { S.edit.job.folder = path; render(); } else if (whose === "bot") saveBot(openBot().id, { folder: path }); else { S.folder = path; render(); } };
 function folderItems({ whose }) {
   const now = (whose === "job" ? S.edit?.job?.folder ?? "" : whose === "bot" ? openBot().folder : S.folder).replaceAll("\\", "/"), list = [];
@@ -109,7 +119,7 @@ function alwaysItems({ ask }) {
 function changeRule(at, change) { saveRules(S.settings.rules.map((rule, i) => (i === at ? { ...rule, ...change } : rule))); }
 
 const ITEMS = {
-  model: modelItems, goes: goesItems, mode: modeItems, folder: folderItems, always: alwaysItems,
+  model: modelItems, goes: goesItems, mode: modeItems, limits: limitItems, folder: folderItems, always: alwaysItems,
   mention: ({ list, from }) => list.map(({ bot }) => ({ title: bot.name, note: bot.job, shape: bot.shape, aside: true, act: () => name(bot, from) })),
   session: ({ id, bot }) => [
     phone() && S.route.id === id && { icon: "cpu", title: "Model", side: modelName(configOf(openBot()), configOf(openBot()).model), stays: true, act: () => { S.menu = { ...S.menu, kind: "model", whose: "bot", at: -1, search: "" }; wantAllModels(); } },
@@ -134,9 +144,9 @@ const ITEMS = {
     return [{ title: "Every folder", on: !now, act: () => changeRule(index, { folder: "" }) }, ...folders().map((path) => ({ icon: "folder", title: folderName(path), side: path, on: path === now, act: () => changeRule(index, { folder: path }) }))];
   },
 };
-const WIDTH = { model: 340, goes: 420, mode: 456, folder: 420, always: 480, skills: 420, "rule-action": 360, "rule-folder": 380, mention: 340, later: 300, letters: 460, days: 180, session: 190, bot: 190 };
-const TITLE = { model: "Model", goes: "Where this goes", mode: "Permissions", folder: "Works in", always: "Always allow", skills: "Skills", days: "When", later: "Come back to this", letters: "Which line looks right?", "rule-action": "What happens", "rule-folder": "Where it counts" };
-const TALL = new Set(["mode", "goes", "skills", "rule-action"]);
+const WIDTH = { model: 340, goes: 420, mode: 456, limits: 456, folder: 420, always: 480, skills: 420, "rule-action": 360, "rule-folder": 380, mention: 340, later: 300, letters: 460, days: 180, session: 190, bot: 190 };
+const TITLE = { model: "Model", goes: "Where this goes", mode: "Permissions", limits: "Limits", folder: "Works in", always: "Always allow", skills: "Skills", days: "When", later: "Come back to this", letters: "Which line looks right?", "rule-action": "What happens", "rule-folder": "Where it counts" };
+const TALL = new Set(["mode", "limits", "goes", "skills", "rule-action"]);
 
 const items = () => ITEMS[S.menu.kind]?.(S.menu) ?? [];
 

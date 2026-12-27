@@ -19,6 +19,7 @@
 //   Look ...                says which pictures came along, and how large they are
 //   where: FILE & FILE      asks for the time and the place of photos
 //   endless                 looks around until it has no steps left
+//   stuck                   tries to read a file that is not there until somebody says something
 //   slow ...                answers a word at a time
 //   markdown                answers with every kind of block
 //   Which ...               answers with a question back
@@ -119,6 +120,8 @@ const plan = (messages) => {
   const script = /^fix /i.test(text) ? fixing : /^free up/i.test(text) ? freeing : /^name my receipts/i.test(text) ? naming : /^@Scout find out/.test(text) ? together : /read the release notes/.test(text) ? notes : /make the app build$/.test(text) ? building : null;
   if (script) return script[Math.min(done, script.length - 1)];
   if (/by when\b/i.test(text)) return papers(results)[Math.min(done, 2)];
+  if (text === "stuck" && !results.some((one) => /The person (says|wants)/.test(one))) return { say: done ? "" : "I look up the price in the list of the supplier.", calls: [call("read_file", { path: "prices/supplier.csv" })] };
+  if (text === "stuck") return { say: "The price is in the older list too, so I took it from there: **12.40 EUR** a piece." };
   if (text === "endless") return { calls: [call("list_files", { path: "." })] };
   if (done === 0) {
     let found;
