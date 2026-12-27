@@ -1,6 +1,6 @@
 // Menus, the search over everything, and the picker for a folder. On a phone they come up from the lower edge.
 import { ago, face, focused, folderName, h, icon, small } from "/kit.js";
-import { S, act, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, phone, readAs, remind, render, sameChoice, saveBot, saveRules, search, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
+import { S, act, pauseAll, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, phone, readAs, remind, render, sameChoice, saveBot, saveRules, search, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
 import { approvalsName, approvalsNote, name } from "/talk.js";
 
 export const TABS = [["models", "cpu", "Models"], ["permissions", "shield", "Permissions"], ["memory", "note", "Shared memory"], ["skills", "skill", "Skills"], ["look", "sun", "Look"], ["web", "globe", "Web access"], ["deleted", "bin", "Recently deleted"]];
@@ -206,7 +206,7 @@ function paletteItems() {
   const sessions = bots().flatMap((row) => row.sessions.map((one) => ({ one, bot: row.bot }))).sort((a, b) => b.one.updated_ms - a.one.updated_ms)
     .map(({ one, bot: whose }) => { const turn = turnOf(one.id); return { found: one.title, group: query ? "Sessions" : "Recent", id: one.id, icon: "note", title: one.title, note: whose.name, side: turn ? (turn.asks ? "Asks" : "Running") : ago(one.updated_ms), act: () => goSession(whose.id, one.id) }; });
   const mode = hasModel() && S.home ? configOf(bot).approvals : "ask", todo = [
-    { icon: "check", title: "Waiting on you", side: matters().length ? String(matters().length) : "", act: goWaiting }, { icon: "plus", title: "New session", side: phone() ? "" : "Alt N", act: fresh }, { icon: "plus", title: "New bot", act: newBot },
+    { icon: "check", title: "Waiting on you", side: matters().length ? String(matters().length) : "", act: goWaiting }, { icon: "plus", title: "New session", side: phone() ? "" : "Alt N", act: fresh }, S.home?.paused ? { icon: "right", title: "Resume all bots", act: () => pauseAll(false) } : { icon: "clock", title: "Pause all bots", note: S.running.length ? `${S.running.length} ${S.running.length === 1 ? "works" : "work"}` : "", act: () => pauseAll(true) }, { icon: "plus", title: "New bot", act: newBot },
     S.route.page === "talk" && S.route.id && { icon: "search", title: "Find in this session", act: findHere },
     S.route.id && S.talk?.changed.length && { icon: "file", title: "See this session’s changes", act: () => { S.showChanges = true; loadChanges(); } },
     mode !== "auto" && { icon: "shield", title: `Never ask in ${bot.name}’s sessions`, act: () => setMode("bot", "auto") }, mode !== "ask" && { icon: "shield", title: `Ask first in ${bot.name}’s sessions`, act: () => setMode("bot", "ask") },

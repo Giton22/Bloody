@@ -1,6 +1,6 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, setting, showProvider, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock } from "/app.js";
+import { pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, setting, showProvider, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock } from "/app.js";
 import { inbox, inboxRow } from "/inbox.js";
 import { DAYS, TABS, chosen, countModels, folderDialog, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { shownDialog } from "/shown.js";
@@ -30,7 +30,7 @@ function sidebar() {
   return h("nav.sidebar", { key: "side", "aria-label": "Bots and sessions" },
     h("div.side-head", {}, phone() ? button({ class: "name", onclick: () => go("/") }, "Bloody") : h("span.name", {}, "Bloody"), h("span.grow"), iconButton("search", "Search, Ctrl K", search), phone() ? iconButton("x", "Close", () => { S.drawer = false; render(); }) : iconButton("side", "Hide the sidebar, Ctrl B", hideSide)),
     inboxRow(goWaiting),
-    h("div.group", {}, h("span.grow", {}, "Bots"), iconButton("plus", "New bot", newBot, 15)),
+    h("div.group", {}, h("span.grow", {}, S.home.paused ? "Bots, paused" : "Bots"), S.home.paused > 0 && button({ class: "small resume", onclick: () => pauseAll(false) }, "Resume"), iconButton("plus", "New bot", newBot, 15)),
     h("div.bots", {}, bots().map(botRow)),
     h("div.group.second", {}, h("span.cut", {}, `${row.bot.name}’s sessions`)),
     button({ class: "row-item", onclick: () => { S.drawer = false; fresh(); } }, icon("plus", 16), h("span.grow", {}, "New session"), !phone() && h("kbd", {}, "Alt N")),

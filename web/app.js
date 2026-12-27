@@ -112,6 +112,7 @@ export function moodOf(row) {
   const turns = S.running.filter((turn) => turn.bot === row.bot.id);
   if (turns.some((turn) => turn.asks)) return "asks";
   if (turns.length) return "live";
+  if (S.home.paused) return "sleep";
   if (!row.sessions.length) return row.bot.id === S.route.bot ? "idle" : "sleep";
   const fresh = ended().find((one) => one.owner === row.bot.id);
   if (fresh) return fresh.kind === "failed" ? "stuck" : "done";
@@ -226,6 +227,8 @@ function arrive() {
   if (next.page === "talk" && !phone()) requestAnimationFrame(() => document.getElementById(S.find ? "find" : "write")?.focus());
 }
 
+/** Stops every bot, or lets them work again. */
+export async function pauseAll(on) { if (await act(on ? "pause" : "resume")) { await loadHome(); if (on) tell("All bots are paused", () => pauseAll(false), "Resume"); } }
 /** What the person chose for the open session: whether memory stays out, and whether anything is kept. */
 export const terms = () => (S.route.id && info(S.route.id)?.terms) || S.terms;
 export async function setTerms(change) {

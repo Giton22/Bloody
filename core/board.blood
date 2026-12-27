@@ -111,6 +111,8 @@ priv struct BoardState {
     slots: Map<str, Slot> = Map.new(),
     next_id: u64 = 1,
     closing: bool = false,
+    /// When all bots were paused, or 0.
+    paused: i64 = 0,
     touches: u64 = 0,
     catalogs: Vec<Catalog> = [],
     found: Found = Found {},
@@ -184,6 +186,9 @@ pub shareable service Board {
     /// Counts changes to bots, notes and settings that somebody else made, so that a window reads them again.
     fn touch()
     fn touches() -> u64
+    /// Since when all bots are paused, or 0. `paused_since` has the last word.
+    fn paused() -> i64
+    fn pause(since_ms: i64)
     fn closing() -> bool
     /// Stops every turn, for shutdown.
     fn close()
@@ -214,7 +219,7 @@ pub layer Board.Memory: Board {
             let slot = s.slots.get(session) ?? Slot {}
             let left = std.mem.take(mut slot.view.queue)
             let next: Option<Waiting> = .None
-            if go_on && !slot.stop && !s.closing {
+            if go_on && !slot.stop && !s.closing && s.paused == 0 {
                 let rest: Vec<Waiting> = []
                 for message in left { if next is .None && !message.held { next = .Some(message.clone()) } else { rest.push(message.clone()) } }
                 left = move rest
@@ -489,6 +494,8 @@ pub layer Board.Memory: Board {
     fn handed_back(id: str) -> Option<str> { state.with { mut s => s.back.remove(id) } }
     fn touch() { state.with { mut s => s.touches += 1 } }
     fn touches() -> u64 { state.with { s => s.touches } }
+    fn paused() -> i64 { state.with { s => s.paused } }
+    fn pause(since_ms: i64) { state.with { mut s => s.paused = since_ms } }
     fn closing() -> bool { state.with { s => s.closing } }
     fn close() { state.with { mut s => s.closing = true } }
 }
@@ -623,15 +630,17 @@ pub fn run_claimed(home: Home, first: Turn)
         if state == "failed" && Board.stopping(turn.session) { state = "stopped"; error = "" }
         if !started { let _ = try append_entries(own, turn.session, [Entry { speaker: .User, at_ms: std.sys.Clock.wall().ns / 1000000, text: turn.text.clone(), files: turn.files.clone(), folder: turn.workspace.clone() }]) }
         // Nobody stopped it if Bloody closes.
-        let cut = state == "stopped" && Board.closing()
+        let paused = state == "stopped" && paused_since(home) != 0
+        let cut = paused || (state == "stopped" && Board.closing())
+        if paused { error = BY_PAUSE }
         let steps = close_turn(own, turn.session, if cut { "cut" } else { state }, error, unfinished, used)
         let said = answer_of(steps)
         let quiet = turn.by_itself && std.text.ascii_lower_str(said.trim()).starts_with("nothing to report")
-        if state != "done" { Board.hold_back(turn.session) }
+        if state != "done" || paused_since(home) != 0 { Board.hold_back(turn.session) }
         let end = ending_of(own.bot_id(), turn.session, std.sys.Clock.wall().ns / 1000000, state, error, unfinished, said, turn.by_itself)
         // Closing Bloody stops it too, and then the job says that it was cut short.
-        if !cut { let _ = try job_ended(own, turn.session, if quiet { "quiet" } else if state == "stopped" { state } else { end.kind }, end.text) }
-        if cut { keep_ended(home, Ended { bot: own.bot_id(), session: turn.session.clone(), at_ms: std.sys.Clock.wall().ns / 1000000, kind: "cut", text: CLOSED }) } else if state == "stopped" || quiet { let _ = see(home, turn.session) } else { keep_ended(home, end) }
+        if !cut || paused { let _ = try job_ended(own, turn.session, if paused { "cut" } else if quiet { "quiet" } else if state == "stopped" { state } else { end.kind }, end.text) }
+        if cut { keep_ended(home, Ended { bot: own.bot_id(), session: turn.session.clone(), at_ms: std.sys.Clock.wall().ns / 1000000, kind: "cut", text: if paused { "You paused all bots in the middle of it." } else { CLOSED } }) } else if state == "stopped" || quiet { let _ = see(home, turn.session) } else { keep_ended(home, end) }
         let next = Board.finish(turn.session, "", state == "done" && !unfinished, std.sys.Clock.wall().ns / 1000000)
         if next is .Some(waiting) {
             turn = Turn { text: waiting.text.clone(), files: waiting.files.clone(), by_itself: false, job: "", once: .None, workspace: if waiting.folder.is_empty() { turn.workspace.clone() } else { waiting.folder.clone() }, ..turn.clone() }
@@ -679,6 +688,7 @@ pub fn work(queue: std.sync.Channel<Turn>, home: Home)
         let others = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..OPEN_TURNS { workers.push_linear(fork { do_turns(queue, home) }) }
         for _ in 0..OPEN_TURNS { others.push_linear(fork { help_out() }) }
+        others.push_linear(fork { mind_pause(home) })
         workers.drain_with { move worker => worker.join_ok() }
         // The others only work for turns, and without this they would wait for one forever.
         Board.close()
@@ -699,6 +709,7 @@ priv fn do_turns(queue: std.sync.Channel<Turn>, home: Home)
 
 /// Starts a turn, or keeps the message for after the one that runs. Returns one sentence if neither works.
 pub fn send(queue: std.sync.Channel<Turn>, home: Home, turn: Turn) -> str needs { std.sys.Fs, std.sys.Clock, Board } {
+    if paused_since(home) != 0 { return PAUSED.clone() }
     let bot = home.of(turn.bot).bot_id()
     if !Board.begin(bot, turn.session, std.sys.Clock.wall().ns / 1000000) {
         return if Board.queue(turn.session, Waiting { id: turn.place, text: turn.text.clone(), files: turn.files.clone(), folder: turn.workspace.clone() }) { "" } else { "Bloody is closing." }
@@ -716,6 +727,8 @@ pub fn send(queue: std.sync.Channel<Turn>, home: Home, turn: Turn) -> str needs 
 
 /// Starts every job that is due, each in a session of its own.
 pub fn start_jobs(queue: std.sync.Channel<Turn>, home: Home, workspace: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Board } {
+    // What is due waits, and runs once afterwards.
+    if paused_since(home) != 0 { return }
     for bot in list_bots(home) {
         let own = home.of(bot.id)
         for job in claim_jobs(own, local_now()) ?? [] {

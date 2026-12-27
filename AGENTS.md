@@ -27,6 +27,8 @@
 
 `core/jobs.blood` has what bots do by themselves. `slot_of` names the last time a job was due, and `last` the one it ran for, so a missed job runs once and a day whose clock changes runs none twice. A job with the days "other" keeps a cron line in `every`, which the person reads in words and never has to write. Its turn carries `Turn.job`, and `job_began` and `job_ended` keep what came out of it.
 
+`core/pause.blood` stops all bots with a file, `paused.json`, so that every process obeys the same pause. `send` and `start_jobs` refuse while it is there. A turn that it ended has the state "cut" with an error of its own, and nothing goes on by itself afterwards.
+
 `core/bots.blood` has the bots. A `Home` opened with `of(bot)` points at the files of that bot.
 
 ## Models and keys

@@ -1,0 +1,52 @@
+namespace bloody
+
+test "a pause stops what works, keeps new work away and holds what waits" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        let queue = std.sync.Channel.new<Turn>(64)
+        defer std.sync.Channel.release(move queue)
+        assert Board.begin(FIRST_BOT, "s-1", 5) && Board.queue("s-1", Waiting { text: "And then this" })
+        assert paused_since(home) == 0 && !Board.stopping("s-1")
+        pause_all(home, 70)?
+        assert paused_since(home) == 70 && Board.paused() == 70 && Board.stopping("s-1")
+        assert send(queue, home, Turn { session: "s-2", text: "Look", workspace: "/work" }) == PAUSED && !Board.view("s-2").busy
+        // Even a turn that was done already does not go on with the next message.
+        assert Board.finish("s-1", "", true, 80) is .None && Board.view("s-1").queue.len() == 1
+        resume_all(home)?
+        assert paused_since(home) == 0 && Board.paused() == 0
+        assert send(queue, home, Turn { session: "s-2", text: "Look", workspace: "/work" }) == "" && !Board.stopping("s-2")
+    }
+}
+
+test "another process obeys the pause, and one that cannot be read still counts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = test_home()
+        home.prepare()?
+        provide { Board.Memory } { pause_all(home, 70)? }
+        // Bloody was started again.
+        provide { Board.Memory } {
+            assert Board.begin(FIRST_BOT, "s-1", 90) && Board.paused() == 0
+            obey_pause(home)
+            assert Board.paused() == 70 && Board.stopping("s-1")
+            std.sys.write_text(home.pause_path(), "{")?
+            assert paused_since(home) == 1
+        }
+    }
+}
+
+test "a job that is due waits for the end of the pause" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        let queue = std.sync.Channel.new<Turn>(64)
+        defer std.sync.Channel.release(move queue)
+        pause_all(home, 70)?
+        start_jobs(queue, home, "/work")
+        assert Board.running().is_empty()
+    }
+}
+
+test "the model hears why a turn ended" {
+    assert (TurnEnd { state: "cut", error: BY_PAUSE.clone() }).report().contains("paused all bots") && (TurnEnd { state: "cut" }).report().contains("was closed")
+}

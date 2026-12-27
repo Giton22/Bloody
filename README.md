@@ -24,6 +24,7 @@ Bloody is young, and has been run on Windows 11 only.
 - **Nothing gets lost.** What you were writing is still there after a restart, with its files. A message that waited for its turn waits on until you send it.
 - **Together.** Write `@Scout` in a message, and Scout helps with it in the same session. You can stop one helper while the others go on, and continue with Scout alone where it left off.
 - **By itself.** Give a bot a job for every hour, every day, some weekdays or any other times, in the folder it is for. Its page says what the job did last, and the start page shows what happened while you were away. On Windows, Bloody can stay next to the clock when you close the window, so that jobs go on.
+- **Pause.** “Pause all bots” in Ctrl K, next to the clock or as `bloody pause` stops everything at once, also the jobs, in every window and browser. Nothing begins again until you say so, and what was cut short offers “Go on”.
 - **From any program.** On Windows, Alt Space opens a small bar over whatever you work in. `@` picks a bot, Ctrl V takes the clipboard along and Ctrl S a picture of the window underneath. The answer comes as a notification. Settings has other keys, and “Off”.
 - **Everywhere.** The window, a browser, a phone and the terminal show the same bots and sessions.
 
@@ -62,6 +63,7 @@ bloody-desktop [folder]                # the window
 bloody                                 # talk to a bot in the terminal
 bloody ask @Scout "What is new here?"  # one answer
 bloody bots                            # who there is
+bloody pause                           # stop all of them, until "bloody resume"
 bloody-gateway [--network] [folder]    # the browser version without a window
 bloody help
 ```
