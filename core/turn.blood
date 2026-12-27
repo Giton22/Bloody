@@ -170,7 +170,7 @@ priv fn agent_options(home: Home, config: Config, session: str, system: str, oth
 
 /// Saves the message, runs the agent until it answers, then saves what it did.
 priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> Answer
-    needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Front, Others, genai.Observer, genai.StreamTransport }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Front, Others, genai.Observer, genai.StreamTransport }
     fails { genai.Error, CallFailed, std.sys.IoError }
 {
     let asked = Entry {
@@ -179,7 +179,8 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
     }
     append_entries(home, turn.session, [asked.clone()])?
     let compatible = model.provider is .Compatible { .. }
-    let entries = recent_entries(load_entries(home, turn.session)?, config.history_chars)
+    let whole = make_room(home, config, model, turn.session)?
+    let entries = unfolded(whole, config.history_chars)
     let history = to_messages(entries, compatible)
     add_pictures(home, entries, mut history)
     if turn.by_itself {
@@ -191,7 +192,7 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
     let others = [other.clone() for other in list_bots(home) if other.id != bot.id]
     let system = system_prompt(home, bot, turn.workspace, local_now(), others)?
     let given: Vec<str> = []
-    for entry in entries { for file in entry.files { given.push(file.path.clone()) } }
+    for entry in whole { for file in entry.files { given.push(file.path.clone()) } }
     let desk = Desk {
         home: home.clone(), workspace: turn.workspace.clone(), mode: config.approvals.clone(), given
         session: turn.session.clone(), base: home.clone(), turn: asked.at_ms
@@ -279,13 +280,19 @@ priv fn help_once(home: Home, desk: Desk, id: str, errand: Errand) -> str
     answer
 }
 
+/// The settings with the model for short jobs in place of the other one, or `.None` if nobody chose one.
+priv fn small_config(config: Config) -> Option<Config> {
+    if config.small_model.is_empty() { return .None }
+    let small = config.clone()
+    if small.small_provider != small.provider { small.api_key_env = "" }
+    small.provider = config.small_provider.clone()
+    small.model = config.small_model.clone()
+    .Some(small)
+}
+
 /// Asks a small model for the name of a session. "" if it does not work out.
 pub fn think_title(home: Home, asked: str, answered: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    let config = Config.load(home) ?? Config {}
-    if config.small_model.is_empty() { return "" }
-    if config.small_provider != config.provider { config.api_key_env = "" }
-    config.provider = config.small_provider.clone()
-    config.model = config.small_model.clone()
+    let .Some(config) = small_config(Config.load(home) ?? Config {}) else { return "" }
     let prompt = "Name this conversation in 2 to 6 plain words, like the subject of a mail. Answer with the name only, without quotes or a period, in the language of the person.\n\nPerson: ${one_line(asked, 1500)}\n\nAnswer: ${one_line(answered, 1500)}"
     let said = try {
         let model = config.model(home)?

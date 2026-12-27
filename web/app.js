@@ -795,6 +795,14 @@ export async function takeOffer(offer, { name, description, body } = offer) {
     loadTalk(S.talk?.from);
   } catch (problem) { if (S.skill) { S.skill.problem = problem.message; render(); } else complain(problem.message); }
 }
+/** Saves the summary that a bot reads instead of the older messages. */
+export async function saveFold() {
+  const { text, session, was } = S.skill, { bot } = S.route;
+  if (text.trim() && text.trim() !== was && !(await act("fold", { bot, session, text }))) return;
+  S.skill = undefined;
+  render();
+  if (text.trim() && text.trim() !== was) { tell("Summary saved"); loadTalk(S.talk?.from); }
+}
 export async function dropOffer(offer) {
   const { bot } = S.route;
   if (!(await act("drop-offer", { bot, session: offer.session, old: offer.name }))) return;
@@ -965,7 +973,7 @@ function keys(event) {
       if (one && one.ask.id === top.id && Date.now() - top.since > 700) answerMatter(one, "once");
       return;
     }
-    if (S.draft) { event.preventDefault(); makeBot(); } else if (S.skill) { event.preventDefault(); takeOffer(S.skill.offer, S.skill); } else if (ask && !S.palette && !S.menu && !S.ask && !S.source && !S.rewind && !S.drawer) { event.preventDefault(); decide(ask.id, S.instead.trim() ? "no" : "once"); }
+    if (S.draft) { event.preventDefault(); makeBot(); } else if (S.skill) { event.preventDefault(); S.skill.fold ? saveFold() : takeOffer(S.skill.offer, S.skill); } else if (ask && !S.palette && !S.menu && !S.ask && !S.source && !S.rewind && !S.drawer) { event.preventDefault(); decide(ask.id, S.instead.trim() ? "no" : "once"); }
     else if (S.route.page === "talk" && S.talk?.turns.at(-1)?.unfinished && !busy() && !S.text.trim() && !S.files.length && !S.palette && !S.menu && !S.ask && !S.drawer) { event.preventDefault(); send("Go on.", []); }
     return;
   }

@@ -1,6 +1,6 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, setting, showProvider, takeOffer, tell, tryCommand, turnOf, turnPage, unlock } from "/app.js";
+import { S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, setting, showProvider, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock } from "/app.js";
 import { inbox, inboxRow } from "/inbox.js";
 import { DAYS, TABS, chosen, countModels, folderDialog, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { shownDialog } from "/shown.js";
@@ -251,10 +251,20 @@ function draft() {
     h("div.dialog-foot", {}, chip("cpu", modelName(config, config.model), (event) => openMenu(event, { kind: "model", whose: "draft" }), true, "model"), chip("shield", approvalsName(config.approvals), (event) => openMenu(event, { kind: "mode", whose: "draft" })), h("span.grow"), button({ class: "create", disabled: !text || d.busy, onclick: makeBot }, h("span.cut", {}, text ? `Create ${text}` : "Create it")))));
 }
 
+/** What a bot reads instead of the older messages. */
+function foldDialog(d) {
+  const shut = () => { S.skill = undefined; render(); }, { name } = openBot();
+  return h("div.over-all.top", { key: "fold" }, h("div.veil.dim", { onclick: shut }), h("div.dialog.skill", { role: "dialog", "aria-label": "Summary of the earlier messages" }, h("h2", {}, "Summary of the earlier messages"),
+    h("p", {}, `${name} reads this instead of the ${d.fold.messages} messages above it`),
+    area({ class: "field", value: d.text, placeholder: `What ${name} has to know about them`, "aria-label": "Summary", ref: phone() ? undefined : focused, oninput: (event) => { d.text = event.target.value; render(); } }),
+    h("div.acts", {}, h("span.grow"), small("Cancel", shut), small("Save", saveFold, true))));
+}
+
 /** An offered skill, to change it before it is saved. */
 function skillDialog() {
   const d = S.skill;
   if (!d) return undefined;
+  if (d.fold) return foldDialog(d);
   const shut = () => { S.skill = undefined; render(); }, put = () => takeOffer(d.offer, d), type = (name) => (event) => { d[name] = event.target.value; d.problem = ""; render(); };
   return h("div.over-all.top", { key: "skill" }, h("div.veil.dim", { onclick: shut }), h("div.dialog.skill", { role: "dialog", "aria-label": "Edit the skill" }, h("h2", {}, "Edit the skill"),
     h("label", {}, "Name", field({ value: d.name, autocapitalize: "off", ref: focused, oninput: type("name"), onkeydown: enter(put) })), h("label", {}, "When to use it", field({ value: d.description, oninput: type("description"), onkeydown: enter(put) })), h("label", {}, "What to do", area({ class: "field", value: d.body, oninput: type("body") })),

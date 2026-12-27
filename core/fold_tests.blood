@@ -1,0 +1,68 @@
+namespace bloody
+
+/// Three messages with their answers, each `size` letters long.
+priv fn long_talk(size: u64) -> Vec<Entry> {
+    let entries: Vec<Entry> = []
+    for i in 1..=3u64 {
+        let filler = std.text.join(["x" for _ in 0..size], "")
+        entries.push(Entry { speaker: .User, at_ms: i.to_i64(), text: "ask $i $filler", files: if i == 1 { [Attached { path: "/a/plan.txt", name: "plan.txt" }] } else { [] } })
+        entries.push(Entry { speaker: .Agent, at_ms: i.to_i64(), text: "answer $i" })
+        entries.push(Entry { speaker: .Note, at_ms: i.to_i64(), end: .Some(TurnEnd {}) })
+    }
+    entries
+}
+
+test "a session is folded only once it is too long, and half of the room stays free" {
+    let talk = long_talk(100)
+    assert next_fold(talk, 1000) is .None
+    let .Some(fold) = next_fold(talk, 300) else { assert false; return }
+    // The last message fits in half of the room, and the two before it go.
+    assert fold.turns == 2 && fold.messages == 4 && fold.covers == 0 && fold.text.is_empty()
+    // The message that is asked now stays, however long it is.
+    let .Some(tight) = next_fold(talk, 20) else { assert false; return }
+    assert tight.turns == 2
+    // There is nothing before the first message.
+    assert next_fold([talk[0].clone()], 20) is .None
+    let request = fold_request(talk, fold)
+    assert request.contains("Person: ask 1") && request.contains("Bot: answer 2") && !request.contains("ask 3")
+}
+
+test "the model gets the summary instead of what is folded" {
+    let talk = long_talk(100)
+    talk.push(Entry { speaker: .Note, fold: .Some(Fold { turns: 2, messages: 4, covers: 2, text: "The walls are white." }) })
+    assert next_fold(talk, 300) is .None
+    let given = unfolded(talk, 300)
+    assert given[0].text.contains("The walls are white.") && given[0].text.contains("/a/plan.txt") && given[0].text.contains("ask 3")
+    assert !given.any({ entry => entry.text.contains("ask 2") })
+    // The person still sees all of it, and where the bot begins to read.
+    let turns = turn_views(talk, LiveView {})
+    assert turns.len() == 3 && turns[1].fold is .None && turns[2].fold is .Some(_)
+    // The next summary begins with the last one.
+    talk.push(Entry { speaker: .User, at_ms: 9, text: "ask 4" })
+    let .Some(next) = next_fold(talk, 60) else { assert false; return }
+    let request = fold_request(talk, next)
+    assert next.turns == 3 && request.contains("The walls are white.") && request.contains("ask 3") && !request.contains("ask 1")
+}
+
+test "a person corrects a summary, and going back past it takes it away" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = test_home()
+        home.prepare()?
+        let talk = long_talk(10)
+        let last = talk.len() - 3
+        append_entries(home, "s-1", [talk[i].clone() for i in 0..last])?
+        append_entries(home, "s-1", [talk[last].clone()])?
+        keep_fold(home, "s-1", Fold { turns: 1, messages: 2, covers: 0 })?
+        append_entries(home, "s-1", [talk[i].clone() for i in last + 1..talk.len()])?
+        // Without a summary, the next message tries again.
+        assert next_fold(load_entries(home, "s-1")?, 1000) is .Some(_)
+        correct_fold(home, "s-1", " Paint it white. ", false)?
+        let .Some(fold) = fold_of(load_entries(home, "s-1")?) else { assert false; return }
+        assert fold.text == "Paint it white." && fold.covers == 1 && next_fold(load_entries(home, "s-1")?, 1000) is .None
+        // Asking the last message again keeps it. Going back further does not.
+        let _ = go_back(home, "s-1", 3, 50, false)?
+        assert fold_of(load_entries(home, "s-1")?) is .Some(_)
+        let _ = go_back(home, "s-1", 2, 60, false)?
+        assert fold_of(load_entries(home, "s-1")?) is .None
+    }
+}

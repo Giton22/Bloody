@@ -195,7 +195,7 @@ export function passages(all, lead, acts) {
   });
 }
 
-const TOOL = { run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock" };
+const TOOL = { run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note" };
 
 function did(one) {
   const no = one.state === "declined", more = no ? "" : one.output.trim(), there = !more && one.path && S.talk?.changed.some((file) => file.path === one.path), open = more && S.unfolded.has(one.id), live = one.state === "live" || one.state === "asks", bad = one.state === "failed";
@@ -285,13 +285,19 @@ function offered({ offer, preview, replaces }) {
 /** The pages that the answer points to, with the numbers that stand in it. */
 const sites = (list) => list.length > 0 && h("div.sites", { key: "sites", role: "group", "aria-label": "Where this comes from" }, list.map((one) => h(one.address ? "a" : "span", { key: one.n, title: one.address, ...(one.address && { href: one.address, target: "_blank", rel: "noopener noreferrer" }) }, h("i", {}, one.n), h("b", {}, one.title), one.site && h("small", {}, one.site))));
 
+/** Where the bot begins to read, and what it knows about the rest. */
+function foldRow(fold) {
+  const open = () => { S.skill = { fold, session: S.route.id, text: fold.text ?? "", was: fold.text ?? "" }; render(); }, good = fold.covers === fold.turns;
+  return h("div.earlier-row", { key: "fold" }, icon("note", 15), h("p", {}, good ? `${fold.messages} earlier messages are folded into a summary` : `${openBot().name} does not see ${fold.messages} earlier messages, because the summary did not work`), button({ class: "word", onclick: open }, fold.text ? "Open it" : "Write one"));
+}
+
 function turnView(turn, last) {
   const live = turn.state === "live", asks = turn.state === "asks", done = !live && !asks, steps = S.home.config.steps, key = `${turn.id}-work`;
   const shows = !done || steps === "full" || S.unfolded.has(key), end = turn.work.at(-1);
   const helped = end?.Help && (end.Help.state === "live" || end.Help.state === "asks");
   const moves = end && (end.Say || helped || end.Do?.did.state === "live");
   const work = steps === "hidden" && !done ? turn.work.filter((piece) => !piece.Do || piece.Do.did.state === "live") : turn.work;
-  return h("article.turn", { key: turn.id, id: turn.id, class: `${turn.state} ${helped ? "helped" : ""}` }, mine(turn),
+  return h("article.turn", { key: turn.id, id: turn.id, class: `${turn.state} ${helped ? "helped" : ""}` }, turn.fold && foldRow(turn.fold), mine(turn),
     h("div.work", {}, !done && h("i.vein"), live && !helped && h("div.at-end", {}, face(openBot().shape, 26, "live")),
       done && turn.took && steps !== "full" && button({ class: "took", "aria-expanded": String(shows), onclick: () => unfold(key) }, turn.took, icon(shows ? "down" : "right", 13)),
       shows && turn.work.length > 0 && h("div.steps", {}, pieces(work)),
