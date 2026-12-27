@@ -1,0 +1,136 @@
+/// What Bloody runs inside of a page in the browser of a bot, to read it and to find what can be pressed. It lives in a
+/// world of its own, so the scripts of the page can neither see it nor change it.
+namespace bloody
+
+priv const EYES: str = r#"(() => {
+  if (globalThis.bloody) return;
+  const numbers = new WeakMap(), things = new Map();
+  let last = 0;
+  const one = (text, most = 90) => { const line = String(text ?? "").replace(/\s+/g, " ").trim(); return line.length > most ? line.slice(0, most - 1) + "…" : line; };
+  const ACT = "a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=switch],[role=tab],[role=menuitem],[role=option],[role=combobox],[role=textbox],[contenteditable=''],[contenteditable=true]";
+  const seen = (e) => {
+    if (!e.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true, opacityProperty: true, visibilityProperty: true })) return false;
+    const style = getComputedStyle(e);
+    if (style.display === "contents") return true;
+    const box = e.getBoundingClientRect(), x = box.right + scrollX, y = box.bottom + scrollY;
+    if (x <= 0 || y <= 0) return false;
+    if ((box.width <= 1 || box.height <= 1) && style.overflow !== "visible") return false;
+    return !/^rect\(0(px)?,? 0(px)?,? 0(px)?,? 0(px)?\)$/.test(style.clip) && !/^inset\((50|100)%\)$/.test(style.clipPath);
+  };
+  const secret = (e) => e.type === "password" || /one-time-code|cc-|password/.test(e.autocomplete ?? "") || /(^|[^a-z])(cvv|cvc|csc|otp|totp|pin|iban)([^a-z]|$)|card.?num|passw|security.?code/i.test(`${e.name ?? ""} ${e.id ?? ""} ${e.getAttribute("aria-label") ?? ""}`);
+  const kind = (e) => {
+    const tag = e.localName, role = e.getAttribute("role"), type = (e.type ?? "").toLowerCase();
+    if (tag === "select") return "choice";
+    if (tag === "textarea" || e.isContentEditable || role === "textbox") return "field";
+    if (tag === "input") return ["button", "submit", "image", "reset"].includes(type) ? "button" : ["checkbox", "radio"].includes(type) ? "check" : type === "file" ? "file" : "field";
+    if (["checkbox", "radio", "switch"].includes(role)) return "check";
+    if (tag === "a" && e.href && /^https?:/.test(e.href) && (!role || role === "link")) return e.getAttribute("href").startsWith('#') ? "button" : "link";
+    return "button";
+  };
+  const name = (e) => {
+    const by = (e.getAttribute("aria-labelledby") ?? "").split(/\s+/).map((id) => id && document.getElementById(id)?.textContent).filter(Boolean).join(" ");
+    const label = e.labels?.length ? [...e.labels].map((l) => l.innerText).join(" ") : "";
+    const own = ["button", "link"].includes(kind(e)) ? e.innerText || (e.localName === "input" ? e.value : "") : "";
+    return one(e.getAttribute("aria-label") || by || own || label || e.placeholder || e.title || e.querySelector?.("img[alt]")?.alt || (["button", "submit"].includes(e.type) ? e.value : "") || e.name || "").replace(/[\s:*]+$/, "");
+  };
+  const number = (e) => { let n = numbers.get(e); if (!n) { n = ++last; numbers.set(e, n); things.set(n, new WeakRef(e)); } return n; };
+  const value = (e) => secret(e) ? (e.value ? "(filled in)" : "") : kind(e) === "choice" ? one([...e.selectedOptions].map((o) => o.text).join(", ")) : kind(e) === "check" ? (e.checked ?? e.getAttribute("aria-checked") === "true") ? "on" : "off" : one(e.isContentEditable ? e.innerText : e.value, 200);
+  const line = (e) => {
+    const k = kind(e), n = number(e), off = e.disabled || e.getAttribute("aria-disabled") === "true" ? ", off" : "";
+    if (k === "link" || k === "button") return `[${n} ${k}: ${name(e) || "without a name"}${off}]`;
+    const more = k === "choice" ? ` of: ${one([...e.options].slice(0, 30).map((o) => o.text).join(" / "), 400)}` : "";
+    return `[${n} ${secret(e) ? "secret field, only for the person" : k}: ${name(e) || "without a name"} = ${JSON.stringify(value(e))}${more}${e.required ? ", needed" : ""}${off}]`;
+  };
+  const SKIP = new Set(["script", "style", "noscript", "template", "head", "meta", "link", "svg", "canvas", "object", "embed"]);
+  const read = () => {
+    let out = "";
+    const push = (text) => { out += text; }, fresh = () => { if (out && !out.endsWith("\n")) out += "\n"; };
+    const walk = (node, inTable) => {
+      if (out.length > 400000) return;
+      if (node.nodeType === 3) { const text = node.data.replace(/\s+/g, " "); if (text.trim()) push(out.endsWith("\n") || out.endsWith(" ") ? text.trimStart() : text); else if (text && out && !/\s$/.test(out)) push(" "); return; }
+      if (node.nodeType !== 1) return;
+      const tag = node.localName;
+      if (SKIP.has(tag) || !seen(node)) return;
+      const style = getComputedStyle(node);
+      if (parseFloat(style.fontSize) < 4 && !node.children.length) return;
+      if (tag === "br") { fresh(); return; }
+      if (tag === "img") { const alt = one(node.alt); if (alt) push(`(picture: ${alt}) `); return; }
+      if (tag === "iframe" || tag === "frame") {
+        let inner; try { inner = node.contentDocument?.body; } catch { /* another site */ }
+        fresh();
+        if (inner) walk(inner, false); else { let host = ""; try { host = new URL(node.src).host; } catch { /* none */ } const box = node.getBoundingClientRect(); if (box.width > 60 && box.height > 30) push(`(a part from ${host || "elsewhere"} that you cannot see or use)`); }
+        fresh(); return;
+      }
+      if (node.matches(ACT)) { if (node.type === "hidden") return; push(`${out && !/\s$/.test(out) ? " " : ""}${line(node)} `); return; }
+      const block = !/^(inline|contents)/.test(style.display) && tag !== "td" && tag !== "th";
+      if (block) fresh();
+      if (/^h[1-6]$/.test(tag)) push(`${'#'.repeat(Number(tag[1]))} `);
+      if (tag === "li") push("- ");
+      if ((tag === "td" || tag === "th") && node.previousElementSibling) push(" | ");
+      for (const child of (node.shadowRoot ?? node).childNodes) if (child.localName === "slot") child.assignedNodes().forEach((n) => walk(n, inTable)); else walk(child, inTable);
+      if (block) fresh();
+    };
+    if (document.body) walk(document.body, false);
+    const wants = [...document.querySelectorAll("input")].filter(seen), frames = [...document.querySelectorAll("iframe")].filter(seen).map((f) => f.src).join(" ");
+    const door = wants.some((e) => e.type === "password") ? "sign_in" : wants.some((e) => /one-time-code/.test(e.autocomplete) || /(^|[^a-z])(otp|totp)([^a-z]|$)/i.test(`${e.name} ${e.id}`)) ? "code" : /recaptcha\/(api2|enterprise)\/bframe|hcaptcha\.com|challenges\.cloudflare\.com|captcha-delivery/.test(frames) || /^(just a moment|attention required|nur einen moment)/i.test(document.title) ? "check" : "";
+    return { address: location.href, title: one(document.title, 160), text: out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim(), door, more: innerHeight + scrollY < document.documentElement.scrollHeight - 40 };
+  };
+  const get = (n) => { const e = things.get(n)?.deref(); return e?.isConnected ? e : undefined; };
+  /** What a press on a thing would do, as the person sees it before they say yes. */
+  const about = (n, enter) => {
+    const e = get(n);
+    if (!e) return { gone: true };
+    const k = kind(e), form = e.form ?? e.closest("form"), submits = Boolean(form) && (enter || (k === "button" && (e.type === "submit" || e.type === "image")));
+    const fields = submits || k === "button" ? [...(form ? form.elements : document.querySelectorAll("input,select,textarea"))].filter((f) => ["field", "choice", "check"].includes(kind(f)) && f.type !== "hidden" && seen(f) && f !== e) : [];
+    const summary = fields.map((f) => [name(f) || f.name, value(f)]).filter(([, v]) => v && v !== "off").slice(0, 24);
+    const method = submits ? (e.formMethod || form.method || "get").toLowerCase() : "", search = submits && method === "get" && !fields.concat(e).some(secret);
+    return { kind: k, name: name(e), to: k === "link" ? e.href : submits ? e.formAction || form.action || location.href : "", submits, search, secret: secret(e), off: Boolean(e.disabled), fields: summary, address: location.href };
+  };
+  const same = (a, b) => JSON.stringify(a) === b;
+  globalThis.bloody = {
+    read, about,
+    /** Where to press, but only if it is still what the person saw. */
+    aim(n, expected, enter) {
+      const now = about(n, enter), e = get(n);
+      if (now.gone) return { gone: true };
+      if (expected && !same(now, expected)) return { changed: true };
+      e.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      if (enter) { e.focus(); return { x: 0, y: 0 }; }
+      const box = [...e.getClientRects()].find((r) => r.width > 1 && r.height > 1) ?? e.getBoundingClientRect(), x = box.x + box.width / 2, y = box.y + box.height / 2;
+      let hit = document.elementFromPoint(x, y);
+      while (hit?.shadowRoot?.elementFromPoint(x, y) && hit.shadowRoot.elementFromPoint(x, y) !== hit) hit = hit.shadowRoot.elementFromPoint(x, y);
+      const label = e.labels && [...e.labels].some((l) => l.contains(hit));
+      if (!hit || !(e.contains(hit) || hit.contains(e) || label)) return { covered: one(hit?.innerText || hit?.localName || "something", 80) };
+      return { x, y };
+    },
+    /** Where a thing is on the page as it is seen now, in parts of ten thousand, for a frame around it in the picture. */
+    mark(n) {
+      const e = get(n);
+      if (!e) return { address: "", title: "", mark: [] };
+      e.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      const box = [...e.getClientRects()].find((r) => r.width > 1 && r.height > 1) ?? e.getBoundingClientRect(), part = (at, all) => Math.max(0, Math.min(10000, Math.round((at / all) * 10000)));
+      return { address: location.href, title: one(document.title, 160), mark: [part(box.x, innerWidth), part(box.y, innerHeight), part(box.width, innerWidth), part(box.height, innerHeight)] };
+    },
+    /** Gets a field ready for typing. */
+    focus(n) {
+      const e = get(n);
+      if (!e) return { gone: true };
+      if (secret(e)) return { secret: true };
+      if (kind(e) !== "field" || e.disabled || e.readOnly) return { wrong: true };
+      e.scrollIntoView({ block: "center", behavior: "instant" }); e.focus();
+      if (e.select) e.select(); else getSelection().selectAllChildren(e);
+      return {};
+    },
+    value: (n) => { const e = get(n); return { value: e ? value(e) : "" }; },
+    choose(n, text) {
+      const e = get(n);
+      if (!e) return { gone: true };
+      if (kind(e) !== "choice") return { wrong: true };
+      const low = text.trim().toLowerCase(), found = [...e.options].find((o) => o.text.trim().toLowerCase() === low) ?? [...e.options].find((o) => o.text.toLowerCase().includes(low));
+      if (!found) return { none: true };
+      e.value = found.value; e.dispatchEvent(new Event("input", { bubbles: true })); e.dispatchEvent(new Event("change", { bubbles: true }));
+      return {};
+    },
+    scroll() { scrollBy({ top: innerHeight * 0.85, behavior: "instant" }); return {}; },
+  };
+})()"#

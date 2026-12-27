@@ -14,7 +14,7 @@ pub struct ServerCall {
 pub struct ServerReply { pub raw: str = "", pub why: str = "", pub stopped: bool = false }
 
 /// How many of these programs run at once, how long one waits for more to do, and how long it may take for an answer.
-priv const PIPES: u64 = 6
+priv const PIPES: u64 = 10
 priv const IDLE_S: i64 = 300
 priv const ANSWER_S: i64 = 180
 priv const LONGEST_LINE: u64 = 12000000
@@ -241,6 +241,15 @@ priv fn server_command(home: Home, server: Server) -> std.sys.Command needs { st
     let args: Vec<str> = []
     for arg in server.args { let full = arg.clone(); for one in own { full = full.replace("$${${one.0}}", one.1) }; args.push(full) }
     let cmd = started(server.program, args)?
+    cmd.env = .Some(quiet_env(own))
+    cmd.cwd = if server.folder.is_empty() { "${home.root}/servers/${server.id}" } else { server.folder.clone() }
+    if server.folder.is_empty() { std.sys.Fs.make_dir_all(cmd.cwd) catch { std.sys.IoError { path, .. } => fail Refused { why: "Could not write $path" } } }
+    else if !(std.sys.Fs.exists(server.folder) ?? false) { fail Refused { why: "The folder ${server.folder} is not there" } }
+    cmd
+}
+
+/// The surroundings that a program gets: those of Bloody without anything that looks like a key, and its `own`.
+priv fn quiet_env(own: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = []
     for pair in std.sys.Env.vars() {
         let name = pair.0.clone()
@@ -248,20 +257,16 @@ priv fn server_command(home: Home, server: Server) -> std.sys.Command needs { st
         env.push("$name=${pair.1}")
     }
     for one in own { env.push("${one.0}=${one.1}") }
-    cmd.env = .Some(env)
-    cmd.cwd = if server.folder.is_empty() { "${home.root}/servers/${server.id}" } else { server.folder.clone() }
-    if server.folder.is_empty() { std.sys.Fs.make_dir_all(cmd.cwd) catch { std.sys.IoError { path, .. } => fail Refused { why: "Could not write $path" } } }
-    else if !(std.sys.Fs.exists(server.folder) ?? false) { fail Refused { why: "The folder ${server.folder} is not there" } }
-    cmd
+    env
 }
 
 // ---------- The workers
 
 /// Runs one program after another until the board closes.
-priv fn mind_servers(home: Home) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Board, Vault } {
+priv fn mind_servers(home: Home) needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, Board, Vault } {
     while !Board.closing() {
         if Board.take_reach("") is .Some(first) {
-            let why = try { run_server(home, first)?; "" } catch { Refused { why } => why }
+            let why = try { if is_browser(first.server) { run_browser(home, first)? } else { run_server(home, first)? }; "" } catch { Refused { why } => why }
             if !why.is_empty() {
                 keep_problem(home, first.server, why)
                 Board.answer_reach(first.id, ServerReply { why: "$why." })

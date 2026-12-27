@@ -1,6 +1,6 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ago, agoWords, area, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
-import { pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
+import { pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
 import { isShown, shot, shots } from "/shown.js";
@@ -209,7 +209,7 @@ export function passages(all, lead, acts) {
   });
 }
 
-const TOOL = { github_search: "branch", github_read: "branch", github_mine: "branch", github_write: "branch", run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note", held: "shield", told: "up", check_work: "check" };
+const TOOL = { open_page: "globe", use_page: "globe", hand_over: "globe", github_search: "branch", github_read: "branch", github_mine: "branch", github_write: "branch", run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note", held: "shield", told: "up", check_work: "check" };
 
 function did(one) {
   const no = one.state === "declined", more = no ? "" : one.output.trim(), there = !more && one.path && S.talk?.changed.some((file) => file.path === one.path), open = more && S.unfolded.has(one.id), live = one.state === "live" || one.state === "asks", bad = one.state === "failed";
@@ -369,7 +369,7 @@ function askCard(ask) {
     h("h2", {}, h("span.grow", {}, q.bot ? `${who.name}: ${q.title}` : q.title), S.talk.asks.length > 1 && h("small", {}, `1 of ${S.talk.asks.length}`)), q.why && h("p", {}, q.why),
     h("div.about-it", {}, q.items.length ? itemList(q) : q.detail && !diff && h("pre", {}, q.detail), inside && diffView(q.diff),
     h("div.facts", {}, diff ? [h("span.add", {}, `+${q.diff.added}`), q.diff.removed > 0 && h("span.del", {}, `−${q.diff.removed}`), S.showChanges && !inside ? "Shown on the right" : button({ class: "word", onclick: () => { S.showChanges = true; S.file = ""; loadChanges(); render(); } }, inside ? "Show it larger" : "Show the change")]
-      : [q.sum && h("span.sum", {}, q.sum), q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), q.note && h("span", {}, icon("undo", 14), q.note), run && h("span", {}, icon("term", 14), `${q.shell}${q.timeout_s ? `, stops after ${span(q.timeout_s)}` : ""}`)], q.because && h("span.because", {}, icon("shield", 14), q.because))),
+      : [q.sum && h("span.sum", {}, q.sum), q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), q.note && h("span", {}, icon(["hand", "press"].includes(q.kind) ? "globe" : "undo", 14), q.note), run && h("span", {}, icon("term", 14), `${q.shell}${q.timeout_s ? `, stops after ${span(q.timeout_s)}` : ""}`)], q.because && h("span.because", {}, icon("shield", 14), q.because))),
     narrow ? [h("div.acts", {}, button({ class: "big", onclick: () => decide(ask.id, "no") }, no), button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes)), ways, always, instead]
       : [h("div.acts", {}, button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes, !saysInstead() && h("kbd", {}, "Ctrl Enter")), ways.filter((_, i) => near(q.ways[i])), button({ class: "big", onclick: () => decide(ask.id, "no") }, no, h("kbd", {}, "Esc")), h("span.grow"), ways.filter((_, i) => !near(q.ways[i])), always), instead]);
 }
@@ -411,6 +411,17 @@ function changesPanel() {
     covers && waits && h("div.acts", {}, phone() ? [no, yes()] : [yes(!saysInstead() && h("kbd", {}, "Ctrl Enter")), no, h("span.grow"), small("Back to the question", shut)]));
 }
 
+// ---------- The page that the bot has open
+
+/** What the bot sees in its browser. While the person has the page, nobody looks at it, so there is nothing to show. */
+function pagePanel() {
+  const { page } = S.talk, bot = openBot(), yours = page.whose === "you", sight = !yours && S.sight?.url;
+  return h("aside.changes.page-pane", { key: "page", class: roomy() ? "" : "covers", "aria-label": "The page in its browser" },
+    h("header", {}, icon("globe", 15), h("b.cut", { title: page.address }, page.site || "Its browser"), h("span.grow"), yours ? h("small", {}, "Yours") : busy() ? h("small", {}, `${bot.name} works here`) : !phone() && button({ class: "word", title: "Opens its window on your computer", onclick: takePage }, "Take over"), iconButton("x", "Close the page", shutPage, phone() ? 18 : 14)),
+    yours ? h("div.away", {}, face(bot.shape, 72, "sleep"), h("b", {}, `${bot.name} doesn’t look`), h("p", {}, "The page is in the browser window on your computer"), !phone() && small("Show the window", takePage))
+      : h("div.sight", {}, sight ? h("div.view", {}, h("img", { src: sight, alt: page.title || page.site, draggable: "false" }), S.talk.asks[0]?.question.kind === "press" && S.sight.shot === page.shot && page.mark.length === 4 && h("i.mark", { style: `left:${page.mark[0] / 100}%;top:${page.mark[1] / 100}%;width:${page.mark[2] / 100}%;height:${page.mark[3] / 100}%` })) : h("div.blank"), page.title && h("p.cut", {}, page.title)));
+}
+
 // ---------- A session
 
 function head() {
@@ -418,8 +429,9 @@ function head() {
   const mood = turn?.asks.length ? "asks" : busy() ? "live" : turn?.turns.at(-1)?.state === "failed" ? "stuck" : "idle";
   const sum = (key) => files.reduce((all, file) => all + file[key], 0);
   const changes = files.length > 0 && !(S.showChanges && roomy()) && button({ class: "changed", onclick: () => { S.showChanges = true; S.openedChanges = false; loadChanges(); render(); } }, countOf(files), sum("added") > 0 && h("small.add", {}, `+${sum("added")}`), sum("removed") > 0 && h("small.del", {}, `−${sum("removed")}`));
-  if (phone()) return h("header.head", {}, iconButton("menu", "Bots and sessions", () => { S.drawer = true; render(); }, 20), button({ class: "whose", onclick: () => goPage(bot.id) }, h("b.cut", {}, bot.name), h("span.cut", {}, title)), changes, iconButton("dots", "More", (event) => openMenu(event, { kind: "session", id: S.route.id, bot: bot.id }), 20));
-  return h("header.head", {}, !docked() && iconButton("side", "Show the sidebar, Ctrl B", showSide), button({ class: "bot", title: `Open ${bot.name}’s page`, onclick: () => goPage(bot.id) }, face(bot.shape, 24, mood), bot.name), h("span.title.cut", {}, title), h("span.grow"), changes);
+  const page = turn?.page?.whose && !(pageShows() && roomy()) && !(phone() && changes) && button({ class: "changed", title: "Show the page in its browser", onclick: openPage }, icon("globe", 14), !phone() && h("span.cut", {}, turn.page.site || "Its browser"));
+  if (phone()) return h("header.head", {}, iconButton("menu", "Bots and sessions", () => { S.drawer = true; render(); }, 20), button({ class: "whose", onclick: () => goPage(bot.id) }, h("b.cut", {}, bot.name), h("span.cut", {}, title)), page, changes, iconButton("dots", "More", (event) => openMenu(event, { kind: "session", id: S.route.id, bot: bot.id }), 20));
+  return h("header.head", {}, !docked() && iconButton("side", "Show the sidebar, Ctrl B", showSide), button({ class: "bot", title: `Open ${bot.name}’s page`, onclick: () => goPage(bot.id) }, face(bot.shape, 24, mood), bot.name), h("span.title.cut", {}, title), h("span.grow"), page, changes);
 }
 
 const queue = () => (S.talk?.queue ?? []).map((one, i) => h("div.waiting", { key: `waits-${one.id}` }, h("span.cut.grow", {}, one.text), busy() && one.now && !one.held ? h("small", {}, phone() ? "On its way" : `Waiting to tell ${openBot().name}`) : busy() && !one.held ? [button({ class: "word", onclick: () => tellWaiting(one) }, "Tell it now"), h("small", {}, i && !S.talk.queue[i - 1].held ? "Then" : "Next")] : [h("small", {}, "Waiting"), button({ class: "word", onclick: () => sendWaiting(one.id) }, busy() ? "Send next" : "Send now")], iconButton("pen", "Edit this message", () => unqueue(one.id, true), 15), iconButton("x", "Do not send it", () => unqueue(one.id), 15)));
@@ -444,5 +456,5 @@ export function session() {
         talk?.from > 0 && h("div.earlier", {}, small(`Show ${Math.min(talk.from, 30)} earlier messages`, earlier)), turns.map((turn, i) => turnView(turn, i === turns.length - 1)))),
       findBar(),
       h("div.foot", { key: "foot" }, !S.atEnd && button({ key: "latest", class: "latest", onclick: () => { S.follow = true; render(); } }, busy() ? "Follow along" : "Latest", icon("down", 13)), ask ? [askCard(ask), !phone() && [queue(), S.typing && composer()]] : [queue(), composer()])),
-    S.showChanges && talk && changesPanel());
+    talk && (S.showChanges ? changesPanel() : pageShows() && talk.page.whose && pagePanel()));
 }

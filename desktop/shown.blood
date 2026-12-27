@@ -15,7 +15,7 @@ pub struct Shot {
 /// Pictures that are open large, and which one.
 pub struct Gallery { pub files: Vec<bloody.Attached>, pub at: u64, pub stamp: i64 }
 
-pub struct Glance { home: bloody.Home, path: str, longest: u32, key: str }
+pub struct Glance { home: bloody.Home, path: str, longest: u32, key: str, data: Vec<u8> }
 pub struct Seen { key: str, pixels: Option<bloody.Pixels> }
 
 priv const KEPT: u64 = 80
@@ -60,10 +60,17 @@ priv fn shown_now(s: State) -> Vec<(str, u32, i64)> {
 }
 
 /// Asks for the pictures that are missing. Returns true if there were some.
-pub fn want_shots(mut s: State, glances: std.sync.Channel<Glance>) -> bool {
+pub fn want_shots(mut s: State, glances: std.sync.Channel<Glance>) -> bool needs { bloody.Board } {
+    let more = false
+    if s.page == .Talk && s.page_shows() && s.live.page.shot > 0 {
+        let key = sight_key(s.live.page.shot)
+        let there = false
+        for i in 0..s.shots.len() { if s.shots[i].key == key || s.shots[i].key == s.sight { s.shots[i].used = s.now_ms }; if s.shots[i].key == key { there = true } }
+        let data = if there { [] } else { bloody.Board.page_shot(s.session) }
+        if !data.is_empty() && glances.try_send(Glance { home: s.own(), path: "", longest: bloody.TILE, key: key.clone(), data }) is .Ok(_) { s.shots.push(Shot { key, used: s.now_ms }); more = true }
+    }
     let waiting: u64 = 0
     for shot in s.shots { if shot.image.is_none() && !shot.gone { waiting += 1 } }
-    let more = false
     let count: u64 = 0
     for (path, longest, stamp) in shown_now(s) {
         count += 1
@@ -71,7 +78,7 @@ pub fn want_shots(mut s: State, glances: std.sync.Channel<Glance>) -> bool {
         if s.shot(path, longest, stamp) is .Some(at) { s.shots[at].used = s.now_ms; continue }
         if waiting >= AHEAD { continue }
         let key = shot_key(path, longest, stamp)
-        if glances.try_send(Glance { home: s.own(), path: path.clone(), longest, key: key.clone() }) is .Err(_) { break }
+        if glances.try_send(Glance { home: s.own(), path: path.clone(), longest, key: key.clone(), data: [] }) is .Err(_) { break }
         s.shots.push(Shot { key, used: s.now_ms })
         waiting += 1
         more = true
@@ -89,9 +96,15 @@ pub fn take_shots(mut s: State, mut sh: ui.Window, seen: std.sync.Channel<Seen>)
                 s.shots[i].image = sh.upload_image(pixels.data, pixels.w, pixels.h)
                 s.shots[i].w = pixels.w.to_f32()
                 s.shots[i].h = pixels.h.to_f32()
+                if next.key.starts_with("page ") { s.sight = next.key.clone() }
             } else { s.shots[i].gone = true }
             changed = true
         }
+    }
+    // Of a page only the last picture counts, and the one that is on its way.
+    if changed {
+        for i in 0..s.shots.len() { if s.old_sight(i) { sh.release_image(s.shots[i].image) } }
+        s.shots = [Shot { ..s.shots[i].clone() } for i in 0..s.shots.len() if !s.old_sight(i)]
     }
     while s.shots.len() > KEPT + AHEAD {
         let old: u64 = 0
@@ -103,11 +116,13 @@ pub fn take_shots(mut s: State, mut sh: ui.Window, seen: std.sync.Channel<Seen>)
     changed
 }
 
+priv fn State.old_sight(s: State, at: u64) -> bool { s.shots[at].key.starts_with("page ") && s.shots[at].key != s.sight && !s.shots[at].image.is_none() }
+
 /// Opens pictures one after the other until the channel closes. Start one.
 pub fn look_at_pictures(glances: std.sync.Channel<Glance>, seen: std.sync.Channel<Seen>) needs { std.sys.Fs } {
     loop {
         let next = glances.recv() catch { std.sync.ChannelClosed { .. } => return }
-        let pixels: Option<bloody.Pixels> = (try bloody.pixels_for(next.home, next.path, next.longest)).ok()
+        let pixels: Option<bloody.Pixels> = if next.data.is_empty() { (try bloody.pixels_for(next.home, next.path, next.longest)).ok() } else { bloody.pixels_in(next.data) }
         if next.longest == TINY && pixels is .Some(whole) { pixels = .Some(middle(whole)) }
         let _ = seen.send(Seen { key: next.key.clone(), pixels })
     }

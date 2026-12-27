@@ -28,6 +28,8 @@ export const S = {
   /** What this server is called, and how often something was changed in it. */
   began: 0, touches: undefined,
   changes: undefined, showChanges: false, openedChanges: false, file: "",
+  /** Whether the page in the browser of the bot is shown: "asked", or "aside" if only there is room. The session where the person closed it, and its picture. */
+  showPage: false, shutPage: "", sight: undefined,
   bot: undefined, settings: undefined,
   menu: undefined, palette: undefined, find: undefined, draft: undefined, putBy: undefined, ask: undefined, drawer: false, side: read("side", true), sure: "", toast: undefined,
   edit: undefined, account: undefined,
@@ -205,7 +207,7 @@ function arrive() {
   S.drawer = false;
   S.sure = "";
   // The list says the same as a message about a bot.
-  if (next.page === "waiting" && S.toast?.bot) S.toast = undefined;
+  if (S.toast?.bot && (next.page === "waiting" || (next.id && S.toast.session === next.id))) S.toast = undefined;
   if (next.page !== "settings" && next.page !== "waiting") write("bot", next.bot);
   if (next.page === "talk" || next.page === "home") {
     if (moved) {
@@ -213,7 +215,7 @@ function arrive() {
       const typed = !was.id && next.id && S.sent?.id === next.id ? { text: S.text, files: S.files } : {};
       if (typed.text !== undefined) saveDraft(draftKey(was), nothing);
       const draft = draftOf(draftKey(next)) ?? nothing;
-      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: draft.instead ?? "", changes: undefined, showChanges: false, file: "", files: begun && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: draft.folder || pickFolder(next), remarks: draft.remarks ?? [], remark: undefined, terms: typed.text !== undefined ? S.terms : {}, redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
+      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: draft.instead ?? "", changes: undefined, showChanges: false, showPage: false, sight: undefined, file: "", files: begun && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: draft.folder || pickFolder(next), remarks: draft.remarks ?? [], remark: undefined, terms: typed.text !== undefined ? S.terms : {}, redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
       soon = undefined;
       redos.delete(next.id);
       S.unfolded.clear();
@@ -346,6 +348,8 @@ export async function loadTalk(from) {
     if (words && S.find === find && find.text.trim() === words) placesFound(find, next.places);
     if (S.sent && next.turns.some((turn) => turn.at_ms >= S.sent.at_ms - 5000 && turn.text === S.sent.text)) S.sent = undefined;
     if (ask && ask.id !== asked) {
+      // What it asks must not lie under the page.
+      if (!roomy()) S.showPage = false;
       navigator.vibrate?.(30);
       if (ask.question.diff.lines.length && roomy()) { S.openedChanges ||= !S.showChanges; S.showChanges = true; S.file = ""; }
       // Who writes a message right now goes on with it. Everybody else can answer in words at once.
@@ -355,6 +359,7 @@ export async function loadTalk(from) {
     if (!ask && S.typing) S.typing = false;
     if (S.openedChanges && !next.busy) S.openedChanges = S.showChanges = false;
     if (S.showChanges) loadChanges();
+    seePage(next.page);
     if (!next.changed.length && !ask) S.showChanges = false;
     offerBack();
     takeUntold();
@@ -468,7 +473,7 @@ function ring(item) {
   if (document.hidden && S.home?.config.notify && globalThis.Notification?.permission === "granted") {
     try { const note = new Notification(title, { body: item.text, tag: item.session, icon: "/assets/icon-192.png" }); note.onclick = () => { open(); note.close(); }; return; } catch { /* some phones only allow this from a service worker */ }
   }
-  toast({ title, text: item.text, open, bot: item.bot, mood: item.kind === "asks" ? "asks" : item.kind === "failed" ? "stuck" : "done", until: Date.now() + 9000 });
+  toast({ title, text: item.text, open, bot: item.bot, session: item.session, mood: item.kind === "asks" ? "asks" : item.kind === "failed" ? "stuck" : "done", until: Date.now() + 9000 });
 }
 
 // ---------- A session
@@ -831,6 +836,29 @@ export async function turnPage(by) {
   if (page < 1 || page > at.count) return;
   try { const next = (await call("/api/do/source", { bot: S.route.bot, text: `${at.id}#${page}` })).source; if (S.source === at && next) { S.source = next; render(); } } catch (problem) { complain(problem.message); }
 }
+/** Whether the page has its place right now. */
+export const pageShows = () => S.showPage === "asked" || (S.showPage === "aside" && roomy());
+/** Shows the page of the bot beside the session as soon as there is one, unless the person closed it. */
+function seePage(page) {
+  if (!page.whose) { S.showPage = false; S.sight = undefined; S.shutPage = ""; return; }
+  if (roomy() && S.shutPage !== S.route.id) S.showPage ||= "aside";
+  if (!page.shot) { if (page.whose === "you") S.sight = undefined; return; }
+  if (S.sight?.shot === page.shot) return;
+  const id = S.route.id, next = { shot: page.shot, url: S.sight?.url };
+  S.sight = next;
+  fetch(`/api/bots/${S.route.bot}/sessions/${id}/page`, { headers: { authorization: `Bearer ${S.token}` } }).then((answer) => (answer.ok ? answer.blob() : undefined)).then(async (blob) => {
+    if (!blob || S.sight !== next) return;
+    // The one before stays until the new one can be drawn.
+    const old = next.url, image = Object.assign(new Image(), { src: URL.createObjectURL(blob) });
+    await image.decode();
+    if (S.sight !== next) { URL.revokeObjectURL(image.src); return; }
+    next.url = image.src; render();
+    if (old) URL.revokeObjectURL(old);
+  }).catch(() => {});
+}
+export function shutPage() { S.showPage = false; S.shutPage = S.route.id; render(); }
+export function openPage() { S.showPage = "asked"; S.shutPage = ""; S.showChanges = S.openedChanges = false; render(); }
+export async function takePage() { if (await act("take-page", { bot: S.route.bot, session: S.route.id })) setTimeout(() => loadTalk(S.talk?.from), 400); }
 /** A picture of the open session: "tile", "large", or "whole" for the file as it is. */
 export async function peek(path, choice) {
   const answer = await fetch(`/api/bots/${S.route.bot}/look`, { method: "POST", headers: { authorization: `Bearer ${S.token}` }, body: JSON.stringify({ session: S.route.id ?? "", path, choice }) });
@@ -1076,6 +1104,7 @@ function closeTop() {
   else if (S.drawer) S.drawer = false;
   else if (S.find) { stopFind(); }
   else if (S.showChanges && S.route.id && !roomy()) S.showChanges = S.openedChanges = false;
+  else if (pageShows() && S.route.id && !roomy()) { S.showPage = false; S.shutPage = S.route.id; }
   else return false;
   return true;
 }
@@ -1088,6 +1117,7 @@ export function back() {
   else if (S.redo) { cancelRedo(); return true; }
   else if (busy()) stop();
   else if (S.showChanges) S.showChanges = false;
+  else if (S.showPage) { S.showPage = false; S.shutPage = S.route.id; }
   else return false;
   render();
   if (S.route.page === "talk" && !phone()) (document.getElementById("instead") ?? document.getElementById("write"))?.focus();

@@ -1,0 +1,491 @@
+/// Drives the browser of a bot: the Edge that Windows has already, with a profile of its own, over the port that Edge opens
+/// on this computer. One worker stays with it, because a page and a login should go on when a turn ends.
+/// `browser.blood` has the tools and decides what a bot may do.
+namespace bloody
+
+/// What the servers of `pipes.blood` are called that are browsers.
+priv const BROWSER: str = "browser:"
+fn browser_of(bot: str) -> str { "$BROWSER$bot" }
+fn is_browser(server: str) -> bool { server.starts_with(BROWSER) }
+
+/// One thing that the worker does in the browser. `Front.reach` carries it as JSON.
+@derive(std.Json)
+priv struct Move {
+    /// "open", "read", "about", "mark", "press", "enter", "type", "choose", "scroll", "back", "leave" to look away, "return", or "end".
+    act: str,
+    session: str = "",
+    address: str = "",
+    number: u64 = 0,
+    text: str = "",
+    /// What the person said yes to. If that is not there any more, nothing is pressed.
+    expected: str = "",
+    /// Nothing of this stays, see `Bot.forgets`.
+    forgets: bool = false,
+}
+
+/// What came of it, with the page as it is now.
+@derive(std.Json, Eq)
+priv struct PageNow {
+    address: str = "",
+    title: str = "",
+    text: str = "",
+    /// "sign_in", "code" or "check" if the page wants something that only the person can do.
+    door: str = "",
+    /// There is more further down.
+    more: bool = false,
+    /// What happened besides, such as a message of the page.
+    notes: Vec<str> = [],
+    /// Where the page wanted to go, if that is another decision.
+    blocked: str = "",
+    /// With "about", what would be pressed, as `eyes.blood` says it.
+    about: str = "",
+    /// With "mark", where that is, see `PageView.mark`.
+    mark: Vec<u64> = [],
+}
+
+priv const EDGE_ANSWER_MS: u64 = 15000
+priv const SETTLE_MS: i64 = 9000
+/// How long a browser waits for more to do.
+priv const BROWSER_IDLE_S: i64 = 600
+
+/// The way to the browser.
+priv linear struct EdgeLine { conn: http.WsConn, next: u64, ended: bool }
+
+/// What the worker knows about it.
+priv struct EdgeTab {
+    home: Home,
+    /// The session whose decisions count.
+    session: str = "",
+    /// The page, and the connection to it, or "" while Bloody looks away.
+    page: str = "",
+    line: str = "",
+    /// The connection to each page. Edge makes one as soon as there is a page, and holds the page until it is watched.
+    lines: Map<str, str> = Map.new(),
+    /// Pages below this one, from which it was opened.
+    below: Vec<str> = [],
+    /// A place that keeps nothing, or "".
+    shelter: str = "",
+    /// Whether a computer is on the public web.
+    public: Map<str, bool> = Map.new(),
+    notes: Vec<str> = [],
+    blocked: str = "",
+    /// A page that was opened by this one just now.
+    popped: str = "",
+}
+
+/// Where Edge is, or "".
+fn edge_path() -> str needs { std.sys.Fs, std.sys.Env } {
+    let own = std.sys.Env.var("BLOODY_BROWSER") ?? ""
+    if !own.is_empty() { return if std.sys.Fs.exists(own) ?? false { own } else { "" } }
+    if !(std.os.target() is .Windows) { return "" }
+    for root in [std.sys.Env.var("ProgramFiles(x86)") ?? "C:/Program Files (x86)", std.sys.Env.var("ProgramFiles") ?? "C:/Program Files"] {
+        let path = "${forward(root)}/Microsoft/Edge/Application/msedge.exe"
+        if std.sys.Fs.exists(path) ?? false { return path }
+    }
+    ""
+}
+
+/// Whether bots can have a browser here.
+pub fn has_browser() -> bool needs { std.sys.Fs, std.sys.Env } { !edge_path().is_empty() }
+
+fn Home.browser_dir(home: Home) -> str { "${home.root}/browser" }
+
+/// Edge takes over the account of Windows by itself, and that is not for a bot. This says no to it before the first start.
+priv const FRESH: str = r#"{"signin":{"allowed":false,"allowed_on_next_startup":false},"credentials_enable_service":false,"profile":{"password_manager_enabled":false},"autofill":{"profile_enabled":false,"credit_card_enabled":false}}"#
+
+/// Whether an account of the person got into the profile.
+priv fn has_account(folder: str) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$folder/Default/Preferences") catch { _ => return false }
+    let all = std.json.Value.parse(text) catch { std.json.Bad { .. } => return false }
+    let list = all.get("account_info") ?? .Null
+    (try list.at(0)) is .Ok(_)
+}
+
+priv fn edge_command(home: Home) -> std.sys.Command needs { std.sys.Fs, std.sys.Env } fails { Refused } {
+    let program = edge_path()
+    if program.is_empty() { fail Refused { why: "Microsoft Edge is not on this computer" } }
+    let folder = home.browser_dir()
+    if has_account(folder) { fail Refused { why: "An account got into the browser of this bot, so Bloody does not use it. Delete the folder $folder" } }
+    try {
+        std.sys.Fs.make_dir_all("$folder/Default")?
+        if !std.sys.Fs.exists("$folder/Default/Preferences")? { std.sys.write_text("$folder/Default/Preferences", FRESH)? }
+        // The port of an earlier start.
+        if std.sys.Fs.exists("$folder/DevToolsActivePort")? { std.sys.write_text("$folder/DevToolsActivePort", "")? }
+    } catch { std.sys.IoError { path, .. } => fail Refused { why: "Could not write $path" } }
+    let cmd = std.sys.command(program)
+    cmd.args = [
+        "--remote-debugging-port=0", "--user-data-dir=${if std.os.target() is .Windows { folder.replace("/", "\\") } else { folder }}", "--no-first-run", "--no-default-browser-check", "--no-startup-window"
+        "--disable-features=msImplicitSignin", "--disable-sync", "--disable-extensions", "--deny-permission-prompts", "--window-size=1024,900"
+    ]
+    match std.sys.Env.var("BLOODY_BROWSER_WINDOW") ?? "" { "none" => cmd.args.push("--headless=new"), "" => {}, place => cmd.args.push("--window-position=$place") }
+    cmd.env = .Some(quiet_env([]))
+    cmd
+}
+
+// ---------- The way to it
+
+priv fn by(ms: u64) -> u64 needs { std.sys.Clock } { http.read_deadline(std.sys.Clock.now(), ms) }
+
+priv fn connect_edge(home: Home) -> http.WsConn needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Refused } {
+    for _ in 0..150 {
+        let lines = (std.sys.Fs.read_text("${home.browser_dir()}/DevToolsActivePort") ?? "").lines()
+        if lines.len() > 1 && lines[1].contains("/devtools/") {
+            let config = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 3000, client: http.WsClientConfig { max_frame_bytes: 40000000, max_message_bytes: 40000000 } }
+            let made = provide { http.DnsLookup } { try http.WsConn.connect("ws://127.0.0.1:${lines[0].trim()}${lines[1].trim()}", [], .None, config) }
+            match move made { .Ok(conn) => return move conn, .Err(_) => {} }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail Refused { why: "Edge did not start" }
+}
+
+/// Sends something without waiting for the answer. Returns its number.
+priv fn tell_edge(mut w: EdgeLine, line: str, method: str, params: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    w.next += 1
+    let to = if line.is_empty() { "" } else { ",\"sessionId\":\"$line\"" }
+    w.conn.send_text("{\"id\":${w.next}$to,\"method\":\"$method\",\"params\":$params}", by(EDGE_ANSWER_MS)) catch { _ => w.ended = true }
+    w.next
+}
+
+/// The next message, if one comes in time.
+priv fn hear_edge(mut w: EdgeLine, ms: u64) -> Option<std.json.Value> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if w.ended { return .None }
+    let event = w.conn.next_event(by(ms)) catch { http.WsConnError.Transport(why) => { if !(why is .Timeout) { w.ended = true }; return .None }, _ => { w.ended = true; return .None } }
+    match event {
+        .Some(.Message(.Text(text))) => .Some(std.json.Value.parse(text) ?? .Null),
+        .None => { w.ended = true; .None },
+        _ => .Some(.Null),
+    }
+}
+
+/// Asks for something and waits for the answer. Whatever happens in the meantime is dealt with.
+priv fn ask_edge(mut w: EdgeLine, mut t: EdgeTab, line: str, method: str, params: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, Board } fails { Refused }
+{
+    let id = tell_edge(mut w, line, method, params)
+    let until = std.sys.Clock.wall().ns / 1000000 + EDGE_ANSWER_MS.to_i64()
+    while !w.ended && std.sys.Clock.wall().ns / 1000000 < until {
+        let .Some(value) = hear_edge(mut w, 200) else { continue }
+        if (value.get("id") ?? .Null).as_u64() == .Some(id) {
+            if value.get_view("error") is .Some(wrong) { fail Refused { why: "The page did not do this (${one_line((wrong.get("message") ?? .Null).as_str() ?? method, 160)})" } }
+            return value.get("result") ?? .Null
+        }
+        mind_event(mut w, mut t, value)
+    }
+    fail Refused { why: if w.ended { "The browser was closed" } else { "The page does not answer" } }
+}
+
+priv fn string_at(value: std.json.Value, path: str) -> str { deep(value, path).as_str() ?? "" }
+
+/// Whether a computer is on the public web. A page must not look around in the network of the person.
+priv fn is_public(mut t: EdgeTab, host: str) -> bool needs { std.sys.Dns } {
+    if t.public.lookup(host) is .Some(known) { return known }
+    let good = host.contains(".") || host.contains(":")
+    if good { good = (try public_addresses(host)) is .Ok(_) }
+    t.public.insert(host.clone(), good)
+    good
+}
+
+/// Whether the person lets bots open this site in this session.
+fn may_open(home: Home, session: str, site: str) -> bool needs { std.sys.Fs, Board } {
+    if site.is_empty() { return false }
+    let rules = load_rules(home) catch { std.sys.IoError { .. } => return false }
+    match weigh_site(rules, site) {
+        .Never => false, .Allow => true,
+        .Ask | .Open => Board.granted(session, Question { tool: "open_page", kind: "site", title: "", sites: [site.clone()] }),
+    }
+}
+
+/// What a request may do: "go", "stop", or "ask" for a site that is another decision.
+priv fn weigh_request(mut t: EdgeTab, address: str, whole: bool) -> str needs { std.sys.Dns, std.sys.Fs, Board } {
+    let low = std.text.ascii_lower_str(address)
+    if low.starts_with("data:") || low.starts_with("blob:") || low.starts_with("about:") { return "go" }
+    if !(low.starts_with("https://") || low.starts_with("http://")) { return "stop" }
+    let url = http.parse_url(address.split("#")[0]) catch { http.BadUrl { .. } => return "stop" }
+    if !is_public(mut t, url.host) { return "stop" }
+    if whole && !may_open(t.home, t.session, site_of(address)) { return "ask" }
+    "go"
+}
+
+/// Deals with what the browser says by itself.
+priv fn mind_event(mut w: EdgeLine, mut t: EdgeTab, value: std.json.Value) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, Board } {
+    let method = (value.get("method") ?? .Null).as_str() ?? ""
+    let line = (value.get("sessionId") ?? .Null).as_str() ?? ""
+    match method {
+        "Fetch.requestPaused" => {
+            let id = string_at(value, "params.requestId")
+            let address = string_at(value, "params.request.url")
+            // Every page has the name of its main frame, also one that was opened just now.
+            let whole = string_at(value, "params.resourceType") == "Document" && t.lines.contains(string_at(value, "params.frameId"))
+            let ruling = weigh_request(mut t, address, whole)
+            if ruling == "go" { let _ = tell_edge(mut w, line, "Fetch.continueRequest", "{\"requestId\":${text_value(id).encode()}}"); return }
+            if whole { t.blocked = address.clone() }
+            let _ = tell_edge(mut w, line, "Fetch.failRequest", "{\"requestId\":${text_value(id).encode()},\"errorReason\":\"${if whole { "Aborted" } else { "BlockedByClient" }}\"}")
+        },
+        "Target.attachedToTarget" => {
+            let (kind, page, inner) = (string_at(value, "params.targetInfo.type"), string_at(value, "params.targetInfo.targetId"), string_at(value, "params.sessionId"))
+            if kind == "page" { t.lines.insert(page.clone(), inner.clone()); if !t.page.is_empty() && string_at(value, "params.targetInfo.openerId") == t.page { t.popped = page.clone() } }
+            guard_line(mut w, inner, kind)
+        },
+        "Target.targetDestroyed" => {
+            let page = string_at(value, "params.targetId")
+            let _ = t.lines.remove(page)
+            if page == t.page { t.page = ""; t.line = "" }
+            t.below = [one.clone() for one in t.below if one != page]
+            if page == t.popped { t.popped = "" }
+        },
+        "Page.javascriptDialogOpening" => {
+            let (kind, said) = (string_at(value, "params.type"), one_line(plain(string_at(value, "params.message")), 300))
+            let yes = kind == "alert" || kind == "beforeunload"
+            if kind != "beforeunload" { t.notes.push(if yes { "The page said: “$said”" } else { "The page asked “$said”, and Bloody said no" }) }
+            let _ = tell_edge(mut w, line, "Page.handleJavaScriptDialog", "{\"accept\":$yes}")
+        },
+        "Browser.downloadWillBegin" => t.notes.push("The page wanted to put “${one_line(plain(string_at(value, "params.suggestedFilename")), 100)}” on this computer. Bloody does not take files from there"),
+        _ => {},
+    }
+}
+
+/// Watches over everything that a page, a frame or a worker loads, before it goes on.
+priv fn guard_line(mut w: EdgeLine, line: str, kind: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if kind == "page" || kind == "iframe" || kind.contains("worker") { let _ = tell_edge(mut w, line, "Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*\"}]}") }
+    if kind == "page" || kind == "iframe" { let _ = tell_edge(mut w, line, "Target.setAutoAttach", "{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true}") }
+    if kind == "page" { let _ = tell_edge(mut w, line, "Page.enable", "{}") }
+    let _ = tell_edge(mut w, line, "Runtime.runIfWaitingForDebugger", "{}")
+}
+
+// ---------- The page
+
+/// Opens an empty page, watched from the start.
+priv fn open_tab(mut w: EdgeLine, mut t: EdgeTab, forgets: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, Board } fails { Refused } {
+    if forgets && t.shelter.is_empty() { t.shelter = string_at(ask_edge(mut w, mut t, "", "Target.createBrowserContext", "{\"disposeOnDetach\":true}")?, "browserContextId") }
+    let place = if t.shelter.is_empty() { "" } else { ",\"browserContextId\":\"${t.shelter}\"" }
+    let _ = ask_edge(mut w, mut t, "", "Target.setAutoAttach", "{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true}")?
+    let _ = ask_edge(mut w, mut t, "", "Browser.setDownloadBehavior", "{\"behavior\":\"deny\",\"eventsEnabled\":true$place}")?
+    t.page = string_at(ask_edge(mut w, mut t, "", "Target.createTarget", "{\"url\":\"about:blank\",\"newWindow\":true,\"background\":true$place}")?, "targetId")
+    t.below = []
+    hold_page(mut w, mut t)?
+}
+
+/// Takes hold of the open page. The guard is there before anything loads.
+priv fn hold_page(mut w: EdgeLine, mut t: EdgeTab) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, Board } fails { Refused } {
+    t.popped = ""
+    for _ in 0..100 {
+        if t.lines.lookup(t.page) is .Some(line) { t.line = line.clone(); return }
+        pause_edge(mut w, mut t, 50)
+    }
+    fail Refused { why: "The page does not answer" }
+}
+
+/// Runs something of `eyes.blood` in the page, in a world of its own.
+priv fn look_with(mut w: EdgeLine, mut t: EdgeTab, code: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, Board } fails { Refused } {
+    let line = t.line.clone()
+    let frame = t.page.clone()
+    for attempt in 0..3 {
+        let done = try {
+            let world = deep(ask_edge(mut w, mut t, line, "Page.createIsolatedWorld", "{\"frameId\":\"$frame\",\"worldName\":\"bloody\"}")?, "executionContextId").as_u64() ?? 0
+            let _ = ask_edge(mut w, mut t, line, "Runtime.evaluate", "{\"contextId\":$world,\"expression\":${text_value(EYES).encode()}}")?
+            ask_edge(mut w, mut t, line, "Runtime.evaluate", "{\"contextId\":$world,\"returnByValue\":true,\"expression\":${text_value("JSON.stringify($code)").encode()}}")?
+        }
+        match done {
+            .Ok(value) => return string_at(value, "result.value"),
+            // The page went away in the middle of it.
+            .Err(wrong) => { if attempt == 2 || w.ended { fail Refused { why: wrong.why.clone() } }; pause_edge(mut w, mut t, 400) },
+        }
+    }
+    ""
+}
+
+/// Lets time pass, and deals with what happens in it.
+priv fn pause_edge(mut w: EdgeLine, mut t: EdgeTab, ms: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, Board } {
+    let until = std.sys.Clock.wall().ns / 1000000 + ms
+    loop {
+        let left = until - std.sys.Clock.wall().ns / 1000000
+        if left <= 0 || w.ended { return }
+        if hear_edge(mut w, std.num.min(left, 200).to_u64()) is .Some(value) { mind_event(mut w, mut t, value) }
+    }
+}
+
+/// Waits until the page has loaded, for a while at most.
+priv fn settle(mut w: EdgeLine, mut t: EdgeTab) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, Board } {
+    let until = std.sys.Clock.wall().ns / 1000000 + SETTLE_MS
+    pause_edge(mut w, mut t, 350)
+    if !t.popped.is_empty() {
+        if !t.page.is_empty() { t.below.push(t.page.clone()) }
+        t.page = t.popped.clone()
+        let _ = try hold_page(mut w, mut t)
+        pause_edge(mut w, mut t, 350)
+    }
+    let last = ""
+    while !w.ended && std.sys.Clock.wall().ns / 1000000 < until {
+        let now = look_with(mut w, mut t, "[document.readyState, document.body?.innerText.length ?? 0]") ?? ""
+        // It is there, and nothing came in the meantime.
+        if now.contains("complete") && now == last { return }
+        last = now
+        pause_edge(mut w, mut t, 250)
+    }
+}
+
+/// The page as it is now.
+priv fn see_page(mut w: EdgeLine, mut t: EdgeTab) -> PageNow needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, Board } fails { Refused } {
+    settle(mut w, mut t)
+    if w.ended || t.page.is_empty() { fail Refused { why: "The page was closed" } }
+    let read = look_with(mut w, mut t, "bloody.read()")?
+    let sight = std.json.decode<PageNow>(read) catch { std.json.Bad { .. } => fail Refused { why: "The page cannot be read" } }
+    sight.notes = std.mem.take(mut t.notes)
+    sight.blocked = std.mem.take(mut t.blocked)
+    sight
+}
+
+/// Shows the person what the bot sees. Its answer does not wait for this.
+priv fn show_sight(mut w: EdgeLine, mut t: EdgeTab, now: PageNow) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, Board } {
+    let page = PageView { whose: "bot", address: now.address.clone(), site: site_of(now.address), title: one_line(plain(now.title), 200), mark: now.mark.clone() }
+    Board.show_page(t.session, page, [])
+    let line = t.line.clone()
+    let shot = string_at((ask_edge(mut w, mut t, line, "Page.captureScreenshot", "{\"format\":\"jpeg\",\"quality\":72,\"optimizeForSpeed\":true}") ?? .Null), "data")
+    if (try std.enc.base64_decode_vec_with(shot, .Standard, .Lenient)) is .Ok(bytes) { if !bytes.is_empty() { Board.show_page(t.session, page, bytes) } }
+}
+
+// ---------- What a bot asks for
+
+priv fn do_move(mut w: EdgeLine, mut t: EdgeTab, move_: Move) -> PageNow needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, Board } fails { Refused } {
+    // Another session begins with a page of its own, and so does a bot that began to forget.
+    if move_.session != t.session || (t.page.is_empty() && move_.act == "open") || (move_.forgets && t.shelter.is_empty() && move_.act == "open") {
+        if move_.act != "open" { fail Refused { why: "No page is open. Open one first" } }
+        if move_.session != t.session && !t.session.is_empty() && Board.view(t.session).busy { fail Refused { why: "Another session of yours works in the browser right now. Do without it, or tell the person" } }
+        let old = t.page.clone()
+        if !t.session.is_empty() && t.session != move_.session { Board.show_page(t.session, PageView {}, []) }
+        t.session = move_.session.clone()
+        if t.page.is_empty() || move_.forgets != !t.shelter.is_empty() { open_tab(mut w, mut t, move_.forgets)?; if !old.is_empty() { let _ = tell_edge(mut w, "", "Target.closeTarget", "{\"targetId\":\"$old\"}") } }
+    }
+    // The person may have closed the page and left another one.
+    if t.page.is_empty() && move_.act == "return" {
+        let all = ask_edge(mut w, mut t, "", "Target.getTargets", "{}")?.get("targetInfos") ?? .Null
+        for i in 0..200 { let one = all.at(i) catch { _ => break }; if string_at(one, "type") == "page" && string_at(one, "url").starts_with("http") { t.page = string_at(one, "targetId") } }
+    }
+    if t.page.is_empty() { fail Refused { why: "The page was closed. Open it again" } }
+    if move_.act == "leave" {
+        let _ = ask_edge(mut w, mut t, "", "Target.activateTarget", "{\"targetId\":\"${t.page}\"}")?
+        Board.show_page(t.session, PageView { whose: "you", ..Board.view(t.session).page.clone() }, [])
+        if t.line.is_empty() { return PageNow {} }
+        // This cuts every connection to a page. What the person opens now is theirs.
+        let _ = ask_edge(mut w, mut t, "", "Target.setAutoAttach", "{\"autoAttach\":false,\"waitForDebuggerOnStart\":false,\"flatten\":true}")?
+        for page in t.lines.keys_view() { let _ = tell_edge(mut w, "", "Target.detachFromTarget", "{\"sessionId\":\"${t.lines.lookup(page) ?? ""}\"}") }
+        t.lines = Map.new()
+        t.line = ""
+        return PageNow {}
+    }
+    if t.line.is_empty() {
+        let _ = ask_edge(mut w, mut t, "", "Target.setAutoAttach", "{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true}")?
+        hold_page(mut w, mut t)?
+    }
+    let line = t.line.clone()
+    // The person may have gone somewhere else in the meantime.
+    if move_.act != "open" {
+        let at = std.json.decode<str>(look_with(mut w, mut t, "location.href")?) ?? ""
+        if at.starts_with("http") && !may_open(t.home, t.session, site_of(at)) { return PageNow { blocked: at } }
+    }
+    let n = move_.number
+    match move_.act {
+        "open" => {
+            let went = ask_edge(mut w, mut t, line, "Page.navigate", "{\"url\":${text_value(move_.address).encode()}}")?
+            let wrong = string_at(went, "errorText")
+            if !wrong.is_empty() && t.blocked.is_empty() && wrong != "net::ERR_ABORTED" { fail Refused { why: "The page did not open (${wrong.replace("net::", "")})" } }
+        },
+        "read" => {},
+        "about" => return PageNow { about: look_with(mut w, mut t, "bloody.about($n, ${move_.text == "enter"})")? },
+        "mark" => { let there = look_with(mut w, mut t, "bloody.mark($n)")?; return std.json.decode<PageNow>(there) catch { std.json.Bad { .. } => fail Refused { why: "The page cannot be read" } } },
+        "press" | "enter" => {
+            let enter = move_.act == "enter"
+            let aim = std.json.Value.parse(look_with(mut w, mut t, "bloody.aim($n, ${text_value(move_.expected).encode()}, $enter)")?) ?? .Null
+            if aim.get_view("gone") is .Some(_) { fail Refused { why: "Nothing on the page has the number $n any more. Read it again" } }
+            if aim.get_view("changed") is .Some(_) { fail Refused { why: "The page changed after the person looked at it, so nothing was pressed. Read it again" } }
+            if aim.get_view("covered") is .Some(over) { fail Refused { why: "Something lies over it: ${over.as_str() ?? ""}. Close that first" } }
+            if enter {
+                for kind in ["keyDown", "keyUp"] { let _ = ask_edge(mut w, mut t, line, "Input.dispatchKeyEvent", "{\"type\":\"$kind\",\"key\":\"Enter\",\"code\":\"Enter\",\"windowsVirtualKeyCode\":13${if kind == "keyDown" { ",\"text\":\"\\r\"" } else { "" }}}")? }
+            } else {
+                let place = "\"x\":${(aim.get("x") ?? .Null).encode()},\"y\":${(aim.get("y") ?? .Null).encode()}"
+                let _ = ask_edge(mut w, mut t, line, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",$place}")?
+                for kind in ["mousePressed", "mouseReleased"] { let _ = ask_edge(mut w, mut t, line, "Input.dispatchMouseEvent", "{\"type\":\"$kind\",$place,\"button\":\"left\",\"clickCount\":1}")? }
+            }
+        },
+        "type" => {
+            told_wrong(look_with(mut w, mut t, "bloody.focus($n)")?, n)?
+            let _ = ask_edge(mut w, mut t, line, "Input.insertText", "{\"text\":${text_value(move_.text).encode()}}")?
+        },
+        "choose" => told_wrong(look_with(mut w, mut t, "bloody.choose($n, ${text_value(move_.text).encode()})")?, n)?,
+        "scroll" => { let _ = look_with(mut w, mut t, "bloody.scroll()")? },
+        "back" => {
+            if t.below.is_empty() { let _ = look_with(mut w, mut t, "history.back()")? } else {
+                let old = t.page.clone()
+                t.page = t.below.pop() ?? ""
+                hold_page(mut w, mut t)?
+                let _ = tell_edge(mut w, "", "Target.closeTarget", "{\"targetId\":\"$old\"}")
+            }
+        },
+        "return" => {},
+        _ => fail Refused { why: "There is no such move" },
+    }
+    see_page(mut w, mut t)?
+}
+
+priv fn told_wrong(answer: str, n: u64) fails { Refused } {
+    let value = std.json.Value.parse(answer) ?? .Null
+    if value.get_view("gone") is .Some(_) { fail Refused { why: "Nothing on the page has the number $n any more. Read it again" } }
+    if value.get_view("secret") is .Some(_) { fail Refused { why: "Only the person fills in this field. Use hand_over" } }
+    if value.get_view("wrong") is .Some(_) { fail Refused { why: "Number $n does not take that" } }
+    if value.get_view("none") is .Some(_) { fail Refused { why: "Number $n has no such choice" } }
+}
+
+// ---------- The worker
+
+/// Starts the browser of a bot and stays with it until nothing came for a while or the person closed it.
+priv fn run_browser(root: Home, first: ServerCall) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, Board } fails { Refused } {
+    let home = root.of(first.server[BROWSER.len()..first.server.len()].clone())
+    let command = edge_command(home)?
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }) catch { std.sys.IoError { .. } => fail Refused { why: "Edge did not start" } }
+    let made = try connect_edge(home)
+    match move made {
+        .Err(wrong) => { child.abort(); fail Refused { why: wrong.why.clone() } },
+        .Ok(conn) => {
+            let w = EdgeLine { conn: move conn, next: 0, ended: false }
+            let t = EdgeTab { home: home.clone() }
+            Board.set_server(first.server, "running")
+            Board.touch()
+            mind_browser(mut w, mut t, first)
+            if !t.session.is_empty() { Board.show_page(t.session, PageView {}, []) }
+            let _ = tell_edge(mut w, "", "Browser.close", "{}")
+            let EdgeLine { conn, .. } = move w
+            conn.abort()
+            // It writes down its cookies first.
+            let _ = try child.wait_within(4000000000)
+            child.abort()
+        },
+    }
+}
+
+priv fn mind_browser(mut w: EdgeLine, mut t: EdgeTab, first: ServerCall) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns, Board } {
+    let _ = tell_edge(mut w, "", "Target.setDiscoverTargets", "{\"discover\":true}")
+    let next: Option<ServerCall> = .Some(first.clone())
+    let since = std.sys.Clock.wall().ns / 1000000000
+    while !w.ended && !Board.closing() && !Board.server_quits(first.server) {
+        if next is .Some(ask) {
+            let sight = PageNow {}
+            let back = try {
+                let order = std.json.decode<Move>(ask.arguments) catch { std.json.Bad { .. } => fail Refused { why: "There is no such move" } }
+                sight = do_move(mut w, mut t, order)?
+                ServerReply { raw: std.json.encode(sight) }
+            } catch { Refused { why } => ServerReply { why: "$why." } }
+            Board.answer_reach(ask.id, back)
+            if !sight.address.is_empty() && !t.line.is_empty() { show_sight(mut w, mut t, sight) }
+            since = std.sys.Clock.wall().ns / 1000000000
+        } else {
+            pause_edge(mut w, mut t, 60)
+            if t.page.is_empty() && !t.session.is_empty() && !Board.view(t.session).page.whose.is_empty() { Board.show_page(t.session, PageView {}, []) }
+            let idle = std.sys.Clock.wall().ns / 1000000000 - since
+            // While the person has it, it stays.
+            if idle > BROWSER_IDLE_S && !t.line.is_empty() { return }
+            if idle > 5 && t.page.is_empty() { return }
+        }
+        next = Board.take_reach(first.server)
+    }
+}

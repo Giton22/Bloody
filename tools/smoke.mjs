@@ -18,7 +18,7 @@ const model = spawn(process.execPath, [join(root, "tools/fake-model.mjs"), Strin
 let gateway, printed;
 function begin() {
   printed = "";
-  gateway = spawn(program, [], { cwd: work, env: { ...process.env, BLOODY_HOME: home, BLOODY_KEYS: "file" } });
+  gateway = spawn(program, [], { cwd: work, env: { ...process.env, BLOODY_HOME: home, BLOODY_KEYS: "file", BLOODY_BROWSER_WINDOW: "none" } });
   gateway.stdout.on("data", (d) => (printed += d));
   gateway.stderr.on("data", (d) => (printed += d));
 }

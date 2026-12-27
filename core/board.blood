@@ -47,6 +47,22 @@ pub struct LiveView {
     pub error: str = "",
     /// Nobody asked for this turn right now.
     pub by_itself: bool = false,
+    /// What is open in the browser of the bot for this session. It stays when the turn ends.
+    pub page: PageView = PageView {},
+}
+
+/// A page in the browser of a bot, for the person who watches.
+@derive(std.Json, Eq)
+pub struct PageView {
+    /// "bot" while the bot has it, "you" while the person does, or "" if none is open.
+    pub whose: str = "",
+    pub address: str = "",
+    pub site: str = "",
+    pub title: str = "",
+    /// The number of its picture, see `Board.page_shot`, or 0 if there is none.
+    pub shot: u64 = 0,
+    /// The thing that the open question is about: left, top, width and height in parts of ten thousand.
+    pub mark: Vec<u64> = [],
 }
 
 /// Something that a person may want to know while they look elsewhere.
@@ -158,6 +174,9 @@ priv struct BoardState {
     servers: Map<str, str> = Map.new(),
     quitting: Vec<str> = [],
     slots: Map<str, Slot> = Map.new(),
+    /// The page of each session, and its picture. A picture is never written to a file.
+    pages: Map<str, PageView> = Map.new(),
+    shots: Map<str, Vec<u8>> = Map.new(),
     next_id: u64 = 1,
     closing: bool = false,
     /// When all bots were paused, or 0.
@@ -274,6 +293,9 @@ pub shareable service Board {
     /// Ends one that runs.
     fn quit_server(id: str)
     fn server_quits(id: str) -> bool
+    /// What the browser shows for a session, with a JPEG of it if there is a new one. Without `whose` the page is gone.
+    fn show_page(session: str, page: PageView, picture: Vec<u8>)
+    fn page_shot(session: str) -> Vec<u8>
     /// Counts changes to bots, notes and settings that somebody else made, so that a window reads them again.
     fn touch()
     fn touches() -> u64
@@ -424,7 +446,7 @@ pub layer Board.Memory: Board {
         state.with { mut s =>
             let slot = s.slots.get(session) ?? Slot {}
             let commands: Vec<str> = [if kind == "command" { question.detail.clone() } else { "" }]
-            if kind == "site" { commands = question.sites.clone() }
+            if kind == "site" || kind == "press" { commands = question.sites.clone() }
             for command in commands {
                 slot.grants.push(Grant { kind: kind.clone(), command: command.clone(), folder: question.folder.clone(), bot: question.bot.clone() })
             }
@@ -439,6 +461,7 @@ pub layer Board.Memory: Board {
                 !question.sites.is_empty() && question.sites.all({ site => grants.any({ grant => grant.kind == "site" && covers(grant.command, site) }) })
             }
         }
+        if question.kind == "press" { return state.with { s => (s.slots.get(session) ?? Slot {}).grants.any({ grant => grant.kind == "press" && grant.bot == question.bot && question.sites.contains(grant.command) }) } }
         state.with { mut s =>
             (s.slots.get(session) ?? Slot {}).grants.any({ grant =>
                 grant.folder == question.folder && grant.bot == question.bot && match question.kind {
@@ -587,7 +610,7 @@ pub layer Board.Memory: Board {
         state.with { s => if s.slots.get_view(session) is .Some(slot) { slot.cut.contains(branch) } else { false } }
     }
     fn view(session: str) -> LiveView {
-        state.with { s => if s.slots.get_view(session) is .Some(slot) { slot.shown() } else { LiveView {} } }
+        state.with { s => LiveView { page: s.pages.lookup(session) ?? PageView {}, ..(if s.slots.get_view(session) is .Some(slot) { slot.shown() } else { LiveView {} }) } }
     }
     fn running() -> Vec<Running> {
         state.with { s =>
@@ -692,6 +715,18 @@ pub layer Board.Memory: Board {
     }
     fn quit_server(id: str) { state.with { mut s => if s.servers.contains(id) && !s.quitting.contains(id) { s.quitting.push(id.clone()) } } }
     fn server_quits(id: str) -> bool { state.with { s => s.quitting.contains(id) } }
+    fn show_page(session: str, page: PageView, picture: Vec<u8>) {
+        state.with { mut s =>
+            // Whoever watches a turn that runs asks for its state anyway.
+            if !(s.slots.get(session) ?? Slot {}).view.busy { s.touches += 1 }
+            if page.whose != "bot" { let _ = s.shots.remove(session) }
+            if page.whose.is_empty() { let _ = s.pages.remove(session); return }
+            let shot = if page.whose == "bot" { (s.pages.lookup(session) ?? PageView {}).shot } else { 0 }
+            if !picture.is_empty() && page.whose == "bot" { shot = s.next_id; s.next_id += 1; s.shots.insert(session.clone(), picture.clone()) }
+            s.pages.insert(session.clone(), PageView { shot, ..page.clone() })
+        }
+    }
+    fn page_shot(session: str) -> Vec<u8> { state.with { s => s.shots.lookup(session) ?? [] } }
     fn touch() { state.with { mut s => s.touches += 1 } }
     fn touches() -> u64 { state.with { s => s.touches } }
     fn paused() -> i64 { state.with { s => s.paused } }
@@ -743,6 +778,7 @@ pub layer BoardFront(bot: str, session: str): Front needs { Board, std.sys.Clock
     fn key_ruling(mark: str, to: str, fresh: bool) -> Option<bool> { Board.key_ruling(session, mark, to, fresh) }
     fn rule_key(mark: str, to: str, yes: bool) { Board.rule_key(session, mark, to, yes) }
     fn tried(one: Attempt) { Board.add_source(session, one) }
+    fn let_in(sites: Vec<str>) { Board.grant(session, "site", Question { tool: "open_page", kind: "site", title: "", sites: sites.clone() }) }
     fn reach(ask: ServerCall, branch: str) -> ServerReply {
         Board.reach(ask)
         loop {
@@ -776,7 +812,7 @@ pub fn decide(home: Home, session: str, id: u64, choice: str, instead: str) -> b
             if question.server.is_empty() { return false }
             let _ = choose_tools(home, question.asker, question.server, [question.server_tool.clone()], "allow") catch { BotError.Io { path } => fail std.sys.IoError { kind: .Denied, path: path.clone() }, BotError.Bad { .. } => return false }
         },
-        "command" | "commands" | "changes" => Board.grant(session, choice, question),
+        "command" | "commands" | "changes" | "press" => Board.grant(session, choice, question),
         "like" => {
             let words = words_like(question.detail)
             if words.is_empty() { return false }
@@ -885,6 +921,8 @@ pub fn run_claimed(home: Home, first: Turn)
         // Closing Bloody stops it too, and then the job says that it was cut short.
         if !cut || paused { let _ = try job_ended(own, turn.session, if paused { "cut" } else if quiet { "quiet" } else if state == "stopped" { state } else { end.kind }, end.text) }
         if cut { keep_ended(home, Ended { bot: own.bot_id(), session: turn.session.clone(), at_ms: std.sys.Clock.wall().ns / 1000000, kind: "cut", text: if paused { "You paused all bots in the middle of it." } else { CLOSED } }) } else if state == "stopped" || quiet || (alone && end.kind == "done" && calls == "asked") { let _ = see(home, turn.session) } else { keep_ended(home, end) }
+        // What is left ready for the person stays until they are done with it.
+        if forgets(own, turn.session) { Board.quit_server(browser_of(own.bot_id())) }
         let next = Board.finish(turn.session, "", state == "done" && !unfinished, std.sys.Clock.wall().ns / 1000000)
         if next is .Some(waiting) {
             turn = Turn { text: waiting.text.clone(), files: waiting.files.clone(), by_itself: false, job: "", once: .None, now: false, workspace: if waiting.folder.is_empty() { turn.workspace.clone() } else { waiting.folder.clone() }, ..turn.clone() }
@@ -925,7 +963,7 @@ priv fn take_seat(helper: bool, session: str) needs { std.sys.Clock, Board } {
 /// Does the turns from the queue until it closes, several at once, and closes the board then. It also runs the
 /// bots that help.
 pub fn work(queue: std.sync.Channel<Turn>, home: Home)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Board, Vault }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, Board, Vault }
 {
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()

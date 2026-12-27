@@ -76,8 +76,11 @@ if ($Verb -in 'start', 'empty', 'again') {
   $env:BLOODY_HOME = $bhome
   # A trial leaves nothing in the Credential Manager.
   $env:BLOODY_KEYS = 'file'
+  $env:BLOODY_BROWSER_WINDOW = 'none'
   # What the window saves must not end up among the files of a person.
   $env:USERPROFILE = $Trial
+  # Edge does not start for a bot without this folder.
+  [void](New-Item -ItemType Directory -Force (Join-Path $Trial 'AppData/Local'))
   foreach ($k in 'OPENCODE_API_KEY','OPENAI_API_KEY','ANTHROPIC_API_KEY','GEMINI_API_KEY') { Remove-Item "Env:$k" -ErrorAction Ignore }
   $p = Start-Process "$repo/dist/bloody-desktop.exe" -ArgumentList "`"$(Join-Path $Trial 'bloody')`"" -PassThru -RedirectStandardError "$Trial/window.err"
   foreach ($i in 1..100) { Start-Sleep -m 50; $p.Refresh(); if ($p.MainWindowHandle -ne 0 -or $p.HasExited) { break } }
