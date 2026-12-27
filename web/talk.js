@@ -1,6 +1,6 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ago, agoWords, area, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
-import { pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
+import { beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
 import { isShown, shot, shots } from "/shown.js";
@@ -122,13 +122,13 @@ function away(news, shown) {
 }
 
 function pickUp(row, most, told = []) {
-  const others = helps(row.bot.id);
+  const others = helps(row.bot.id), goals = (row.goals ?? []).filter((one) => one.goal.state === "open"), goalIn = (id) => goals.find((one) => one.goal.session === id);
   if (!row.sessions.length && !others.length) return h("div.again", {}, h("div.over", {}, "Something to begin with"), (IDEAS[row.bot.job] ?? ["Look around this folder and tell me what is in it", "Find files that I can delete", "Remember how I like to work"]).map((idea) => button({ class: "pick", onclick: () => suggest(idea) }, h("b", {}, idea))));
-  const steps = row.days.reduce((a, b) => a + b, 0), fresh = row.sessions.filter((one) => !told.includes(one.id)), order = [...fresh.filter((one) => turnOf(one.id)), ...fresh.filter((one) => !turnOf(one.id))];
+  const steps = row.days.reduce((a, b) => a + b, 0), fresh = row.sessions.filter((one) => !told.includes(one.id)), quietOnes = fresh.filter((one) => !turnOf(one.id)), order = [...fresh.filter((one) => turnOf(one.id)), ...goals.map(({ goal }) => quietOnes.find((one) => one.id === goal.session)).filter(Boolean), ...quietOnes.filter((one) => !goalIn(one.id))];
   if (!order.length && !others.length) return undefined;
   return h("div.again", {}, h("div.over", {}, h("span.grow", {}, "Pick up again"), steps > 0 && `28 days, ${count(steps, "step")}`),
     others.map(([turn, owner, title]) => button({ key: `help-${turn.session}`, class: `pick ${turn.asks ? "asks" : ""}`, onclick: () => goSession(owner.id, turn.session) }, h("b.cut", {}, `For ${owner.name}`), h("span.what.cut", {}, turn.asks || title), h("i.dot"), h("small", {}, turn.asks ? "Asks" : lasts(turn.began_ms)))),
-    order.slice(0, Math.max(most - others.length, 0)).map((one) => { const { turn, what, note } = gist(one); return button({ key: one.id, class: `pick ${turn?.asks ? "asks" : ""}`, onclick: () => goSession(row.bot.id, one.id) }, h("b.cut", {}, one.title), h("span.what.cut", {}, what), turn && h("i.dot"), h("small", {}, note)); }));
+    order.slice(0, Math.max(most - others.length, 0)).map((one) => { const { turn, what, note } = gist(one), aim = !turn && goalIn(one.id); return button({ key: one.id, class: `pick ${turn?.asks ? "asks" : ""}`, onclick: () => goSession(row.bot.id, one.id) }, aim && h("span.sign-of", { title: "A goal" }, icon("flag", 15)), h("b.cut", {}, aim ? aim.goal.title : one.title), h("span.what.cut", {}, aim ? aim.brief : what), turn && h("i.dot"), h("small", {}, note)); }));
 }
 
 export function start() {
@@ -290,6 +290,31 @@ function planned({ plan, when, files }) {
   return h("section.plan", { key, "aria-label": "A reminder" }, icon("clock", 16), h("div.grow", {}, h("b", {}, "Follow this up?"), h("p", {}, `${plan.title}. ${when}${files.length ? `, with ${files.length === 1 ? files[0] : count(files.length, "file")}` : ""}.`)), small("Remind me", () => remind(plan)), iconButton("x", "Leave it out", () => dropPlan(plan), 13));
 }
 
+/** A goal that the bot would keep the session for. */
+function wanted({ goal, watches }) {
+  const { bot, id } = S.route;
+  return h("section.plan.wanted", { key: "goal-offer", "aria-label": "A goal to keep" }, icon("flag", 16), h("div.grow", {}, h("b", {}, "Keep this as a goal?"), h("p", {}, `${goal.title}. Finished when ${goal.finish}.${watches ? ` ${watches}.` : ""}`)), small("Keep it", () => beginGoal(bot, id, goal.title, goal.finish)), iconButton("x", "Leave it out", () => dropGoal(bot, id), 13));
+}
+
+/** The finish line, in the words of the person. */
+function goalForm() {
+  const e = S.edit, shut = () => { S.edit = undefined; render(); }, put = () => beginGoal(e.bot, e.id, e.title.trim() || S.talk?.title || "", e.finish);
+  const field = (name, key, holder, first) => h("label", {}, h("span", {}, name), h("input.field", { value: e[key], placeholder: holder, enterkeyhint: "done", autocomplete: "off", ref: first ? focused : undefined, oninput: (event) => { e[key] = event.target.value; if (e.problem) { e.problem = ""; render(); } }, onkeydown: (event) => { if (event.key === "Escape") { event.stopPropagation(); shut(); } } }));
+  return h("form.goal.form", { key: "goal-form", "aria-label": "A goal", onsubmit: (event) => { event.preventDefault(); put(); } }, field("What you want", "title", "Get my deposit back"), field("Finished when", "finish", "600 EUR arrive on the account", true),
+    h("p.bad", { role: "alert" }, e.problem), h("div.acts", {}, h("button.small.main", { type: "submit" }, "Keep it"), h("span.grow"), button({ class: "word", onclick: shut }, "Not now")));
+}
+
+/** Where the goal of this session stands. It is one line while somebody works on it, and all of it when they come back. */
+function goalCard({ goal, since, news, moves, watches }, ended) {
+  const { bot, id } = S.route, key = `goal-${id}`, seen = `moves-${id}`, over = goal.state !== "open", fresh = Date.now() - ended < 3600000, open = !over && fresh === S.unfolded.has(key);
+  const finish = h("span", {}, "Finished when ", h("b", {}, goal.finish));
+  if (over) return h("section.goal-line", { key: "goal", "aria-label": "The goal" }, icon(goal.state === "done" ? "check" : "flag", 15), h("p", {}, h("b", {}, goal.state === "done" ? since : "Put aside"), h("span", {}, goal.state === "done" ? news : `Finished when ${goal.finish}`)), button({ class: "word", onclick: () => turnGoal(bot, id, "open") }, goal.state === "done" ? "Open it again" : "Take it up again"));
+  if (!open) return h("section.goal-line", { key: "goal", "aria-label": "The goal" }, icon("flag", 15), h("p", {}, finish), button({ class: "word", "aria-expanded": "false", onclick: () => unfoldEnd(key) }, "Show"), button({ class: "word", onclick: () => turnGoal(bot, id, "done") }, "It’s done"));
+  return h("section.goal", { key: "goal", "aria-label": "The goal" }, h("header", {}, h("h3", {}, goal.title), h("small", {}, since)), h("p.finish", {}, finish), h("p.news", {}, news, watches && h("span", {}, `. ${watches}`)),
+    S.unfolded.has(seen) && moves.length > 0 && h("div.moves", { key: seen }, moves.map((one, i) => h("div", { key: i }, h("small", {}, one.day), h("span", {}, one.text)))),
+    h("div.acts", {}, small(goal.next || "Go on with it", () => send(goal.next || "Go on with this goal.", []), true), moves.length > 0 && small(S.unfolded.has(seen) ? "Hide progress" : "See progress", () => unfoldEnd(seen)), small("It’s done", () => turnGoal(bot, id, "done")), h("span.grow"), button({ class: "word", onclick: () => turnGoal(bot, id, "aside") }, "Put it aside")));
+}
+
 /** A skill that the bot would like to keep. Nobody has to answer. */
 function offered({ offer, preview, replaces }) {
   const key = `offer-${offer.name}`, open = S.unfolded.has(key), long = preview.length > 6;
@@ -332,7 +357,7 @@ function foldRow(fold) {
 function turnView(turn, last) {
   const live = turn.state === "live", asks = turn.state === "asks", done = !live && !asks, steps = S.home.config.steps, key = `${turn.id}-work`;
   const shows = !done || steps === "full" || S.unfolded.has(key), end = turn.work.at(-1);
-  const helped = turn.work.some(helps_now);
+  const helped = turn.work.some(helps_now), want = goalOf(S.route.id);
   const moves = end && (end.Say || helped || end.Do?.did.state === "live");
   const work = steps === "hidden" && !done ? turn.work.filter((piece) => !piece.Do || piece.Do.did.state === "live" || piece.Do.did.tool === "told") : turn.work;
   return h("article.turn", { key: turn.id, id: turn.id, class: `${turn.state} ${helped ? "helped" : ""}` }, turn.fold && foldRow(turn.fold), mine(turn),
@@ -342,7 +367,7 @@ function turnView(turn, last) {
       done && turn.took && steps !== "full" && button({ class: "took", "aria-expanded": String(shows), onclick: () => unfold(key) }, turn.took, icon(shows ? "down" : "right", 13)),
       shows && turn.work.length > 0 && h("div.steps", {}, pieces(work)),
       live && !moves && h("div.thinks", {}, turn.work.length ? "Thinks" : `Thinks, ${lasts(S.talk?.began_ms || turn.at_ms)}`),
-      h("div.said", {}, passages(turn.answer, true, done)), done && sites(turn.sites), done && shots(turn.pictures, turn.ended_ms), done && proof(turn, last), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.plans.map(planned), done && ending(turn, last)));
+      h("div.said", {}, passages(turn.answer, true, done)), done && sites(turn.sites), done && shots(turn.pictures, turn.ended_ms), done && proof(turn, last), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.plans.map(planned), done && want?.goal.state === "offered" && want.goal.turn === turn.at_ms && !(S.edit?.kind === "goal") && wanted(want), done && ending(turn, last)));
 }
 
 // ---------- A question that waits for the person
@@ -448,12 +473,12 @@ function findBar() {
 }
 
 export function session() {
-  const talk = S.talk, turns = [...(talk?.turns ?? [])], ask = talk?.asks[0];
+  const talk = S.talk, turns = [...(talk?.turns ?? [])], ask = talk?.asks[0], goal = goalOf(S.route.id), writes = S.edit?.kind === "goal" && S.edit.id === S.route.id;
   if (S.sent && S.sent.id === S.route.id) turns.push({ id: `turn-${(talk?.from ?? 0) + turns.length}`, text: S.sent.text, files: S.sent.files, at_ms: S.sent.at_ms, work: [], answer: [], state: "live", took: "", error: "" });
   return h("div.session", { key: `session-${S.route.id}` },
     h("div.main", {}, head(),
       h("div.log", { id: "log", key: "log", class: ask ? "asked" : "", tabindex: "-1", onscroll: (event) => scrolled(event.target) }, h("div.column", {},
-        talk?.from > 0 && h("div.earlier", {}, small(`Show ${Math.min(talk.from, 30)} earlier messages`, earlier)), turns.map((turn, i) => turnView(turn, i === turns.length - 1)))),
+        talk?.from > 0 && h("div.earlier", {}, small(`Show ${Math.min(talk.from, 30)} earlier messages`, earlier)), turns.map((turn, i) => turnView(turn, i === turns.length - 1)), talk && !busy() && (writes ? goalForm() : goal && goal.goal.state !== "offered" && goalCard(goal, turns.at(-1)?.ended_ms ?? 0)))),
       findBar(),
       h("div.foot", { key: "foot" }, !S.atEnd && button({ key: "latest", class: "latest", onclick: () => { S.follow = true; render(); } }, busy() ? "Follow along" : "Latest", icon("down", 13)), ask ? [askCard(ask), !phone() && [queue(), S.typing && composer()]] : [queue(), composer()])),
     talk && (S.showChanges ? changesPanel() : pageShows() && talk.page.whose && pagePanel()));

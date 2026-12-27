@@ -1,6 +1,6 @@
 // Menus, the search over everything, and the picker for a folder. On a phone they come up from the lower edge.
 import { ago, face, focused, folderName, h, icon, small } from "/kit.js";
-import { S, act, pauseAll, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, dropPlace, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, phone, readAs, remind, render, sameChoice, saveBot, saveRules, search, setPlace, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
+import { dropGoal, goalOf, writeGoal, S, act, pauseAll, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, dropPlace, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, phone, readAs, remind, render, sameChoice, saveBot, saveRules, search, setPlace, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
 import { toolItems, whoseItems } from "/servers.js";
 import { approvalsName, approvalsNote, name } from "/talk.js";
 
@@ -101,6 +101,12 @@ function limitItems({ whose }) {
 }
 
 export const callsOf = (name) => S.home.calls.find((one) => one.name === (name || "brief"));
+/** A session can be a goal, which lasts until something is finished. */
+function goalItems(bot, id) {
+  const { state } = goalOf(id)?.goal ?? {};
+  if (!state || state === "offered") return [{ icon: "flag", title: "Keep it as a goal", act: () => { S.drawer = false; writeGoal(bot, id); } }];
+  return [state !== "done" && { icon: "flag", title: "Change the goal", act: () => { S.drawer = false; writeGoal(bot, id); } }, { icon: "flag", title: "No goal any more", act: () => dropGoal(bot, id) }].filter(Boolean);
+}
 const browserNow = (bot) => S.home.browsers.find((one) => one.name === (bot.browser || "ask"));
 /** What a bot may do in a browser of its own: the note and the name of it. */
 export const browserOf = (bot) => { const now = browserNow(bot); return now && [now.note + (bot.forgets && now.name !== "off" ? ", and forgets everything after each task" : ""), now.title]; };
@@ -139,7 +145,7 @@ const ITEMS = {
     phone() && S.route.id === id && { icon: "cpu", title: "Model", side: modelName(configOf(openBot()), configOf(openBot()).model), stays: true, act: () => { S.menu = { ...S.menu, kind: "model", whose: "bot", at: -1, search: "" }; wantAllModels(); } },
     phone() && S.route.id === id && { icon: "shield", title: "Permissions", side: approvalsName(configOf(openBot()).approvals), stays: true, act: () => { S.menu = { ...S.menu, kind: "mode", whose: "bot", at: -1 }; } },
     S.route.id === id && S.route.page === "talk" && { icon: "search", title: "Find in it", act: () => { S.drawer = false; findHere(); } },
-    { icon: "pen", title: "Rename", act: () => { S.edit = { kind: "rename", id, bot, text: info(id)?.title ?? "" }; S.drawer = phone() ? false : S.drawer; } }, { icon: "bin", title: "Delete", act: () => deleteSession(bot, id) }].filter(Boolean),
+    { icon: "pen", title: "Rename", act: () => { S.edit = { kind: "rename", id, bot, text: info(id)?.title ?? "" }; S.drawer = phone() ? false : S.drawer; } }, ...goalItems(bot, id), { icon: "bin", title: "Delete", act: () => deleteSession(bot, id) }].filter(Boolean),
   bot: ({ id }) => [!(S.route.page === "bot" && S.route.bot === id) && { icon: "gear", title: "Open its page", act: () => goPage(id) }, { icon: "copy", title: "Copy", act: () => copyBot(id) }, id !== "bloody" && { icon: "bin", title: "Delete", act: () => deleteBot(id) }].filter(Boolean),
   skills: () => {
     const bot = openBot();
@@ -235,6 +241,7 @@ function paletteItems() {
   const mode = hasModel() && S.home ? configOf(bot).approvals : "ask", todo = [
     { icon: "check", title: "Waiting on you", side: matters().length ? String(matters().length) : "", act: goWaiting }, { icon: "plus", title: "New session", side: phone() ? "" : "Alt N", act: fresh }, S.home?.paused ? { icon: "right", title: "Resume all bots", act: () => pauseAll(false) } : { icon: "clock", title: "Pause all bots", note: S.running.length ? `${S.running.length} ${S.running.length === 1 ? "works" : "work"}` : "", act: () => pauseAll(true) }, { icon: "plus", title: "New bot", act: newBot },
     S.route.page === "talk" && S.route.id && { icon: "search", title: "Find in this session", act: findHere },
+    S.route.id && goalOf(S.route.id)?.goal.state !== "done" && { icon: "flag", title: ["open", "aside"].includes(goalOf(S.route.id)?.goal.state) ? "Change the goal" : "Keep this as a goal", act: () => writeGoal(S.route.bot, S.route.id) },
     S.route.id && S.talk?.changed.length && { icon: "file", title: "See this session’s changes", act: () => { S.showChanges = true; loadChanges(); } },
     mode !== "auto" && { icon: "shield", title: `Never ask in ${bot.name}’s sessions`, act: () => setMode("bot", "auto") }, mode !== "ask" && { icon: "shield", title: `Ask first in ${bot.name}’s sessions`, act: () => setMode("bot", "ask") },
     { icon: "sun", title: dark ? "Use the light look" : "Use the dark look", act: () => setting("theme", dark ? "light" : "dark") },
@@ -248,8 +255,9 @@ function paletteItems() {
   // A guess from scattered letters helps only if the word was not said anywhere.
   const guess = S.palette.hits.length > 0;
   let said = query.length > 1 ? S.palette.hits.slice(0, 5).map((hit) => ({ group: "In your sessions", id: hit.session, icon: "search", title: `“${hit.text}”`, spans: hit.spans, note: `${info(hit.session)?.title ?? hit.title}, ${mate(hit.bot).bot.name}`, side: info(hit.session) && ago(info(hit.session).updated_ms), wide: true, act: () => goFound(hit, query) })) : [], count = 0;
+  const goals = bots().flatMap((row) => (row.goals ?? []).filter(({ goal }) => goal.state === "open" && info(goal.session)?.title !== goal.title).map(({ goal }) => ({ found: goal.title, group: "Sessions", id: `goal-${goal.session}`, icon: "flag", title: goal.title, note: row.bot.name, side: ago(info(goal.session)?.updated_ms ?? goal.made_ms), act: () => goSession(row.bot.id, goal.session) })));
   const list = [];
-  for (const item of best(S.palette, query, [...sessions, ...who, ...does])) {
+  for (const item of best(S.palette, query, [...sessions, ...goals, ...who, ...does])) {
     if (guess && item.fit.far > 4) continue;
     // What was said comes before what can be done, unless that is what was typed.
     if (item.group === "Do" && item.fit.far > 3 && !list.some((one) => one.group === "Do")) { list.push(...said); said = []; }

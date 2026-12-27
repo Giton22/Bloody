@@ -732,6 +732,8 @@ async function showPlace() {
 
 export const earlier = async () => { const log = document.getElementById("log"), below = log.scrollHeight - log.scrollTop; await loadTalk(Math.max(0, S.talk.from - 30)); requestAnimationFrame(() => requestAnimationFrame(() => (log.scrollTop = log.scrollHeight - below))); };
 export function unfold(id) { if (!S.unfolded.delete(id)) S.unfolded.add(id); S.follow = false; S.atEnd = false; render(); }
+/** Opens something at the end of a session, which stays in sight. */
+export function unfoldEnd(id) { const opens = !S.unfolded.delete(id); if (opens) S.unfolded.add(id); S.follow = opens; S.atEnd = opens; render(); }
 
 // ---------- The list of what waits
 
@@ -882,6 +884,34 @@ export async function dropPlan(plan) {
   if (!(await act("drop-plan", { bot, plan }))) return;
   loadTalk(S.talk?.from);
   if (!plan.job) tell("Left out", async () => { await act("put-plan", { bot, plan }); loadTalk(S.talk?.from); });
+}
+
+/** What a person can do with the goal of a session. */
+export const goalOf = (id) => bots().flatMap((row) => row.goals ?? []).find((one) => one.goal.session === id);
+export function writeGoal(bot, id) {
+  const one = goalOf(id)?.goal;
+  if (S.route.id !== id) goSession(bot, id);
+  S.edit = { kind: "goal", id, bot, title: one?.title || info(id)?.title || "", finish: one?.finish ?? "" };
+  S.follow = true;
+  render();
+}
+export async function beginGoal(bot, id, title, finish) {
+  try { await call("/api/do/begin-goal", { bot, session: id, goal: { title, finish } }); } catch (problem) { if (S.edit?.kind === "goal") { S.edit.problem = problem.message; render(); } else complain(problem.message); return; }
+  const was = goalOf(id)?.goal; S.edit = undefined; S.follow = true;
+  await loadHome();
+  tell(was && was.state !== "offered" ? "Goal changed" : "This is a goal now", was && was.state !== "offered" ? undefined : async () => { await act(was ? "put-goal" : "drop-goal", { bot, session: id, goal: was }); loadHome(); });
+}
+export async function turnGoal(bot, id, to) {
+  const was = goalOf(id)?.goal;
+  if (!(await act("turn-goal", { bot, session: id, text: to }))) return;
+  await loadHome();
+  tell({ done: `Finished: ${was.title}`, aside: "Put aside", open: "The goal is open again" }[to], async () => { await act("put-goal", { bot, session: id, goal: was }); loadHome(); });
+}
+export async function dropGoal(bot, id) {
+  const was = goalOf(id)?.goal;
+  if (!(await act("drop-goal", { bot, session: id }))) return;
+  await loadHome();
+  tell(was.state === "offered" ? "Left out" : "No goal any more", async () => { await act("put-goal", { bot, session: id, goal: was }); loadHome(); });
 }
 
 export async function deleteSession(bot, id) {

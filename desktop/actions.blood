@@ -24,7 +24,7 @@ pub fn complain(mut s: State, text: str) { s.toast = .Some(Toast { text: text.cl
 
 pub fn load_mates(mut s: State) needs { std.sys.Fs } {
     let mates: Vec<Mate> = []
-    for bot in bloody.list_bots(s.home) { mates.push(Mate { bot: bot.clone(), sessions: bloody.list_sessions(s.home.of(bot.id)) ?? [] }) }
+    for bot in bloody.list_bots(s.home) { mates.push(Mate { bot: bot.clone(), sessions: bloody.list_sessions(s.home.of(bot.id)) ?? [], goals: bloody.goal_views(s.home.of(bot.id), s.now_ms, s.zone_ms) }) }
     s.mates = move mates
     let known = false
     for mate in s.mates { if mate.bot.id == s.bot { known = true } }
@@ -44,7 +44,7 @@ pub fn touch(mut s: State) needs { bloody.Board } {
     if up_to_date { s.touches = bloody.Board.touches() }
 }
 
-priv fn drop_forms(mut s: State) { s.soul = .None; s.skill = .None; s.source = .None; s.gallery = .None; s.rewind = 0; s.note = .None; s.job = .None; s.new_rule = .None; s.renames = "" }
+priv fn drop_forms(mut s: State) { s.soul = .None; s.skill = .None; s.source = .None; s.gallery = .None; s.rewind = 0; s.note = .None; s.aim = .None; s.job = .None; s.new_rule = .None; s.renames = "" }
 
 priv const SHOWN: u64 = 30
 
@@ -682,6 +682,24 @@ priv fn start_note(mut s: State, move note: NoteEdit, mut cmds: ui.Cmds<Msg>, pa
     cmds.focus(note_id(s))
 }
 
+/// Keeps a session until it is finished, or says why it cannot.
+priv fn begin_goal(mut s: State, session: str, title: str, finish: str) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
+    let old: Option<bloody.Goal> = .None
+    if s.goal_in(session) is .Some(view) { old = .Some(view.goal.clone()) }
+    let bot = s.owner(session)
+    let named = if title.trim().is_empty() { if s.info(session) is .Some(info) { info.title.clone() } else { "" } } else { title.trim().clone() }
+    let wrong = bloody.begin_goal(s.home.of(bot), session, named, finish) catch { std.sys.IoError { path, .. } => "Could not write $path." }
+    if !wrong.is_empty() {
+        if s.aim is .Some(form) { s.aim = .Some(GoalForm { problem: wrong, ..form.clone() }) } else { complain(mut s, wrong) }
+        return
+    }
+    let kept = if old is .Some(goal) { goal.state != "offered" } else { false }
+    s.aim = .None
+    s.follow = true
+    load_mates(mut s)
+    if kept { tell(mut s, "Goal changed") } else { tell(mut s, "This is a goal now", .Goal { bot, session: session.clone(), was: old }) }
+}
+
 /// Which bot's notebook a note is in, "" for one that every bot reads.
 priv fn State.book_home(s: State, book: bloody.Notebook) -> bloody.Home { if book is .Own { s.own() } else { s.home.clone() } }
 
@@ -721,6 +739,7 @@ priv fn take_back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.
         },
         .Note { book, bot, text, day } => { let _ = try bloody.remember(if book is .Own { s.home.of(bot) } else { s.home.clone() }, book, text, day); load_notes(mut s); if s.page == .Talk { load_session(mut s) } },
         .Plan { bot, plan } => { let _ = try bloody.put_plan(s.home.of(bot), plan); load_session(mut s) },
+        .Goal { bot, session, was } => { let _ = try { if was is .Some(goal) { bloody.put_goal(s.home.of(bot), goal)? } else { bloody.drop_goal(s.home.of(bot), session)? } }; load_mates(mut s) },
         .Offer { bot, offer } => { let _ = try bloody.put_offer(s.home.of(bot), offer); load_session(mut s) },
         .Job { bot, job } => { let _ = try bloody.save_job(s.home.of(bot), job, bloody.local_now(), job.id); load_bot_page(mut s) },
         .Rule { rule, at } => {
@@ -766,6 +785,7 @@ priv fn back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.C
     else if s.skill is .Some(_) { s.skill = .None }
     else if !s.renames.is_empty() { s.renames = "" }
     else if s.note is .Some(_) { s.note = .None }
+    else if s.aim is .Some(_) { s.aim = .None; cmds.focus(composer_id(s)) }
     else if s.new_rule is .Some(_) { s.new_rule = .None }
     else if s.job is .Some(_) { s.job = .None }
     else if s.soul is .Some(_) { s.soul = .None }
@@ -886,7 +906,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .Tick => {
             tick(mut s, queue, looks)
             if std.mem.take(mut s.called) { if s.alerted is .Some(item) { if item.kind == "hushed" { cmds.send(.GoWaiting) } else if s.matters.any({ one => one.session == item.session }) { cmds.send(.GoSession { bot: item.bot.clone(), id: item.session.clone() }) } } }
-            if s.adrift { s.adrift = false; cmds.focus(if s.question() is .Some(_) && !s.typing { instead_id() } else if s.has_model() { composer_id(s) } else { key_id(s) }) }
+            if s.adrift { s.adrift = false; cmds.focus(if s.aim is .Some(_) && !s.live.busy { aim_id() } else if s.question() is .Some(_) && !s.typing { instead_id() } else if s.has_model() { composer_id(s) } else { key_id(s) }) }
             if s.palette || s.menu is .Some(_) { s.items = items(s) }
             return
         },
@@ -977,6 +997,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             else if s.skill is .Some(_) { cmds.send(.SaveSkill) }
             else if !s.renames.is_empty() { cmds.send(.SaveName) }
             else if s.note is .Some(_) && !(s.page == .Talk && s.composer.focused) { save_note(mut s) }
+            else if s.aim is .Some(_) && !s.composer.focused { cmds.send(.SaveGoal) }
             else if s.new_rule is .Some(_) { cmds.send(.SaveRule) }
             else if s.job is .Some(_) { cmds.send(.SaveJob) }
             else if s.page != .Settings && s.picks_model() {
@@ -1009,6 +1030,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             else if s.rewind != 0 { cmds.send(.Rewind { at: s.rewind, sure: true }) }
             else if s.skill is .Some(_) { cmds.send(.SaveSkill) }
             else if s.soul is .Some(_) { cmds.send(.SaveSoul) }
+            else if s.aim is .Some(_) && !s.composer.focused { cmds.send(.SaveGoal) }
             else if s.job is .Some(_) { cmds.send(.SaveJob) }
             else if s.page == .Waiting && !s.palette && s.menu is .None && s.renames.is_empty() { if s.reply_of(s.reply_at).trim().is_empty() { settle_top(mut s) } else { cmds.send(.Enter) } }
             // It answers only a question that the person sees.
@@ -1358,6 +1380,35 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             load_session(mut s)
             if plan.job.is_empty() { tell(mut s, "Left out", .Plan { bot: s.bot.clone(), plan: plan.clone() }) }
         },
+        .WriteGoal(id) => {
+            close_menu(mut s)
+            if s.session != id || s.page != .Talk { go_talk(mut s, s.owner(id), id, mut cmds) }
+            let old = if s.goal_in(id) is .Some(view) { view.goal.clone() } else { bloody.Goal {} }
+            let name = if s.info(id) is .Some(info) { info.title.clone() } else { "" }
+            s.aim = .Some(GoalForm { session: id.clone(), title: if old.title.is_empty() { name } else { old.title.clone() }, finish: old.finish.clone() })
+            s.follow = true
+            cmds.focus(aim_id())
+        },
+        .GoalTitle(text) => if s.aim is .Some(form) { s.aim = .Some(GoalForm { title: text, problem: "", ..form.clone() }) },
+        .GoalFinish(text) => if s.aim is .Some(form) { s.aim = .Some(GoalForm { finish: text, problem: "", ..form.clone() }) },
+        .CloseGoal => { s.aim = .None; cmds.focus(composer_id(s)) },
+        .SaveGoal => if s.aim is .Some(form) { begin_goal(mut s, form.session.clone(), form.title.clone(), form.finish.clone()); if s.aim is .None { cmds.focus(composer_id(s)) } },
+        .TakeGoal => if s.goal_in(s.session) is .Some(view) { begin_goal(mut s, s.session.clone(), view.goal.title.clone(), view.goal.finish.clone()) },
+        .TurnGoal(to) => if s.goal_in(s.session) is .Some(view) {
+            let wrong = bloody.turn_goal(s.own(), s.session, to) catch { std.sys.IoError { path, .. } => "Could not write $path." }
+            if !wrong.is_empty() { complain(mut s, wrong); return }
+            load_mates(mut s)
+            s.follow = true
+            tell(mut s, if to == "done" { "Finished: ${view.goal.title}" } else if to == "aside" { "Put aside" } else { "The goal is open again" }, .Goal { bot: s.bot.clone(), session: s.session.clone(), was: .Some(view.goal.clone()) })
+        },
+        .DropGoal(id) => if s.goal_in(id) is .Some(view) {
+            close_menu(mut s)
+            let bot = s.owner(id)
+            try { bloody.drop_goal(s.home.of(bot), id)? } catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
+            load_mates(mut s)
+            tell(mut s, if view.goal.state == "offered" { "Left out" } else { "No goal any more" }, .Goal { bot, session: id.clone(), was: .Some(view.goal.clone()) })
+        },
+        .SeeGoal(key) => { cmds.send(.Unfold(key.clone())); s.follow = !s.is_unfolded(key) },
         .Calendar(plan) => s.wants.push(.Keep { name: bloody.file_title(plan.title, ".ics"), text: bloody.calendar_file(plan, std.sys.Clock.wall()), opens: true }),
         .SaveTable(text) => s.wants.push(.Keep { name: bloody.file_title(s.title(), ".csv"), text, opens: false }),
         .AddJob => { leave_job(mut s); s.job = .Some(JobEdit {}); cmds.focus(job_id()) },
@@ -1457,7 +1508,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
 priv fn changes_something(msg: Msg) -> bool {
     match msg {
         .Unqueue { .. } | .DropEdit | .Rewind { .. } | .Fork { .. } | .GoOnWith { .. } | .UndoFile { .. } | .UndoTurn { .. } | .UndoAll | .PickModel { .. } | .PickMode { .. } | .PickFolder { .. } | .ToggleSkill { .. } => true,
-        .SaveName | .DeleteSession { .. } | .Create | .Shape { .. } | .SaveSoul | .CopyBot { .. } | .DeleteBot { .. } | .BringGone { .. } | .DropGone { .. } => true,
+        .SaveGoal | .TakeGoal | .TurnGoal { .. } | .DropGoal { .. } | .SaveName | .DeleteSession { .. } | .Create | .Shape { .. } | .SaveSoul | .CopyBot { .. } | .DeleteBot { .. } | .BringGone { .. } | .DropGone { .. } => true,
         .Reach { .. } | .SetHub { .. } | .SetPlace { .. } | .DropPlace { .. } | .SaveNote | .Forget { .. } | .SaveJob | .DeleteJob { .. } | .ToggleJob { .. } | .Connect | .Disconnect => true,
         .SaveRule | .RuleAction { .. } | .RuleFolder { .. } | .DeleteRule { .. } | .Undo => true,
         .Notify | .Theme { .. } | .TextSize { .. } | .Steps { .. } | .Motion { .. } => true,

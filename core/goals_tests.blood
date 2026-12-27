@@ -1,0 +1,71 @@
+namespace bloody
+
+
+priv fn with_session(id: str) -> Home needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home = test_home()
+    home.prepare()?
+    append_entries(home, id, [Entry { speaker: .User, at_ms: 1, text: "Get my deposit back" }])?
+    home
+}
+
+priv fn goal_call(home: Home, name: str, arguments: str) -> str needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front } {
+    let desk = Desk { home: home.clone(), workspace: "/work", base: home.clone(), session: "s-1", turn: 7, mode: "auto" }
+    try { provide { NoOthers } { run_tool(desk, genai.ToolCall { id: "c", name: name.clone(), arguments: arguments.clone() })? }.encode() } catch { Refused { why } => why }
+}
+
+test "a bot offers a goal and notes what moved, but only the person closes it" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        let home = with_session("s-1")?
+        assert goal_call(home, "note_progress", r#"{"text":"The letter is sent"}"#).contains("no goal")
+        let _ = goal_call(home, "offer_goal", r#"{"title":"Get my deposit back","finished_when":"Finished when 600 EUR arrive on the account."}"#)
+        let .Some(offered) = goal_of(home, "s-1") else { assert false; return }
+        assert offered.state == "offered" && offered.turn == 7 && offered.finish == "600 EUR arrive on the account"
+        assert goal_call(home, "note_progress", r#"{"text":"The letter is sent"}"#).contains("not open") && goal_words(.Some(offered.clone()), 0, 0) == ""
+        assert begin_goal(home, "s-1", offered.title, offered.finish)? == ""
+        let _ = goal_call(home, "note_progress", r#"{"text":"The letter is sent","next":"Draft a reminder"}"#)
+        let .Some(open) = goal_of(home, "s-1") else { assert false; return }
+        assert open.moves.len() == 1 && open.next == "Draft a reminder" && goal_words(.Some(open.clone()), open.moves[0].at_ms + 3 * DAY_MS, 0).contains("3 days ago")
+        // What stood on the button is no longer the next thing once it was pressed.
+        takes_up(home, "s-1", "Draft a reminder")
+        assert (goal_of(home, "s-1") ?? Goal {}).next == "" && goal_call(home, "offer_goal", r#"{"title":"x","finished_when":"y"}"#).contains("goal already")
+        assert turn_goal(home, "s-1", "done")? == "" && (goal_of(home, "s-1") ?? Goal {}).state == "done" && goal_call(home, "note_progress", r#"{"text":"More"}"#).contains("not open")
+        assert turn_goal(home, "s-1", "offered")? != "" && turn_goal(home, "s-9", "open")? != ""
+    }
+}
+
+priv fn seen_on(day: i64, goal: Goal) -> GoalView { goal_view(goal, day * DAY_MS, 0) }
+
+test "a goal says when nothing moved" {
+    let goal = Goal { session: "s-1", title: "Deposit", finish: "the money is there", made_ms: 10 * DAY_MS }
+
+    assert seen_on(10, goal).news == "Nothing has moved yet" && seen_on(10, goal).brief == "Finished when the money is there"
+    assert seen_on(16, goal).news == "Nothing has moved for six days" && seen_on(10, goal).since == "Since 11 January"
+    goal.moves = [Moved { at_ms: 20 * DAY_MS, text: "He promised an answer by the 20th" }]
+    assert seen_on(21, goal).news == "He promised an answer by the 20th" && seen_on(26, goal).news == "Nothing has moved for six days. He promised an answer by the 20th" && seen_on(60, goal).brief == "Nothing has moved for 40 days"
+}
+
+test "a file that is there closes a goal, and that is news" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        let home = with_session("s-1")?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/old.txt", "x")?
+        assert goal_call(home, "offer_goal", r#"{"title":"Renew","finished_when":"the policy is here","check":{"kind":"opens","path":"old.txt"}}"#).contains("true already")
+        let _ = goal_call(home, "offer_goal", r#"{"title":"Renew","finished_when":"the policy is here","check":{"kind":"opens","path":"policy.txt"}}"#)
+        std.sys.write_text("/work/policy.txt", "Policy")?
+        assert !mind_goals(home, "bloody", 5) && begin_goal(home, "s-1", "Renew", "the policy is here")? == ""
+        assert mind_goals(home, "bloody", 5) && !mind_goals(home, "bloody", 6)
+        let .Some(goal) = goal_of(home, "s-1") else { assert false; return }
+        assert goal.state == "done" && goal.proved == "policy.txt opens" && list_ended(home)[0].text == "Finished: Renew. policy.txt opens"
+    }
+}
+
+test "a bot has only a few goals at a time" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = with_session("s-0")?
+        for i in 0..GOALS_OPEN + 1 { append_entries(home, "s-$i", [Entry { speaker: .User, at_ms: 1, text: "Go" }])? }
+        for i in 0..GOALS_OPEN { assert begin_goal(home, "s-$i", "T", "f")? == "" }
+        assert begin_goal(home, "s-$GOALS_OPEN", "T", "f")?.contains("already") && begin_goal(home, "s-1", "T", "")? != ""
+        assert turn_goal(home, "s-0", "aside")? == "" && begin_goal(home, "s-$GOALS_OPEN", "T", "f")? == "" && turn_goal(home, "s-0", "open")?.contains("already")
+        assert goal_views(home, 0, 0).len() == GOALS_OPEN + 1
+    }
+}

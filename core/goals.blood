@@ -1,0 +1,245 @@
+/// A session that lasts until something is finished. The person says in plain words what "finished" means, and only
+/// they, or something that Bloody looks at itself, can close it. A bot can offer one and note what moved.
+namespace bloody
+
+/// Something that moved.
+@derive(std.Json, Eq)
+pub struct Moved { pub at_ms: i64, pub text: str }
+
+@derive(std.Json, Eq)
+pub struct Goal {
+    /// This names it, so a session has one goal at most.
+    pub session: str = "",
+    pub title: str = "",
+    /// How to tell that it is finished, such as "600 EUR arrive on the account".
+    pub finish: str = "",
+    /// "offered" by a bot, "open", "aside", or "done".
+    pub state: str = "open",
+    /// The time of the message that it was offered for.
+    pub turn: i64 = 0,
+    pub made_ms: i64 = 0,
+    /// What moved, the oldest first.
+    pub moves: Vec<Moved> = [],
+    /// What the bot could do next, such as "Draft a reminder", or "".
+    pub next: str = "",
+    /// What Bloody looks at itself, so that it can close the goal.
+    pub check: Option<Check> = .None,
+    pub ended_ms: i64 = 0,
+    /// What Bloody found when it closed it, or "" if the person did.
+    pub proved: str = "",
+}
+
+/// A line of what moved, such as "9 Dec" and "Letter to the landlord sent".
+@derive(std.Json, Eq)
+pub struct MovedView { pub day: str, pub text: str }
+
+/// A goal as a person sees it.
+@derive(std.Json, Eq)
+pub struct GoalView {
+    pub goal: Goal,
+    /// Such as "Since 2 December".
+    pub since: str,
+    /// Where it stands, in a sentence or two.
+    pub news: str,
+    /// The same for a row in a list, where there is little room.
+    pub brief: str,
+    pub moves: Vec<MovedView>,
+    /// What Bloody watches itself, or "".
+    pub watches: str,
+}
+
+/// More than a few is a list that nobody looks at.
+pub const GOALS_OPEN: u64 = 5
+priv const MOVES: u64 = 60
+priv const GOALS_KEPT: u64 = 200
+
+pub fn load_goals(home: Home) -> Vec<Goal> needs { std.sys.Fs } { std.json.decode<Vec<Goal>>(read_or_empty(home.goals_path()) ?? "") ?? [] }
+
+pub fn goal_of(home: Home, session: str) -> Option<Goal> needs { std.sys.Fs } {
+    for one in load_goals(home) { if one.session == session { return .Some(one.clone()) } }
+    .None
+}
+
+/// One sentence if this cannot be a goal, or "".
+pub fn Goal.problem(goal: Goal) -> str {
+    if goal.finish.trim().is_empty() { return "Say how you can tell that it is finished." }
+    if goal.finish.len() > 300 { return "Say it in one sentence." }
+    ""
+}
+
+/// Keeps a goal in place of the one that this session had.
+pub fn put_goal(home: Home, goal: Goal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = [one.clone() for one in load_goals(home) if one.session != goal.session]
+    all.push(goal.clone())
+    save_json(home.goals_path(), all.slice(if all.len() > GOALS_KEPT { all.len() - GOALS_KEPT } else { 0 }, all.len()))?
+}
+
+pub fn drop_goal(home: Home, session: str) needs { std.sys.Fs } fails { std.sys.IoError } { save_json(home.goals_path(), [one.clone() for one in load_goals(home) if one.session != session])? }
+
+/// One sentence if there is no room for another goal, or "".
+pub fn goals_full(home: Home, session: str) -> str needs { std.sys.Fs } {
+    let open = [one.session.clone() for one in load_goals(home) if one.state == "open" && one.session != session && has_session(home, one.session)].len()
+    if open >= GOALS_OPEN { "This bot has $GOALS_OPEN goals already. Finish one or put one aside first" } else { "" }
+}
+
+/// Makes a goal of a session, or takes one that was offered.
+pub fn begin_goal(home: Home, session: str, title: str, finish: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let old = goal_of(home, session) ?? Goal { session: session.clone() }
+    let goal = Goal { title: one_line(plain(title), 120), finish: end_dot(one_line(plain(finish), 400)), state: "open", made_ms: if old.made_ms == 0 { std.sys.Clock.wall().ns / 1000000 } else { old.made_ms }, ended_ms: 0, proved: "", ..old.clone() }
+    let wrong = goal.problem()
+    if !wrong.is_empty() { return wrong }
+    wrong = goals_full(home, session)
+    if wrong.is_empty() { put_goal(home, goal)? }
+    wrong
+}
+
+/// Opens a goal again, puts it aside or closes it, because the person says so.
+pub fn turn_goal(home: Home, session: str, state: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(goal) = goal_of(home, session) else { return "This goal is gone" }
+    if state == "open" { let full = goals_full(home, session); if !full.is_empty() { return full } }
+    if !one_of(["open", "aside", "done"][..], state) { return "There is no such state" }
+    put_goal(home, Goal { state: state.clone(), ended_ms: if state == "done" { std.sys.Clock.wall().ns / 1000000 } else { 0 }, proved: "", ..goal })?
+    ""
+}
+
+/// People write a full stop out of habit, and it stands in the middle of a sentence here.
+priv fn end_dot(text: str) -> str {
+    let clean = text.trim().clone()
+    for start in ["Finished when ", "finished when "] { if clean.starts_with(start) { clean = clean[start.len()..clean.len()].clone() } }
+    while clean.ends_with(".") { clean = clean[0..clean.len() - 1].trim().clone() }
+    clean
+}
+
+@derive(std.Json)
+priv struct GoalInput { title: str = "", finished_when: str, check: Option<Check> = .None }
+@derive(std.Json)
+priv struct ProgressInput { text: str, next: str = "" }
+
+priv fn goal_tools(open: bool) -> Vec<genai.Tool> {
+    if open { return [genai.Tool {
+        name: "note_progress", description: "Note what moved in the goal of this session, in one plain sentence for the person: something was sent, somebody answered, a date is set. Only what really happened, and nothing that is noted already. You cannot close the goal. If you think that it is finished, say so in your answer.",
+        schema: r#"{"type":"object","properties":{"text":{"type":"string","minLength":1,"maxLength":200},"next":{"type":"string","maxLength":40,"description":"What you could do next for it, as the words on a button, such as: Draft a reminder"}},"required":["text"],"additionalProperties":false}"#,
+    }] }
+    [genai.Tool {
+        name: "offer_goal", description: "Offer to keep this session as a goal, when the person wants something that takes days or needs somebody else, such as getting a deposit back. Not for work that you can finish now. They see it below your answer and decide whenever they want, so do not ask about it. With check, Bloody looks for a file itself and closes the goal once it is there.",
+        schema: r#"{"type":"object","properties":{"title":{"type":"string","maxLength":80,"description":"What they want, such as: Get my deposit back"},"finished_when":{"type":"string","maxLength":200,"description":"How they can tell, to follow the words Finished when, such as: 600 EUR arrive on the account"},"check":{"type":"object","properties":{"kind":{"type":"string","enum":["opens","text","rows","sum","files"]},"path":{"type":"string"},"text":{"type":"string"},"column":{"type":"string"},"count":{"type":"integer","minimum":0},"amount":{"type":"string"}},"required":["kind","path"],"additionalProperties":false,"description":"Like one of check_work"}},"required":["title","finished_when"],"additionalProperties":false}"#,
+    }]
+}
+
+priv fn offer_goal(desk: Desk, input: GoalInput) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front } fails { Refused } {
+    let home = if desk.base.root.is_empty() { desk.home.clone() } else { desk.base.clone() }
+    if goal_of(home, desk.session) is .Some(old) { if old.state != "offered" { fail Refused { why: "This session is a goal already, or was one." } } }
+    let goal = Goal { session: desk.session.clone(), turn: desk.turn, state: "offered", title: one_line(plain(input.title), 120), finish: end_dot(one_line(plain(input.finished_when), 400)) }
+    let wrong = goal.problem()
+    if !wrong.is_empty() { fail Refused { why: wrong } }
+    if input.check is .Some(check) {
+        let path = permit_read(desk, if check.kind == "files" { "list_files" } else { "read_file" }, desk.full(check.path))?
+        let whole = Check { path, ..check.clone() }
+        if look_into(home, whole).state == "right" { fail Refused { why: "This check is true already, so it would close the goal at once. Take another one, or none." } }
+        goal.check = .Some(whole)
+    }
+    put_goal(home, goal) catch { std.sys.IoError { path, .. } => fail Refused { why: "Could not write $path." } }
+}
+
+priv fn note_progress(desk: Desk, input: ProgressInput) needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
+    let home = if desk.base.root.is_empty() { desk.home.clone() } else { desk.base.clone() }
+    let .Some(goal) = goal_of(home, desk.session) else { fail Refused { why: "This session has no goal." } }
+    if goal.state != "open" { fail Refused { why: "This goal is not open." } }
+    let text = cover(one_line(plain(input.text), 200), desk.secrets)
+    if text.is_empty() { fail Refused { why: "Say what moved." } }
+    if !goal.moves.any({ one => one.text == text }) { goal.moves.push(Moved { at_ms: std.sys.Clock.wall().ns / 1000000, text }) }
+    if goal.moves.len() > MOVES { goal.moves = goal.moves.slice(goal.moves.len() - MOVES, goal.moves.len()) }
+    goal.next = one_line(plain(input.next), 40)
+    put_goal(home, goal) catch { std.sys.IoError { path, .. } => fail Refused { why: "Could not write $path." } }
+}
+
+/// What the bot has to know about the goal of its session, or "".
+priv fn goal_words(goal: Option<Goal>, now_ms: i64, zone: i64) -> str {
+    let .Some(one) = goal else { return "" }
+    if one.state != "open" { return "" }
+    let text = "\n\n# The goal of this session\n${one.title}. It is finished when ${one.finish}. Only the person${if one.check.is_some() { " or Bloody" } else { "" }} can close it. Keep it in mind, and note with note_progress when something moved."
+    for step in one.moves.slice(if one.moves.len() > 12 { one.moves.len() - 12 } else { 0 }, one.moves.len()) { text.push("\n- ${day_short(step.at_ms, zone)}: ${step.text}") }
+    if one.moves.is_empty() { text.push("\nNothing is noted yet.") }
+    else { text.push("\nThe last of this was ${days_since(one.moves[one.moves.len() - 1].at_ms, now_ms, zone)} days ago.") }
+    text
+}
+
+/// The bot takes up what stood on the button, so that is no longer the next thing.
+priv fn takes_up(home: Home, session: str, text: str) needs { std.sys.Fs } {
+    if goal_of(home, session) is .Some(goal) { if !goal.next.is_empty() && goal.next == text.trim() { let _ = try put_goal(home, Goal { next: "", ..goal.clone() }) } }
+}
+
+/// Closes every open goal whose check came true, and says so in the list of what waits.
+pub fn mind_goals(home: Home, bot: str, now_ms: i64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let closed = false
+    for goal in load_goals(home) {
+        if goal.state != "open" || !has_session(home, goal.session) { continue }
+        let .Some(check) = goal.check else { continue }
+        let proof = look_into(home, check)
+        if proof.state != "right" { continue }
+        if (try put_goal(home, Goal { state: "done", ended_ms: now_ms, proved: proof.text.clone(), next: "", ..goal.clone() })) is .Err(_) { continue }
+        keep_ended(home, Ended { bot: bot.clone(), session: goal.session.clone(), at_ms: now_ms, kind: "done", text: "Finished: ${goal.title}. ${proof.text}", by_itself: true })
+        closed = true
+    }
+    closed
+}
+
+priv fn days_since(then_ms: i64, now_ms: i64, zone: i64) -> i64 { (now_ms + zone) / 86400000 - (then_ms + zone) / 86400000 }
+
+priv const SMALL_NUMBERS: [str; 13] = ["no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"]
+
+/// "9 Dec"
+priv fn day_short(ms: i64, zone: i64) -> str {
+    let date = std.time.civil_from_days(std.num.clamp((ms + zone) / 86400000, 0, 1000000))
+    "${date.day.to_u64()} ${std.time.month_short(date.month)}"
+}
+
+priv fn day_long(ms: i64, zone: i64) -> str {
+    let date = std.time.civil_from_days(std.num.clamp((ms + zone) / 86400000, 0, 1000000))
+    "${date.day.to_u64()} ${std.time.month_long(date.month)}"
+}
+
+pub fn goal_view(goal: Goal, now_ms: i64, zone: i64) -> GoalView {
+    let last = if goal.moves.is_empty() { "" } else { goal.moves[goal.moves.len() - 1].text.clone() }
+    let since = days_since(if goal.moves.is_empty() { goal.made_ms } else { goal.moves[goal.moves.len() - 1].at_ms }, now_ms, zone)
+    let still = if since < 2 { "" } else { "Nothing has moved for ${if since < 13 { SMALL_NUMBERS[since.to_u64()].clone() } else { "$since" }} days" }
+    let news = if goal.state == "done" { if goal.proved.is_empty() { "You closed it" } else { "${goal.proved}, so Bloody closed it" } }
+        else if last.is_empty() { if still.is_empty() { "Nothing has moved yet" } else { still.clone() } }
+        else if still.is_empty() { last.clone() } else { "$still. $last" }
+    GoalView {
+        goal: goal.clone(), news, since: if goal.state == "done" { "Finished on ${day_long(goal.ended_ms, zone)}" } else if goal.state == "aside" { "Put aside" } else { "Since ${day_long(goal.made_ms, zone)}" }
+        brief: if !still.is_empty() { still.clone() } else if last.is_empty() { "Finished when ${goal.finish}" } else { last.clone() }
+        moves: [MovedView { day: day_short(step.at_ms, zone), text: step.text.clone() } for step in goal.moves]
+        watches: if goal.check is .Some(check) { watch_words(check) } else { "" }
+    }
+}
+
+/// What Bloody waits for, such as "Bloody closes it once policy.pdf is there".
+priv fn watch_words(check: Check) -> str {
+    let name = name_of(check.path)
+    let what = match check.kind { "text" => "“${one_line(check.text, 60)}” is in $name", "rows" => if check.count is .Some(count) { "$name has $count rows" } else { "$name has rows" }, "sum" => "${check.column} in $name adds up to ${check.amount}", "files" => if check.count is .Some(count) { "$name has $count files" } else { "there is a file in $name" }, _ => "$name is there" }
+    "Bloody looks itself, and closes it once $what"
+}
+
+/// The goals of a bot that the window and the browser show, the one that waits longest first.
+pub fn goal_views(home: Home, now_ms: i64, zone: i64) -> Vec<GoalView> needs { std.sys.Fs } {
+    let list = [goal_view(one, now_ms, zone) for one in load_goals(home) if has_session(home, one.session)]
+    list.sort_by { a, b => moved_ms(a.goal).cmp(moved_ms(b.goal)) }
+    list
+}
+
+priv fn moved_ms(goal: Goal) -> i64 { if goal.moves.is_empty() { goal.made_ms } else { goal.moves[goal.moves.len() - 1].at_ms } }
+
+priv const GOALS_EVERY_MS: u64 = 60000
+
+/// Looks now and then whether a goal came true, until the board closes. Start one.
+pub fn keep_goals(home: Home) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Board } {
+    let waited: u64 = GOALS_EVERY_MS - 5000
+    while !Board.closing() {
+        std.sys.Clock.sleep(std.time.millis(500))
+        waited += 500
+        if waited < GOALS_EVERY_MS { continue }
+        waited = 0
+        for bot in list_bots(home) { if mind_goals(home.of(bot.id), bot.id, std.sys.Clock.wall().ns / 1000000) { Board.touch() } }
+    }
+}
