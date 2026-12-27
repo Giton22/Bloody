@@ -89,6 +89,8 @@ priv struct Slot {
     grants: Vec<Grant> = [],
     keys: Vec<KeyRuling> = [],
     stop: bool = false,
+    /// The branches of helpers that the person stopped.
+    cut: Vec<str> = [],
 }
 
 /// Work that waits for a helper.
@@ -154,6 +156,9 @@ pub shareable service Board {
     fn waiting() -> Vec<Held>
     fn stop(session: str)
     fn stopping(session: str) -> bool
+    /// Stops one helper, whose step is `branch`. The turn goes on without it. False if it does not work any more.
+    fn stop_help(session: str, branch: str) -> bool
+    fn help_stopped(session: str, branch: str) -> bool
     fn view(session: str) -> LiveView
     fn running() -> Vec<Running>
     fn tell(bot: str, session: str, kind: str, text: str)
@@ -217,6 +222,7 @@ pub layer Board.Memory: Board {
             slot.view = LiveView { busy: next is .Some(_), began_ms: if next is .Some(_) { now_ms } else { 0 }, queue: move left, error: error.clone() }
             slot.answers = Map.new()
             slot.stop = false
+            slot.cut = []
             s.slots.insert(session.clone(), move slot)
             next
         }
@@ -397,6 +403,23 @@ pub layer Board.Memory: Board {
     fn stopping(session: str) -> bool {
         state.with { s => s.closing || (if s.slots.get_view(session) is .Some(slot) { slot.stop } else { false }) }
     }
+    fn stop_help(session: str, branch: str) -> bool {
+        state.with { mut s =>
+            let slot = s.slots.get(session) ?? Slot {}
+            let works = slot.view.steps.any({ step => step.id == branch && step.name == HELP && !step.over })
+            if works {
+                slot.cut.push(branch.clone())
+                let left: Vec<Approval> = []
+                for open in slot.view.asks { if open.question.branch == branch { slot.answers.insert(open.id, Verdict { allow: false }) } else { left.push(open.clone()) } }
+                slot.view.asks = move left
+                s.slots.insert(session.clone(), move slot)
+            }
+            works
+        }
+    }
+    fn help_stopped(session: str, branch: str) -> bool {
+        state.with { s => if s.slots.get_view(session) is .Some(slot) { slot.cut.contains(branch) } else { false } }
+    }
     fn view(session: str) -> LiveView {
         state.with { s => if s.slots.get_view(session) is .Some(slot) { slot.view.clone() } else { LiveView {} } }
     }
@@ -410,7 +433,7 @@ pub layer Board.Memory: Board {
                     for step in slot.view.steps {
                         if step.name != HELP || step.over { continue }
                         let asks = ""
-                        for open in slot.view.asks { if open.question.bot == step.bot && asks.is_empty() { asks = open.question.title.clone() } }
+                        for open in slot.view.asks { if open.question.branch == step.id && asks.is_empty() { asks = open.question.title.clone() } }
                         found.push(Running { bot: step.bot.clone(), session: session.clone(), asks, began_ms: step.at_ms, helps: true })
                     }
                 }
@@ -474,6 +497,7 @@ pub layer Board.Memory: Board {
 pub layer BoardFront(bot: str, session: str): Front needs { Board, std.sys.Clock } {
     fn approve(question: Question) -> Verdict {
         if Board.granted(session, question) { return Verdict { allow: true } }
+        if !question.branch.is_empty() && Board.help_stopped(session, question.branch) { return Verdict { allow: false } }
         let id = Board.ask(session, Question { why: plain(question.why), detail: plain(question.detail), ..question.clone() })
         Board.tell(bot, session, "asks", question.title)
         // The person may take an hour. Somebody else can work in the meantime.
@@ -493,7 +517,7 @@ pub layer BoardFront(bot: str, session: str): Front needs { Board, std.sys.Clock
     fn on_text(branch: str, delta: str) { Board.add_text(session, branch, delta, std.sys.Clock.wall().ns / 1000000) }
     fn on_step(branch: str, step: Step) { Board.add_step(session, branch, step, std.sys.Clock.wall().ns / 1000000) }
     fn on_tokens(input: u64, output: u64) { Board.add_tokens(session, input, output) }
-    fn cancelled() -> bool { Board.stopping(session) }
+    fn cancelled(branch: str) -> bool { Board.stopping(session) || (!branch.is_empty() && Board.help_stopped(session, branch)) }
     fn key_ruling(mark: str, to: str, fresh: bool) -> Option<bool> { Board.key_ruling(session, mark, to, fresh) }
     fn rule_key(mark: str, to: str, yes: bool) { Board.rule_key(session, mark, to, yes) }
 }

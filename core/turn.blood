@@ -30,11 +30,11 @@ priv layer Relay(branch: str): genai.Observer needs { Front } {
     fn on_event(event: genai.Event) fails { genai.Error } {
         if event is .Delta(text) { Front.on_text(branch, text) }
     }
-    fn cancelled() -> bool { Front.cancelled() }
+    fn cancelled() -> bool { Front.cancelled(branch) }
 }
 
-priv layer Watch: genai.Middleware needs { Front } {
-    fn cancelled() -> bool { Front.cancelled() }
+priv layer Watch(branch: str): genai.Middleware needs { Front } {
+    fn cancelled() -> bool { Front.cancelled(branch) }
 }
 
 /// One request from a person, or from a job.
@@ -204,8 +204,8 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
     let bot = load_bot(home) ?? Bot { name: "Bloody" }
     let others = [other.clone() for other in list_bots(home) if other.id != bot.id]
     let system = sift_all(desk, system_prompt(home, bot, turn.workspace, local_now(), others, desk.terms)?, "your notes and instructions", false)
-    if Front.cancelled() { fail .Cancelled }
-    let run = provide { DeskTools(desk), Watch } { genai.stream_agent(model, history, agent_options(home, config, turn.session, system, true))? }
+    if Front.cancelled("") { fail .Cancelled }
+    let run = provide { DeskTools(desk), Watch("") } { genai.stream_agent(model, history, agent_options(home, config, turn.session, system, true))? }
     Front.on_tokens(run.input_tokens, run.output_tokens)
     check_run(run)?
     append_entries(home, turn.session, from_messages(run.history, history.len(), std.sys.Clock.wall().ns / 1000000))?
@@ -273,7 +273,7 @@ priv fn help_once(home: Home, desk: Desk, id: str, errand: Errand) -> str
         }
         let ask: Vec<genai.Message> = [genai.Message { role: .User, text: sift_all(inner, errand.task, "the task for ${bot.name}", true) }]
         let options = agent_options(home, config, desk.session, sift_all(inner, system, "your notes and instructions", false), false)
-        let run = provide { Relay(id.clone()), NoOthers } { provide { genai.StreamCurl, DeskTools(inner), Watch } { genai.stream_agent(model, ask, options)? } }
+        let run = provide { Relay(id.clone()), NoOthers } { provide { genai.StreamCurl, DeskTools(inner), Watch(id.clone()) } { genai.stream_agent(model, ask, options)? } }
         Front.on_tokens(run.input_tokens, run.output_tokens)
         check_run(run)?
         answer_in(run)
@@ -282,11 +282,13 @@ priv fn help_once(home: Home, desk: Desk, id: str, errand: Errand) -> str
         std.sys.IoError { path, .. } => { step.failed = true; "Could not use $path." },
         e => { step.failed = true; explain_error(e) },
     }
+    // Stopping can look like any other failure to the code that was interrupted.
+    let stopped = step.failed && Front.cancelled(id)
     step.over = true
     step.ms = std.num.max(std.sys.Clock.wall().ns / 1000000 - start, 0).to_u64()
-    if step.failed { step.output = answer.clone() }
+    if step.failed { step.output = if stopped { STOPPED } else { answer.clone() } }
     Front.on_step("", step)
-    answer
+    if stopped { "The person stopped this. Go on without it, and do not give it to another bot." } else { answer }
 }
 
 /// The settings with the model for short jobs in place of the other one, or `.None` if nobody chose one.

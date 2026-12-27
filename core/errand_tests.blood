@@ -1,0 +1,48 @@
+namespace bloody
+
+test "one helper can be stopped while the others go on" {
+    provide { Board.Memory } {
+        let _ = Board.begin("bloody", "a", 0)
+        for id in ["c-0", "c-1"] { Board.add_step("a", "", Step { id: id.clone(), name: HELP.clone(), bot: "scout" }, 1) }
+        let first = Board.ask("a", Question { title: "One?", tool: "run_command", bot: "scout", branch: "c-0" })
+        let second = Board.ask("a", Question { title: "Two?", tool: "run_command", bot: "scout", branch: "c-1" })
+        assert Board.running()[1].asks == "One?" && Board.running()[2].asks == "Two?"
+        assert !Board.stop_help("a", "x") && Board.stop_help("a", "c-0")
+        // Its question is answered with a no, and the other one still waits.
+        assert Board.answered("a", first) == .Some(Verdict { allow: false }) && Board.answered("a", second) is .None && Board.view("a").asks.len() == 1
+        assert Board.help_stopped("a", "c-0") && !Board.help_stopped("a", "c-1") && !Board.stopping("a")
+        Board.add_step("a", "", Step { id: "c-0", name: HELP.clone(), bot: "scout", failed: true, over: true, output: STOPPED.clone() }, 2)
+        assert !Board.stop_help("a", "c-0")
+        assert pieces_of(Board.view("a").steps, true, [], "")[0] is .Help { state, goes_on, pieces, .. } && state == "stopped" && !goes_on && pieces.is_empty()
+        // The next turn begins without any of it.
+        let _ = Board.finish("a", "", false, 3)
+        assert !Board.help_stopped("a", "c-0")
+    }
+}
+
+test "the person goes on with a bot that helped" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = test_home()
+        home.prepare()?
+        let _ = make_bot(home, Bot { name: "Scout" }, "Look.", 1)?
+        let task = "Find out why.\nThen write it down."
+        let done = Step { id: "call-1", name: HELP.clone(), bot: "scout", label: "Find out why. Then write it down.", at_ms: 1766700000000, ms: 41000, over: true
+            inner: [Step { id: "r", name: "read_file", label: "a", over: true }, Step { id: "t", text: "It was the cache.", over: true }] }
+        append_entries(home, "s-1", [
+            Entry { speaker: .User, at_ms: 5, text: "Ask Scout", folder: "/work" },
+            Entry { speaker: .Agent, at_ms: 6, calls: [SavedCall { id: "call", name: "ask_bots", arguments: "{\"errands\":[{\"bot\":\"Patch\",\"task\":\"x\"},{\"bot\":\"Scout\",\"task\":\"Find out why.\\nThen write it down.\"}]}" }] },
+            Entry { speaker: .Note, at_ms: 7, end: .Some(TurnEnd { steps: [done.clone(), Step { id: "call-2", failed: true, output: STOPPED.clone(), ..done.clone() }] }) },
+            Entry { speaker: .Note, terms: .Some(Terms { brief: true }) },
+        ])?
+        let made = go_on_with(home, "s-1", "call-1", "scout")?
+        let own = home.of("scout")
+        let entries = load_entries(own, made)?
+        assert made.starts_with("20251225-220000-") && valid_session_id(made) && terms_of(entries).brief
+        let turn = turn_views(entries, LiveView {})[0].clone()
+        assert turn.text == task && turn.asked_by == home.bot_id() && turn.answer_text == "It was the cache." && turn.took == "Worked for 41s, 1 step" && describe(made, entries).folder == "/work"
+        // A second time it is the same session, with whatever came since.
+        append_entries(own, made, [Entry { speaker: .User, at_ms: 9, text: "And now?" }])?
+        assert go_on_with(home, "s-1", "call-1", "scout")? == made && load_entries(own, made)?.len() == entries.len() + 1
+        assert go_on_with(home, "s-1", "call-2", "scout")? == "" && go_on_with(home, "s-1", "call-1", "nobody")? == ""
+    }
+}

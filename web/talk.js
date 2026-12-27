@@ -1,6 +1,6 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ago, agoWords, area, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
-import { S, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, suggest, terms, takeOffer, openSource, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
+import { S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, suggest, terms, takeOffer, openSource, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
 import { isShown, shot, shots } from "/shown.js";
@@ -59,9 +59,12 @@ function pickFiles() {
   field.click();
 }
 
+/** What was written about lines of the changes, where it is about to be sent. */
+const remarkChips = () => S.remarks.length > 0 && h("div.files", { key: "remarks" }, S.remarks.map((one) => { const place = `${one.label.split("/").pop()}:${one.line}`; return h("div.file.open.about-line", { key: `${one.path}:${one.mark}${one.line}` }, button({ class: "place", title: `${one.label}:${one.line}`, onclick: () => startRemark(one) }, icon("pen", 13), h("code.cut", {}, place), h("span.cut", {}, one.text.trim())), iconButton("x", `Leave out the remark about ${place}`, () => dropRemark(one), 12, "tiny")); }));
+
 function composer(tall) {
   const bot = openBot(), config = configOf(bot), works = busy(), narrow = phone(), slim = narrow && S.route.id;
-  const ready = Boolean(S.text.trim() || S.files.length);
+  const said = !asksAboutLines() && remarkChips(), ready = Boolean(S.text.trim() || S.files.length || said);
   const hint = works ? (narrow ? "Add something for after" : "Add something for when this is done") : S.route.id ? `Reply to ${bot.name}` : narrow ? `Ask ${bot.name}` : `Ask ${bot.name} to do something`;
   const round = works && !ready
     ? button({ class: "round lit", "aria-label": "Stop", title: "Stop, Esc", onclick: stop }, h("i.square"))
@@ -70,8 +73,8 @@ function composer(tall) {
   const redo = S.redo && h("div.redo", { key: "redo" }, icon("pen", 14), h("span.cut.grow", {}, S.redo.waited ? "Changes a message that waits" : S.redo.says), button({ class: "small", onclick: cancelRedo }, "Cancel", !narrow && !S.talk?.asks.length && h("kbd", {}, "Esc")));
   const now = terms(), kept = (now.brief || now.no_notes) && !S.redo && h("div.redo", { key: "terms" }, icon("shield", 14), h("span.cut.grow", {}, now.brief ? (now.no_notes ? "Keeps nothing, and memory is left out" : narrow ? "Gone when you leave it" : "Keeps nothing, gone when you leave it") : "Memory is left out"), button({ class: "small", onclick: (event) => openMenu(event, { kind: "goes" }) }, "Change"));
   // On a phone one line is enough until somebody types more than that.
-  if (slim) return h("div.composer.slim", { key: "composer" }, redo, kept, fileChips(S.files, true), h("div.one", {}, iconButton("clip", "Attach", pickFiles, 20), write, round));
-  return h("div.composer", { key: "composer", onclick: (event) => { if (event.target === event.currentTarget) focusWrite(); } }, redo, kept, fileChips(S.files, true), write,
+  if (slim) return h("div.composer.slim", { key: "composer" }, redo, kept, said, fileChips(S.files, true), h("div.one", {}, iconButton("clip", "Attach", pickFiles, 20), write, round));
+  return h("div.composer", { key: "composer", onclick: (event) => { if (event.target === event.currentTarget) focusWrite(); } }, redo, kept, said, fileChips(S.files, true), write,
     h("div.tools", { key: "tools" },
       chip("clip", narrow ? "" : "Attach", pickFiles, false, "plain"),
       chip("folder", folderName(S.folder), (event) => openMenu(event, { kind: "folder" })),
@@ -208,17 +211,19 @@ function did(one) {
   ];
 }
 
-function help(one, last) {
+/** `place` says where it stands: "end" is the last bot that works, and "past" comes below it. */
+function help(one, place) {
   const who = mate(one.bot).bot, live = one.state === "live" || one.state === "asks", folded = !live && !S.unfolded.has(one.id);
-  const mood = { live: "live", asks: "asks", failed: "stuck" }[one.state] ?? "done", end = one.pieces.at(-1), result = !live && end?.Say;
-  return h("div.help", { key: one.id, class: `${live ? "live" : ""} ${last ? "last" : ""}` },
+  const mood = { live: "live", asks: "asks", failed: "stuck", stopped: "idle" }[one.state] ?? "done", end = one.pieces.at(-1), result = !live && end?.Say;
+  return h("div.help", { key: one.id, class: `${live ? "live" : ""} ${place}` },
     live && h("svg.branch", { width: 40, height: 40, viewBox: "0 0 40 40", "aria-hidden": "true", html: '<path d="M3 0V14A18 18 0 0 0 21 32H34" stroke-width="6"/>' }),
     h("div.who-face", {}, face(who.shape, 34, mood)),
-    button({ class: "help-head", "aria-expanded": String(!folded), onclick: () => unfold(one.id) }, h("b", {}, who.name), h("span.cut.grow", {}, one.task), !live && icon(folded ? "right" : "down", 13), h("small", {}, live ? lasts(one.at_ms) : one.time)),
-    live ? pieces(one.pieces) : [!folded && pieces(result ? one.pieces.slice(0, -1) : one.pieces), result && h("div.result.said", {}, passages(folded ? result.passages.slice(0, 6) : result.passages))]);
+    h("div.help-row", {}, button({ class: "help-head", "aria-expanded": String(!folded), onclick: () => unfold(one.id) }, h("b", {}, who.name), h("span.cut.grow", {}, one.task), !live && icon(folded ? "right" : "down", 13), h("small", {}, live ? lasts(one.at_ms) : one.state === "stopped" ? `Stopped after ${one.time}` : one.time)), live && button({ class: "word", "aria-label": `Stop ${who.name}`, onclick: () => stopHelp(one.id) }, "Stop")),
+    live ? pieces(one.pieces) : [!folded && pieces(result ? one.pieces.slice(0, -1) : one.pieces), result && h("div.result.said", {}, passages(folded ? result.passages.slice(0, 6) : result.passages)), one.goes_on && h("div.acts", {}, small(`Continue with ${who.name}`, () => goOnWith(one.id, one.bot)))]);
 }
 
-const pieces = (list) => list.map((piece, i) => piece.Say ? h("div.said", { key: piece.Say.id }, passages(piece.Say.passages)) : piece.Do ? did(piece.Do.did) : help(piece.Help, i === list.length - 1));
+const helps_now = (piece) => piece.Help?.state === "live" || piece.Help?.state === "asks";
+const pieces = (list, end = list.findLastIndex(helps_now)) => list.map((piece, i) => piece.Say ? h("div.said", { key: piece.Say.id }, passages(piece.Say.passages)) : piece.Do ? did(piece.Do.did) : help(piece.Help, end < 0 || i < end ? "" : i === end ? "end" : "past"));
 
 /** A message with the bots that it names. */
 function named(text) {
@@ -235,7 +240,7 @@ function mine(turn) {
   const free = !busy(), tool = (name, text, does) => button({ class: "tool", onclick: () => { S.tapped = ""; does(turn); } }, icon(name, 14), text);
   // A mouse finds these by moving over the message, a finger by a tap on it.
   const tools = turn.at_ms > 0 && (free || !S.sent) && h("div.tools-of", { role: "group", "aria-label": "This message" }, free && tool("pen", "Edit", edit), free && tool("undo", "Rewind to here", (one) => rewind(one)), tool("fork", "Fork from here", fork));
-  return h("div.mine", { class: S.tapped === turn.id ? "tapped" : "", onclick: (event) => { if (matchMedia("(hover: none)").matches && !event.target.closest("button, a")) { S.tapped = S.tapped === turn.id ? "" : turn.id; render(); } } }, turn.by_itself && h("small", {}, "Did this by itself"), sentShots(turn.files.filter(isShown)), fileChips(turn.files.filter((file) => !isShown(file))), h("div.bubble", {}, h("div", { class: long && !open ? "folded" : "" }, turn.said?.length ? spans(turn.said) : named(turn.text)), long && !open && button({ class: "word", onclick: () => unfold(turn.id) }, "Show all of it")), tools);
+  return h("div.mine", { class: S.tapped === turn.id ? "tapped" : "", onclick: (event) => { if (matchMedia("(hover: none)").matches && !event.target.closest("button, a")) { S.tapped = S.tapped === turn.id ? "" : turn.id; render(); } } }, turn.by_itself && h("small", {}, "Did this by itself"), turn.asked_by && h("small", {}, `Asked by ${mate(turn.asked_by).bot.name}`), sentShots(turn.files.filter(isShown)), fileChips(turn.files.filter((file) => !isShown(file))), h("div.bubble", {}, h("div", { class: long && !open ? "folded" : "" }, turn.said?.length ? spans(turn.said) : named(turn.text)), long && !open && button({ class: "word", onclick: () => unfold(turn.id) }, "Show all of it")), tools);
 }
 
 /** The way back from what one turn changed, if it changed something. */
@@ -295,7 +300,7 @@ function foldRow(fold) {
 function turnView(turn, last) {
   const live = turn.state === "live", asks = turn.state === "asks", done = !live && !asks, steps = S.home.config.steps, key = `${turn.id}-work`;
   const shows = !done || steps === "full" || S.unfolded.has(key), end = turn.work.at(-1);
-  const helped = end?.Help && (end.Help.state === "live" || end.Help.state === "asks");
+  const helped = turn.work.some(helps_now);
   const moves = end && (end.Say || helped || end.Do?.did.state === "live");
   const work = steps === "hidden" && !done ? turn.work.filter((piece) => !piece.Do || piece.Do.did.state === "live") : turn.work;
   return h("article.turn", { key: turn.id, id: turn.id, class: `${turn.state} ${helped ? "helped" : ""}` }, turn.fold && foldRow(turn.fold), mine(turn),
@@ -323,19 +328,33 @@ function askCard(ask) {
   // To try one is a step on the way, and the others are for those who look for them.
   const ways = q.ways.map((way) => button({ key: way.choice, class: way.choice === "one" ? "big" : "always", onclick: () => decide(ask.id, way.choice) }, way.label));
   const always = offers && button({ class: "always", onclick: (event) => openMenu(event, { kind: "always", ask }) }, "Always allow", icon("down", 13));
-  const instead = q.kind !== "key" && h("form.instead", { onsubmit: (event) => { event.preventDefault(); if (S.instead.trim()) decide(ask.id, "no"); } }, h("input", { id: "instead", value: S.instead, placeholder: q.other || "Or say what to do instead", "aria-label": "Say what to do instead", autocomplete: "off", enterkeyhint: "send", oninput: (event) => { S.instead = event.target.value; render(); } }), S.instead.trim() ? button({ class: "small main", onclick: () => decide(ask.id, "no") }, "Tell it") : !narrow && h("kbd", {}, "Enter"));
+  const instead = q.kind !== "key" && [asksAboutLines() && remarkChips(), h("form.instead", { onsubmit: (event) => { event.preventDefault(); if (saysInstead()) decide(ask.id, "no"); } }, h("input", { id: "instead", value: S.instead, placeholder: q.other || "Or say what to do instead", "aria-label": "Say what to do instead", autocomplete: "off", enterkeyhint: "send", oninput: (event) => { S.instead = event.target.value; render(); } }), saysInstead() ? button({ class: "small main", onclick: () => decide(ask.id, "no") }, "Tell it") : !narrow && h("kbd", {}, "Enter"))];
   return h("section.ask", { key: `ask-${ask.id}`, "aria-label": q.title }, !q.bot && h("i.thread"), h("div.asker", {}, face(who.shape, narrow ? 48 : 36, "asks")),
     h("h2", {}, h("span.grow", {}, q.bot ? `${who.name}: ${q.title}` : q.title), S.talk.asks.length > 1 && h("small", {}, `1 of ${S.talk.asks.length}`)), q.why && h("p", {}, q.why),
     q.items.length ? itemList(q) : q.detail && !diff && h("pre", {}, q.detail), inside && diffView(q.diff),
     h("div.facts", {}, diff ? [h("span.add", {}, `+${q.diff.added}`), q.diff.removed > 0 && h("span.del", {}, `−${q.diff.removed}`), S.showChanges && !inside ? "Shown on the right" : button({ class: "word", onclick: () => { S.showChanges = true; S.file = ""; loadChanges(); render(); } }, inside ? "Show it larger" : "Show the change")]
       : [q.sum && h("span.sum", {}, q.sum), q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), q.note && h("span", {}, icon("undo", 14), q.note), run && h("span", {}, icon("term", 14), `${q.shell}${q.timeout_s ? `, stops after ${span(q.timeout_s)}` : ""}`)], q.because && h("span.because", {}, icon("shield", 14), q.because)),
     narrow ? [h("div.acts", {}, button({ class: "big", onclick: () => decide(ask.id, "no") }, no), button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes)), ways, always, instead]
-      : [h("div.acts", {}, button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes, !S.instead.trim() && h("kbd", {}, "Ctrl Enter")), ways.filter((_, i) => q.ways[i].choice === "one"), button({ class: "big", onclick: () => decide(ask.id, "no") }, no, h("kbd", {}, "Esc")), h("span.grow"), ways.filter((_, i) => q.ways[i].choice !== "one"), always), instead]);
+      : [h("div.acts", {}, button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes, !saysInstead() && h("kbd", {}, "Ctrl Enter")), ways.filter((_, i) => q.ways[i].choice === "one"), button({ class: "big", onclick: () => decide(ask.id, "no") }, no, h("kbd", {}, "Esc")), h("span.grow"), ways.filter((_, i) => q.ways[i].choice !== "one"), always), instead]);
 }
 
 // ---------- The files that a session changed
 
-export const diffView = (diff) => h("div.diff", {}, h("div", {}, diff.lines.map((line) => line.mark === "…" ? h("div.gap", {}, "…") : h("div", { class: line.mark === "+" ? "add" : line.mark === "-" ? "del" : "" }, h("i", {}, line.line || ""), h("b", {}, line.mark === "-" ? "−" : line.mark), h("span", {}, line.text)))));
+/** With `about`, the person can say something about each line. */
+export const diffView = (diff, about) => h("div.diff", { class: about ? "talks" : "" }, about && h("p.tip", {}, "Tap a line to say something about it"), h("div", {}, diff.lines.map((line) => {
+  if (line.mark === "…") return h("div.gap", {}, "…");
+  const here = about && line.line > 0 && { path: about.path, label: about.label, line: line.line, mark: line.mark, code: line.text };
+  // Who selects text does not want to write.
+  const row = h("div", { class: line.mark === "+" ? "add" : line.mark === "-" ? "del" : "", onclick: here ? () => { if (getSelection().isCollapsed) startRemark(here); } : undefined }, h("i", {}, line.line || ""), h("b", {}, line.mark === "-" ? "−" : line.mark), h("span", {}, line.text), here && h("em", { "aria-hidden": "true" }, "Comment"));
+  return here ? [row, remarkRow(here)] : row;
+})));
+
+/** The remark about a line, or the field for one. */
+function remarkRow(line) {
+  const old = remarkOn(line);
+  if (isOpenRemark(line)) return h("form.remark", { key: "remark", onsubmit: (event) => { event.preventDefault(); keepRemark(); } }, h("input.field", { value: S.remark.text, placeholder: "What about this line?", "aria-label": `About line ${line.line}`, autocomplete: "off", enterkeyhint: "done", ref: focused, oninput: (event) => { S.remark.text = event.target.value; render(); } }), small(old ? "Save" : "Add", () => keepRemark(), true));
+  return old && h("div.remark", { key: `said-${line.mark}${line.line}` }, button({ class: "said-here", onclick: () => startRemark(line) }, icon("pen", 13), h("span.cut", {}, old.text.trim())), iconButton("x", "Take the remark back", () => dropRemark(line), 12, "tiny"));
+}
 
 /** What was moved or deleted may be a folder. */
 const countOf = (files) => count(files.length, files.some((file) => ["moved", "deleted"].includes(file.state)) ? "change" : "file");
@@ -344,12 +363,12 @@ function changesPanel() {
   const ask = S.talk.asks[0]?.question, waits = ask?.diff.lines.length ? ask : undefined;
   const files = [waits && { path: waits.path, label: waits.path.replaceAll("\\", "/").replace(`${(S.talk.folder || "").replaceAll("\\", "/")}/`, ""), note: "Waits for you", diff: waits.diff, waits: true }, ...(S.changes ?? []).filter((one) => one.path !== waits?.path).map((one) => ({ ...one, label: one.to ? `${one.label} → ${one.to}` : one.label, note: { new: "New", gone: "Gone", moved: one.to?.includes("/") ? "Moved" : "Renamed", deleted: "Deleted", unreadable: "Cannot be read" }[one.state] ?? "Changed" }))].filter(Boolean);
   const open = files.find((file) => file.path === S.file) ?? files[0], covers = !roomy(), shut = () => { S.showChanges = S.openedChanges = false; render(); };
-  const yes = (key) => button({ class: "big yes", onclick: () => decide(S.talk.asks[0].id, "once") }, answers(S.talk.asks[0]), key), no = button({ class: "big", onclick: () => decide(S.talk.asks[0].id, "no") }, "Don’t");
+  const yes = (key) => button({ class: "big yes", onclick: () => decide(S.talk.asks[0].id, "once") }, answers(S.talk.asks[0]), key), no = button({ class: "big", onclick: () => decide(S.talk.asks[0].id, "no") }, saysInstead() ? "Tell it" : "Don’t");
   return h("aside.changes", { key: "changes", class: covers ? "covers" : "", "aria-label": "Changes" }, h("header", {}, h("b", {}, "Changes"), h("span.grow", {}, countOf(files)), S.talk.changed.length > 0 && button({ class: "word", onclick: () => undo() }, icon("undo", 14), S.sure === "undo" ? "Undo all of them?" : "Undo all"), iconButton("x", "Close the changes", shut, phone() ? 18 : 14)),
     h("div.names", {}, files.map((file) => h("div.name", { key: file.path, class: file === open ? "on" : "" }, button({ class: "open", onclick: () => { S.file = file.path; render(); } }, file.waits ? h("i.dot") : icon("check", 13), h("span.path.cut", {}, file.label), h("span", {}, file.note), file.diff.added > 0 && h("small.add", {}, `+${file.diff.added}`), file.diff.removed > 0 && h("small.del", {}, `−${file.diff.removed}`)), !file.waits && iconButton("undo", `Undo ${file.label}`, () => undo(file.path), 14)))),
-    open && h("div.lines", { key: open.path }, open.about && !open.diff.lines.length ? h("p.about", {}, open.about) : diffView(open.diff)),
+    open && h("div.lines", { key: open.path }, open.about && !open.diff.lines.length ? h("p.about", {}, open.about) : diffView(open.diff, open)),
     // The question lies below, so its answers come along.
-    covers && waits && h("div.acts", {}, phone() ? [no, yes()] : [yes(h("kbd", {}, "Ctrl Enter")), no, h("span.grow"), small("Back to the question", shut)]));
+    covers && waits && h("div.acts", {}, phone() ? [no, yes()] : [yes(!saysInstead() && h("kbd", {}, "Ctrl Enter")), no, h("span.grow"), small("Back to the question", shut)]));
 }
 
 // ---------- A session

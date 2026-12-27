@@ -16,6 +16,8 @@ export const S = {
   /** The open session, its turns from `from` on. */
   talk: undefined, sent: undefined, follow: true, atEnd: true, unfolded: new Set(),
   text: "", files: [], folder: "", instead: "",
+  /** What was written about lines of the changes, and the one that is being written. */
+  remarks: [], remark: undefined,
   /** What was chosen for a session that has not begun, and the lines about where a message goes. */
   terms: {}, goes: [],
   /** A message that is being changed: `waited` if it was in the queue, and what stood in the field before. */
@@ -162,14 +164,14 @@ export const fresh = () => go(`/${S.route.bot || "bloody"}`);
 const draftKey = (r = S.route) => `${r.bot}/${r.id}`;
 /** What was written and not sent, with its files and the folder that was chosen for it. */
 export function draftOf(key) { const kept = read("drafts", {})[key]; return typeof kept === "string" ? { text: kept, files: [], folder: "" } : kept; }
-function saveDraft(key, { text, files, folder }) {
+function saveDraft(key, { text, files, folder, remarks = draftOf(key)?.remarks ?? [] }) {
   const drafts = read("drafts", {}), ready = plain(files.filter((file) => !file.loading));
-  if (text.trim() || ready.length) drafts[key] = { text, files: ready, folder }; else delete drafts[key];
+  if (text.trim() || ready.length || remarks.length) drafts[key] = { text, files: ready, folder, remarks }; else delete drafts[key];
   write("drafts", drafts);
 }
 /** While a message is being changed, what stood in the field before is the draft. */
-const keepDraft = (key = draftKey()) => saveDraft(key, S.redo ?? S);
-const nothing = { text: "", files: [], folder: "" };
+const keepDraft = (key = draftKey()) => saveDraft(key, { ...(S.redo ?? S), remarks: S.remark ? put(S.remarks, S.remark) : S.remarks });
+const nothing = { text: "", files: [], folder: "", remarks: [] };
 export const hasDraft = (bot, id) => Boolean(draftOf(`${bot}/${id}`));
 
 function arrive() {
@@ -203,7 +205,7 @@ function arrive() {
       const typed = !was.id && next.id && S.sent?.id === next.id ? { text: S.text, files: S.files } : {};
       if (typed.text !== undefined) saveDraft(draftKey(was), nothing);
       const draft = draftOf(draftKey(next)) ?? nothing;
-      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: "", changes: undefined, showChanges: false, file: "", files: begun && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: draft.folder || pickFolder(next), terms: typed.text !== undefined ? S.terms : {}, redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
+      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: "", changes: undefined, showChanges: false, file: "", files: begun && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: draft.folder || pickFolder(next), remarks: draft.remarks ?? [], remark: undefined, terms: typed.text !== undefined ? S.terms : {}, redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
       soon = undefined;
       redos.delete(next.id);
       S.unfolded.clear();
@@ -436,13 +438,17 @@ const plain = (files) => files.map(({ path, name, picture, state = "", about = "
 /** Whether the message was taken. */
 export async function send(text = S.text.trim(), files = S.files, again = false, folder = S.folder) {
   if (files.some((file) => file.loading)) { tell("A file is still on its way"); return false; }
+  keepRemark(false);
+  // A question about a change takes the remarks.
+  const own = text === S.text.trim(), written = text, remarks = own && !asksAboutLines() ? S.remarks : [];
+  text = withRemarks(text, remarks);
   if (!text && !files.length) return false;
   if (!hasModel()) return false;
-  const own = text === S.text.trim(), { bot, id } = S.route, waits = busy(), redo = own ? S.redo : undefined, { talk } = S;
+  const { bot, id } = S.route, waits = busy(), redo = own ? S.redo : undefined, { talk } = S;
   again ||= Boolean(redo && !redo.waited);
   // It takes the place of this message and of everything after it.
   const from = again && talk ? (redo?.turn ?? talk.turns.at(-1)?.at_ms) : 0, back = again && !waits ? filesSince(from) : [];
-  if (own) { S.text = redo?.text ?? ""; S.files = redo?.files ?? []; S.redo = undefined; if (redo) S.folder = redo.folder; keepDraft(); }
+  if (own) { S.text = redo?.text ?? ""; S.files = redo?.files ?? []; S.redo = undefined; if (redo) S.folder = redo.folder; if (remarks.length) S.remarks = []; keepDraft(); }
   // The last message and what came of it make room for the new one.
   if (again && talk && !waits) S.talk = { ...talk, turns: talk.turns.filter((turn) => turn.at_ms < from) };
   if (!waits) S.sent = { id, text: text || `Look at ${files.length === 1 ? "this file" : "these files"}.`, files, at_ms: Date.now() };
@@ -454,7 +460,7 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
     S.sent = undefined;
     if (S.route.id !== id || S.route.bot !== bot) { complain(problem.message); return false; }
     if (again && talk) S.talk = talk;
-    if (own) { S.text = text; S.files = files; S.redo = redo; S.folder = folder; }
+    if (own) { S.text = written; S.files = files; S.redo = redo; if (remarks.length) S.remarks = remarks; S.folder = folder; }
     if (problem.status === 410) gone(bot, id, { text, files, folder }); else complain(problem.message);
     render();
     return false;
@@ -466,9 +472,54 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
   loadHome().catch(() => {});
   return true;
 }
+export const stopHelp = async (id) => { await act("stop-help", { session: S.route.id, choice: id }); loadTalk(); };
+/** Opens what a bot did for this one as a session of its own, to go on there. */
+export async function goOnWith(id, helper) {
+  const { bot, id: session } = S.route, done = await act("go-on-with", { bot, session, choice: id, old: helper });
+  if (!done) return;
+  await loadHome();
+  goSession(helper, done.id);
+}
+
+// ---------- Remarks about lines of a change
+
+const sameLine = (a, b) => a.path === b.path && a.line === b.line && a.mark === b.mark && a.code === b.code;
+const put = (list, one) => { const rest = list.map((old) => (sameLine(old, one) ? one : old)).filter((old) => old.text.trim()); return rest.includes(one) || !one.text.trim() ? rest : [...rest, one]; };
+export const remarkOn = (line) => S.remarks.find((one) => sameLine(one, line));
+export const isOpenRemark = (line) => Boolean(S.remark && sameLine(S.remark, line));
+/** True if the open question is about a change, so that it takes the remarks and not the field for messages. */
+export const asksAboutLines = () => Boolean(S.talk?.asks[0]?.question.diff.lines.length);
+export const saysInstead = () => Boolean(S.instead.trim() || (asksAboutLines() && (S.remarks.length || S.remark?.text.trim())));
+export function startRemark(line) {
+  keepRemark(false);
+  S.remark = { ...(remarkOn(line) ?? { ...line, text: "" }) };
+  S.file = line.path;
+  if (!S.showChanges) { S.showChanges = true; S.openedChanges = false; loadChanges(); }
+  render();
+}
+/** Keeps what is written in the open field. Then the keyboard goes to what sends it. */
+export function keepRemark(moves = true) {
+  if (S.remark) S.remarks = put(S.remarks, S.remark);
+  S.remark = undefined;
+  if (!moves) return;
+  render();
+  if (!phone()) (document.getElementById("instead") ?? document.getElementById("write"))?.focus();
+}
+export function dropRemark(line) { S.remarks = S.remarks.filter((one) => !sameLine(one, line)); render(); }
+/** The same as `with_remarks` in core/remarks.blood. */
+function withRemarks(text, remarks) {
+  const lines = remarks.map(({ label, line, mark, code, text: said }) => {
+    const about = [...code.trim().replace(/\s+/g, " ")].slice(0, 160).join("");
+    return `${label}:${line}${about ? ` “${about}”${mark === "-" ? ", which is gone" : ""}` : ""}: ${said.trim()}`;
+  });
+  return [text, lines.join("\n")].filter(Boolean).join("\n\n");
+}
+
 export const stop = async () => { await act("stop", { session: S.route.id }); loadTalk(); };
 export async function decide(id, choice) {
-  const text = choice === "no" ? S.instead.trim() : "";
+  keepRemark(false);
+  const takes = choice === "no" && asksAboutLines(), text = choice === "no" ? withRemarks(S.instead.trim(), takes ? S.remarks : []) : "";
+  if (takes) S.remarks = [];
   // What was typed for another answer is not lost.
   if (choice !== "no" && S.instead.trim()) S.text = [S.text.trim(), S.instead.trim()].filter(Boolean).join("\n\n");
   S.menu = undefined;
@@ -923,6 +974,7 @@ function closeTop() {
   else if (S.rewind) S.rewind = undefined;
   else if (S.skill) S.skill = undefined;
   else if (S.edit) S.edit = undefined;
+  else if (S.remark) S.remark = undefined;
   else if (S.drawer) S.drawer = false;
   else if (S.find) { stopFind(); }
   else if (S.showChanges && S.route.id && !roomy()) S.showChanges = S.openedChanges = false;
@@ -999,8 +1051,8 @@ function keys(event) {
       if (one && one.ask.id === top.id && Date.now() - top.since > 700) answerMatter(one, "once");
       return;
     }
-    if (S.draft) { event.preventDefault(); makeBot(); } else if (S.skill) { event.preventDefault(); S.skill.fold ? saveFold() : takeOffer(S.skill.offer, S.skill); } else if (ask && !S.palette && !S.menu && !S.ask && !S.source && !S.rewind && !S.drawer) { event.preventDefault(); decide(ask.id, S.instead.trim() ? "no" : "once"); }
-    else if (S.route.page === "talk" && S.talk?.turns.at(-1)?.unfinished && !busy() && !S.text.trim() && !S.files.length && !S.palette && !S.menu && !S.ask && !S.drawer) { event.preventDefault(); send("Go on.", []); }
+    if (S.draft) { event.preventDefault(); makeBot(); } else if (S.skill) { event.preventDefault(); S.skill.fold ? saveFold() : takeOffer(S.skill.offer, S.skill); } else if (ask && !S.palette && !S.menu && !S.ask && !S.source && !S.rewind && !S.drawer) { event.preventDefault(); decide(ask.id, saysInstead() ? "no" : "once"); }
+    else if (S.route.page === "talk" && S.talk?.turns.at(-1)?.unfinished && !busy() && !S.text.trim() && !S.files.length && !S.remarks.length && !S.remark && !S.palette && !S.menu && !S.ask && !S.drawer) { event.preventDefault(); send("Go on.", []); }
     return;
   }
   // With nothing written, Ctrl Z is about what was just deleted.

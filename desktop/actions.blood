@@ -171,7 +171,11 @@ pub fn composer_id(s: State) -> ui.Id {
 }
 
 /// What is in the field right now.
-priv fn unsent_now(s: State) -> bloody.Unsent { bloody.Unsent { bot: s.bot.clone(), session: s.session.clone(), text: s.composer.text.clone(), files: s.files.clone(), folder: s.folder.clone(), redo: s.redo.clone() } }
+priv fn unsent_now(s: State) -> bloody.Unsent {
+    let remarks = s.remarks.clone()
+    if s.remark is .Some(open) { bloody.put_remark(mut remarks, open) }
+    bloody.Unsent { remarks, bot: s.bot.clone(), session: s.session.clone(), text: s.composer.text.clone(), files: s.files.clone(), folder: s.folder.clone(), redo: s.redo.clone() }
+}
 
 pub fn keep_unsent(mut s: State) { let now = unsent_now(s); bloody.put_unsent(mut s.unsent, now) }
 
@@ -186,6 +190,8 @@ pub fn take_unsent(mut s: State) {
     if !kept.folder.is_empty() { s.folder = kept.folder.clone() }
     write_down(mut s, kept.text, kept.files)
     s.redo = kept.redo.clone()
+    s.remarks = kept.remarks.clone()
+    s.remark = .None
     s.typing = false
 }
 
@@ -230,6 +236,7 @@ priv fn bring_back(mut s: State, was: bloody.Unsent, mut cmds: ui.Cmds<Msg>) nee
     let open = was.redo.clone()
     if open is .Some(redo) { if redo.waited is .Some(message) { if bloody.Board.unqueue(s.session, message.id) is .None { open = .None } } }
     write_down(mut s, was.text, was.files)
+    if !was.remarks.is_empty() { s.remarks = was.remarks.clone() }
     s.redo = move open
     if !was.folder.is_empty() { s.folder = was.folder.clone() }
     look(mut s)
@@ -339,7 +346,10 @@ pub fn go_talk(mut s: State, bot: str, session: str, mut cmds: ui.Cmds<Msg>) nee
 }
 
 priv fn send(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
-    let text = s.composer.text.trim()
+    end_remark(mut s)
+    // A question about a change takes them.
+    let remarks: Vec<bloody.Remark> = if s.asks_about_lines() { [] } else { s.remarks.clone() }
+    let text = bloody.with_remarks(s.composer.text, remarks)
     if (text.is_empty() && s.files.is_empty()) || !s.has_model() { return }
     if text.is_empty() { text = "Look at ${if s.files.len() == 1 { "this file" } else { "these files" }}." }
     let place: u64 = 0
@@ -354,6 +364,7 @@ priv fn send(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
     let wide = s.composer.wide
     s.composer = Area { wide, focused: s.composer.focused, touched_ms: s.now_ms }
     s.files = []
+    if !remarks.is_empty() { s.remarks = [] }
     end_redo(mut s, false)
     s.typing = s.typing && !s.composer.is_blank()
     bloody.put_unsent(mut s.unsent, bloody.Unsent { bot: s.bot.clone(), session: from })
@@ -430,9 +441,13 @@ priv fn write_rules(mut s: State, move rules: Vec<bloody.Rule>) needs { std.sys.
 
 priv fn decide(mut s: State, id: u64, choice: str) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
     mind_files(mut s, id, choice)
-    let done = bloody.decide(s.home, s.session, id, choice, s.instead) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
+    end_remark(mut s)
+    let takes = choice == "no" && s.asks_about_lines()
+    let instead = if takes { bloody.with_remarks(s.instead, s.remarks) } else { s.instead.clone() }
+    let done = bloody.decide(s.home, s.session, id, choice, instead) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
     if done {
         let said = std.mem.take(mut s.instead).trim()
+        if takes { s.remarks = [] }
         // What was typed for another answer is not lost.
         if choice != "no" && !said.is_empty() { write_down(mut s, if s.composer.is_blank() { said } else { "${s.composer.text.trim()}\n\n$said" }, s.files.clone()) }
     }
@@ -670,6 +685,7 @@ priv fn back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.C
     else if s.account.change { s.account.change = false; s.account.key = "" }
     else if s.page != .Talk { s.page = .Talk; cmds.focus(composer_id(s)) }
     else if s.find is .Some(_) { stop_find(mut s); cmds.focus(composer_id(s)) }
+    else if s.remark is .Some(_) { s.remark = .None; cmds.focus(after_remark(s)) }
     else if s.covers() { s.show_changes = false }
     else if s.question() is .Some(open) { decide(mut s, open.id, "no") }
     else if s.redo is .Some(_) { drop_redo(mut s, mut cmds) }
@@ -875,7 +891,8 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             else if s.page == .Settings || !s.has_model() { if !s.account.key.is_empty() || s.account.choice.provider == "compatible" { connect(mut s, queue, looks) } }
             else if s.page == .Talk {
                 if s.find is .Some(_) && !s.composer.focused && s.instead.trim().is_empty() { find_next(mut s, true) }
-                else if s.question() is .Some(open) && !(s.typing && s.composer.focused) { if !s.instead.trim().is_empty() { decide(mut s, open.id, "no") } }
+                else if s.remark is .Some(_) && !(s.composer.focused && (s.typing || s.question() is .None)) && s.instead.trim().is_empty() { cmds.send(.KeepRemark) }
+                else if s.question() is .Some(open) && !(s.typing && s.composer.focused) { if s.says_instead() { decide(mut s, open.id, "no") } }
                 else { send(mut s, queue, looks, mut cmds) }
             }
         },
@@ -889,8 +906,8 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             else if s.page == .Waiting && !s.palette && s.menu is .None && s.renames.is_empty() { if s.reply_of(s.reply_at).trim().is_empty() { settle_top(mut s) } else { cmds.send(.Enter) } }
             // It answers only a question that the person sees.
             else if s.page != .Talk || s.palette || s.menu is .Some(_) || !s.renames.is_empty() { cmds.send(.Enter) }
-            else if s.question() is .Some(open) { decide(mut s, open.id, if s.instead.trim().is_empty() { "once" } else { "no" }) }
-            else if s.composer.is_blank() && s.files.is_empty() && s.redo is .None && !s.live.busy && !s.turns.is_empty() && s.turns[s.turns.len() - 1].unfinished { cmds.send(.GoOn) }
+            else if s.question() is .Some(open) { decide(mut s, open.id, if s.says_instead() { "no" } else { "once" }) }
+            else if s.composer.is_blank() && s.files.is_empty() && s.remarks.is_empty() && s.remark is .None && s.redo is .None && !s.live.busy && !s.turns.is_empty() && s.turns[s.turns.len() - 1].unfinished { cmds.send(.GoOn) }
             else { send(mut s, queue, looks, mut cmds) }
         },
         .Tick | .Stay | .Edit { .. } => {},
@@ -965,6 +982,12 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
 
         .Decide { id, choice } => decide(mut s, id, choice),
         .Instead(text) => s.instead = text.clone(),
+        .StopHelp(id) => { let _ = bloody.Board.stop_help(s.session, id); look(mut s) },
+        .GoOnWith { id, bot } => go_on_with(mut s, id, bot, mut cmds),
+        .Remark(one) => start_remark(mut s, one, mut cmds),
+        .RemarkText(text) => if s.remark is .Some(open) { s.remark = .Some(bloody.Remark { text: text.clone(), ..open.clone() }) },
+        .KeepRemark => { end_remark(mut s); cmds.focus(after_remark(s)) },
+        .DropRemark(one) => bloody.put_remark(mut s.remarks, bloody.Remark { text: "", ..one.clone() }),
         .Changes => { s.showed_changes = false; s.show_changes = !s.show_changes; if s.show_changes { load_session(mut s) } },
         .OpenFile(path) => s.file = path.clone(),
         .ShowFile(path) => { s.showed_changes = false; s.show_changes = true; s.file = path.clone(); load_session(mut s) },
@@ -1262,7 +1285,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
 /// Whether other devices should look again after this.
 priv fn changes_something(msg: Msg) -> bool {
     match msg {
-        .Unqueue { .. } | .DropEdit | .Rewind { .. } | .Fork { .. } | .UndoFile { .. } | .UndoTurn { .. } | .UndoAll | .PickModel { .. } | .PickMode { .. } | .PickFolder { .. } | .ToggleSkill { .. } => true,
+        .Unqueue { .. } | .DropEdit | .Rewind { .. } | .Fork { .. } | .GoOnWith { .. } | .UndoFile { .. } | .UndoTurn { .. } | .UndoAll | .PickModel { .. } | .PickMode { .. } | .PickFolder { .. } | .ToggleSkill { .. } => true,
         .SaveName | .DeleteSession { .. } | .Create | .Shape { .. } | .SaveSoul | .CopyBot { .. } | .DeleteBot { .. } => true,
         .SaveNote | .Forget { .. } | .SaveJob | .DeleteJob { .. } | .ToggleJob { .. } | .Connect | .Disconnect => true,
         .SaveRule | .RuleAction { .. } | .RuleFolder { .. } | .DeleteRule { .. } | .Undo => true,

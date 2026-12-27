@@ -1,0 +1,58 @@
+namespace bloody
+
+/// What a bot that helped said last, which is its result, or "".
+priv fn errand_answer(step: Step) -> str {
+    if step.inner.is_empty() { return "" }
+    let last = step.inner[step.inner.len() - 1]
+    if last.name.is_empty() { last.text.trim().clone() } else { "" }
+}
+
+/// The task as the other bot wrote it. The step keeps only one line of it.
+priv fn errand_text(entries: Vec<Entry>, step: Step) -> str {
+    for entry in entries {
+        for call in entry.calls {
+            if call.name != "ask_bots" || !step.id.starts_with("${call.id}-") { continue }
+            let input = std.json.decode<HelpInput>(call.arguments) catch { _ => continue }
+            for i in 0..input.errands.len() { if step.id == "${call.id}-$i" { return input.errands[i].task.trim().clone() } }
+        }
+    }
+    step.label.clone()
+}
+
+/// Such as "20261225-080000", for the start of a session ID.
+priv fn id_time(at_ms: i64) -> str {
+    let digits = ""
+    for c in std.time.format_rfc3339(std.time.Timestamp { ns: at_ms * 1000000 })[0..19].chars() {
+        if c >= '0' && c <= '9' { std.text.push_char(mut digits, c) } else if c == 'T' { digits.push("-") }
+    }
+    digits
+}
+
+/// Makes a session out of what the bot `helper` did for the bot of `home`, so that the person can go on with it
+/// directly. `id` is its step in `session`. The same step always leads to the same session. "" if there is nothing to go on with.
+pub fn go_on_with(home: Home, session: str, id: str, helper: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let own = home.of(helper)
+    if load_bot(own) is .None { return "" }
+    let entries = load_entries(home, session)?
+    let asked = Entry { speaker: .User }
+    let found: Option<Step> = .None
+    for entry in entries {
+        if entry.is_prompt() && found is .None { asked = entry.clone() }
+        if entry.end is .Some(end) { for step in end.steps { if step.id == id && step.name == HELP && step.bot == helper { found = .Some(step.clone()) } } }
+    }
+    let .Some(step) = found else { return "" }
+    let answer = errand_answer(step)
+    if step.failed || answer.is_empty() { return "" }
+    let mark = std.enc.hex_32(std.hash.blake3(std.bytes.of_str("$session/$id")))
+    let made = "${id_time(step.at_ms)}-${mark[0..8]}"
+    if has_session(own, made) { return made }
+    let over = step.at_ms + step.ms.to_i64()
+    append_entries(own, made, [
+        Entry { speaker: .User, at_ms: step.at_ms, text: errand_text(entries, step), folder: asked.folder.clone(), asked_by: home.bot_id() },
+        Entry { speaker: .Agent, at_ms: over, text: answer },
+        Entry { speaker: .Note, at_ms: over, end: .Some(TurnEnd { ms: step.ms, steps: step.inner.clone() }) },
+        // It counts as used now, so that it stands on top of the list.
+        Entry { speaker: .Note, at_ms: std.sys.Clock.wall().ns / 1000000, terms: .Some(terms_of(entries)) },
+    ])?
+    made
+}
