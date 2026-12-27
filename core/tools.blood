@@ -161,6 +161,8 @@ pub struct Desk {
     pub linked: Vec<Linked> = [],
     /// The session has an open goal.
     pub goal: bool = false,
+    /// The job that this is a run of, if the bot may offer to have it done without a model.
+    pub job: str = "",
     /// It has no search and reads no pages.
     pub no_web: bool = false,
     pub finder: Finder = Finder {},
@@ -221,7 +223,7 @@ priv struct DateInput { kind: str = "event", title: str, day: str, at: str = "",
 @derive(std.Json)
 priv struct SearchInput { query: str }
 @derive(std.Json)
-priv struct JobInput { text: str, days: str = "daily", at: str = "08:00", every: str = "" }
+priv struct JobInput { text: str, days: str = "daily", at: str = "08:00", every: str = "", look: Option<Lookout> = .None }
 @derive(std.Json)
 priv struct HelpInput { errands: Vec<Errand> }
 
@@ -274,7 +276,7 @@ pub fn tool_list(others: bool, hub: Hub = Hub {}, linked: Vec<Linked> = [], brow
             schema: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"minLength\":1},\"timeout_seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":600},$WHY},\"required\":[\"command\"],\"additionalProperties\":false}",
         },
         genai.Tool {
-            name: "search_web", description: "Search the web. Returns a few pages with their addresses and what they say about it. Use it for what may have changed since you learned it, and for what you are not sure about. Never put anything private about the person into it.",
+            name: "search_web", description: "Search the web. Returns a few pages with their addresses and what they say about it. Use it for what may have changed since you learned it, and for what you are not sure about. Never put anything private about the person into it. If the task names an address, read that page with read_pages instead.",
             schema: r#"{"type":"object","properties":{"query":{"type":"string","minLength":2,"maxLength":400,"description":"What you look for, in plain words"},"goal":{"type":"string","maxLength":400,"description":"What you want to find out with it, if that is more than the query says"}},"required":["query"],"additionalProperties":false}"#,
         },
         genai.Tool {
@@ -316,8 +318,8 @@ pub fn tool_list(others: bool, hub: Hub = Hub {}, linked: Vec<Linked> = [], brow
             schema: r#"{"type":"object","properties":{"checks":{"type":"array","maxItems":8,"items":{"type":"object","properties":{"kind":{"type":"string","enum":["opens","text","rows","sum","files"]},"path":{"type":"string"},"text":{"type":"string"},"column":{"type":"string"},"count":{"type":"integer","minimum":0},"amount":{"type":"string","description":"Such as 1,284.60"}},"required":["kind","path"],"additionalProperties":false}},"not_sure":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":200}}},"additionalProperties":false}"#,
         })
         tools.push(genai.Tool {
-            name: "add_job", description: "Do something by yourself at set times from now on. Use it when the person wants something done regularly.",
-            schema: r#"{"type":"object","properties":{"text":{"type":"string","minLength":1,"description":"What to do, as a message to yourself"},"days":{"type":"string","enum":["daily","weekdays","hourly","mon","tue","wed","thu","fri","sat","sun","other"]},"at":{"type":"string","description":"The local time, such as 08:00. For hourly, 00:15 means a quarter past every hour."},"every":{"type":"string","description":"With days other, a cron expression of five fields, such as 0 9 1 * * for the first of every month at 09:00. The person sees it in words."}},"required":["text","days","at"],"additionalProperties":false}"#,
+            name: "add_job", description: "Do something by yourself at set times from now on. Use it when the person wants something done regularly. With look, Bloody looks there itself each time without a model, and wakes you with this task only when something changed. Use that when they only want to hear about a change of numbers, pages or files. Read the place first, so that you know the exact words.",
+            schema: "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"minLength\":1,\"description\":\"What to do, as a message to yourself\"},\"days\":{\"type\":\"string\",\"enum\":[\"daily\",\"weekdays\",\"hourly\",\"mon\",\"tue\",\"wed\",\"thu\",\"fri\",\"sat\",\"sun\",\"other\"]},\"at\":{\"type\":\"string\",\"description\":\"The local time, such as 08:00. For hourly, 00:15 means a quarter past every hour.\"},\"every\":{\"type\":\"string\",\"description\":\"With days other, a cron expression of five fields, such as 0 9 1 * * for the first of every month at 09:00. The person sees it in words.\"},\"look\":$LOOK_SCHEMA},\"required\":[\"text\",\"days\",\"at\"],\"additionalProperties\":false}",
         })
         tools.push(genai.Tool {
             name: "ask_bots", description: "Give work to other bots and get their answers. Errands in one call run at the same time, so put work that needs an earlier answer in a later call. A bot sees only its task, so say everything it needs to know. It works in the same folder as you, so write paths from there.",
@@ -678,7 +680,7 @@ priv fn list_files(desk: Desk, input: PathInput) -> std.json.Value needs { std.s
 
 /// The tools that keep something for later.
 priv const ON_THE_WEB: [str; 2] = ["search_web", "read_pages"]
-priv const SAVING: [str; 7] = ["remember", "forget", "save_skill", "offer_skill", "offer_date", "offer_goal", "note_progress"]
+priv const SAVING: [str; 8] = ["remember", "forget", "save_skill", "offer_skill", "offer_date", "offer_goal", "note_progress", "offer_cheaper"]
 
 /// Folders that hold what programs made, not what people wrote.
 priv const SKIPPED: [str; 11] = [".git", ".hg", ".blood", "node_modules", "target", "dist", "build", "out", ".next", ".venv", "__pycache__"]
@@ -800,14 +802,24 @@ priv fn minutes_of(at: std.time.DateTime) -> i64 {
 /// Today's date where the person is, such as "2026-12-26".
 pub fn today() -> str needs { std.sys.Clock } { std.time.format_date(local_now().date) }
 
-priv fn add_job(desk: Desk, input: JobInput) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, Front } fails { Refused } {
+priv fn add_job(desk: Desk, input: JobInput) -> std.json.Value needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front } fails { Refused } {
     let .Some(at) = parse_clock(input.at) else { fail Refused { why: "Write the time like 08:00." } }
     let now = std.sys.Clock.wall()
     let job = Job { text: input.text.clone(), days: input.days.clone(), at: if input.days == "hourly" { at % 60 } else { at }, every: if input.days == "other" { input.every.trim() } else { "" }, folder: desk.workspace.clone() }
     let wrong = job_problem(job)
     if !wrong.is_empty() { fail Refused { why: wrong } }
-    permit(desk, Question { tool: "add_job", title: "Do this by itself?", detail: "${job_when(job)}: ${job.text}", why: "You can change or stop it on the page of the bot." })?
-    save_job(desk.home, job, local_now(), "job-${now.ns / 1000000}") catch { std.sys.IoError { path, .. } => fail Refused { why: "Could not write $path." } }
+    let id = "job-${now.ns / 1000000}"
+    let detail = "${job_when(job)}: ${job.text}"
+    let first: Option<Vec<Vec<str>>> = .None
+    if input.look is .Some(asked) {
+        let (look, seen) = try_look(desk, asked)?
+        detail.push("\nBloody looks at ${std.text.join(look.places(), ", ")} without a model. ${look.wakes((load_bot(desk.home) ?? Bot { name: "Bloody" }).name)}")
+        job.cheaper = .Some(Cheaper { look: look.clone(), state: "taken", sees: [spot_words(look.kind, lines) for lines in seen] })
+        first = .Some(seen)
+    }
+    permit(desk, Question { tool: "add_job", title: "Do this by itself?", detail, why: "You can change or stop it on the page of the bot." })?
+    if first is .Some(seen) { let _ = try save_seen(desk.home, id, seen) }
+    save_job(desk.home, job, local_now(), id) catch { std.sys.IoError { path, .. } => fail Refused { why: "Could not write $path." } }
     done()
 }
 
@@ -889,6 +901,7 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
             done()
         },
         "offer_goal" => { offer_goal(desk, read_input<GoalInput>(call)?)?; done() },
+        "offer_cheaper" => offer_cheaper(desk, read_input<CheaperInput>(call)?)?,
         "note_progress" => { note_progress(desk, read_input<ProgressInput>(call)?)?; done() },
         "check_work" => check_work(desk, read_input<WorkInput>(call)?)?,
         "offer_date" => {

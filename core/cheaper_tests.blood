@@ -1,0 +1,92 @@
+namespace bloody
+
+test "the number behind some words is found, whatever a page puts between them" {
+    let page = "| Brake pads | **€ 41.90** |\n| Brake  discs, 2 pieces | 1,284.60 EUR. |\nOil filter\n\nfrom 7.5 now\nCold: -5 degrees\n### [Velvet](https://shop.example/velvet_999/a.html \"Velvet\")\n\n£53.74 [open"
+    assert amount_after(page, "Brake pads") == "41.90" && amount_after(page, "brake discs, 2 pieces") == "1,284.60"
+    assert amount_after(page, "Oil filter from") == "7.5" && amount_after(page, "Cold:") == "-5" && amount_after(page, "[Velvet](https://shop.example/velvet_999/a.html)") == "53.74"
+    assert amount_after(page, "Tyres") == "" && amount_after(page, "") == "" && amount_after("Price: none", "price") == ""
+}
+
+priv fn news_of(look: Lookout, old: Vec<str>, now: Vec<str>) -> str { spot_news(look, look.spots[0], old, now) }
+
+test "only a change that counts is news" {
+    let look = Lookout { spots: [Spot { place: "https://parts.example/pads", name: "Brake pads", after: "Brake pads" }], percent: 5 }
+    assert news_of(look, ["40.00"], ["42.00"]) == "" && news_of(look, ["40.00"], ["42.10"]) == "Brake pads: 40.00 before, 42.10 now (+5.3%)"
+    assert news_of(look, ["1,000"], ["900"]) == "Brake pads: 1,000 before, 900 now (−10%)" && news_of(look, [], ["900"]) == ""
+    look.percent = 0
+    assert news_of(look, ["40.00"], ["40.0"]) == "" && news_of(look, ["0"], ["3"]) == "Brake pads: 0 before, 3 now"
+    look.below = "39"
+    assert news_of(look, ["40.00"], ["39.00"]) == "" && news_of(look, ["40.00"], ["38.50"]).contains("38.50 now, which is below 39") && news_of(look, ["38.50"], ["38.00"]) == ""
+    let page = Lookout { kind: "text", spots: [Spot { place: "https://news.example/a" }] }
+    assert news_of(page, ["One", "Two"], ["Two", "One"]) == "" && news_of(page, ["One"], ["One", "Three"]) == "news.example says something else now. New there:\n  > Three" && news_of(page, ["One", "Two"], ["One"]).contains("1 line is gone")
+    let folder = Lookout { kind: "files", spots: [Spot { place: "/in" }] }
+    assert news_of(folder, ["a.pdf\t1", "b.pdf\t1", "c.pdf\t1"], ["a.pdf\t1", "b.pdf\t2", "d.pdf\t1"]) == "In /in, new are d.pdf; changed are b.pdf; gone are c.pdf"
+}
+
+priv fn cheap_call(home: Home, job: str, arguments: str, mode: str = "auto") -> str needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front } {
+    let desk = Desk { home: home.clone(), workspace: "/work", base: home.clone(), session: "s-1", turn: 7, mode: mode.clone(), job: job.clone() }
+    try { provide { NoOthers } { run_tool(desk, genai.ToolCall { id: "c", name: if job.is_empty() { "add_job" } else { "offer_cheaper" }, arguments: arguments.clone() })? }.encode() } catch { Refused { why } => why }
+}
+
+priv fn only_job(home: Home) -> Job needs { std.sys.Fs } { let all = load_jobs(home) ?? []; if all.is_empty() { Job {} } else { all[0].clone() } }
+
+/// What the bot hears when the job is due.
+priv fn heard(home: Home) -> Option<str> needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front } { look_first(home, Turn { session: "s-2", text: "Compare the prices", workspace: "/work", by_itself: true, job: "j" }) }
+
+test "a bot offers it, the person takes it, and only a change wakes the bot" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        fill([("/work/prices.txt", "Pads 40.00\nDiscs 90.00\n")])?
+        let home = test_home()
+        save_job(home, Job { id: "j", text: "Compare the prices", days: "fri", at: 540 }, local_now(), "")?
+        let ask = r#"{"look":{"kind":"amount","spots":[{"place":"prices.txt","name":"Pads","after":"Pads"},{"place":"prices.txt","after":"Discs"}],"percent":5}}"#
+        assert !may_offer(only_job(home), "")
+        assert last_told(only_job(home), 0) == ""
+        for i in 0..2 { job_began(home, "j", "s-$i", 5)?; job_ended(home, "s-$i", "done", "Same as before", 18000, "Same as before")?; job_ended(home, "s-$i", "done", "Talk", 90000)? }
+        assert may_offer(only_job(home), "") && last_told(only_job(home), 0).ends_with("you answered this: Same as before") && only_job(home).runs == 2 && only_job(home).spent == [18000, 18000]
+        assert cheap_call(home, "j", ask.replace("Discs", "Tyres")).contains("no number behind") && only_job(home).cheaper.is_none()
+        assert cheap_call(home, "j", ask).contains("90.00") && !may_offer(only_job(home), "")
+        // Nothing is different before the person says yes.
+        assert heard(home) == .Some("Compare the prices")
+        let .Some(card) = cheap_in(home, "s-1") else { assert false; return }
+        assert card.steps == ["Fridays at 09:00", "Open prices.txt and read 2 numbers", "Compare with last time"] && card.wakes == "Wake Bloody only if one changed by more than 5%"
+        assert card.why == "I did this 3 times and only compared the same 2 numbers" && card.now == "18,000 tokens a week" && card.spots[0].name == "Pads" && card.spots[0].value == "40.00"
+        assert settle_cheaper(home, "j", "taken")? == "" && settle_cheaper(home, "other", "taken")? != ""
+        assert heard(home) is .None
+        // It creeps up, and is still noticed.
+        std.sys.write_text("/work/prices.txt", "Pads 41.50\nDiscs 90.00\n")?
+        assert heard(home) is .None
+        std.sys.write_text("/work/prices.txt", "Pads 43.00\nDiscs 90.00\n")?
+        let .Some(news) = heard(home) else { assert false; return }
+        assert news.starts_with("Compare the prices\n\n") && news.contains("- Pads: 40.00 before, 43.00 now (+7.5%)") && !news.contains("Discs") && heard(home) is .None
+        // If it cannot look, the bot does, and may offer something better.
+        std.sys.write_text("/work/prices.txt", "Closed today\n")?
+        let .Some(trouble) = heard(home) else { assert false; return }
+        assert trouble.contains("no number behind “Pads”") && may_offer(only_job(home), trouble) && !may_offer(only_job(home), news)
+        // Another task has nothing to do with it any more. The time alone changes nothing.
+        save_job(home, Job { at: 600, cheaper: .None, ..only_job(home) }, local_now(), "")?
+        assert only_job(home).looks().is_some() && only_job(home).runs == 2
+        save_job(home, Job { text: "Water the plants", ..only_job(home) }, local_now(), "")?
+        assert only_job(home).cheaper.is_none() && heard(home) == .Some("Compare the prices")
+    }
+}
+
+test "a new job can begin without a model, and what a rule forbids is never opened" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        fill([("/work/in/a.pdf", "x"), ("/work/in/b.txt", "x"), ("/work/t.csv", "Part,Price,Stock\nPads,41.90,12\n")])?
+        for after in ["Pads,", "Pads"] { assert (see_spots(Desk { home: test_home(), workspace: "/work" }, Lookout { spots: [Spot { place: "/work/t.csv", after: after.clone() }] }) ?? []) == [["41.90"]] }
+        let home = test_home()
+        let ask = r#"{"text":"Tell me about new letters","days":"daily","at":"08:00","look":{"kind":"files","spots":[{"place":"in"}],"ending":"*.pdf"}}"#
+        assert cheap_call(home, "", ask, "ask") == done().encode() && Tally.last().detail.contains("Wake Bloody only if a .pdf file is new, changed or gone")
+        let look = only_job(home).looks() ?? Lookout {}
+        assert look.ending == ".pdf" && cheap_in(home, "s-1") is .None
+        let desk = Desk { home: home.clone(), workspace: "/work", alone: true }
+        std.sys.write_text("/work/in/c.txt", "x")?
+        std.sys.write_text("/work/in/d.pdf.crdownload", "x")?
+        assert look_for(desk, only_job(home), look) is .Same
+        std.sys.write_text("/work/in/d.pdf", "x")?
+        assert (if look_for(desk, only_job(home), look) is .News(text) { text.ends_with("new are d.pdf") } else { false })
+        save_rules(home, [Rule { text: "bad.example", kind: "site", action: "never" }])?
+        for place in ["https://bad.example/a", "/home/bloody/keys.json"] { assert look_for(desk, only_job(home), Lookout { kind: "text", spots: [Spot { place: place.clone() }] }) is .Trouble(_) }
+        assert (Lookout { spots: [Spot { place: "https://a.example" }] }).problem() != "" && (Lookout { kind: "files", spots: [Spot { place: "https://a.example" }] }).problem() != ""
+    }
+}

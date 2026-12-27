@@ -935,6 +935,15 @@ pub fn run_claimed(home: Home, first: Turn)
     let own = home.of(first.bot)
     let turn = first.clone()
     loop {
+        // What needs no model does not wake the bot.
+        if turn.by_itself && !turn.job.is_empty() {
+            if look_first(own, turn) is .Some(text) { turn.text = text.clone() } else {
+                let now = std.sys.Clock.wall().ns / 1000000
+                let _ = try job_same(own, turn.job, now)
+                let .Some(waiting) = Board.finish(turn.session, "", true, now) else { return }
+                turn = turn_after(turn, waiting)
+            }
+        }
         // Whoever closes Bloody in the middle of it finds this in the list. The end takes its place.
         keep_ended(home, Ended { bot: own.bot_id(), session: turn.session.clone(), at_ms: std.sys.Clock.wall().ns / 1000000, kind: "cut", text: CLOSED })
         if !turn.job.is_empty() { let _ = try job_began(own, turn.job, turn.session, std.sys.Clock.wall().ns / 1000000) }
@@ -977,21 +986,25 @@ pub fn run_claimed(home: Home, first: Turn)
         let cut = paused || (state == "stopped" && Board.closing())
         if paused { error = BY_PAUSE } else if state == "stopped" && !cut { error = Board.ended_why(turn.session) }
         let missed = missed_in(turn.session)
+        let used_up = Board.view(turn.session).input_tokens + Board.view(turn.session).output_tokens
         let steps = close_turn(own, turn.session, if cut { "cut" } else { state }, error, unfinished, used)
         let said = answer_of(steps)
         let quiet = turn.by_itself && std.text.ascii_lower_str(said.trim()).starts_with("nothing to report") && missed.is_empty()
+        // An offer is news, even if the rest is not.
+        let offers = state == "done" && offers_cheaper(own, turn, began_ms)
+        if offers && quiet { said = "I can do this without a model"; quiet = false }
         let calls = (load_bot(own) ?? Bot {}).calls
         if state != "done" || paused_since(home) != 0 { Board.hold_back(turn.session) }
         let end = ending_of(own.bot_id(), turn.session, std.sys.Clock.wall().ns / 1000000, state, error, unfinished, said, turn.by_itself)
         if end.kind == "done" { end.text = with_missed(end.text, missed) }
         // Closing Bloody stops it too, and then the job says that it was cut short.
-        if !cut || paused { let _ = try job_ended(own, turn.session, if paused { "cut" } else if quiet { "quiet" } else if state == "stopped" { state } else { end.kind }, end.text) }
+        if !cut || paused { let _ = try job_ended(own, turn.session, if paused { "cut" } else if quiet { "quiet" } else if state == "stopped" { state } else { end.kind }, end.text, used_up, answer_of(steps)) }
         if cut { keep_ended(home, Ended { bot: own.bot_id(), session: turn.session.clone(), at_ms: std.sys.Clock.wall().ns / 1000000, kind: "cut", text: if paused { "You paused all bots in the middle of it." } else { CLOSED }, asks: late_ask(load_entries(own, turn.session) ?? []) is .Some(_) }) } else if state == "stopped" || quiet || (alone && end.kind == "done" && calls == "asked") { let _ = see(home, turn.session) } else { keep_ended(home, end) }
         // What is left ready for the person stays until they are done with it.
         if forgets(own, turn.session) { end_page(own, turn.session) }
         let next = Board.finish(turn.session, "", state == "done" && !unfinished, std.sys.Clock.wall().ns / 1000000)
         if next is .Some(waiting) {
-            turn = Turn { text: waiting.text.clone(), files: waiting.files.clone(), by_itself: false, job: "", once: .None, allowed: .None, now: false, workspace: if waiting.folder.is_empty() { turn.workspace.clone() } else { waiting.folder.clone() }, ..turn.clone() }
+            turn = turn_after(turn, waiting)
             continue
         }
         if state == "failed" { Board.tell(own.bot_id(), turn.session, "failed", error, alone, false, began_ms) }
@@ -1002,6 +1015,9 @@ pub fn run_claimed(home: Home, first: Turn)
         return
     }
 }
+
+/// The turn for a message that waited for another one.
+priv fn turn_after(turn: Turn, waiting: Waiting) -> Turn { Turn { text: waiting.text.clone(), files: waiting.files.clone(), by_itself: false, job: "", once: .None, allowed: .None, now: false, workspace: if waiting.folder.is_empty() { turn.workspace.clone() } else { waiting.folder.clone() }, ..turn.clone() } }
 
 /// Lets the model for short jobs name a session after its first turn.
 priv fn name_session(home: Home, turn: Turn, answered: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Board, Vault } {

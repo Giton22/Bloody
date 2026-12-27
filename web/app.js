@@ -1049,6 +1049,14 @@ export async function saveJob(job) {
   const { bot } = S.route;
   try { await call("/api/do/save-job", { bot, job }); S.edit = undefined; await loadBot(); } catch (problem) { if (S.edit) { S.edit.problem = problem.message; render(); } else complain(problem.message); }
 }
+/** Whether Bloody looks for a job by itself ("taken") or the bot does it with a model. */
+export async function settleCheaper(bot, job, to, was) {
+  if (!(await act("settle-cheaper", { bot, job: { id: job }, text: to }))) return;
+  S.edit = undefined;
+  const again = () => (S.route.id ? loadTalk(S.talk?.from) : S.route.page === "bot" && loadBot());
+  await again();
+  tell(to === "taken" ? "Bloody looks by itself now" : was === "taken" ? "It uses a model again" : "It stays as it is", async () => { await act("settle-cheaper", { bot, job: { id: job }, text: was }); again(); });
+}
 export async function deleteJob(job) { const { bot } = S.route; S.edit = undefined; await act("delete-job", { bot, job }); await loadBot(); tell("Job deleted", async () => { await act("save-job", { bot, job }); loadBot(); }); }
 
 export function showProvider(id, chosen) {

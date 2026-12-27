@@ -1,0 +1,462 @@
+/// Work that needs no model. When a job only looks at the same few things again, Bloody can look itself, and wake the
+/// bot when something changed. A bot names what to look at in fixed terms. It never writes a program for it, and nothing
+/// changes before the person says yes.
+namespace bloody
+
+/// One thing to look at.
+@derive(std.Json, Eq)
+pub struct Spot {
+    /// The address of a page, a file, or a folder.
+    pub place: str,
+    /// What a person calls it.
+    pub name: str = "",
+    /// The words that the number stands behind.
+    pub after: str = "",
+}
+
+/// What Bloody looks at instead of a bot, and what counts as a change.
+@derive(std.Json, Eq)
+pub struct Lookout {
+    /// "amount" for numbers on pages or in files, "text" for all of a page or a file, or "files" for a folder.
+    pub kind: str = "amount",
+    pub spots: Vec<Spot> = [],
+    /// A number counts if it changed by more than this.
+    pub percent: u64 = 0,
+    /// Or only if it falls below this.
+    pub below: str = "",
+    /// With "files", only names that end like this.
+    pub ending: str = "",
+}
+
+/// What a bot offered for one of its jobs.
+@derive(std.Json, Eq)
+pub struct Cheaper {
+    pub look: Lookout,
+    /// The answer that it stands below.
+    pub session: str = "",
+    pub turn: i64 = 0,
+    /// "offered", "taken" or "no".
+    pub state: str = "offered",
+    /// How often the job had run by then.
+    pub runs: u64 = 0,
+    /// What stood at every spot when the bot offered it.
+    pub sees: Vec<str> = [],
+}
+
+/// One spot with what stood there, for whoever wants to know how it works. `place` is "" if all have the same.
+@derive(std.Json, Eq)
+pub struct SpotView { pub name: str, pub value: str, pub place: str }
+
+/// The offer as a card.
+@derive(std.Json, Eq)
+pub struct CheapView {
+    pub job: str,
+    pub turn: i64,
+    pub state: str,
+    pub why: str,
+    /// When, what and how, a line for each.
+    pub steps: Vec<str>,
+    /// When the bot wakes.
+    pub wakes: str,
+    /// What the job takes now, such as "18,000 tokens a week", or "" if nobody knows.
+    pub now: str,
+    pub spots: Vec<SpotView>,
+    /// The one address or path of all spots, or "".
+    pub place: str,
+    /// What holds once it is taken, such as "Scout sleeps until a number changes".
+    pub sleeps: str,
+}
+
+/// What Bloody found when it looked.
+enum Looked { Same, News(str), Trouble(str) }
+
+priv const SPOTS: u64 = 12
+priv const LINES_SEEN: u64 = 5000
+priv const NEWS_LINES: u64 = 12
+/// The run from which on a bot may offer this.
+priv const OFTEN: u64 = 3
+priv const SPENT_KEPT: u64 = 6
+priv const LOOK_TROUBLE: str = "Bloody wanted to look by itself, but it could not: "
+
+/// What Bloody looks at instead of the bot.
+pub fn Job.looks(job: Job) -> Option<Lookout> { if job.cheaper is .Some(one) { if one.state == "taken" { return .Some(one.look.clone()) } }; .None }
+
+/// Whether the bot may offer to have this done without a model, in a run that began with `text`.
+priv fn may_offer(job: Job, text: str) -> bool {
+    if job.days == "once" { return false }
+    if job.cheaper is .Some(one) { return one.state == "taken" && text.contains(LOOK_TROUBLE) }
+    job.runs + 1 >= OFTEN
+}
+
+priv fn is_web(place: str) -> bool { let low = std.text.ascii_lower_str(place); low.starts_with("http://") || low.starts_with("https://") }
+
+priv fn spot_place(place: str) -> str { if is_web(place) { site_of(place) } else { name_of(place) } }
+
+/// The places of a lookout, each once.
+fn Lookout.places(look: Lookout) -> Vec<str> {
+    let out: Vec<str> = []
+    for spot in look.spots { if !out.contains(spot.place) { out.push(spot.place.clone()) } }
+    out
+}
+
+/// The text without the addresses of its links, whose digits are no numbers of the page.
+priv fn unlinked(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let start = text.find_from("](", at) catch { NotFound { .. } => break }
+        out.push(text[at..start].clone())
+        at = (text.find_from(")", start) catch { NotFound { .. } => text.len() - 1 }) + 1
+    }
+    out.push(text[at..text.len()].clone())
+    out
+}
+
+/// The same words without what a page puts between them, in small letters.
+priv fn flat(text: str) -> str { std.text.join([word.clone() for word in std.text.lower(unlinked(text)).replace("[", "").replace("*", "").replace("|", " ").replace("\n", " ").replace("\t", " ").replace("\u{a0}", " ").split(" ") if !word.is_empty()], " ") }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The number that stands next behind some words, as it is written there, or "".
+fn amount_after(text: str, after: str) -> str {
+    let (all, words) = (flat(text), flat(after))
+    if words.is_empty() { return "" }
+    let from: u64 = 0
+    loop {
+        let start = (all.find_from(words, from) catch { NotFound { .. } => return "" }) + words.len()
+        let i = start
+        // What belongs to the words stands close by.
+        while i < all.len() && i < start + 300 && !is_digit(all.byte(i)) { i += 1 }
+        if i < all.len() && is_digit(all.byte(i)) {
+            let end = i
+            while end < all.len() && (is_digit(all.byte(end)) || ((all.byte(end) == '.' || all.byte(end) == ',') && end + 1 < all.len() && is_digit(all.byte(end + 1)))) { end += 1 }
+            if i > start && all.byte(i - 1) == '-' { i -= 1 }
+            let found = all[i..end].clone()
+            if parse_amount(found) is .Some(_) { return found }
+        }
+        from = start
+    }
+}
+
+/// One sentence if nobody can look at this, else "".
+fn Lookout.problem(look: Lookout) -> str {
+    if !one_of(["amount", "text", "files"][..], look.kind) { return "The kind is amount, text or files." }
+    if look.spots.is_empty() { return "Name at least one thing to look at." }
+    if look.spots.len() > SPOTS { return "Name $SPOTS things at most." }
+    for spot in look.spots {
+        if spot.place.trim().is_empty() { return "Name the place." }
+        if look.kind == "files" && is_web(spot.place) { return "With files, the place is a folder." }
+        if look.kind == "amount" && flat(spot.after).is_empty() { return "Name the words that the number stands behind, exactly as they stand there." }
+    }
+    if !look.below.is_empty() && parse_amount(look.below) is .None { return "Below takes a number, such as 10.50." }
+    if look.percent > 1000 { return "Use 1000 percent at most." }
+    ""
+}
+
+/// Looks at every spot once. A number gives one line, a text or a folder a line for each line or file.
+priv fn see_spots(desk: Desk, look: Lookout) -> Vec<Vec<str>> needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front } fails { Refused } {
+    let out: Vec<Vec<str>> = []
+    let (last, text) = ("", "")
+    for spot in look.spots {
+        if !is_web(spot.place) {
+            // The person said yes to this place, but it may lead somewhere else by now.
+            let real = true_path(spot.place)?
+            if reach_at(ground_of(desk), real) is .Never(why) { fail Refused { why: why.clone() } }
+            if is_private_key(real) || is_touchy(real) { fail Refused { why: "${spot.place} may hold passwords or keys." } }
+        }
+        if look.kind == "files" { out.push(files_seen(spot.place, look.ending)?); continue }
+        // Several numbers on one page need only one look at it.
+        if spot.place != last {
+            let pages: Vec<str> = []
+            if is_web(spot.place) {
+                let address = http.url_text(parse_address(spot.place)?)
+                let site = site_of(address)
+                let rules = load_rules(desk.home) catch { std.sys.IoError { path, .. } => fail Refused { why: "The rules in $path cannot be read." } }
+                if weigh_site(rules, site) is .Never { fail Refused { why: "A rule never lets a bot open $site." } }
+                if weigh_site(rules, site) is .Ask { fail Refused { why: "A rule asks each time before a bot opens $site." } }
+                pages = page_at(desk, address, [site], false)?.pages.clone()
+            } else { 
+                pages = (any_paper(desk.home, spot.place) catch { Unread { why } => fail Refused { why: "$why." } }).pages.clone()
+            }
+            text = std.text.join(pages, "\n")
+            last = spot.place.clone()
+        }
+        if look.kind == "amount" {
+            let found = amount_after(text, spot.after)
+            // A bot may have read a table as rows with commas, and named the comma too.
+            if found.is_empty() && paper_kind(spot.place) == "Table" { found = amount_after(text, spot.after.trim().replace(",", " ").replace(";", " ")) }
+            if found.is_empty() { fail Refused { why: "There is no number behind “${one_line(spot.after, 80)}” on ${spot_place(spot.place)}." } }
+            out.push([found])
+        } else {
+            let lines: Vec<str> = []
+            for line in text.split("\n") { let one = line.trim(); if !one.is_empty() && lines.len() < LINES_SEEN { lines.push(one.clone()) } }
+            out.push(lines)
+        }
+    }
+    out
+}
+
+/// The files of a folder with their size and time. One that a browser still loads is not there yet.
+priv fn files_seen(folder: str, ending: str) -> Vec<str> needs { std.sys.Fs } fails { Refused } {
+    let list = std.sys.Fs.list(folder) catch { std.sys.IoError { kind, .. } => fail Refused { why: io_reason(kind, folder) } }
+    let end = std.text.ascii_lower_str(ending.replace("*", "").trim())
+    let names: Vec<str> = []
+    for entry in list {
+        let low = std.text.ascii_lower_str(entry.name)
+        if entry.kind != .File || low.starts_with(".") || low.starts_with("~") || !low.ends_with(end) || names.len() == LINES_SEEN { continue }
+        if [".crdownload", ".part", ".partial", ".download", ".tmp"].any({ one => low.ends_with(one) }) { continue }
+        if (try stamp_of("$folder/${entry.name}")) is .Ok(stamp) { names.push("${entry.name}\t$stamp") }
+    }
+    names.sort()
+    names
+}
+
+/// How much a number changed, in percent with a sign, or "" if there is nothing to compare it with.
+priv fn part_words(old: f64, now: f64) -> str {
+    if old == 0.0 { return "" }
+    let tenths = ((now - old) * 1000.0 / (if old < 0.0 { 0.0 - old } else { old }) + (if now > old { 0.5 } else { -0.5 })).to_i64()
+    let size = if tenths < 0 { 0 - tenths } else { tenths }
+    "${if tenths < 0 { "−" } else { "+" }}${size / 10}${if size % 10 == 0 { "" } else { ".${size % 10}" }}%"
+}
+
+/// What changed at one spot since the bot last heard of it, or "".
+fn spot_news(look: Lookout, spot: Spot, old: Vec<str>, now: Vec<str>) -> str {
+    if look.kind == "amount" {
+        if old.is_empty() || now.is_empty() { return "" }
+        let name = if spot.name.is_empty() { spot.after.clone() } else { spot.name.clone() }
+        let (before, after) = ((parse_amount(old[0]) ?? 0).to_f64(), (parse_amount(now[0]) ?? 0).to_f64())
+        if parse_amount(look.below) is .Some(limit) { return if after < limit.to_f64() && before >= limit.to_f64() { "$name: ${now[0]} now, which is below ${look.below}. It was ${old[0]}" } else { "" } }
+        let (gap, size) = (if after > before { after - before } else { before - after }, if before < 0.0 { 0.0 - before } else { before })
+        if gap == 0.0 || gap * 100.0 <= size * look.percent.to_f64() { return "" }
+        let part = part_words(before, after)
+        return "$name: ${old[0]} before, ${now[0]} now${if part.is_empty() { "" } else { " ($part)" }}"
+    }
+    let was = Set.new<str>()
+    for one in old { let _ = was.insert(one.clone()) }
+    let is = Set.new<str>()
+    for one in now { let _ = is.insert(one.clone()) }
+    let (come, gone) = ([one.clone() for one in now if !was.contains(one)], [one.clone() for one in old if !is.contains(one)])
+    if come.is_empty() && gone.is_empty() { return "" }
+    if look.kind == "text" {
+        let what = "${if spot.name.is_empty() { spot_place(spot.place) } else { spot.name.clone() }} says something else now"
+        return if come.is_empty() { "$what. ${count_of(gone.len(), "line is", "lines are")} gone" } else { "$what. New there:${quoted(come)}" }
+    }
+    // A file with the same name and another stamp was changed.
+    let names = Set.new<str>()
+    for one in old { let _ = names.insert(one.split("\t")[0].clone()) }
+    let still = Set.new<str>()
+    for one in now { let _ = still.insert(one.split("\t")[0].clone()) }
+    let parts: Vec<str> = []
+    let (fresh, other, lost) = ([one.split("\t")[0].clone() for one in come if !names.contains(one.split("\t")[0])], [one.split("\t")[0].clone() for one in come if names.contains(one.split("\t")[0])], [one.split("\t")[0].clone() for one in gone if !still.contains(one.split("\t")[0])])
+    if !fresh.is_empty() { parts.push("new are ${few(fresh)}") }
+    if !other.is_empty() { parts.push("changed are ${few(other)}") }
+    if !lost.is_empty() { parts.push("gone are ${few(lost)}") }
+    "In ${spot.place}, ${std.text.join(parts, "; ")}"
+}
+
+priv fn few(names: Vec<str>) -> str { if names.len() <= NEWS_LINES { std.text.join(names, ", ") } else { "${std.text.join(names.slice(0, NEWS_LINES), ", ")} and ${names.len() - NEWS_LINES} more" } }
+
+priv fn quoted(lines: Vec<str>) -> str {
+    let out = ""
+    for i in 0..std.num.min(lines.len(), NEWS_LINES) { out.push("\n  > ${one_line(plain(lines[i]), 200)}") }
+    if lines.len() > NEWS_LINES { out.push("\n  > … and ${lines.len() - NEWS_LINES} more") }
+    out
+}
+
+/// A job can have any ID that a client sent, so only what is safe in the name of a file goes into it.
+priv fn seen_path(home: Home, job: str) -> str {
+    let name = ""
+    for i in 0..std.num.min(job.len(), 80) { let c = job.byte(i); name.push(if is_digit(c) || (c >= 'a' && c <= 'z') || c == '-' { job[i..i + 1].clone() } else { "_" }) }
+    "${home.own()}/watches/$name.json"
+}
+
+priv fn load_seen(home: Home, job: str) -> Vec<Vec<str>> needs { std.sys.Fs } { std.json.decode<Vec<Vec<str>>>(read_or_empty(seen_path(home, job)) ?? "") ?? [] }
+
+priv fn save_seen(home: Home, job: str, seen: Vec<Vec<str>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${home.own()}/watches")?
+    save_json(seen_path(home, job), seen)?
+}
+
+/// Looks for a job. What the bot last heard of stays what the next look is compared with, so that something which
+/// changes a little every day is noticed too.
+fn look_for(desk: Desk, job: Job, look: Lookout) -> Looked needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front } {
+    let now = see_spots(desk, look) catch { Refused { why } => return .Trouble(why) }
+    let old = load_seen(desk.home, job.id)
+    // Without anything to compare with, this look is the first one.
+    if old.len() != now.len() { let _ = try save_seen(desk.home, job.id, now); return .Same }
+    let news = [text.clone() for text in [spot_news(look, look.spots[i], old[i], now[i]) for i in 0..now.len()] if !text.is_empty()]
+    if !news.is_empty() || !look.below.is_empty() { let _ = try save_seen(desk.home, job.id, now) }
+    if news.is_empty() { .Same } else { .News(std.text.join(["- $line" for line in news], "\n")) }
+}
+
+/// The message to the bot when Bloody looked and there is something for it, or `.None` if it can sleep on.
+fn wake_text(job: Job, found: Looked) -> Option<str> {
+    match found {
+        .Same => .None,
+        .News(text) => .Some("${job.text}\n\nBloody looked by itself. This changed since you last heard of it:\n$text"),
+        .Trouble(why) => .Some("${job.text}\n\n$LOOK_TROUBLE$why Do it yourself this time."),
+    }
+}
+
+/// Looks before a run of a job begins. Returns what to ask the bot, or `.None` if nothing changed.
+priv fn look_first(home: Home, turn: Turn) -> Option<str> needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front } {
+    for job in load_jobs(home) ?? [] {
+        if job.id != turn.job { continue }
+        let .Some(look) = job.looks() else { break }
+        return wake_text(job, look_for(Desk { home: home.clone(), base: home.clone(), workspace: turn.workspace.clone(), session: turn.session.clone(), alone: true }, job, look))
+    }
+    .Some(turn.text.clone())
+}
+
+@derive(std.Json)
+priv struct CheaperInput { look: Lookout }
+
+priv const LOOK_SCHEMA: str = r#"{"type":"object","properties":{"kind":{"type":"string","enum":["amount","text","files"],"description":"amount for numbers on pages or in files, text for a page or a file where any new line counts, files for new or changed files in a folder"},"spots":{"type":"array","minItems":1,"maxItems":12,"items":{"type":"object","properties":{"place":{"type":"string","description":"The https address of a page, or the path of a file or a folder"},"name":{"type":"string","maxLength":60,"description":"What the person calls it, such as: Brake pads"},"after":{"type":"string","maxLength":120,"description":"With amount: the words right before the number, exactly as you read them there"}},"required":["place"],"additionalProperties":false}},"percent":{"type":"integer","minimum":0,"description":"With amount: only a change by more than this many percent counts, 0 for any change"},"below":{"type":"string","description":"With amount: only a number that falls below this one counts"},"ending":{"type":"string","description":"With files: only names that end like this, such as .pdf"}},"required":["kind","spots"],"additionalProperties":false}"#
+
+priv fn cheaper_tool() -> genai.Tool {
+    genai.Tool {
+        name: "offer_cheaper", description: "Offer to have this regular task done without a model from now on. Bloody then looks at the same pages, numbers or folders itself at each time, and wakes you only when something changed. Only if every run just looks at the same things and compares them. You get back what Bloody finds there now, so check it, and call this again with better words if it is wrong. The person sees the offer below your answer and decides, so do not ask about it.",
+        schema: "{\"type\":\"object\",\"properties\":{\"look\":$LOOK_SCHEMA},\"required\":[\"look\"],\"additionalProperties\":false}",
+    }
+}
+
+/// What a bot hears in a run of a job that it may offer this for.
+priv fn cheaper_words(job: Job) -> str { " This is run ${job.runs + 1} of this task. If all that you do each time is to look at the same few numbers, pages or files and to compare them, offer it with offer_cheaper before you answer. If you also write, sort or decide something each time, do not." }
+
+/// Checks a lookout, asks for what the bot may not see, and looks once.
+priv fn try_look(desk: Desk, look: Lookout) -> (Lookout, Vec<Vec<str>>) needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front } fails { Refused } {
+    let wrong = look.problem()
+    if !wrong.is_empty() { fail Refused { why: wrong } }
+    let spots: Vec<Spot> = []
+    let sites: Vec<str> = []
+    for spot in look.spots {
+        let place = if is_web(spot.place) { http.url_text(parse_address(spot.place)?) } else { permit_read(desk, if look.kind == "files" { "list_files" } else { "read_file" }, desk.full(spot.place))? }
+        if is_web(place) { let site = site_of(place); if !sites.contains(site) { sites.push(site) } }
+        spots.push(Spot { place, name: one_line(plain(spot.name), 60), after: one_line(plain(spot.after), 120) })
+    }
+    let whole = Lookout { spots, below: look.below.trim(), ending: look.ending.replace("*", "").trim(), ..look.clone() }
+    if !sites.is_empty() { permit_sites(desk, sites, Question { tool: "read_pages", kind: "site", title: "Read ${if sites.len() == 1 { sites[0].clone() } else { "${sites.len()} sites" }}?", detail: std.text.join(whole.places(), "\n"), yes: "Read it", ways: [Way { label: if sites.len() == 1 { "Always for ${sites[0]}" } else { "Always for these ${sites.len()} sites" }, choice: "site" }] })? }
+    let seen = see_spots(desk, whole)?
+    (whole, seen)
+}
+
+/// What stands at a spot, in a few words.
+priv fn spot_words(kind: str, lines: Vec<str>) -> str { match kind { "amount" => if lines.is_empty() { "" } else { lines[0].clone() }, "files" => count_of(lines.len(), "file", "files"), _ => count_of(lines.len(), "line", "lines") } }
+
+priv fn offer_cheaper(desk: Desk, input: CheaperInput) -> std.json.Value needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front } fails { Refused } {
+    if desk.job.is_empty() { fail Refused { why: "This is only for a task that you do regularly." } }
+    let (look, seen) = try_look(desk, input.look)?
+    let sees = [spot_words(look.kind, lines) for lines in seen]
+    let known = false
+    try {
+        save_seen(desk.home, desk.job, seen)?
+        change_jobs(desk.home) { mut jobs => for i in 0..jobs.len() { if jobs[i].id == desk.job {
+            jobs[i].cheaper = .Some(Cheaper { look: look.clone(), session: desk.session.clone(), turn: desk.turn, runs: jobs[i].runs + 1, sees: sees.clone() })
+            known = true
+        } } }?
+    } catch { std.sys.IoError { path, .. } => fail Refused { why: "Could not write $path." } }
+    if !known { fail Refused { why: "The person deleted this task." } }
+    let out = std.json.object()
+    let found = std.json.object()
+    for i in 0..sees.len() { found.push(if look.spots[i].name.is_empty() { "${i + 1}. ${look.spots[i].place}" } else { "${i + 1}. ${look.spots[i].name}" }, text_value(sees[i])) }
+    out.push("bloody_finds", found.finish())
+    out.push("note", text_value("If one of these is not what you meant, call this again. Otherwise go on. The person sees the offer below your answer."))
+    out.finish()
+}
+
+/// Takes an offer, leaves it out, or puts it back as it was. Without a model, `state` is "taken".
+pub fn settle_cheaper(home: Home, id: str, state: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !one_of(["offered", "taken", "no"][..], state) { return "There is no such state" }
+    let known = false
+    change_jobs(home) { mut jobs => for i in 0..jobs.len() { if jobs[i].id == id && jobs[i].cheaper is .Some(one) {
+        jobs[i].cheaper = .Some(Cheaper { state: state.clone(), ..one.clone() })
+        known = true
+    } } }?
+    if known { "" } else { "This job is gone or does something else now" }
+}
+
+/// True if a bot offered this in the turn that ends now, so that the person has to see it.
+priv fn offers_cheaper(home: Home, turn: Turn, began_ms: i64) -> bool needs { std.sys.Fs } {
+    !turn.job.is_empty() && (load_jobs(home) ?? []).any({ job => job.id == turn.job && (if job.cheaper is .Some(one) { one.state == "offered" && one.session == turn.session && one.turn >= began_ms } else { false }) })
+}
+
+/// How often a job runs in a week.
+priv fn runs_a_week(job: Job) -> u64 {
+    if job.days == "once" { return 0 }
+    let .Some(plan) = schedule_of(job) else { return 0 }
+    // A Monday at midnight.
+    let start: i64 = 1798416000
+    let n: u64 = 0
+    let last: i64 = start - 1
+    while n < 2016 {
+        let .Some(next) = plan.next(last) else { break }
+        if next >= start + 604800 { break }
+        n += 1
+        last = next
+    }
+    n
+}
+
+/// 18240 as "18,000", because nobody needs the rest.
+priv fn about_tokens(n: u64) -> str {
+    let step: u64 = if n >= 1000000 { 100000 } else if n >= 100000 { 10000 } else if n >= 10000 { 1000 } else { 100 }
+    amount_words(((n + step / 2) / step * step).to_i64() * WHOLE)
+}
+
+/// "one of them", "it" or the like, for how many there are.
+priv fn thing_words(look: Lookout) -> (str, str) {
+    let n = look.spots.len()
+    match look.kind {
+        "amount" => (if n == 1 { "the same number".clone() } else { "the same $n numbers" }, if n == 1 { "it".clone() } else { "one".clone() })
+        "files" => (if n == 1 { "at the files in ${spot_place(look.spots[0].place)}" } else { "at the files in the same $n folders" }, "")
+        _ => (if n == 1 { "whether the same ${if is_web(look.spots[0].place) { "page" } else { "file" }} changed" } else { "whether the same $n ${if look.spots.any({ one => !is_web(one.place) }) { "texts" } else { "pages" }} changed" }, "")
+    }
+}
+
+/// When the bot wakes, such as "Wake Scout only if one changed by more than 5%".
+pub fn Lookout.wakes(look: Lookout, bot: str) -> str {
+    let one = thing_words(look).1
+    match look.kind {
+        "amount" => if !look.below.is_empty() { "Wake $bot only if $one falls below ${look.below}" } else if look.percent == 0 { "Wake $bot only if $one changed" } else { "Wake $bot only if $one changed by more than ${look.percent}%" }
+        "files" => "Wake $bot only if a ${if look.ending.is_empty() { "" } else { "${look.ending} " }}file is new, changed or gone"
+        _ => "Wake $bot only if there is something new"
+    }
+}
+
+/// What Bloody does, such as "Open parts.example and read 4 numbers".
+priv fn look_steps(look: Lookout) -> Vec<str> {
+    let names: Vec<str> = []
+    for place in look.places() { let name = spot_place(place); if !names.contains(name) { names.push(name) } }
+    let all = if names.len() > 3 { "${std.text.join(names.slice(0, 2), ", ")} and ${names.len() - 2} more" } else if names.len() > 1 { "${std.text.join(names.slice(0, names.len() - 1), ", ")} and ${names[names.len() - 1]}" } else { std.text.join(names, "") }
+    match look.kind {
+        "amount" => ["Open $all and read ${count_of(look.spots.len(), "number", "numbers")}", if look.below.is_empty() { "Compare with last time".clone() } else { "Compare with ${look.below}" }]
+        "files" => ["Look into $all${if look.ending.is_empty() { "" } else { " for ${look.ending} files" }}", "Compare with last time".clone()]
+        _ => ["Read $all", "Compare with last time".clone()]
+    }
+}
+
+/// The offer for a job as a person sees it, or `.None`.
+pub fn cheap_view(job: Job, bot: str) -> Option<CheapView> {
+    let .Some(one) = job.cheaper else { return .None }
+    let steps: Vec<str> = [job_when(job)]
+    for step in look_steps(one.look) { steps.push(step.clone()) }
+    let spent: u64 = 0
+    for n in job.spent { spent += n }
+    let alone = one.look.places().len() == 1
+    let week = if job.spent.is_empty() { 0 } else { spent / job.spent.len() * runs_a_week(job) }
+    .Some(CheapView {
+        job: job.id.clone(), turn: one.turn, state: one.state.clone(), steps, wakes: one.look.wakes(bot)
+        why: "I did this ${one.runs} times and only ${if one.look.kind == "amount" { "compared" } else { "looked" }} ${thing_words(one.look).0}"
+        now: if week == 0 { "" } else { "${about_tokens(week)} tokens a week" }
+        spots: [SpotView { name: if one.look.spots[i].name.is_empty() { if one.look.kind == "amount" { one.look.spots[i].after.clone() } else { spot_place(one.look.spots[i].place) } } else { one.look.spots[i].name.clone() }, value: if i < one.sees.len() { one.sees[i].clone() } else { "" }, place: if alone { "" } else { one.look.spots[i].place.clone() } } for i in 0..one.look.spots.len()]
+        place: if alone { one.look.spots[0].place.clone() } else { "" }
+        sleeps: "$bot sleeps until ${match one.look.kind { "amount" => if one.look.below.is_empty() { "a number changes" } else { "a number is low enough" }, "files" => "a file changes", _ => "something changes" }}"
+    })
+}
+
+/// The offer that was made in this session, if there is one.
+pub fn cheap_in(home: Home, session: str) -> Option<CheapView> needs { std.sys.Fs } {
+    if session.is_empty() { return .None }
+    for job in load_jobs(home) ?? [] { if job.cheaper is .Some(one) { if one.session == session { return cheap_view(job, (load_bot(home) ?? Bot { name: "Bloody" }).name) } } }
+    .None
+}

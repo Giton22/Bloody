@@ -90,6 +90,13 @@ const tabling = [
   { say: "", calls: [call("check_work", { checks: [{ kind: "rows", path: TABLE, count: SHOPS.length }, { kind: "sum", path: TABLE, column: "Amount", amount: SUM }, { kind: "files", path: "receipts", text: ".jpg" }], not_sure: ["The amount from Obi was hard to read", "Bipa could be the 14th or the 15th", "IMG_4115.jpg is too blurry, so it is not in the table"] })] },
   { say: `The table is ready. The total is **${SUM} EUR**, and three receipts need you.` },
 ];
+// A job, "Compare the prices in prices.csv with last week and tell me what changed", that Bloody can do without a model.
+const PARTS = ["Brake pads", "Brake discs", "Oil filter", "Wiper blades"];
+const comparing = [
+  { say: "", calls: [call("read_file", { path: "prices.csv" })] },
+  { say: "", calls: [call("offer_cheaper", { look: { kind: "amount", spots: PARTS.map((name) => ({ place: "prices.csv", name, after: `${name},` })), percent: 5 } })] },
+  { say: "Nothing changed this week. All four prices are the same." },
+];
 // Two bots at work for a third one: "@Scout find out what changed in Blood 0.0.23, then @Patch make the app build with it."
 const together = [
   { say: "I'll pass Scout's notes on to Patch, and check the result myself.", calls: [call("ask_bots", { errands: [{ bot: "Scout", task: "read the release notes" }] })] },
@@ -130,7 +137,7 @@ const plan = (messages) => {
     const asked = /Person: (.*)/.exec(text)?.[1] ?? "A session";
     return { say: asked.replace(/^(\w+): /, "$1 ").split(/\s+/).slice(0, 5).join(" ").slice(0, 40).replace(/[.,:]$/, "") };
   }
-  const script = /^fix /i.test(text) ? fixing : /^free up/i.test(text) ? freeing : /^name my receipts/i.test(text) ? naming : /^put the December receipts/i.test(text) ? tabling : /^@Scout find out/.test(text) ? together : /read the release notes/.test(text) ? notes : /make the app build$/.test(text) ? building : null;
+  const script = /^fix /i.test(text) ? fixing : /^free up/i.test(text) ? freeing : /^name my receipts/i.test(text) ? naming : /^put the December receipts/i.test(text) ? tabling : /^compare the prices/i.test(text) ? (/Bloody looked by itself/.test(text) ? [{ say: `One price changed since last week.\n\n${/- (.+)/.exec(text)?.[1]}\n\nThe others are the same.` }] : comparing) : /^@Scout find out/.test(text) ? together : /read the release notes/.test(text) ? notes : /make the app build$/.test(text) ? building : null;
   if (script) return script[Math.min(done, script.length - 1)];
   if (/by when\b/i.test(text)) return papers(results)[Math.min(done, 2)];
   if (text === "stuck" && !results.some((one) => /The person (says|wants)/.test(one))) return { say: done ? "" : "I look up the price in the list of the supplier.", calls: [call("read_file", { path: "prices/supplier.csv" })] };

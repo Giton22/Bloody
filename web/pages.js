@@ -1,6 +1,6 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, setPlace, setting, showProvider, takeOffer, saveFold, tell, tendHub, tryCommand, turnOf, turnPage, unlock } from "/app.js";
+import { pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, settleCheaper, disconnect, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, setPlace, setting, showProvider, takeOffer, saveFold, tell, tendHub, tryCommand, turnOf, turnPage, unlock } from "/app.js";
 import { inbox, inboxRow } from "/inbox.js";
 import { DAYS, HUB, TABS, askFolder, browserOf, chosen, countModels, folderDialog, callsOf, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { goTools, serverCards, sourceCard, toolsLine } from "/servers.js";
@@ -69,13 +69,16 @@ function notes(book, list, empty) {
 // ---------- The page of a bot
 
 const clockOf = (at) => `${String(Math.floor(at / 60)).padStart(2, "0")}:${String(at % 60).padStart(2, "0")}`;
-function jobForm() {
-  const e = S.edit, hourly = e.job.days === "hourly", put = () => {
+/** What stands in the form of a job that can be done without a model. */
+const cheapWords = (cheap, other) => (other ? "Another task needs a model again" : `Bloody ${cheap.state === "taken" ? "looks" : "can look"} by itself and wake${cheap.state === "taken" ? "s" : ""}${cheap.wakes.slice(4)}`);
+function jobForm(cheap) {
+  const e = S.edit, hourly = e.job.days === "hourly", other = e.job.id && e.job.text.trim() !== JSON.parse(e.was).text.trim(), put = () => {
     if (!e.job.text.trim()) { e.problem = "Say what it should do."; render(); return; }
     saveJob(jobOf(e));
   };
   return h("div.job-form", { key: "edit" }, area({ class: "field", value: e.job.text, placeholder: "What should it do? For example: Run the tests and tell me only if one fails", "aria-label": "What should it do", ref: focused, oninput: (event) => { e.job.text = event.target.value; render(); } }),
     h("div.acts", {}, picker(e.job.days === "once" ? "Once" : e.job.days === "other" ? e.when : DAYS.find(([id]) => id === e.job.days)?.[1] ?? "Every day", (event) => openMenu(event, { kind: "days" })), e.job.days !== "other" && h("span", {}, hourly ? "at minute" : "at"), e.job.days !== "other" && (hourly ? field({ class: "clock", type: "number", min: 0, max: 59, value: e.minute, "aria-label": "Minute", oninput: (event) => { e.minute = event.target.value; } }) : field({ class: "clock", type: "time", value: e.clock, "aria-label": "Time", oninput: (event) => { e.clock = event.target.value; } })), h("span", {}, "in"), picker(e.job.folder ? folderName(e.job.folder) : "Its usual folder", (event) => openMenu(event, { kind: "folder", whose: "job" }))),
+    cheap && !(other && cheap.state !== "taken") && h("p.cheap-line", {}, icon(cheap.state === "taken" ? "check" : "clock", 14), h("span", {}, cheapWords(cheap, other)), !other && button({ class: "word", onclick: () => settleCheaper(S.route.bot, e.job.id, cheap.state === "taken" ? "no" : "taken", cheap.state) }, cheap.state === "taken" ? "Use a model again" : "Use the cheaper way")),
     h("div.acts", {}, e.job.id && button({ class: "word", onclick: () => deleteJob(e.job) }, "Delete"), picker(e.job.limits ? `Limits: ${limitsOf(e.job.limits).title}` : "Usual limits", (event) => openMenu(event, { kind: "limits", whose: "job" })), h("span.grow"), small("Cancel", () => { S.edit = undefined; render(); }), small("Save", put, true)), e.problem && h("p.bad", {}, e.problem));
 }
 const editJob = (job, when) => { S.edit = { kind: "job", job: { days: "weekdays", at: 480, on: true, text: "", folder: "", ...job }, when, clock: clockOf(!job || job.days === "hourly" ? 480 : job.at), minute: job?.days === "hourly" ? String(job.at) : "0" }; S.edit.was = JSON.stringify(jobOf(S.edit)); render(); };
@@ -88,7 +91,7 @@ const places = () => [h("div.card", { key: "places" }, S.bot.places.length ? S.b
 function jobs() {
   const list = S.bot.jobs, edit = S.edit?.kind === "job" ? S.edit.job.id ?? "" : undefined;
   return [h("div.card", {}, !list.length && edit === undefined && h("p.none", {}, "Nothing. Give it something to do every day"),
-    list.map(({ job, when, ran }) => edit === job.id ? jobForm() : h("div.entry.job", { key: job.id, class: [!job.on && "off", ran && "has-run"].filter(Boolean).join(" ") }, button({ class: "open", onclick: () => editJob(job, when) }, h("span", {}, job.text), h("small", {}, job.folder ? `${when} in ${folderName(job.folder)}` : when)),
+    list.map(({ job, when, ran, cheap }) => edit === job.id ? jobForm(cheap) : h("div.entry.job", { key: job.id, class: [!job.on && "off", ran && "has-run"].filter(Boolean).join(" ") }, button({ class: "open", onclick: () => editJob(job, when) }, h("span", {}, job.text), h("small", {}, `${when}${cheap?.state === "taken" ? ", without a model" : job.folder ? ` in ${folderName(job.folder)}` : ""}`)),
       ran && button({ class: `ran ${ran.stuck ? "stuck" : ""}`, disabled: !ran.session, onclick: () => goSession(S.route.bot, ran.session) }, h("span.cut", {}, ran.text), h("small", {}, agoWords(ran.at_ms)), ran.session && icon("right", 12)), h("div.on-hover", {}, small("Run now", () => runJob(job))), toggle(job.on ? "On" : "Off", job.on, () => saveJob({ ...job, on: !job.on })))), edit === "" && jobForm()),
     list.some(({ job }) => job.on) && configOf(openBot()).approvals !== "auto" && h("p.hint.stalls", {}, icon("shield", 14), "This bot asks before commands. It may stop and wait while you are away."),
     list.some(({ job }) => job.on) && h("p.hint", {}, S.home.config.tray ? "Bloody stays next to the clock when its window is closed, so jobs go on" : "Only while Bloody is open")];

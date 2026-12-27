@@ -1,6 +1,6 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ago, agoWords, area, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
-import { ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
+import { settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
 import { isShown, shot, shots } from "/shown.js";
@@ -310,6 +310,17 @@ function wanted({ goal, watches }) {
   return h("section.plan.wanted", { key: "goal-offer", "aria-label": "A goal to keep" }, icon("flag", 16), h("div.grow", {}, h("b", {}, "Keep this as a goal?"), h("p", {}, `${goal.title}. Finished when ${goal.finish}.${watches ? ` ${watches}.` : ""}`)), small("Keep it", () => beginGoal(bot, id, goal.title, goal.finish)), iconButton("x", "Leave it out", () => dropGoal(bot, id), 13));
 }
 
+/** A job that can be done without a model. Once it is, this is one line. */
+function cheaper(one) {
+  const { bot, id } = S.route, key = `cheap-${id}`, open = S.unfolded.has(key), to = (state) => () => settleCheaper(bot, one.job, state, one.state);
+  if (one.state === "taken") return h("section.goal-line", { key: "cheap", "aria-label": "Done without a model" }, icon("check", 15), h("p", {}, h("b", {}, one.sleeps)), button({ class: "word", onclick: to("offered") }, "Use a model again"));
+  return h("section.goal.cheap", { key: "cheap", "aria-label": "A cheaper way" }, h("h3", {}, "I can do this without a model"), h("p", {}, one.why),
+    h("div.how", {}, one.steps.map((line, i) => h("p", { key: line, class: i ? "" : "when" }, line)), h("p", {}, h("b", {}, one.wakes)),
+      open && one.place && h("p.place", {}, one.place), open && h("dl", {}, one.spots.map((spot) => h("div", { key: `${spot.place} ${spot.name}` }, h("dt", {}, h("span", {}, spot.name), spot.place && h("small", {}, spot.place)), h("dd", {}, spot.value))))),
+    one.now && h("p.costs", {}, h("span", {}, "Now ", h("b", {}, one.now)), h("span", {}, "Then ", h("b", {}, "0, unless something changes"))),
+    h("div.acts", {}, small("Use the cheaper way", to("taken"), true), small(open ? "Hide how it works" : "See how it works", () => unfold(key)), h("span.grow"), button({ class: "word", onclick: to("no") }, "Keep it as it is")));
+}
+
 /** The finish line, in the words of the person. */
 function goalForm() {
   const e = S.edit, shut = () => { S.edit = undefined; render(); }, put = () => beginGoal(e.bot, e.id, e.title.trim() || S.talk?.title || "", e.finish);
@@ -381,7 +392,7 @@ function turnView(turn, last) {
       done && turn.took && steps !== "full" && button({ class: "took", "aria-expanded": String(shows), onclick: () => unfold(key) }, turn.took, icon(shows ? "down" : "right", 13)),
       shows && turn.work.length > 0 && h("div.steps", {}, pieces(work)),
       live && !moves && h("div.thinks", {}, turn.work.length ? "Thinks" : `Thinks, ${lasts(S.talk?.began_ms || turn.at_ms)}`),
-      h("div.said", {}, passages(turn.answer, true, done)), done && sites(turn.sites), done && shots(turn.pictures, turn.ended_ms), done && proof(turn, last), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.plans.map(planned), done && last && !busy() && S.talk?.page?.ready && readyCard(), done && want?.goal.state === "offered" && want.goal.turn === turn.at_ms && !(S.edit?.kind === "goal") && wanted(want), done && ending(turn, last)));
+      h("div.said", {}, passages(turn.answer, true, done)), done && sites(turn.sites), done && shots(turn.pictures, turn.ended_ms), done && proof(turn, last), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.plans.map(planned), done && last && !busy() && S.talk?.page?.ready && readyCard(), done && want?.goal.state === "offered" && want.goal.turn === turn.at_ms && !(S.edit?.kind === "goal") && wanted(want), done && S.talk?.cheap?.turn === turn.at_ms && S.talk.cheap.state !== "no" && cheaper(S.talk.cheap), done && ending(turn, last)));
 }
 
 // ---------- A question that waits for the person
