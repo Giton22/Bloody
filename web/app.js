@@ -220,7 +220,7 @@ function arrive() {
     if (next.id) { see(next.id); loadTalk(); }
   }
   if (next.page === "bot") loadBot();
-  if (next.page === "settings") loadSettings();
+  if (next.page === "settings") { loadSettings(); if (next.tab === "connections") { S.hub = { token: "" }; tendHub("check"); } }
   if (S.home && !bots().some((row) => row.bot.id === next.bot)) { go("/bloody", true); return; }
   render();
   // Only after the drawing is there a field to type in.
@@ -966,6 +966,20 @@ export async function disconnect() {
   S.sure = "";
   await act("disconnect", { provider: S.account.provider, base_url: S.account.address });
   await loadHome(); await loadSettings(); showProvider(S.account.provider);
+}
+/** Does something about the connection to GitHub: "gh" or "token" connects, "drop" ends it, "check" looks whether it works. */
+export async function tendHub(what) {
+  if (what === "drop" && S.sure !== "hub") { S.sure = "hub"; render(); return; }
+  const hub = (S.hub ??= { token: "" });
+  if (hub.busy) return;
+  S.sure = ""; hub.busy = what; hub.problem = ""; render();
+  try {
+    hub.state = (await call("/api/do/github", { choice: what, key: what === "token" ? hub.token : "" })).github;
+    if (what !== "check") { hub.open = false; hub.token = ""; tell(what === "drop" ? "GitHub is disconnected" : "Your bots can look at GitHub now"); }
+  } catch (problem) { hub.problem = problem.message; }
+  hub.busy = "";
+  await loadHome();
+  render();
 }
 export async function chooseModel(whose, choice, model) {
   S.menu = undefined;

@@ -1,8 +1,8 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, setPlace, setting, showProvider, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock } from "/app.js";
+import { pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, setPlace, setting, showProvider, takeOffer, saveFold, tell, tendHub, tryCommand, turnOf, turnPage, unlock } from "/app.js";
 import { inbox, inboxRow } from "/inbox.js";
-import { DAYS, TABS, askFolder, chosen, countModels, folderDialog, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
+import { DAYS, HUB, TABS, askFolder, chosen, countModels, folderDialog, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { shownDialog } from "/shown.js";
 import { approvalsName, approvalsNote, chip, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
 
@@ -51,7 +51,7 @@ function sidebar() {
 
 const title = (name, note) => h("header.page-title", {}, h("h1", {}, name), note && h("p", {}, note));
 const label = (name, ...acts) => h("div.group-label", {}, h("h2", {}, name), acts);
-const word = (name, sign, act) => button({ class: "word-button", onclick: act }, icon(sign, 14), name);
+const word = (name, sign, act) => button({ class: "word-button", onclick: act }, sign && icon(sign, 14), name);
 const row = (name, note, control, more = "") => h("div.setting", { class: more }, h("div.about", {}, h("b", {}, name), h("span", {}, note)), control);
 const picker = (text, open, more = "") => button({ class: `picker ${more}`, onclick: open }, h("span.cut", {}, text), icon("down", 13));
 const segments = (name, all, now, choose) => h("div.segments", { role: "radiogroup", "aria-label": name }, all.map(([id, text]) => button({ role: "radio", "aria-checked": String(id === now), onclick: () => choose(id) }, text)));
@@ -122,7 +122,8 @@ const choices = (bot) => {
   const config = configOf(bot), all = S.bot.skills, on = all.filter((skill) => !bot.skills_off.includes(skill.name));
   return [["Model", bot.model ? "Its own, whatever the others use" : "The same as new bots", modelName(config, config.model), { kind: "model", whose: "bot" }], ["Permissions", approvalsNote(config.approvals), approvalsName(config.approvals), { kind: "mode", whose: "bot" }],
     ["Limits", limitsOf(config.limits).note + (bot.day_tokens ? `, and after ${S.home.day_limits.find((one) => one.tokens === bot.day_tokens)?.title ?? `${bot.day_tokens} tokens in a day`}` : ""), limitsOf(config.limits).title, { kind: "limits", whose: "bot" }],
-    ["Works in", "Where new sessions start", bot.folder ? folderName(bot.folder) : "The last one", { kind: "folder", whose: "bot" }], ["Skills", !all.length ? "Bots save one when something worked and may come up again" : on.length ? on.map((skill) => skill.name).join(", ") : "It uses none of them", all.length ? `${on.length} of ${all.length}` : "None yet", all.length ? { kind: "skills" } : undefined]];
+    ["Works in", "Where new sessions start", bot.folder ? folderName(bot.folder) : "The last one", { kind: "folder", whose: "bot" }], ["Skills", !all.length ? "Bots save one when something worked and may come up again" : on.length ? on.map((skill) => skill.name).join(", ") : "It uses none of them", all.length ? `${on.length} of ${all.length}` : "None yet", all.length ? { kind: "skills" } : undefined],
+    ...(S.home.github.way ? [["GitHub", HUB[bot.github || "look"][1], HUB[bot.github || "look"][0], { kind: "hub", id: bot.id }]] : [])];
 };
 const moreAbout = (bot) => button({ class: "small sign-only", "aria-label": `Copy or delete ${bot.name}`, title: `Copy or delete ${bot.name}`, onclick: (event) => openMenu(event, { kind: "bot", id: bot.id }) }, icon("dots", 16));
 
@@ -226,7 +227,22 @@ const web = () => [title("Web access", "You use Bloody in a browser right now, w
 const deleted = () => [title("Recently deleted", "Bots and sessions stay here until you delete them for good."),
   h("div.card", {}, S.settings.gone.length ? S.settings.gone.map((one) => { const sure = S.sure === `gone-${one.id}`; return h("div.setting.gone", { key: one.id }, one.shape ? face(one.shape, 26, "idle") : icon("note", 18), h("div.about", {}, h("b.cut", {}, one.title), h("span.cut", {}, [one.about, `deleted ${agoWords(one.at_ms)}`].filter(Boolean).join(" · "))), button({ class: "word", onclick: () => (sure ? dropGone(one) : (S.sure = `gone-${one.id}`, render())) }, sure ? "Really?" : "Delete for good"), small("Bring back", () => bringGone(one))); }) : h("p.none", {}, "Nothing here"))];
 
-const PAGES = { models, permissions, memory, skills, look, web, deleted };
+/** What the bots can reach outside of that computer, and when they last could. */
+function connections() {
+  const hub = S.hub ?? { token: "" }, link = hub.state?.link ?? S.home.github, gh = hub.state?.gh ?? "", there = Boolean(link.way), bad = there && link.problem, ready = gh === "ready", when = there && agoWords(link.checked_ms), busy = Boolean(hub.busy);
+  const note = bad ? `${link.problem}. It last worked ${when}` : there ? `As ${link.account} · checked ${when}` : !gh ? "Looking for a login on that computer" : ready ? `GitHub CLI is signed in there as ${hub.state.gh_account}` : "Issues, pull requests, code and releases";
+  const form = () => { Object.assign(hub, { open: !hub.open, token: "", problem: "" }); S.hub = hub; render(); }, act = (text, what, main) => button({ class: `small ${main ? "main" : ""}`, disabled: busy, onclick: () => (typeof what === "string" ? tendHub(what) : what()) }, text);
+  return [title("Connections", "What your bots can reach, and when they last could."),
+    h("div.card.reach", {}, h("div.setting.place", {}, icon("branch", 18), h("div.about", {}, h("b", {}, "GitHub"), h("span", { class: bad ? "plain" : "" }, note)), there && act(S.sure === "hub" ? "Really?" : "Disconnect", "drop"), !there && ready && act(hub.busy === "gh" ? "Asking" : "Use my GitHub login", "gh", true), bad && (ready || link.way === "token") && act("Sign in again", link.way === "token" ? form : "gh", true)),
+      (!there || (bad && link.way === "gh")) && !ready && gh && h("div.setting.way", {}, gh === "out" ? [h("div.about", {}, h("p", {}, "Run ", h("code", {}, "gh auth login"), " in a terminal on that computer")), act("Copy", () => copyText("gh auth login")), act(hub.busy === "check" ? "Looking" : "Look again", "check")] : [h("div.about", {}, h("p", {}, "With GitHub’s own program you need no token")), h("a.small", { href: "https://cli.github.com", target: "_blank", rel: "noopener noreferrer" }, "Get GitHub CLI")]),
+      hub.open && h("form.key-form", { key: "hub-form", onsubmit: (event) => { event.preventDefault(); if (hub.token.trim() && !busy) tendHub("token"); } }, h("div.typed", {}, field({ type: "password", value: hub.token, placeholder: "Paste a token", "aria-label": "Token", autocomplete: "off", ref: focused, oninput: (event) => { hub.token = event.target.value; hub.problem = ""; render(); } }), h("button.connect", { type: "submit", disabled: busy || !hub.token.trim() }, hub.busy === "token" ? "Asking" : "Connect")),
+        h("p.rights", {}, "Choose the repositories that your bots may see. It needs to read Contents, Issues and Pull requests, and to write the last two if a bot may write."), h("div.form-foot", {}, h("span.grow", {}, S.settings?.windows_keeps ? "Windows keeps it on that computer" : "Stays on that computer"), h("a", { href: "https://github.com/settings/personal-access-tokens/new", target: "_blank", rel: "noopener noreferrer" }, "Make one on GitHub"))),
+      hub.problem && h("p.bad", { role: "alert" }, hub.problem)),
+    !there && gh && !hub.open && word("Use a token instead", undefined, form),
+    there && [label("What each bot may do on GitHub"), h("div.card", {}, bots().map(({ bot }) => row(bot.name, HUB[bot.github || "look"][1], picker(HUB[bot.github || "look"][0], (event) => openMenu(event, { kind: "hub", id: bot.id })), "whole")))]];
+}
+
+const PAGES = { models, permissions, connections, memory, skills, look, web, deleted };
 function settings() {
   const { tab } = S.route, ready = S.settings && S.account, inner = ready && tab ? (PAGES[tab] ?? models)() : undefined;
   if (phone()) {

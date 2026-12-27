@@ -160,11 +160,11 @@ priv fn add_pictures(home: Home, entries: Vec<Entry>, mut messages: Vec<genai.Me
     }
 }
 
-priv fn agent_options(home: Home, config: Config, session: str, system: str, others: bool) -> genai.AgentOptions {
+priv fn agent_options(home: Home, config: Config, session: str, system: str, others: bool, hub: Hub) -> genai.AgentOptions {
     let compatible = config.provider == OPENCODE_GO || config.provider == "compatible"
     let options = genai.Options {
         system: system.clone(),
-        tools: tool_list(others),
+        tools: tool_list(others, hub),
         max_tokens: config.max_tokens,
         max_retries: 2,
         allow_empty: true,
@@ -202,8 +202,9 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
     let whole = make_room(home, config, model, turn.session)?
     let given: Vec<str> = []
     for entry in whole { for file in entry.files { given.push(file.path.clone()) } }
+    let bot = load_bot(home) ?? Bot { name: "Bloody" }
     let desk = Desk {
-        home: home.clone(), workspace: turn.workspace.clone(), mode: config.approvals.clone(), given
+        home: home.clone(), workspace: turn.workspace.clone(), mode: config.approvals.clone(), given, hub: hub_for(home, bot)
         session: turn.session.clone(), base: home.clone(), turn: asked.at_ms
         to: leaves_for(config), secrets: own_keys(home, config), alone: turn.by_itself, terms: terms_of(whole), reins: reins_of(home, config)
     }
@@ -215,11 +216,10 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
         history[history.len() - 1].text = if turn.text.starts_with(REMINDER) { "It is $time, and the person wanted to be reminded of this now. They are not here. Say in a few sentences what is open and by when, and what they could do next. If things may have changed since, look first.\n\n${turn.text}" }
             else { "It is $time, and this is one of the things that you do by yourself. The person is not here. If there is nothing that they need to know, begin your answer with: Nothing to report\n\n${turn.text}" }
     }
-    let bot = load_bot(home) ?? Bot { name: "Bloody" }
     let others = [other.clone() for other in list_bots(home) if other.id != bot.id]
     let system = sift_all(desk, system_prompt(home, bot, turn.workspace, local_now(), others, desk.terms)?, "your notes and instructions", false)
     if Front.cancelled("") { fail .Cancelled }
-    let run = provide { DeskTools(desk), Watch("", desk.reins.clone(), config.clone()) } { genai.stream_agent(model, history, agent_options(home, config, turn.session, system, true))? }
+    let run = provide { DeskTools(desk), Watch("", desk.reins.clone(), config.clone()) } { genai.stream_agent(model, history, agent_options(home, config, turn.session, system, true, desk.hub))? }
     check_run(run)?
     append_entries(home, turn.session, from_messages(run.history, history.len(), std.sys.Clock.wall().ns / 1000000))?
     Answer {
@@ -280,12 +280,12 @@ priv fn help_once(home: Home, desk: Desk, id: str, errand: Errand) -> str
         let model = config.model(own) catch { e => fail CallFailed { why: e.explain() } }
         let system = "${system_prompt(own, bot, desk.workspace, local_now(), [], desk.terms)?}\n\nAnother bot asks you for help with a task for the person. It gets your last message, so put the whole result in there."
         let inner = Desk {
-            home: own, workspace: desk.workspace.clone(), mode: stricter(desk.mode, config.approvals), given: desk.given.clone()
+            home: own, workspace: desk.workspace.clone(), mode: stricter(desk.mode, config.approvals), given: desk.given.clone(), hub: hub_for(own, bot)
             session: desk.session.clone(), base: desk.base.clone(), turn: desk.turn, branch: id.clone(), helper: bot.id.clone()
             to: leaves_for(config), secrets: own_keys(own, config), alone: desk.alone, terms: desk.terms.clone(), reins: desk.reins.clone()
         }
         let ask: Vec<genai.Message> = [genai.Message { role: .User, text: sift_all(inner, errand.task, "the task for ${bot.name}", true) }]
-        let options = agent_options(home, config, desk.session, sift_all(inner, system, "your notes and instructions", false), false)
+        let options = agent_options(home, config, desk.session, sift_all(inner, system, "your notes and instructions", false), false, inner.hub)
         let run = provide { Relay(id.clone()), NoOthers } { provide { genai.StreamCurl, DeskTools(inner), Watch(id.clone(), inner.reins.clone(), config.clone()) } { genai.stream_agent(model, ask, options)? } }
         check_run(run)?
         answer_in(run)

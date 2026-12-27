@@ -15,6 +15,8 @@
 //   read: FILE & FILE        reads documents and says how each begins, with links to the pages
 //   open: FILE & FILE        reads text files, and find: TEXT looks for a text everywhere
 //   ... by when ...         reads the two papers of tools/seed.mjs, with sources, a table, dates and a letter
+//   github: WHAT            reads something on GitHub, github? WORDS searches there, github! REPO#N TEXT comments, and
+//   what waits on GitHub    lists that
 //   free up space ...       looks around, then wants to delete three folders
 //   show: FILE & FILE       shows pictures in its answer
 //   Look ...                says which pictures came along, and how large they are
@@ -140,14 +142,18 @@ const plan = (messages) => {
     if ((found = /^open: (.+)/s.exec(text))) return { calls: found[1].split(" & ").map((path) => call("read_file", { path })) };
     if ((found = /^find: (.+)/s.exec(text))) return { calls: [call("search_files", { text: found[1] })] };
     if ((found = /^web: (.+)/s.exec(text))) return { calls: [call("search_web", { query: found[1], goal: `Find out about ${found[1]}` })] };
+    if ((found = /^github: (\S+) ?(.*)/s.exec(text))) return { calls: [call("github_read", { what: found[1], ...(found[2] ? { view: found[2] } : {}) })] };
+    if ((found = /^github\? (.+)/s.exec(text))) return { calls: [call("github_search", { kind: "issues", query: found[1] })] };
+    if ((found = /^github! ([^#\s]+)#(\d+) (.+)/s.exec(text))) return { calls: [call("github_write", { action: "comment", repo: found[1], number: Number(found[2]), text: found[3], why: "You asked me to answer there." })] };
+    if (/^what waits on github/i.test(text)) return { calls: [call("github_mine", {})] };
     if ((found = /^pages: (.+)/s.exec(text))) return { calls: [call("read_pages", { addresses: found[1].split(" & "), why: "These say it at first hand." })] };
     if ((found = /^offer (\S+)/.exec(text))) return { calls: [call("offer_skill", { name: found[1], description: "When a release is due.", body: "1. Read `CHANGELOG.md` and the commits since the last tag.\n2. Group them: **New**, **Better**, **Fixed**.\n3. Write one line for each, in plain words.\n4. Leave out what nobody can see.\n5. Show the text before you publish anything.\n6. Wait for a yes.\n7. Publish it." })] };
     if ((found = /^remember (.+)/s.exec(text))) return { calls: [call("remember", { book: "user", text: found[1] })] };
   }
   if (/^read: /.test(text) && results.length) return { say: results.map((one) => { try { const { text, link_to_a_page } = JSON.parse(one); return `${link_to_a_page ?? ""} begins with: ${text.slice(0, 200).replace(/\s+/g, " ")}`; } catch { return one.slice(0, 300); } }).join("\n\n") };
-  if (/^(web|pages): /.test(text) && results.length && !results.at(-1).includes('"error"')) {
+  if (/^(web: |pages: |github[:?!] )/.test(text) && results.length && !results.at(-1).includes('"error"')) {
     const pages = JSON.parse(results.at(-1)).text.split(/^# /m).filter((page) => /^Link to cite: /m.test(page)).map((page) => { const [, link, words] = /^Link to cite: (.+?)\n+([\s\S]*)/m.exec(page); const quote = (words.replace(/^\[Part.+$/m, "").match(/[A-Za-z ]{25,60}\b/) ?? [""])[0].trim(); return { link: link.replace("a few exact words from there", quote), quote }; });
-    return { say: `This is what the web says:\n\n${pages.map((page) => `- ${page.quote || "Nothing much"} ${page.link}`).join("\n")}\n\nThe first one is the best place to start ${pages[0].link}.` };
+    return { say: `This is what ${text.startsWith("github") ? "GitHub" : "the web"} says:\n\n${pages.map((page) => `- ${page.quote || "Nothing much"} ${page.link}`).join("\n")}\n\nThe first one is the best place to start ${pages[0].link}.` };
   }
   if (text === "markdown") return { say: sample };
   if (/^which /i.test(text)) return { say: "The 27 inch shows more code at once, and the 24 inch has the better colours.\n\nDo you want it for coding only, or also for photos?" };
