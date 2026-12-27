@@ -211,7 +211,7 @@ function help(one, last) {
   const who = mate(one.bot).bot, live = one.state === "live" || one.state === "asks", folded = !live && !S.unfolded.has(one.id);
   const mood = { live: "live", asks: "asks", failed: "stuck" }[one.state] ?? "done", end = one.pieces.at(-1), result = !live && end?.Say;
   return h("div.help", { key: one.id, class: `${live ? "live" : ""} ${last ? "last" : ""}` },
-    h("svg.branch", { width: 40, height: 40, viewBox: "0 0 40 40", "aria-hidden": "true", html: live ? '<path d="M3 0V14A18 18 0 0 0 21 32H34" stroke-width="6"/>' : '<path d="M7 14A18 18 0 0 0 25 32H34" stroke-width="2"/>' }),
+    live && h("svg.branch", { width: 40, height: 40, viewBox: "0 0 40 40", "aria-hidden": "true", html: '<path d="M3 0V14A18 18 0 0 0 21 32H34" stroke-width="6"/>' }),
     h("div.who-face", {}, face(who.shape, 34, mood)),
     button({ class: "help-head", "aria-expanded": String(!folded), onclick: () => unfold(one.id) }, h("b", {}, who.name), h("span.cut.grow", {}, one.task), !live && icon(folded ? "right" : "down", 13), h("small", {}, live ? lasts(one.at_ms) : one.time)),
     live ? pieces(one.pieces) : [!folded && pieces(result ? one.pieces.slice(0, -1) : one.pieces), result && h("div.result.said", {}, passages(folded ? result.passages.slice(0, 6) : result.passages))]);
@@ -292,7 +292,7 @@ function turnView(turn, last) {
   const moves = end && (end.Say || helped || end.Do?.did.state === "live");
   const work = steps === "hidden" && !done ? turn.work.filter((piece) => !piece.Do || piece.Do.did.state === "live") : turn.work;
   return h("article.turn", { key: turn.id, id: turn.id, class: `${turn.state} ${helped ? "helped" : ""}` }, mine(turn),
-    h("div.work", {}, h("i.vein"), live && !helped && h("div.at-end", {}, face(openBot().shape, 26, "live")),
+    h("div.work", {}, !done && h("i.vein"), live && !helped && h("div.at-end", {}, face(openBot().shape, 26, "live")),
       done && turn.took && steps !== "full" && button({ class: "took", "aria-expanded": String(shows), onclick: () => unfold(key) }, turn.took, icon(shows ? "down" : "right", 13)),
       shows && turn.work.length > 0 && h("div.steps", {}, pieces(work)),
       live && !moves && h("div.thinks", {}, turn.work.length ? "Thinks" : `Thinks, ${lasts(S.talk?.began_ms || turn.at_ms)}`),
