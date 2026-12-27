@@ -1,0 +1,104 @@
+/// What leaves this computer with a message, and what a person can keep out of a session.
+namespace bloody
+
+/// What a person chose for one session.
+@derive(std.Json, Eq)
+pub struct Terms {
+    /// The notes of the three notebooks stay here.
+    pub no_notes: bool = false,
+    /// The session goes away when the person leaves it, and the bot saves nothing from it.
+    pub brief: bool = false,
+}
+
+/// One line of the answer to "where does this go?". `to` is who gets it.
+@derive(std.Json, Eq)
+pub struct Goes {
+    /// "talk", "title", "help", "file", "photo", "note", "web" or "key".
+    pub kind: str,
+    pub text: str,
+    pub to: str = "",
+    pub rest: str = "",
+}
+
+/// How long a session that keeps nothing may lie around, and how long it can come back after somebody left it.
+priv const BRIEF_IDLE: i64 = 3600000
+priv const BRIEF_BACK: i64 = 600000
+
+/// Where the next message goes, and what goes along.
+pub fn where_it_goes(home: Home, bot: Bot, attached: Vec<Attached>, terms: Terms) -> Vec<Goes> needs { std.sys.Fs } {
+    let lines: Vec<Goes> = []
+    let files = attached.len()
+    let every = Config.load(home) ?? Config {}
+    let config = every.for_bot(bot)
+    let (main, own) = (config.choice(), home.of(bot.id))
+    lines.push(if main.is_here() { Goes { kind: "talk", text: "The conversation stays on this computer" } } else { Goes { kind: "talk", text: "The conversation goes to ", to: main.place() } })
+    if small_config(config) is .Some(small) {
+        let choice = small.choice()
+        lines.push(if choice.is_here() { Goes { kind: "title", text: "Titles and summaries stay here too" } } else { Goes { kind: "title", text: "Titles and summaries go to ", to: choice.place() } })
+    }
+    let helpers: Vec<str> = []
+    for other in list_bots(home) {
+        let choice = every.for_bot(other).choice()
+        if other.id != bot.id && choice != main && !choice.is_here() && !helpers.contains(choice.place()) { helpers.push(choice.place()) }
+    }
+    if !helpers.is_empty() { lines.push(Goes { kind: "help", text: "Bots that help send to ", to: std.text.join(helpers, " and ") }) }
+    lines.push(Goes { kind: "file", text: if files == 0 { "Files go along when a bot reads them" } else if files == 1 { "1 attached file goes along" } else { "$files attached files go along" } })
+    if attached.any({ file => !file.picture.is_empty() }) { lines.push(Goes { kind: "photo", text: "Place and camera are removed from photos" }) }
+    let shared = (list_notes(home, .User) ?? []).len() + (list_notes(home, .Work) ?? []).len()
+    let private = (list_notes(own, .Own) ?? []).len()
+    if shared + private > 0 {
+        let count = if private == 0 { "$shared shared note${if shared == 1 { "" } else { "s" }}" } else if shared == 0 { "$private note${if private == 1 { "" } else { "s" }} of ${bot.name}" } else { "$shared shared note${if shared == 1 { "" } else { "s" }} and $private of ${bot.name}" }
+        lines.push(Goes { kind: "note", text: if terms.no_notes { "Memory is left out" } else if shared + private == 1 { "$count goes along" } else { "$count go along" } })
+    }
+    lines.push(Goes { kind: "web", text: "Web searches go to ", to: SEARCH_NAME.clone(), rest: ", after your yes" })
+    if !main.is_here() { lines.push(Goes { kind: "key", text: "Keys wait for your yes, if Bloody knows their kind" }) }
+    lines
+}
+
+/// What was chosen for a session last.
+pub fn terms_of(entries: Vec<Entry>) -> Terms {
+    let terms = Terms {}
+    for entry in entries { if entry.terms is .Some(next) { terms = next.clone() } }
+    terms
+}
+
+pub fn set_terms(home: Home, id: str, terms: Terms) needs { std.sys.Fs } fails { std.sys.IoError } { append_entries(home, id, [Entry { speaker: .Note, terms: .Some(terms.clone()) }])? }
+
+priv fn left_path(home: Home, id: str) -> str { "${home.trash_dir()}/brief/$id.jsonl" }
+
+/// Puts a session that keeps nothing away. It can come back for a few minutes, then it is gone. False if it has to stay.
+pub fn leave_session(home: Home, id: str) -> bool needs { std.sys.Fs, Board } fails { std.sys.IoError } {
+    if !valid_session_id(id) || Board.view(id).busy { return false }
+    let entries = load_entries(home, id)?
+    if !terms_of(entries).brief { return false }
+    std.sys.Fs.make_dir_all("${home.trash_dir()}/brief")?
+    // A new file has a new time, and that is when the few minutes begin.
+    std.sys.Fs.write_atomic(left_path(home, id), std.text.join(["${std.json.encode(entry)}\n" for entry in entries], ""))?
+    std.sys.Fs.remove(session_path(home, id)?)?
+    let _ = see(home, id)
+    true
+}
+
+pub fn return_session(home: Home, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = session_path(home, id)?
+    std.sys.Fs.rename(left_path(home, id), path)?
+}
+
+/// Removes for good what nobody wanted to keep.
+pub fn sweep(home: Home, now_ms: i64) needs { std.sys.Fs, Board } {
+    for bot in list_bots(home) {
+        let own = home.of(bot.id)
+        for info in list_sessions(own) ?? [] { if info.terms.brief && now_ms - info.updated_ms > BRIEF_IDLE { let _ = try leave_session(own, info.id) } }
+    }
+    for file in std.sys.Fs.list("${home.trash_dir()}/brief") ?? [] {
+        let path = "${home.trash_dir()}/brief/${file.name}"
+        let stat = std.sys.Fs.stat(path) catch { _ => continue }
+        if now_ms - stat.modified.ns / 1000000 < BRIEF_BACK { continue }
+        let sent: Vec<str> = []
+        for line in (read_or_empty(path) ?? "").lines() { if (try std.json.decode<Entry>(line)) is .Ok(entry) { for one in entry.files { sent.push(one.path.clone()) } } }
+        let _ = try std.sys.Fs.remove(path)
+        // Copies that a browser sent go too, but never the person's own files.
+        for bot in list_bots(home) { for one in sent { if inside(home.of(bot.id).files_dir(), one) { let _ = try std.sys.Fs.remove(one) } } }
+        if file.name.ends_with(".jsonl") { for bot in list_bots(home) { let _ = try std.sys.Fs.remove("${home.of(bot.id).changes_dir()}/${file.name[0..file.name.len() - 6]}.json") } }
+    }
+}

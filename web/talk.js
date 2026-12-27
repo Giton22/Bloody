@@ -1,6 +1,6 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ago, agoWords, area, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
-import { S, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, suggest, takeOffer, openSource, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
+import { S, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, suggest, terms, takeOffer, openSource, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
 import { isShown, shot, shots } from "/shown.js";
@@ -68,9 +68,10 @@ function composer(tall) {
     : button({ class: `round ${ready ? "lit" : ""}`, disabled: !ready, "aria-label": works ? "Send when this is done" : "Send", title: works ? "Send when this is done, Enter" : "Send, Enter", onclick: () => send() }, icon("up", narrow ? 19 : 17, { heavy: true }));
   const write = area({ key: "write", id: "write", class: "write", value: S.text, placeholder: hint, "aria-label": "Message", style: tall && !narrow ? "min-height: 48px" : "", enterkeyhint: "enter", oninput: (event) => { S.text = event.target.value; follow(event.target); render(); }, onkeydown: typed, onclick: (event) => { follow(event.target); render(); } });
   const redo = S.redo && h("div.redo", { key: "redo" }, icon("pen", 14), h("span.cut.grow", {}, S.redo.waited ? "Changes a message that waits" : S.redo.says), button({ class: "small", onclick: cancelRedo }, "Cancel", !narrow && !S.talk?.asks.length && h("kbd", {}, "Esc")));
+  const now = terms(), kept = (now.brief || now.no_notes) && !S.redo && h("div.redo", { key: "terms" }, icon("shield", 14), h("span.cut.grow", {}, now.brief ? (now.no_notes ? "Keeps nothing, and memory is left out" : narrow ? "Gone when you leave it" : "Keeps nothing, gone when you leave it") : "Memory is left out"), button({ class: "small", onclick: (event) => openMenu(event, { kind: "goes" }) }, "Change"));
   // On a phone one line is enough until somebody types more than that.
-  if (slim) return h("div.composer.slim", { key: "composer" }, redo, fileChips(S.files, true), h("div.one", {}, iconButton("clip", "Attach", pickFiles, 20), write, round));
-  return h("div.composer", { key: "composer", onclick: (event) => { if (event.target === event.currentTarget) focusWrite(); } }, redo, fileChips(S.files, true), write,
+  if (slim) return h("div.composer.slim", { key: "composer" }, redo, kept, fileChips(S.files, true), h("div.one", {}, iconButton("clip", "Attach", pickFiles, 20), write, round));
+  return h("div.composer", { key: "composer", onclick: (event) => { if (event.target === event.currentTarget) focusWrite(); } }, redo, kept, fileChips(S.files, true), write,
     h("div.tools", { key: "tools" },
       chip("clip", narrow ? "" : "Attach", pickFiles, false, "plain"),
       chip("folder", folderName(S.folder), (event) => openMenu(event, { kind: "folder" })),

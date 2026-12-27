@@ -16,6 +16,7 @@ Bloody is young, and has been run on Windows 11 only.
 - **Web.** A bot can search the web and read pages. Each fact gets a number that opens the page at the words it came from. Settings lists the sites you always or never allow.
 - **Reminders.** "Follow this up" brings a session back on the day you pick, with its files.
 - **Keys stay here.** What looks like a key, a password in an address or a private key is left out of everything that goes to a model on another computer, until you say yes to exactly that one. Bloody knows common kinds only and cannot find every key, so do not rely on it alone.
+- **Where it goes.** The model menu says who gets the conversation, the titles and the web searches, and what goes along. There you can leave out memory for a session, or begin one that keeps nothing: it is gone when you leave it.
 - **Long sessions.** When a session gets too long for the model, the older messages are folded into a summary, which you can read and correct. You still see everything.
 - **Search.** Ctrl K finds sessions, bots, commands and what was said, and opens a session at the exact message. Accents do not matter, so "muller" finds "Müller", and "ns" is enough for "New session".
 - **Exact lists.** Deleting and moving shows every file with its size first. Deleted files go to the Recycle Bin, and for many files you can try one before the rest.

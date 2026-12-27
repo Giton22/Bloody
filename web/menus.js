@@ -1,6 +1,6 @@
 // Menus, the search over everything, and the picker for a folder. On a phone they come up from the lower edge.
 import { ago, face, focused, folderName, h, icon, small } from "/kit.js";
-import { S, act, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, mate, matters, modelName, openBot, phone, readAs, remind, render, sameChoice, saveBot, saveRules, search, setting, turnOf, wantAllModels } from "/app.js";
+import { S, act, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, phone, readAs, remind, render, sameChoice, saveBot, saveRules, search, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
 import { approvalsName, approvalsNote, name } from "/talk.js";
 
 export const TABS = [["models", "cpu", "Models"], ["permissions", "shield", "Permissions"], ["memory", "note", "Shared memory"], ["skills", "skill", "Skills"], ["look", "sun", "Look"], ["web", "globe", "Web access"]];
@@ -14,6 +14,7 @@ export function openMenu(event, menu) {
   if (S.menu?.anchor === anchor) { close(); return; }
   S.menu = { at: -1, search: "", ...menu, anchor };
   if (menu.kind === "model") wantAllModels();
+  if (menu.kind === "goes") loadGoes();
   // The arrow keys go on from what is chosen now.
   if (!phone()) S.menu.at = items().findIndex((item) => item.on);
   render();
@@ -62,9 +63,21 @@ function modelItems({ whose, search: text }) {
   }
   list.push(...(query ? best(S.menu, query, all) : all));
   if (query && !exact && !/\s/.test(query)) for (const from of ready()) list.push({ group: "Use this ID", title: query, side: providerName(from.choice), act: () => chooseModel(whose, from.choice, query) });
+  if (whose === "bot" && ["talk", "home"].includes(S.route.page) && !query) list.push({ group: " ", icon: "globe", title: "Where this goes", side: /^http:..(127\.0\.0\.1|localhost)/.test(configOf(openBot()).provider === "compatible" ? configOf(openBot()).base_url : "") ? "This computer" : providerName(configOf(openBot())), stays: true, act: () => { S.menu = { ...S.menu, kind: "goes", at: -1 }; loadGoes(); } });
   list.push({ group: " ", icon: "gear", title: "Providers and keys", act: () => goSettings("models") });
   return list;
 }
+
+/** What a person can keep out of a session, below the lines that say where it goes. */
+function goesItems() {
+  const now = terms(), had = S.route.id && S.talk?.turns.length;
+  return [{ title: "Leave out memory", note: "The bot does not see your notes in this session", on: now.no_notes, stays: true, act: () => setTerms({ no_notes: !now.no_notes }) },
+    S.home.config.small_model && { title: "Titles from your first line", note: "For every bot, and no other model writes them", act: () => chooseModel("small", {}, "") },
+    // Turning this on in the middle would take away what is there already.
+    (!had || now.brief) && { title: "Keep nothing", note: "Gone when you leave it, and no notes are saved", on: now.brief, stays: true, act: () => setTerms({ brief: !now.brief }) }].filter(Boolean);
+}
+const GOES = { talk: "cpu", title: "pen", help: "arrow", file: "file", photo: "image", note: "note", web: "globe", key: "shield" };
+const goesLines = () => h("div.goes", {}, S.goes.map((one) => h("div", { key: one.kind }, icon(GOES[one.kind], 14), h("span", {}, one.text, one.to && h("b", {}, one.to), one.rest))));
 
 const setMode = (whose, mode) => { if (whose === "every") setting("approvals", mode); else if (whose === "draft") S.draft.approvals = mode; else saveBot(openBot().id, { approvals: mode }); };
 function modeItems({ whose }) {
@@ -96,7 +109,7 @@ function alwaysItems({ ask }) {
 function changeRule(at, change) { saveRules(S.settings.rules.map((rule, i) => (i === at ? { ...rule, ...change } : rule))); }
 
 const ITEMS = {
-  model: modelItems, mode: modeItems, folder: folderItems, always: alwaysItems,
+  model: modelItems, goes: goesItems, mode: modeItems, folder: folderItems, always: alwaysItems,
   mention: ({ list }) => list.map(({ bot }) => ({ title: bot.name, note: bot.job, shape: bot.shape, aside: true, act: () => name(bot) })),
   session: ({ id, bot }) => [
     phone() && S.route.id === id && { icon: "cpu", title: "Model", side: modelName(configOf(openBot()), configOf(openBot()).model), stays: true, act: () => { S.menu = { ...S.menu, kind: "model", whose: "bot", at: -1, search: "" }; wantAllModels(); } },
@@ -121,9 +134,9 @@ const ITEMS = {
     return [{ title: "Every folder", on: !now, act: () => changeRule(index, { folder: "" }) }, ...folders().map((path) => ({ icon: "folder", title: folderName(path), side: path, on: path === now, act: () => changeRule(index, { folder: path }) }))];
   },
 };
-const WIDTH = { model: 340, mode: 456, folder: 420, always: 480, skills: 420, "rule-action": 360, "rule-folder": 380, mention: 340, later: 300, letters: 460, days: 180, session: 190, bot: 190 };
-const TITLE = { model: "Model", mode: "Permissions", folder: "Works in", always: "Always allow", skills: "Skills", days: "When", later: "Come back to this", letters: "Which line looks right?", "rule-action": "What happens", "rule-folder": "Where it counts" };
-const TALL = new Set(["mode", "skills", "rule-action"]);
+const WIDTH = { model: 340, goes: 420, mode: 456, folder: 420, always: 480, skills: 420, "rule-action": 360, "rule-folder": 380, mention: 340, later: 300, letters: 460, days: 180, session: 190, bot: 190 };
+const TITLE = { model: "Model", goes: "Where this goes", mode: "Permissions", folder: "Works in", always: "Always allow", skills: "Skills", days: "When", later: "Come back to this", letters: "Which line looks right?", "rule-action": "What happens", "rule-folder": "Where it counts" };
+const TALL = new Set(["mode", "goes", "skills", "rule-action"]);
 
 const items = () => ITEMS[S.menu.kind]?.(S.menu) ?? [];
 
@@ -179,6 +192,7 @@ export function menu() {
     h("div.menu", { key: `menu-${kind}`, role: "menu", "aria-label": TITLE[kind] ?? "Menu", ref: (node) => { place(node); requestAnimationFrame(() => { if (node.isConnected && S.menu) place(node); }); } },
       sheet && h("div.grip", {}, h("b", {}, TITLE[kind] ?? (kind === "bot" ? bots().find((row) => row.bot.id === S.menu.id)?.bot.name : info(S.menu.id)?.title) ?? "")),
       kind === "model" && h("label.find", {}, icon("search", 16), h("input", { value: S.menu.search, placeholder: `Search ${countModels()} models`, "aria-label": "Search models", autocomplete: "off", ref: phone() ? undefined : focused, oninput: (event) => { S.menu.search = event.target.value; S.menu.at = event.target.value ? 0 : -1; render(); } })),
+      kind === "goes" && !sheet && h("b.about", {}, TITLE.goes), kind === "goes" && goesLines(),
       h("div.list", {}, itemList(list, S.menu.at, kind === "model" ? S.menu.search.trim() : "", TALL.has(kind), take)),
       usage.length > 0 && h("div.usage", {}, usage.map(usageBar))));
 }

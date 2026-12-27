@@ -305,6 +305,9 @@ priv fn save_soul(mut s: State, text: str) -> bool needs { std.sys.Fs, bloody.Bo
 pub fn go_talk(mut s: State, bot: str, session: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
     keep_unsent(mut s)
     close_forms(mut s)
+    // A session that keeps nothing goes away when another one opens.
+    let left: Undo = .Nothing
+    if s.terms.brief && !s.session.is_empty() && (session != s.session || bot != s.bot) && (bloody.leave_session(s.own(), s.session) ?? false) { left = .Left { bot: s.bot.clone(), id: s.session.clone() } }
     let other = bot != s.bot
     s.bot = bot.clone()
     s.session = session.clone()
@@ -325,8 +328,10 @@ pub fn go_talk(mut s: State, bot: str, session: str, mut cmds: ui.Cmds<Msg>) nee
     if folder.is_empty() { folder = if !own.is_empty() { own.clone() } else if !s.folders.is_empty() { s.folders[0].clone() } else { s.started_in.clone() } }
     s.folder = move folder
     look(mut s)
+    s.terms = if s.info(session) is .Some(info) { info.terms.clone() } else { bloody.Terms {} }
     load_session(mut s)
     take_unsent(mut s)
+    if left is .Left { .. } { load_mates(mut s); tell(mut s, "That session kept nothing and is gone", left) }
     s.follow = true
     s.at_end = true
     if other { save_recent(s) }
@@ -361,7 +366,7 @@ priv fn send_text(mut s: State, text: str, files: Vec<bloody.Attached>, folder: 
     let place_of = if folder.is_empty() { s.folder.clone() } else { folder.clone() }
     let session = if s.session.is_empty() { bloody.new_session_id() } else { s.session.clone() }
     let waits = s.live.busy
-    let problem = bloody.send(queue, s.home, bloody.Turn { bot: s.bot.clone(), session: session.clone(), text: text.clone(), files: files.clone(), workspace: place_of.clone(), place, again, back_to, job: job.clone() })
+    let problem = bloody.send(queue, s.home, bloody.Turn { bot: s.bot.clone(), session: session.clone(), text: text.clone(), files: files.clone(), workspace: place_of.clone(), place, again, back_to, job: job.clone(), terms: if s.session.is_empty() { s.terms.clone() } else { bloody.Terms {} } })
     if !problem.is_empty() { complain(mut s, problem); return false }
     s.session = move session
     if !waits { s.sent = .Some(bloody.Entry { speaker: .User, at_ms: std.sys.Clock.wall().ns / 1000000, text: text.clone(), files: files.clone(), folder: place_of.clone() }) }
@@ -492,6 +497,8 @@ priv fn take_item(mut s: State, at: u64, mut cmds: ui.Cmds<Msg>) {
     cmds.send(move msg)
 }
 
+priv fn load_goes(mut s: State) needs { std.sys.Fs } { s.goes = bloody.where_it_goes(s.home, s.open_bot(), s.files, s.terms) }
+
 pub fn open_menu(mut s: State, menu: Menu, at: ui.Id) {
     s.menu = .Some(menu.clone())
     s.menu_at = at
@@ -601,6 +608,8 @@ priv fn take_back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.
     s.toast = .None
     match undo {
         .Nothing => {},
+        .Left { bot, id } => { let _ = try bloody.return_session(s.home.of(bot), id); load_mates(mut s); go_talk(mut s, bot, id, mut cmds) },
+        .Small { choice, id } => pick_model(mut s, .Small, choice, id, mut cmds),
         .Session { bot, id } => { let _ = try bloody.restore_session(s.home.of(bot), id); load_mates(mut s); go_talk(mut s, bot, id, mut cmds) },
         .Bot { id, place } => {
             try { bloody.restore_bot(s.home, id, place)? } catch { e => { complain(mut s, e.explain()); return } }
@@ -956,10 +965,23 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             let same = if s.menu is .Some(open) { open == menu } else { false }
             close_menu(mut s)
             if !same {
+                if menu is .Goes { load_goes(mut s) }
                 if menu is .Model { .. } { want_all_models(mut s, queue, looks) }
                 open_menu(mut s, menu, at)
                 if menu is .Model { .. } { cmds.focus(ui.key("root").child("menu").child("place").child("box").child("top").child("search")) }
             }
+        },
+        .ShowGoes => { s.menu = .Some(.Goes); s.search = ""; s.cursor = 0; load_goes(mut s) },
+        .SetTerms(terms) => {
+            s.terms = terms.clone()
+            if !s.session.is_empty() { bloody.set_terms(s.own(), s.session, terms) catch { std.sys.IoError { path, .. } => complain(mut s, "Could not write $path.") }; load_mates(mut s) }
+            load_goes(mut s)
+        },
+        .NoTitles => {
+            let (choice, id) = s.chosen(.Small)
+            pick_model(mut s, .Small, bloody.Choice {}, "", mut cmds)
+            close_menu(mut s)
+            tell(mut s, "Titles are your first line now", .Small { choice, id })
         },
         .CloseMenu => { close_menu(mut s); if s.palette { s.palette = false } },
         .Search(text) => { s.search = text.clone(); s.cursor = 0; if s.palette { if text.trim().len() > 1 { bloody.want_search(looks, text.trim()) } else { s.hits = [] } } },

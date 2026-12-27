@@ -16,6 +16,8 @@ export const S = {
   /** The open session, its turns from `from` on. */
   talk: undefined, sent: undefined, follow: true, atEnd: true, unfolded: new Set(),
   text: "", files: [], folder: "", instead: "",
+  /** What was chosen for a session that has not begun, and the lines about where a message goes. */
+  terms: {}, goes: [],
   /** A message that is being changed: `waited` if it was in the queue, and what stood in the field before. */
   redo: undefined,
   /** Somebody was writing when the question came, so the field stays. */
@@ -184,6 +186,7 @@ function arrive() {
   }
   // Only a phone has a page with every bot. On a wide window the sidebar shows them.
   if (next.page === "home" && !phone()) next.page = "talk";
+  leaveLast(next);
   const moved = !begun || next.bot !== was.bot || next.id !== was.id || next.page !== was.page || next.part !== was.part || next.tab !== was.tab;
   finish(was);
   if (moved && was.id && S.redo) redos.set(was.id, { redo: S.redo, text: S.text, files: S.files, folder: S.folder });
@@ -200,7 +203,7 @@ function arrive() {
       const typed = !was.id && next.id && S.sent?.id === next.id ? { text: S.text, files: S.files } : {};
       if (typed.text !== undefined) saveDraft(draftKey(was), nothing);
       const draft = draftOf(draftKey(next)) ?? nothing;
-      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: "", changes: undefined, showChanges: false, file: "", files: begun && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: draft.folder || pickFolder(next), redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
+      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: "", changes: undefined, showChanges: false, file: "", files: begun && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: draft.folder || pickFolder(next), terms: typed.text !== undefined ? S.terms : {}, redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
       soon = undefined;
       redos.delete(next.id);
       S.unfolded.clear();
@@ -213,6 +216,28 @@ function arrive() {
   render();
   // Only after the drawing is there a field to type in.
   if (next.page === "talk" && !phone()) requestAnimationFrame(() => document.getElementById(S.find ? "find" : "write")?.focus());
+}
+
+/** What the person chose for the open session: whether memory stays out, and whether anything is kept. */
+export const terms = () => (S.route.id && info(S.route.id)?.terms) || S.terms;
+export async function setTerms(change) {
+  const next = { no_notes: false, brief: false, ...terms(), ...change }, { bot, id } = S.route;
+  S.terms = next;
+  if (id) { if (!(await act("terms", { bot, session: id, terms: next }))) return; await loadHome(); }
+  loadGoes();
+}
+export async function loadGoes() { const done = await act("goes", { bot: S.route.bot, files: plain(S.files.filter((file) => !file.loading)), terms: terms() }); if (done) { S.goes = done.goes; render(); } }
+/** The session that was open last. One that keeps nothing goes away when another one opens. */
+let last;
+async function leaveLast(next) {
+  if (next.page !== "talk") return;
+  const was = last;
+  last = { bot: next.bot, id: next.id };
+  if (!was?.id || was.id === next.id || !info(was.id)?.terms?.brief) return;
+  const done = await act("leave", { bot: was.bot, session: was.id });
+  if (!done?.id) return;
+  await loadHome();
+  tell("That session kept nothing and is gone", async () => { if (await act("come-back", { bot: was.bot, session: was.id })) { await loadHome(); goSession(was.bot, was.id); } }, "Bring it back");
 }
 
 /** Messages that were being changed when their session was left. */
@@ -424,7 +449,7 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
   S.follow = true;
   render();
   let done;
-  try { done = await call("/api/do/send", { bot, session: id, text, files: plain(files), folder, number: redo?.waited ?? 0, again, turn: from }); }
+  try { done = await call("/api/do/send", { bot, session: id, text, files: plain(files), folder, number: redo?.waited ?? 0, again, turn: from, terms: id ? undefined : S.terms }); }
   catch (problem) {
     S.sent = undefined;
     if (S.route.id !== id || S.route.bot !== bot) { complain(problem.message); return false; }
@@ -850,9 +875,10 @@ export async function chooseModel(whose, choice, model) {
   S.menu = undefined;
   if (whose === "bot") return saveBot(S.route.bot, { provider: model ? choice.provider : "", base_url: model ? choice.base_url : "", model });
   if (whose === "draft") { Object.assign(S.draft, { provider: model ? choice.provider : "", base_url: model ? choice.base_url : "", model }); render(); return; }
-  const first = !hasModel();
+  const first = !hasModel(), was = S.home.config;
   await act("choose-model", { choice: whose, provider: choice.provider, base_url: choice.base_url, model });
   await loadHome();
+  if (whose === "small" && !model && was.small_model) tell("Titles are your first line now", () => chooseModel("small", { provider: was.small_provider, base_url: was.base_url }, was.small_model));
   if (first && hasModel() && !phone()) focusWrite();
 }
 

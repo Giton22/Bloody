@@ -1,0 +1,66 @@
+namespace bloody
+
+test "the list says who gets what" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        home.prepare()?
+        Config { provider: "opencode-go", model: "m", small_provider: "anthropic", small_model: "s" }.save(home)?
+        let _ = remember(home, .User, "Lives in Budapest", "2026-12-27")?
+        let _ = remember(home.of("bloody"), .Own, "Answers shortly", "2026-12-27")?
+        let lines = where_it_goes(home, (load_bot(home) ?? Bot { name: "Bloody" }), [Attached { path: "/a.pdf", name: "a.pdf" }, Attached { path: "/b.jpg", name: "b.jpg", picture: "image/jpeg" }], Terms {})
+        let told = std.text.join(["${line.text}${line.to}${line.rest}" for line in lines], "\n")
+        assert told.contains("The conversation goes to OpenCode Go") && told.contains("Titles and summaries go to Anthropic")
+        assert told.contains("2 attached files go along") && told.contains("1 shared note and 1 of Bloody go along") && told.contains("Exa") && told.contains("removed from photos")
+        assert where_it_goes(home, (load_bot(home) ?? Bot { name: "Bloody" }), [], Terms { no_notes: true }).any({ line => line.text == "Memory is left out" })
+        // A model on this computer keeps everything here.
+        Config { provider: "compatible", base_url: "http://127.0.0.1:11434/v1", model: "m" }.save(home)?
+        let here = where_it_goes(home, (load_bot(home) ?? Bot { name: "Bloody" }), [], Terms {})
+        assert here[0].text == "The conversation stays on this computer" && !here.any({ line => line.kind == "key" || line.kind == "title" })
+    }
+}
+
+test "memory stays out of the instructions when the person wants that" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = test_home()
+        home.prepare()?
+        let _ = remember(home, .User, "Lives in Budapest", "2026-12-27")?
+        assert system_prompt(home, Bot { name: "Bloody" }, "/work", local_now(), [])?.contains("Budapest")
+        assert !system_prompt(home, Bot { name: "Bloody" }, "/work", local_now(), [], Terms { no_notes: true })?.contains("Budapest")
+    }
+}
+
+test "a session that keeps nothing goes away, comes back for a while, and is gone then" {
+    provide { std.sys.MemFs, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        set_terms(home, "s-1", Terms { brief: true })?
+        append_entries(home, "s-1", [Entry { speaker: .User, at_ms: 1000, text: "a present for Anna", files: [Attached { path: "${home.files_dir()}/a.png", name: "a.png" }, Attached { path: "/work/b.png", name: "b.png" }] }])?
+        for path in [home.files_dir(), "/work"] { std.sys.Fs.make_dir_all(path)? }
+        for path in ["${home.files_dir()}/a.png", "/work/b.png"] { std.sys.write_text(path, "x")? }
+        append_entries(home, "s-2", [Entry { speaker: .User, at_ms: 1000, text: "something else" }])?
+        assert list_sessions(home)?.any({ info => info.id == "s-1" && info.terms.brief })
+        // The others stay, and so does one that works.
+        assert !leave_session(home, "s-2")?
+        let _ = Board.begin("bloody", "s-1", 1)
+        assert !leave_session(home, "s-1")?
+        let _ = Board.finish("s-1", "", true, 2)
+        assert leave_session(home, "s-1")? && !has_session(home, "s-1")
+        return_session(home, "s-1")?
+        assert load_entries(home, "s-1")?.len() == 2
+        // Kept after all.
+        set_terms(home, "s-1", Terms {})?
+        assert !leave_session(home, "s-1")?
+        set_terms(home, "s-1", Terms { brief: true })?
+        assert leave_session(home, "s-1")?
+        sweep(home, 9000000000000)
+        assert !std.sys.Fs.exists("${home.files_dir()}/a.png")? && std.sys.Fs.exists("/work/b.png")?
+        assert (try return_session(home, "s-1")) is .Err(_) && has_session(home, "s-2")
+    }
+}
+
+test "a bot saves nothing in a session that keeps nothing" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, NoOthers, TestFront(true) } {
+        let desk = Desk { home: test_home(), workspace: "/work", terms: Terms { brief: true } }
+        assert (try run_tool(desk, genai.ToolCall { id: "1", name: "remember", arguments: r#"{"text":"likes tea"}"# })) is .Err(_)
+    }
+}
