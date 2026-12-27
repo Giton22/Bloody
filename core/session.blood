@@ -88,6 +88,8 @@ pub struct Entry {
     pub folder: str = "",
     /// True if a job sent the message.
     pub by_itself: bool = false,
+    /// The person said this in the middle of a turn, so it belongs to that one.
+    pub told: bool = false,
     /// The bot that gave this task to the bot of the session, or "" for the person.
     pub asked_by: str = "",
     /// A name for the session, in a note.
@@ -123,7 +125,7 @@ pub struct SessionInfo {
 }
 
 /// What a person typed, as opposed to tool results sent in the user role.
-pub fn Entry.is_prompt(entry: Entry) -> bool { entry.speaker == .User && entry.results.is_empty() }
+pub fn Entry.is_prompt(entry: Entry) -> bool { entry.speaker == .User && entry.results.is_empty() && !entry.told }
 
 /// IDs sort by creation time and are safe as file names.
 pub fn new_session_id() -> str needs { std.sys.Clock, std.sys.Random } {
@@ -324,6 +326,7 @@ pub fn TurnEnd.report(end: TurnEnd) -> str {
     let parts: Vec<str> = []
     for step in end.steps {
         if step.name.is_empty() { if !step.text.trim().is_empty() { parts.push(step.text.trim()) } }
+        else if step.name == TOLD { parts.push("[The person said in the middle of it: ${step.text.trim()}]") }
         else { parts.push("[${tool_title(step.name, false)} ${step.label}${if step.failed { ", which failed" } else { "" }}]") }
     }
     parts.push(if end.state == "stopped" && end.error == TOOK_OVER { "[The person took over here and may have done this step. Look how things are before you go on.]" } else if end.state == "stopped" { "[The person stopped this turn here.]" } else if end.state == "cut" && !end.error.is_empty() { "[The person paused all bots here, before this was done. A question that was open got no answer.]" } else if end.state == "cut" { "[Bloody was closed here, before this was done. A question that was open got no answer.]" } else { "[This turn ended here with an error.]" })
@@ -380,8 +383,10 @@ pub fn to_messages(entries: Vec<Entry>, thoughts: bool) -> Vec<genai.Message> {
     messages
 }
 
-pub fn from_messages(messages: Vec<genai.Message>, from: u64, at_ms: i64) -> Vec<Entry> {
+/// `told` is what the person said in between, in their own words and with their files.
+pub fn from_messages(messages: Vec<genai.Message>, from: u64, at_ms: i64, told: Vec<Waiting> = []) -> Vec<Entry> {
     let entries: Vec<Entry> = []
+    let heard: u64 = 0
     for i in from..messages.len() {
         let calls = [SavedCall {
             id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
@@ -390,6 +395,12 @@ pub fn from_messages(messages: Vec<genai.Message>, from: u64, at_ms: i64) -> Vec
         let results = [SavedResult {
             id: result.id.clone(), name: result.name.clone(), json: result.json.clone(),
         } for result in messages[i].results]
+        if messages[i].role == .User && results.is_empty() {
+            let said = if heard < told.len() { told[heard].clone() } else { Waiting { text: messages[i].text.clone() } }
+            entries.push(Entry { speaker: .User, at_ms, text: said.text.clone(), files: said.files.clone(), folder: said.folder.clone(), told: true })
+            heard += 1
+            continue
+        }
         let thought = ""
         for item in messages[i].response_text { if item.reasoning_provider == .Some("compatible") { thought.push(item.text) } }
         entries.push(Entry {

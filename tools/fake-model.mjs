@@ -24,6 +24,7 @@
 //   endless                 looks around until it has no steps left
 //   stuck                   tries to read a file that is not there until somebody says something
 //   slow ...                answers a word at a time
+//   tour                    reads six files, 4 seconds for each, and ends early if it hears something in between
 //   markdown                answers with every kind of block
 //   Which ...               answers with a question back
 //   break: PATH OLD => NEW  changes a file, then the connection ends
@@ -125,6 +126,12 @@ const plan = (messages) => {
   if (/by when\b/i.test(text)) return papers(results)[Math.min(done, 2)];
   if (text === "stuck" && !results.some((one) => /The person (says|wants)/.test(one))) return { say: done ? "" : "I look up the price in the list of the supplier.", calls: [call("read_file", { path: "prices/supplier.csv" })] };
   if (text === "stuck") return { say: "The price is in the older list too, so I took it from there: **12.40 EUR** a piece." };
+  const tour = messages.findLastIndex((m) => m.role === "user" && m.content === "tour");
+  if (tour >= 0 && !messages.slice(tour + 1, -1).some((m) => m.role === "assistant" && !m.tool_calls)) {
+    if (at > tour) return { say: `All right, "${text}". I read the rest with that in mind.\n\nThe session list and the file it reads from are fine as they are.` };
+    const files = ["README.md", "core/session.blood", "core/home.blood", "core/session_tests.blood", "README.md", "core/home.blood"], step = messages.slice(tour + 1).filter((m) => m.role === "assistant").length;
+    return step < files.length ? { calls: [call("read_file", { path: files[step] })], rest: 4000 } : { say: "I have read all six files. Nothing stands out." };
+  }
   if (text === "endless") return { calls: [call("list_files", { path: "." })] };
   if (done === 0) {
     let found;
@@ -203,6 +210,7 @@ createServer(async (request, response) => {
     await pause(wait);
   }
   if (next.fail) { response.destroy(); return; }
+  if (next.rest) await pause(next.rest);
   (next.calls ?? []).forEach((one, index) => send({ tool_calls: [{ index, id: `call_${Date.now()}_${index}`, type: "function", function: { name: one.name, arguments: JSON.stringify(one.input) } }] }));
   send({}, next.calls ? "tool_calls" : "stop");
   response.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: Math.round(body.length / 4), completion_tokens: 40 } })}\n\n`);

@@ -104,6 +104,24 @@ pub fn look(mut s: State) needs { bloody.Board } {
         free_words(mut s)
         tell(mut s, "That question is no longer open. Your words are in the message field")
     }
+    take_untold(mut s)
+}
+
+/// Brings back what the bot did not hear before it ended. In a field with something else in it there is no
+/// room, and then the message stays where it waits.
+priv fn take_untold(mut s: State) needs { bloody.Board } {
+    if s.live.busy || s.telling.is_empty() { return }
+    let here = [one.1.clone() for one in s.telling if one.0 == s.session]
+    if here.is_empty() { return }
+    s.telling = [one.clone() for one in s.telling if one.0 != s.session]
+    for waiting in s.live.queue.clone() {
+        if !waiting.now || !here.contains(waiting.text) || !s.composer.is_blank() || !s.files.is_empty() || s.redo is .Some(_) { continue }
+        if bloody.Board.unqueue(s.session, waiting.id) is .Some(message) {
+            write_down(mut s, message.text, message.files)
+            tell(mut s, "${s.open_bot().name} did not hear this, so it is back in the message field")
+        }
+    }
+    s.live = bloody.Board.view(s.session)
 }
 
 /// Words for a question that nobody asks any more become a message.
@@ -382,7 +400,8 @@ pub fn go_talk(mut s: State, bot: str, session: str, mut cmds: ui.Cmds<Msg>) nee
     cmds.focus(composer_id(s))
 }
 
-priv fn send(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
+/// `now` tells it to the bot in the middle of its work.
+priv fn send(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>, mut cmds: ui.Cmds<Msg>, now: bool = false) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
     end_remark(mut s)
     // A question about a change takes them.
     let remarks: Vec<bloody.Remark> = if s.asks_about_lines() { [] } else { s.remarks.clone() }
@@ -396,7 +415,7 @@ priv fn send(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
     let files = if again && !s.live.busy && back_to != 0 { bloody.files_since(s.changes, back_to) } else { [] }
     let from = s.session.clone()
     // What could not be sent stays where it was written.
-    if !send_text(mut s, text, s.files.clone(), s.folder.clone(), queue, looks, place, again, back_to) { return }
+    if !send_text(mut s, text, s.files.clone(), s.folder.clone(), queue, looks, place, again, back_to, "", now) { return }
     if !files.is_empty() { tell(mut s, "Put ${some_files(files)} back first") }
     let wide = s.composer.wide
     s.composer = Area { wide, focused: s.composer.focused, touched_ms: s.now_ms }
@@ -410,13 +429,14 @@ priv fn send(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
 }
 
 /// False if the message was not taken, and then the person knows why.
-priv fn send_text(mut s: State, text: str, files: Vec<bloody.Attached>, folder: str, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>, place: u64 = 0, again: bool = false, back_to: i64 = 0, job: str = "") -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
+priv fn send_text(mut s: State, text: str, files: Vec<bloody.Attached>, folder: str, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>, place: u64 = 0, again: bool = false, back_to: i64 = 0, job: str = "", now: bool = false) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
     let place_of = if folder.is_empty() { s.folder.clone() } else { folder.clone() }
     let session = if s.session.is_empty() { bloody.new_session_id() } else { s.session.clone() }
     let waits = s.live.busy
-    let problem = bloody.send(queue, s.home, bloody.Turn { bot: s.bot.clone(), session: session.clone(), text: text.clone(), files: files.clone(), workspace: place_of.clone(), place, again, back_to, job: job.clone(), terms: if s.session.is_empty() { s.terms.clone() } else { bloody.Terms {} } })
+    let problem = bloody.send(queue, s.home, bloody.Turn { bot: s.bot.clone(), session: session.clone(), text: text.clone(), files: files.clone(), workspace: place_of.clone(), place, again, back_to, now, job: job.clone(), terms: if s.session.is_empty() { s.terms.clone() } else { bloody.Terms {} } })
     if !problem.is_empty() { complain(mut s, problem); return false }
     s.session = move session
+    if waits && now { s.telling.push((s.session.clone(), text.clone())) }
     if !waits { s.sent = .Some(bloody.Entry { speaker: .User, at_ms: std.sys.Clock.wall().ns / 1000000, text: text.clone(), files: files.clone(), folder: place_of.clone() }) }
     keep_folder(mut s, place_of)
     look(mut s)
@@ -986,6 +1006,11 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .PickedFolder { path, whose } => cmds.send(.PickFolder { path, whose }),
         .Pasted { spot, text } => { let now = s.now_ms; s.with_area(spot) { mut area => area.insert(text, now) }; if spot == .Composer { follow_mention(mut s) } },
         .Send => send(mut s, queue, looks, mut cmds),
+        .TellNow => send(mut s, queue, looks, mut cmds, true),
+        .TellWaiting(id) => {
+            for waiting in s.live.queue.clone() { if waiting.id == id && bloody.Board.tell_now(s.session, id) { s.telling.push((s.session.clone(), waiting.text.clone())) } }
+            look(mut s)
+        },
         .Stop => { bloody.Board.stop(s.session); look(mut s) },
         .Unqueue { id, edit } => {
             if bloody.Board.unqueue(s.session, id) is .Some(message) {

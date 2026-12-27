@@ -17,6 +17,8 @@ pub struct Waiting {
     pub folder: str = "",
     /// The turn before it was cut short, so it goes only when the person says so.
     pub held: bool = false,
+    /// It goes to the bot between two steps of the turn that runs, and not after it.
+    pub now: bool = false,
 }
 
 /// A session with a turn right now.
@@ -92,6 +94,20 @@ priv struct Slot {
     /// The branches of helpers that the person stopped.
     cut: Vec<str> = [],
     meter: Meter = Meter {},
+    /// Messages on their way into the turn that runs, and the ones that it has.
+    telling: Vec<Waiting> = [],
+    told: Vec<Waiting> = [],
+}
+
+/// What a person sees of it. A message on its way still waits.
+priv fn Slot.shown(slot: Slot) -> LiveView {
+    if slot.telling.is_empty() { slot.view.clone() } else { LiveView { queue: joined(slot.telling, slot.view.queue), ..slot.view.clone() } }
+}
+
+priv fn joined(first: Vec<Waiting>, rest: Vec<Waiting>) -> Vec<Waiting> {
+    let all = first.clone()
+    for message in rest { all.push(message.clone()) }
+    all
 }
 
 /// What the turn used, besides what is in its view.
@@ -181,6 +197,12 @@ pub shareable service Board {
     fn hold_back(session: str)
     /// Lets a message go by itself again.
     fn let_go(session: str, id: u64)
+    /// Tells the bot a message that waits as soon as it can hear it. False if there is no turn, or no such message.
+    fn tell_now(session: str, id: u64) -> bool
+    /// Like the ones of `Front`.
+    fn tidings(session: str) -> Vec<Waiting>
+    fn heard(session: str, id: u64, yes: bool, now_ms: i64)
+    fn all_told(session: str) -> Vec<Waiting>
     /// Every session in which something waits.
     fn waiting() -> Vec<Held>
     fn stop(session: str)
@@ -249,7 +271,11 @@ pub layer Board.Memory: Board {
     fn finish(session: str, error: str, go_on: bool, now_ms: i64) -> Option<Waiting> {
         state.with { mut s =>
             let slot = s.slots.get(session) ?? Slot {}
-            let left = std.mem.take(mut slot.view.queue)
+            // What the bot should have heard by now comes before what was meant for later.
+            let all = joined(slot.telling, slot.view.queue)
+            let left = joined([message.clone() for message in all if message.now], [message.clone() for message in all if !message.now])
+            slot.telling = []
+            slot.told = []
             let next: Option<Waiting> = .None
             if go_on && !slot.stop && !s.closing && s.paused == 0 {
                 let rest: Vec<Waiting> = []
@@ -437,10 +463,41 @@ pub layer Board.Memory: Board {
             s.slots.insert(session.clone(), move slot)
         }
     }
+    fn tell_now(session: str, id: u64) -> bool {
+        state.with { mut s =>
+            let found = false
+            change_slot(mut s, session) { mut slot => if slot.view.busy { for i in 0..slot.view.queue.len() { if slot.view.queue[i].id == id { slot.view.queue[i].now = true; slot.view.queue[i].held = false; found = true } } } }
+            found
+        }
+    }
+    fn tidings(session: str) -> Vec<Waiting> {
+        state.with { mut s =>
+            let taken: Vec<Waiting> = []
+            change_slot(mut s, session) { mut slot => {
+                taken = [message.clone() for message in slot.view.queue if message.now && !message.held]
+                if !taken.is_empty() {
+                    slot.view.queue = [message.clone() for message in slot.view.queue if !message.now || message.held]
+                    slot.telling = joined(slot.telling, taken)
+                }
+            } }
+            taken
+        }
+    }
+    fn heard(session: str, id: u64, yes: bool, now_ms: i64) {
+        state.with { mut s => change_slot(mut s, session) { mut slot =>
+            for message in slot.telling.clone() {
+                if message.id != id { continue }
+                if yes { slot.told.push(message.clone()); add_step(mut slot.view.steps, "", told_step(message, now_ms), now_ms) }
+                else { slot.view.queue = in_place(slot.view.queue, message) }
+            }
+            slot.telling = [message.clone() for message in slot.telling if message.id != id]
+        } }
+    }
+    fn all_told(session: str) -> Vec<Waiting> { state.with { s => if s.slots.get_view(session) is .Some(slot) { slot.told.clone() } else { [] } } }
     fn waiting() -> Vec<Held> {
         state.with { s =>
             let found: Vec<Held> = []
-            s.slots.for_each { session, slot => if !slot.view.queue.is_empty() { found.push(Held { bot: slot.bot.clone(), session: session.clone(), queue: slot.view.queue.clone() }) } }
+            s.slots.for_each { session, slot => { let queue = slot.shown().queue; if !queue.is_empty() { found.push(Held { bot: slot.bot.clone(), session: session.clone(), queue }) } } }
             found
         }
     }
@@ -485,7 +542,7 @@ pub layer Board.Memory: Board {
         state.with { s => if s.slots.get_view(session) is .Some(slot) { slot.cut.contains(branch) } else { false } }
     }
     fn view(session: str) -> LiveView {
-        state.with { s => if s.slots.get_view(session) is .Some(slot) { slot.view.clone() } else { LiveView {} } }
+        state.with { s => if s.slots.get_view(session) is .Some(slot) { slot.shown() } else { LiveView {} } }
     }
     fn running() -> Vec<Running> {
         state.with { s =>
@@ -594,6 +651,9 @@ pub layer BoardFront(bot: str, session: str): Front needs { Board, std.sys.Clock
     fn end_here(why: str) { Board.end_here(session, why) }
     fn failed_again(mark: str) -> u64 { Board.failed_again(session, mark) }
     fn forget_failures() { Board.forget_failures(session) }
+    fn tidings() -> Vec<Waiting> { Board.tidings(session) }
+    fn heard(id: u64, yes: bool) { Board.heard(session, id, yes, std.sys.Clock.wall().ns / 1000000) }
+    fn all_told() -> Vec<Waiting> { Board.all_told(session) }
     fn cancelled(branch: str) -> bool { Board.stopping(session) || (!branch.is_empty() && Board.help_stopped(session, branch)) }
     fn key_ruling(mark: str, to: str, fresh: bool) -> Option<bool> { Board.key_ruling(session, mark, to, fresh) }
     fn rule_key(mark: str, to: str, yes: bool) { Board.rule_key(session, mark, to, yes) }
@@ -718,7 +778,7 @@ pub fn run_claimed(home: Home, first: Turn)
         if cut { keep_ended(home, Ended { bot: own.bot_id(), session: turn.session.clone(), at_ms: std.sys.Clock.wall().ns / 1000000, kind: "cut", text: if paused { "You paused all bots in the middle of it." } else { CLOSED } }) } else if state == "stopped" || quiet { let _ = see(home, turn.session) } else { keep_ended(home, end) }
         let next = Board.finish(turn.session, "", state == "done" && !unfinished, std.sys.Clock.wall().ns / 1000000)
         if next is .Some(waiting) {
-            turn = Turn { text: waiting.text.clone(), files: waiting.files.clone(), by_itself: false, job: "", once: .None, workspace: if waiting.folder.is_empty() { turn.workspace.clone() } else { waiting.folder.clone() }, ..turn.clone() }
+            turn = Turn { text: waiting.text.clone(), files: waiting.files.clone(), by_itself: false, job: "", once: .None, now: false, workspace: if waiting.folder.is_empty() { turn.workspace.clone() } else { waiting.folder.clone() }, ..turn.clone() }
             continue
         }
         if state == "failed" { Board.tell(own.bot_id(), turn.session, "failed", error) }
@@ -787,7 +847,7 @@ pub fn send(queue: std.sync.Channel<Turn>, home: Home, turn: Turn) -> str needs 
     if paused_since(home) != 0 { return PAUSED.clone() }
     let bot = home.of(turn.bot).bot_id()
     if !Board.begin(bot, turn.session, std.sys.Clock.wall().ns / 1000000) {
-        return if Board.queue(turn.session, Waiting { id: turn.place, text: turn.text.clone(), files: turn.files.clone(), folder: turn.workspace.clone() }) { "" } else { "Bloody is closing." }
+        return if Board.queue(turn.session, Waiting { id: turn.place, text: turn.text.clone(), files: turn.files.clone(), folder: turn.workspace.clone(), now: turn.now }) { "" } else { "Bloody is closing." }
     }
     if [turn.session.clone() for turn in Board.running() if !turn.helps].len() > OPEN_TURNS {
         let _ = Board.finish(turn.session, "", false, 0)

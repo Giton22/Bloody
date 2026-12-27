@@ -33,14 +33,43 @@ priv layer Relay(branch: str): genai.Observer needs { Front } {
     fn cancelled() -> bool { Front.cancelled(branch) }
 }
 
-/// Looks after what the calls of one bot use.
-priv layer Watch(branch: str, reins: Reins, config: Config): genai.Middleware needs { std.sys.Clock, Front } {
+/// Looks after what the calls of one bot use, and gives it what the person says in the meantime.
+priv layer Watch(desk: Desk, config: Config): genai.Middleware needs { std.sys.Fs, std.sys.Clock, Front } {
     fn prepare(_step: u64, mut _history: Vec<genai.Message>, mut _options: genai.Options) fails { genai.Error } {
-        mind_limits(reins, branch)?
+        mind_limits(desk.reins, desk.branch)?
         Front.on_call()
     }
     fn observe(info: genai.StepInfo) { Front.on_usage(config.choice(), config.model, info.input_tokens ?? 0, info.output_tokens ?? 0) }
-    fn cancelled() -> bool { Front.cancelled(branch) }
+    fn cancelled() -> bool { Front.cancelled(desk.branch) }
+    /// A step is over, and the next one can take a message along. Bots that help hear nothing, because the
+    /// person talks to the one that asked them.
+    fn steer(_info: genai.StepInfo, mut steering: genai.Steering) {
+        if !desk.branch.is_empty() || Front.cancelled("") { return }
+        for message in Front.tidings() { steering.add(told_message(desk, message)) }
+    }
+    fn delivery(outcome: genai.SteeringOutcome) { Front.heard(std.num.parse_u64(outcome.message.id) ?? 0, outcome.step is .Some(_)) }
+}
+
+/// What a person says in the middle of a turn, for the model. Keys in it are asked about like in any other message.
+priv fn told_message(desk: Desk, message: Waiting) -> genai.SteeringMessage needs { std.sys.Fs, Front } {
+    let text = sift_all(desk, with_files(Entry { speaker: .User, text: message.text.clone(), files: message.files.clone() }), "your message", true)
+    let left = PICTURES
+    let parts = picture_parts(desk.base, message.files, mut left)
+    if parts.is_empty() { return genai.SteeringMessage { id: "${message.id}", text } }
+    let content: Vec<std.json.Value> = []
+    parts.push(.Text { text })
+    for part in parts {
+        let one = std.json.object()
+        match part {
+            .Image { media_type, data } => { one.push("type", text_value("image")); one.push("image", text_value(std.enc.base64_str(data, .Standard))); one.push("mediaType", text_value(media_type)) },
+            .Text { text: words } => { one.push("type", text_value("text")); one.push("text", text_value(words)) },
+        }
+        content.push(one.finish())
+    }
+    let whole = std.json.object()
+    whole.push("role", text_value("user"))
+    whole.push("content", .List(content.items))
+    genai.SteeringMessage { id: "${message.id}", text: message.text.clone(), message: .Some(whole.finish()) }
 }
 
 /// One request from a person, or from a job.
@@ -54,6 +83,8 @@ pub struct Turn {
     pub by_itself: bool = false,
     /// The job that it is a run of, or "".
     pub job: str = "",
+    /// If the session works already, the bot hears this in the middle of it.
+    pub now: bool = false,
     /// The number that this message waited under before, to get its old place back.
     pub place: u64 = 0,
     /// It takes the place of the last message and of everything that came of it.
@@ -132,6 +163,22 @@ pub fn picture_problem(files: Vec<Attached>) -> str {
     if count > PICTURES { "A bot sees $PICTURES pictures at once, so it will not see the last ones." } else { "" }
 }
 
+/// The pictures among these files for the model, as many as `left` says, and a word about each that it does not see.
+priv fn picture_parts(home: Home, files: Vec<Attached>, mut left: u64) -> Vec<genai.Part> needs { std.sys.Fs } {
+    let parts: Vec<genai.Part> = []
+    for file in files {
+        if file.picture.is_empty() { continue }
+        if left == 0 { parts.push(.Text { text: "[You do not see ${file.name} here, because only the latest $PICTURES pictures are shown.]" }); continue }
+        let size = if (try std.sys.Fs.stat(file.path)) is .Ok(stat) { stat.len } else { 0 }
+        if size > PICTURE_LIMIT { parts.push(.Text { text: "[You do not see ${file.name}, because it is larger than ${PICTURE_LIMIT / 1000000} MB. Say so if it matters.]" }); continue }
+        let data = std.sys.Fs.read(file.path) catch { _ => { parts.push(.Text { text: "[You do not see ${file.name}, because it is gone from ${file.path}.]" }); continue } }
+        let sight = clean_picture(home, data) catch { Unread { why } => { parts.push(.Text { text: "[You do not see ${file.name}, because $why. Say so.]" }); continue } }
+        parts.push(.Image { media_type: sight.media_type.clone(), data: sight.data.clone() })
+        left -= 1
+    }
+    parts
+}
+
 /// Puts the pictures of the latest messages into the history, where they still exist, and says which are missing.
 priv fn add_pictures(home: Home, entries: Vec<Entry>, mut messages: Vec<genai.Message>) needs { std.sys.Fs } {
     let left = PICTURES
@@ -142,17 +189,7 @@ priv fn add_pictures(home: Home, entries: Vec<Entry>, mut messages: Vec<genai.Me
         // Notes about finished turns have no message.
         if entries[i].speaker == .Note && (if entries[i].end is .Some(end) { end.state == "done" } else { true }) { continue }
         at -= 1
-        let parts: Vec<genai.Part> = []
-        for file in entries[i].files {
-            if file.picture.is_empty() { continue }
-            if left == 0 { parts.push(.Text { text: "[You do not see ${file.name} here, because only the latest $PICTURES pictures are shown.]" }); continue }
-            let size = if (try std.sys.Fs.stat(file.path)) is .Ok(stat) { stat.len } else { 0 }
-            if size > PICTURE_LIMIT { parts.push(.Text { text: "[You do not see ${file.name}, because it is larger than ${PICTURE_LIMIT / 1000000} MB. Say so if it matters.]" }); continue }
-            let data = std.sys.Fs.read(file.path) catch { _ => { parts.push(.Text { text: "[You do not see ${file.name}, because it is gone from ${file.path}.]" }); continue } }
-            let sight = clean_picture(home, data) catch { Unread { why } => { parts.push(.Text { text: "[You do not see ${file.name}, because $why. Say so.]" }); continue } }
-            parts.push(.Image { media_type: sight.media_type.clone(), data: sight.data.clone() })
-            left -= 1
-        }
+        let parts = picture_parts(home, entries[i].files, mut left)
         if parts.is_empty() { continue }
         if !messages[at].text.trim().is_empty() { parts.push(.Text { text: messages[at].text.clone() }) }
         messages[at].parts = move parts
@@ -219,9 +256,9 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
     let others = [other.clone() for other in list_bots(home) if other.id != bot.id]
     let system = sift_all(desk, system_prompt(home, bot, turn.workspace, local_now(), others, desk.terms)?, "your notes and instructions", false)
     if Front.cancelled("") { fail .Cancelled }
-    let run = provide { DeskTools(desk), Watch("", desk.reins.clone(), config.clone()) } { genai.stream_agent(model, history, agent_options(home, config, turn.session, system, true, desk.hub))? }
+    let run = provide { DeskTools(desk), Watch(desk.clone(), config.clone()) } { genai.stream_agent(model, history, agent_options(home, config, turn.session, system, true, desk.hub))? }
     check_run(run)?
-    append_entries(home, turn.session, from_messages(run.history, history.len(), std.sys.Clock.wall().ns / 1000000))?
+    append_entries(home, turn.session, from_messages(run.history, history.len(), std.sys.Clock.wall().ns / 1000000, Front.all_told()))?
     Answer {
         text: answer_in(run),
         out_of_steps: run.stop == .StepLimit,
@@ -286,7 +323,7 @@ priv fn help_once(home: Home, desk: Desk, id: str, errand: Errand) -> str
         }
         let ask: Vec<genai.Message> = [genai.Message { role: .User, text: sift_all(inner, errand.task, "the task for ${bot.name}", true) }]
         let options = agent_options(home, config, desk.session, sift_all(inner, system, "your notes and instructions", false), false, inner.hub)
-        let run = provide { Relay(id.clone()), NoOthers } { provide { genai.StreamCurl, DeskTools(inner), Watch(id.clone(), inner.reins.clone(), config.clone()) } { genai.stream_agent(model, ask, options)? } }
+        let run = provide { Relay(id.clone()), NoOthers } { provide { genai.StreamCurl, DeskTools(inner), Watch(inner.clone(), config.clone()) } { genai.stream_agent(model, ask, options)? } }
         check_run(run)?
         answer_in(run)
     } catch {

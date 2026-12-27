@@ -356,12 +356,36 @@ export async function loadTalk(from) {
     if (S.showChanges) loadChanges();
     if (!next.changed.length && !ask) S.showChanges = false;
     offerBack();
+    takeUntold();
     render();
   } catch (problem) {
     if (S.sent) return;
     if (problem.status === 404) gone(bot, id);
     else if (!S.away && !S.locked) { complain(problem.message); go(`/${bot}`, true); }
   } finally { loading = false; if (missed) { missed = false; loadTalk(S.talk?.from); } }
+}
+/** What was told to a bot from here while it worked. */
+const telling = [];
+/** Brings back what the bot did not hear before it ended. In a field with something else in it there is no room, and then the message stays where it waits. */
+async function takeUntold() {
+  const { id } = S.route;
+  if (S.talk.busy || !telling.some((one) => one.id === id)) return;
+  const here = telling.filter((one) => one.id === id);
+  telling.splice(0, telling.length, ...telling.filter((one) => one.id !== id));
+  const one = S.talk.queue.find((waits) => waits.now && here.some((said) => said.text === waits.text));
+  if (!one || S.text.trim() || S.files.length || S.redo) return;
+  const message = await act("unqueue", { session: id, number: one.id });
+  if (!message) return;
+  if (S.route.id !== id || S.text.trim()) { await act("put-back", waited(id, one.id, message)); loadTalk(); return; }
+  Object.assign(S, { text: message.text, files: message.files });
+  keepDraft();
+  tell(`${openBot().name} did not hear this, so it is back in the message field`);
+  loadTalk();
+}
+export async function tellWaiting(one) {
+  const session = S.route.id;
+  if (await act("tell-now", { session, number: one.id })) telling.push({ id: session, text: one.text });
+  loadTalk();
 }
 /** Files that a bot deleted or moved after a yes can come back at once. */
 function offerBack() {
@@ -450,7 +474,8 @@ function ring(item) {
 const plain = (files) => files.map(({ path, name, picture, state = "", about = "", charset = "" }) => ({ path, name, picture, state, about, charset }));
 
 /** Whether the message was taken. */
-export async function send(text = S.text.trim(), files = S.files, again = false, folder = S.folder) {
+/** `now` tells it to the bot in the middle of its work. */
+export async function send(text = S.text.trim(), files = S.files, again = false, folder = S.folder, now = false) {
   if (files.some((file) => file.loading)) { tell("A file is still on its way"); return false; }
   keepRemark(false);
   // A question about a change takes the remarks.
@@ -469,7 +494,7 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
   S.follow = true;
   render();
   let done;
-  try { done = await call("/api/do/send", { bot, session: id, text, files: plain(files), folder, number: redo?.waited ?? 0, again, turn: from, terms: id ? undefined : S.terms }); }
+  try { done = await call("/api/do/send", { bot, session: id, text, files: plain(files), folder, number: redo?.waited ?? 0, again, now, turn: from, terms: id ? undefined : S.terms }); }
   catch (problem) {
     S.sent = undefined;
     if (S.route.id !== id || S.route.bot !== bot) { complain(problem.message); return false; }
@@ -480,6 +505,7 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
     return false;
   }
   write("folder", S.folder);
+  if (now && waits) telling.push({ id, text });
   if (S.sent) S.sent.id = done.id;
   if (back.length) tell(`Put ${some(back)} back first`);
   if (!id && S.route.bot === bot && !S.route.id) go(`/${bot}/s/${done.id}`); else loadTalk();
@@ -589,7 +615,7 @@ function bringBack(next) {
 }
 export const suggest = (text) => bringBack({ text });
 /** The order that lets a message wait again where it was. */
-const waited = (session, number, { text, files, folder, held }) => ({ session, number, text, files: plain(files), folder, held });
+const waited = (session, number, { text, files, folder, held, now }) => ({ session, number, text, files: plain(files), folder, held, now });
 /** Sends a message that waits for the person, or lets it go after the turn that runs. */
 export async function sendWaiting(id) {
   const session = S.route.id;

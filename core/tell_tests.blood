@@ -1,0 +1,109 @@
+namespace bloody
+
+/// A model that looks into the folder first and answers then, and once more if it hears something new. A
+/// message comes in during the answer if `late` is not "".
+priv layer HearingModel(late: str, breaks: bool): genai.StreamTransport needs { genai.Observer, std.sys.Fs, Board } {
+    fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        let count: u64 = 1
+        while std.sys.Fs.exists("/sent/$count") ?? false { count += 1 }
+        let _ = try std.sys.Fs.make_dir_all("/sent")
+        let _ = try std.sys.write_text("/sent/$count", request.body)
+        if count == 1 {
+            stream.feed(r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"list_files","arguments":"{\"path\":\".\"}"}}]},"finish_reason":"tool_calls"}]}"#)?
+            stream.feed("\n\ndata: [DONE]\n\n")?
+            return
+        }
+        if breaks { Board.stop("s-1"); fail .Cancelled }
+        if count == 2 && !late.is_empty() { let _ = Board.queue("s-1", Waiting { text: late.clone(), now: true }) }
+        stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Answer $count.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")?
+    }
+}
+
+/// What the model got with this call.
+priv fn sent(count: u64) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("/sent/$count") ?? "" }
+
+priv fn hear(home: Home, late: str, breaks: bool = false) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Board, Vault } fails { std.sys.IoError }
+{
+    let model = genai.Model { provider: .Compatible("http://127.0.0.1:1/v1"), id: "test" }
+    let turn = Turn { bot: FIRST_BOT, session: "s-1", text: "look around", workspace: "/work" }
+    provide { BoardFront(FIRST_BOT, "s-1") } { provide { Relay(""), NoOthers } { provide { HearingModel(late, breaks) } {
+        try { run_with(home, Config {}, model, turn)?.text } catch { std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }, CallFailed { why } => why, e => explain_error(e) }
+    } } }
+}
+
+test "a bot hears a message between two steps, and it stays a part of that turn" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.write("/work/old.txt", [65u8])?
+        assert Board.begin(FIRST_BOT, "s-1", 5)
+        assert Board.queue("s-1", Waiting { text: "and then the other one" }) && Board.queue("s-1", Waiting { text: "only the PDFs", files: [Attached { path: "/work/old.txt", name: "old.txt" }], now: true })
+        assert hear(home, "")? == "Answer 2."
+        assert !sent(1).contains("only the PDFs") && sent(2).contains("only the PDFs") && sent(2).contains("- /work/old.txt") && !sent(2).contains("the other one")
+        let live = Board.view("s-1")
+        assert live.queue.len() == 1 && live.queue[0].text == "and then the other one"
+        assert live.steps[1].name == TOLD && live.steps[1].label == "only the PDFs (old.txt)" && count_steps(live.steps) == 1
+        let entries = load_entries(home, "s-1")?
+        assert count_turns(entries) == 1 && entries.len() == 5 && entries[3].told && entries[3].text == "only the PDFs" && entries[3].files.len() == 1
+        // Later turns still know it, with its file.
+        assert to_messages(entries, false)[3].text.starts_with("only the PDFs\n\nAttached files.")
+        let turn = turn_views(entries, LiveView {})[0]
+        assert turn.text == "look around" && turn.answer_text == "Answer 2." && turn.took == "Worked for 1 step"
+        assert turn.work[1] is .Do(did) && did.tool == TOLD && did.label == "only the PDFs (old.txt)" && did.output.is_empty()
+        // What waited for the end is next.
+        assert (Board.finish("s-1", "", true, 9) ?? Waiting { text: "" }).text == "and then the other one"
+    }
+}
+
+test "a message during the last answer makes the bot go on" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        std.sys.Fs.make_dir_all("/work")?
+        assert Board.begin(FIRST_BOT, "s-1", 5)
+        assert hear(home, "in German please")? == "Answer 3."
+        assert sent(3).contains("in German please")
+        assert Board.view("s-1").queue.is_empty()
+    }
+}
+
+test "what a bot did not hear waits for the person again" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+        assert !Board.tell_now("s-1", 1)
+        assert Board.begin(FIRST_BOT, "s-1", 5) && Board.queue("s-1", Waiting { text: "later" }) && Board.queue("s-1", Waiting { text: "stop that" })
+        let id = Board.view("s-1").queue[1].id
+        assert Board.tell_now("s-1", id) && !Board.tell_now("s-1", 99)
+        // On its way it still shows, but nobody can take it back.
+        assert Board.tidings("s-1").len() == 1 && Board.tidings("s-1").is_empty() && Board.view("s-1").queue.len() == 2 && Board.unqueue("s-1", id) is .None
+        Board.heard("s-1", id, false, 6)
+        assert Board.view("s-1").queue[1].now && Board.view("s-1").steps.is_empty()
+        Board.stop("s-1")
+        Board.hold_back("s-1")
+        assert Board.finish("s-1", "", false, 7) is .None
+        let left = Board.view("s-1").queue
+        assert left.len() == 2 && left[0].now && left[0].held && left[0].text == "stop that"
+        // A turn that ended well before it could hear a message goes on with that one.
+        assert Board.begin(FIRST_BOT, "s-2", 5) && Board.queue("s-2", Waiting { text: "later" }) && Board.queue("s-2", Waiting { text: "now", now: true })
+        assert (Board.finish("s-2", "", true, 7) ?? Waiting { text: "" }).text == "now"
+    }
+}
+
+test "a stopped turn remembers what the person told it" {
+    let end = TurnEnd { state: "stopped", steps: [Step { id: "a", text: "Looking." }, told_step(Waiting { id: 3, text: "only the PDFs" }, 5)] }
+    assert end.report().contains("[The person said in the middle of it: only the PDFs]")
+}
+
+test "a picture goes along, and a stop right after it leaves nothing behind" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.write("/work/a.png", image.png_encode(two_pixels())?)?
+        assert Board.begin(FIRST_BOT, "s-1", 5) && Board.queue("s-1", Waiting { text: "like here", files: [Attached { path: "/work/a.png", name: "a.png", picture: "image/png" }], now: true })
+        let _ = hear(home, "", true)?
+        assert sent(2).contains("data:image/png;base64,") && sent(2).contains("like here")
+        assert Board.view("s-1").steps[1].name == TOLD && Board.view("s-1").queue.is_empty()
+    }
+}

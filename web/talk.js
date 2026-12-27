@@ -1,6 +1,6 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ago, agoWords, area, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
-import { pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, suggest, terms, takeOffer, openSource, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
+import { pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
 import { isShown, shot, shots } from "/shown.js";
@@ -47,7 +47,7 @@ function typed(event) {
     return;
   }
   // On a phone the key on the keyboard makes a new line, and the round button sends.
-  if (event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !matchMedia("(pointer: coarse)").matches) { event.preventDefault(); send(); }
+  if (event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !matchMedia("(pointer: coarse)").matches) { event.preventDefault(); if (event.altKey) tellNow(); else send(); }
   if (event.key === "ArrowUp" && !S.text && !S.redo && S.talk?.queue.length) { event.preventDefault(); unqueue(S.talk.queue.at(-1).id, true); }
 }
 
@@ -63,17 +63,25 @@ function pickFiles() {
 /** What was written about lines of the changes, where it is about to be sent. */
 const remarkChips = () => S.remarks.length > 0 && h("div.files", { key: "remarks" }, S.remarks.map((one) => { const place = `${one.label.split("/").pop()}:${one.line}`; return h("div.file.open.about-line", { key: `${one.path}:${one.mark}${one.line}` }, button({ class: "place", title: `${one.label}:${one.line}`, onclick: () => startRemark(one) }, icon("pen", 13), h("code.cut", {}, place), h("span.cut", {}, one.text.trim())), iconButton("x", `Leave out the remark about ${place}`, () => dropRemark(one), 12, "tiny")); }));
 
+const tellNow = () => send(undefined, undefined, false, undefined, true);
+
 function composer(tall) {
   const bot = openBot(), config = configOf(bot), works = busy(), narrow = phone(), slim = narrow && S.route.id;
   const said = !asksAboutLines() && remarkChips(), ready = Boolean(S.text.trim() || S.files.length || said);
-  const hint = works ? (narrow ? "Add something for after" : "Add something for when this is done") : S.route.id ? `Reply to ${bot.name}` : narrow ? `Ask ${bot.name}` : `Ask ${bot.name} to do something`;
-  const round = works && !ready
+  const hint = works ? (narrow ? "Add something" : "Add something, for now or for later") : S.route.id ? `Reply to ${bot.name}` : narrow ? `Ask ${bot.name}` : `Ask ${bot.name} to do something`;
+  const round = works
     ? button({ class: "round lit", "aria-label": "Stop", title: "Stop, Esc", onclick: stop }, h("i.square"))
-    : button({ class: `round ${ready ? "lit" : ""}`, disabled: !ready, "aria-label": works ? "Send when this is done" : "Send", title: works ? "Send when this is done, Enter" : "Send, Enter", onclick: () => send() }, icon("up", narrow ? 19 : 17, { heavy: true }));
+    : button({ class: `round ${ready ? "lit" : ""}`, disabled: !ready, "aria-label": "Send", title: "Send, Enter", onclick: () => send() }, icon("up", narrow ? 19 : 17, { heavy: true }));
   const write = area({ key: "write", id: "write", class: "write", value: S.text, placeholder: hint, "aria-label": "Message", style: tall && !narrow ? "min-height: 48px" : "", enterkeyhint: "enter", oninput: (event) => { S.text = event.target.value; follow(event.target); render(); }, onkeydown: typed, onclick: (event) => { follow(event.target); render(); } });
   const redo = S.redo && h("div.redo", { key: "redo" }, icon("pen", 14), h("span.cut.grow", {}, S.redo.waited ? "Changes a message that waits" : S.redo.says), button({ class: "small", onclick: cancelRedo }, "Cancel", !narrow && !S.talk?.asks.length && h("kbd", {}, "Esc")));
   const rests = S.home.paused > 0 && h("div.redo.rests", { key: "paused" }, icon("clock", 14), h("span.cut.grow", {}, `All bots are paused${S.running.length ? `, ${S.running.length} still ${S.running.length === 1 ? "stops" : "stop"}` : ""}`), button({ class: "small", onclick: () => pauseAll(false) }, "Resume"));
   const now = terms(), kept = (now.brief || now.no_notes) && !S.redo && h("div.redo", { key: "terms" }, icon("shield", 14), h("span.cut.grow", {}, now.brief ? (now.no_notes ? "Keeps nothing, and memory is left out" : narrow ? "Gone when you leave it" : "Keeps nothing, gone when you leave it") : "Memory is left out"), button({ class: "small", onclick: (event) => openMenu(event, { kind: "goes" }) }, "Change"));
+  if (works && ready) {
+    // Where it works and with what is settled by now. Only when it hears this is open.
+    const later = button({ class: "later", onclick: () => send() }, "When this is done", !narrow && h("kbd", {}, "Enter")), now = button({ class: "later now", onclick: tellNow }, "Tell it now", !narrow && h("kbd", {}, "Alt Enter"));
+    const foot = h("div.tools", { key: "tools" }, chip("clip", narrow ? "" : "Attach", pickFiles, false, "plain"), h("span.grow"), later, now);
+    return h("div.composer", { key: "composer", onclick: (event) => { if (event.target === event.currentTarget) focusWrite(); } }, rests, redo, kept, said, fileChips(S.files, true), write, foot);
+  }
   // On a phone one line is enough until somebody types more than that.
   if (slim) return h("div.composer.slim", { key: "composer" }, rests, redo, kept, said, fileChips(S.files, true), h("div.one", {}, iconButton("clip", "Attach", pickFiles, 20), write, round));
   return h("div.composer", { key: "composer", onclick: (event) => { if (event.target === event.currentTarget) focusWrite(); } }, rests, redo, kept, said, fileChips(S.files, true), write,
@@ -201,14 +209,14 @@ export function passages(all, lead, acts) {
   });
 }
 
-const TOOL = { github_search: "branch", github_read: "branch", github_mine: "branch", github_write: "branch", run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note", held: "shield" };
+const TOOL = { github_search: "branch", github_read: "branch", github_mine: "branch", github_write: "branch", run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note", held: "shield", told: "up" };
 
 function did(one) {
   const no = one.state === "declined", more = no ? "" : one.output.trim(), there = !more && one.path && S.talk?.changed.some((file) => file.path === one.path), open = more && S.unfolded.has(one.id), live = one.state === "live" || one.state === "asks", bad = one.state === "failed";
   const lines = open ? more.replaceAll("\r", "").split("\n") : [];
   return [
     h(more || there ? "button" : "div", { key: one.id, class: `step ${live ? "live" : ""} ${bad ? "bad" : ""} ${no ? "no" : ""} ${more ? "more" : there ? "there" : ""}`, type: more || there ? "button" : undefined, title: there ? "Show the change" : undefined, "aria-expanded": more ? String(open) : undefined, onclick: more ? () => unfold(one.id) : there ? () => { S.showChanges = true; S.openedChanges = false; S.file = one.path; loadChanges(); render(); } : undefined },
-      h("span.pic", {}, icon(bad || no ? "x" : TOOL[one.tool] ?? "file", 15), more && icon(open ? "down" : "right", 15, { class: "fold" })), h("b", {}, one.title), h("span.what-for.cut", {}, one.label), one.instead && h("span.said-no.cut", {}, `“${one.instead}”`), one.waited && h("small.waited", {}, one.waited), h("small", {}, one.added + one.removed > 0 ? [h("span.add", {}, `+${one.added}`), one.removed > 0 && h("span.del", {}, ` −${one.removed}`)] : live ? lasts(one.at_ms) : one.time)),
+      h("span.pic", {}, icon(bad || no ? "x" : TOOL[one.tool] ?? "file", 15), more && icon(open ? "down" : "right", 15, { class: "fold" })), h("b", {}, one.tool === "told" ? `Told ${openBot().name}` : one.title), h("span.what-for.cut", { class: one.tool === "told" ? "said-it" : "" }, one.label), one.instead && h("span.said-no.cut", {}, `“${one.instead}”`), one.waited && h("small.waited", {}, one.waited), h("small", {}, one.added + one.removed > 0 ? [h("span.add", {}, `+${one.added}`), one.removed > 0 && h("span.del", {}, ` −${one.removed}`)] : live ? lasts(one.at_ms) : one.time)),
     open && h("pre.output", { key: `${one.id}-output` }, lines.slice(0, 200).map((line, i) => [i > 0 && "\n", /error|failed|cannot find/i.test(line) ? h("span.del", {}, line) : line]), lines.length > 200 && h("span.dim", {}, `\n… and ${lines.length - 200} more lines`)),
   ];
 }
@@ -304,9 +312,11 @@ function turnView(turn, last) {
   const shows = !done || steps === "full" || S.unfolded.has(key), end = turn.work.at(-1);
   const helped = turn.work.some(helps_now);
   const moves = end && (end.Say || helped || end.Do?.did.state === "live");
-  const work = steps === "hidden" && !done ? turn.work.filter((piece) => !piece.Do || piece.Do.did.state === "live") : turn.work;
+  const work = steps === "hidden" && !done ? turn.work.filter((piece) => !piece.Do || piece.Do.did.state === "live" || piece.Do.did.tool === "told") : turn.work;
   return h("article.turn", { key: turn.id, id: turn.id, class: `${turn.state} ${helped ? "helped" : ""}` }, turn.fold && foldRow(turn.fold), mine(turn),
     h("div.work", {}, !done && h("i.vein"), live && !helped && h("div.at-end", {}, face(openBot().shape, 26, "live")),
+      // What the person said in between is a part of the talk, also when the work is folded.
+      !shows && turn.work.filter((piece) => piece.Do?.did.tool === "told").map((piece) => did(piece.Do.did)),
       done && turn.took && steps !== "full" && button({ class: "took", "aria-expanded": String(shows), onclick: () => unfold(key) }, turn.took, icon(shows ? "down" : "right", 13)),
       shows && turn.work.length > 0 && h("div.steps", {}, pieces(work)),
       live && !moves && h("div.thinks", {}, turn.work.length ? "Thinks" : `Thinks, ${lasts(S.talk?.began_ms || turn.at_ms)}`),
@@ -390,7 +400,7 @@ function head() {
   return h("header.head", {}, !docked() && iconButton("side", "Show the sidebar, Ctrl B", showSide), button({ class: "bot", title: `Open ${bot.name}’s page`, onclick: () => goPage(bot.id) }, face(bot.shape, 24, mood), bot.name), h("span.title.cut", {}, title), h("span.grow"), changes);
 }
 
-const queue = () => (S.talk?.queue ?? []).map((one, i) => h("div.waiting", { key: `waits-${one.id}` }, h("span.cut.grow", {}, one.text), busy() && !one.held ? h("small", {}, i && !S.talk.queue[i - 1].held ? "Then" : "Next") : [h("small", {}, "Waiting"), button({ class: "word", onclick: () => sendWaiting(one.id) }, busy() ? "Send next" : "Send now")], iconButton("pen", "Edit this message", () => unqueue(one.id, true), 15), iconButton("x", "Do not send it", () => unqueue(one.id), 15)));
+const queue = () => (S.talk?.queue ?? []).map((one, i) => h("div.waiting", { key: `waits-${one.id}` }, h("span.cut.grow", {}, one.text), busy() && one.now && !one.held ? h("small", {}, phone() ? "On its way" : `Waiting to tell ${openBot().name}`) : busy() && !one.held ? [button({ class: "word", onclick: () => tellWaiting(one) }, "Tell it now"), h("small", {}, i && !S.talk.queue[i - 1].held ? "Then" : "Next")] : [h("small", {}, "Waiting"), button({ class: "word", onclick: () => sendWaiting(one.id) }, busy() ? "Send next" : "Send now")], iconButton("pen", "Edit this message", () => unqueue(one.id, true), 15), iconButton("x", "Do not send it", () => unqueue(one.id), 15)));
 
 /** The words that somebody looks for in this session, and the way from one place to the next. */
 function findBar() {
