@@ -1,8 +1,8 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, setting, showProvider, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock } from "/app.js";
+import { pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, setPlace, setting, showProvider, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock } from "/app.js";
 import { inbox, inboxRow } from "/inbox.js";
-import { DAYS, TABS, chosen, countModels, folderDialog, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
+import { DAYS, TABS, askFolder, chosen, countModels, folderDialog, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { shownDialog } from "/shown.js";
 import { approvalsName, approvalsNote, chip, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
 
@@ -79,6 +79,11 @@ function jobForm() {
 }
 const editJob = (job, when) => { S.edit = { kind: "job", job: { days: "weekdays", at: 480, on: true, text: "", folder: "", ...job }, when, clock: clockOf(!job || job.days === "hourly" ? 480 : job.at), minute: job?.days === "hourly" ? String(job.at) : "0" }; S.edit.was = JSON.stringify(jobOf(S.edit)); render(); };
 async function runJob(job) { const { bot } = S.route, done = await act("send", { bot, text: job.text, folder: job.folder || openBot().folder || S.folder, job }); if (done) { await loadHome().catch(() => {}); goSession(bot, done.id); } }
+/** Where the bot may look besides the folder of a session. */
+const addPlace = () => askFolder(S.folder, (path) => setPlace(path, "look"), `Where may ${openBot().name} look?`);
+const places = () => [h("div.card", { key: "places" }, S.bot.places.length ? S.bot.places.map((one) => h("div.setting.place", { key: one.folder }, icon("folder", 16), h("div.about", {}, h("b.cut", {}, folderName(one.folder)), h("span", { class: one.note ? "" : "cut" }, one.note || one.folder)), picker(one.change ? "Look and change" : "Look", (event) => openMenu(event, { kind: "place", place: one })))) : h("p.none", {}, "Only the folder of its session. It asks before it looks anywhere else")),
+  h("p.hint.open", { key: "places-hint" }, icon("shield", 14), h("span", {}, "Commands can reach anything your account can reach. Allowed commands and “Never asks” can run without asking"))];
+
 function jobs() {
   const list = S.bot.jobs, edit = S.edit?.kind === "job" ? S.edit.job.id ?? "" : undefined;
   return [h("div.card", {}, !list.length && edit === undefined && h("p.none", {}, "Nothing. Give it something to do every day"),
@@ -129,7 +134,7 @@ function botPage() {
   return h("div.bot-page", { key: `bot-${bot.id}` }, h("section.who-is", {}, h("div.big-face", {}, face(bot.shape, S.high < 640 ? 96 : 132, moodOf(all))), name(bot), whatFor(bot), stateOf(all), shapes(bot.shape, (shape) => saveBot(bot.id, { shape })), h("span.grow"), h("div.acts", {}, small("New session", fresh, true), moreAbout(bot))),
     h("div.scroll", {}, h("div.room", {}, label("Instructions", text.acts), text.card,
       h("div.card.choices", {}, choices(bot).map(([what, note, now, open]) => row(what, note, open ? picker(now, (event) => openMenu(event, open)) : h("span.dim", {}, now)))),
-      label("Its own memory", word("Add", "plus", () => own.open())), own.card, label("Does by itself", word("Add", "plus", () => editJob())), jobs())));
+      label("Places", word("Add", "plus", addPlace)), places(), label("Its own memory", word("Add", "plus", () => own.open())), own.card, label("Does by itself", word("Add", "plus", () => editJob())), jobs())));
 }
 
 const line = (what, note, open, side) => button({ class: side === undefined ? "choice two" : "choice", onclick: open }, h("span.about", {}, h("b", {}, what), side === undefined && h("span.cut", {}, note)), side !== undefined && h("span.side.cut", {}, side), icon("right", 15));
@@ -138,12 +143,13 @@ const subPage = (name, act, ...inner) => h("div.sub", { key: `sub-${name}` }, h(
 function phoneBotPage(all, text, own) {
   const { bot } = all, { part } = S.route, list = S.bot.jobs;
   if (part === "soul") return subPage("Instructions", text.acts, text.card);
+  if (part === "places") return subPage("Places", word("Add", "plus", addPlace), places());
   if (part === "notes") return subPage("Its own memory", word("Add", "plus", () => own.open()), own.card);
   if (part === "jobs") return subPage("Does by itself", word("Add", "plus", () => editJob()), jobs());
   if (part === "look") return subPage("Name and shape", undefined, h("div.look", {}, face(bot.shape, 108, "idle"), name(bot), whatFor(bot)), shapes(bot.shape, (shape) => saveBot(bot.id, { shape }), "eight"));
   return h("div.phone-bot", { key: `bot-${bot.id}` }, h("header.head", {}, iconButton("left", "Back", () => goBot(bot.id), 20), h("span.grow"), iconButton("dots", `Copy or delete ${bot.name}`, (event) => openMenu(event, { kind: "bot", id: bot.id }), 20)),
     h("div.scroll", {}, button({ class: "looks", "aria-label": "Change its name and shape", onclick: () => goPage(bot.id, "look") }, face(bot.shape, 108, moodOf(all)), h("h1", {}, h("span.cut", {}, bot.name), icon("pen", 16))), h("p.job", {}, bot.job || "Does anything you ask"),
-      h("div.card", {}, line("Instructions", S.bot.soul || "None yet", () => goPage(bot.id, "soul")), line("Its own memory", S.bot.notes.length ? count(S.bot.notes.length, "thing") : "Nothing yet", () => goPage(bot.id, "notes")), line("Does by itself", list.length ? `${list[0].job.text}, ${list[0].when.toLowerCase()}` : "Nothing yet", () => goPage(bot.id, "jobs"))),
+      h("div.card", {}, line("Instructions", S.bot.soul || "None yet", () => goPage(bot.id, "soul")), line("Places", S.bot.places.length ? S.bot.places.map((one) => folderName(one.folder)).join(", ") : "Only the folder of its session", () => goPage(bot.id, "places")), line("Its own memory", S.bot.notes.length ? count(S.bot.notes.length, "thing") : "Nothing yet", () => goPage(bot.id, "notes")), line("Does by itself", list.length ? `${list[0].job.text}, ${list[0].when.toLowerCase()}` : "Nothing yet", () => goPage(bot.id, "jobs"))),
       h("div.card", {}, choices(bot).map(([what, , now, open]) => line(what, "", open && ((event) => openMenu(event, open)), now)))),
     h("div.foot", {}, button({ class: "huge", onclick: fresh }, "New session")));
 }

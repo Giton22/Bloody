@@ -1,5 +1,5 @@
 // What the page knows, how it talks to Bloody, and what a person can do. The other files only draw.
-import { draw } from "/kit.js";
+import { draw, folderName } from "/kit.js";
 import { page } from "/pages.js";
 import { step as showNext } from "/shown.js";
 
@@ -548,7 +548,9 @@ export async function decide(id, choice) {
   if (S.showChanges && !roomy()) S.showChanges = false;
   if (typing) focusWrite(); else render();
   if (more && !phone()) requestAnimationFrame(() => requestAnimationFrame(() => S.typing || document.getElementById("instead")?.focus()));
-  if (await act("decide", { session: S.route.id, number: id, choice, text }) === undefined && asked && S.route.id === was.session && S.talk && !S.talk.asks.some((ask) => ask.id === id)) {
+  const answered = await act("decide", { session: S.route.id, number: id, choice, text });
+  if (answered && choice === "place") tell(`${folderName(q.place)} is one of ${mate(q.asker).bot.name}’s places now`, () => setPlace(q.place, "drop", q.asker));
+  if (answered === undefined && asked && S.route.id === was.session && S.talk && !S.talk.asks.some((ask) => ask.id === id)) {
     // The answer did not arrive, so the question is still open, and what was said with it is still here.
     S.talk = { ...S.talk, asks: [asked, ...S.talk.asks] };
     S.filed = undefined;
@@ -844,6 +846,18 @@ export async function saveBot(id, change) {
   render();
   await act("save-bot", { bot: id, made: bot });
   await loadHome();
+}
+/** Gives a bot a folder where it may look ("look") or work ("change"), or takes it away ("drop"). */
+export async function setPlace(path, choice, bot = S.route.bot) {
+  S.menu = undefined;
+  render();
+  const done = await act("place", { bot, path, choice });
+  await loadHome();
+  if (S.route.page === "bot" && S.route.bot === bot) await loadBot();
+  return done;
+}
+export async function dropPlace(place, bot = S.route.bot) {
+  if (await setPlace(place.folder, "drop", bot)) tell(`${mate(bot).bot.name} asks again before it looks into ${folderName(place.folder)}`, () => setPlace(place.folder, place.change ? "change" : "look", bot));
 }
 export async function makeBot() {
   const d = S.draft;

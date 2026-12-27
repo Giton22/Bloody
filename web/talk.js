@@ -9,7 +9,7 @@ import { isShown, shot, shots } from "/shown.js";
 
 const APPROVALS = { ask: "Asks first", edits: "Edits freely", auto: "Never asks" };
 export const approvalsName = (mode) => APPROVALS[mode] ?? APPROVALS.ask;
-export const approvalsNote = (mode) => ({ edits: "Changes files in its folder. Asks before commands.", auto: "Does everything with your rights. For folders you can lose." })[mode] ?? "Reads freely. Asks before every change and command.";
+export const approvalsNote = (mode) => ({ edits: "Changes files in its places. Asks before commands.", auto: "Does everything with your rights. For folders you can lose." })[mode] ?? "Reads in its places. Asks before every change and command.";
 
 export const chip = (name, text, menu, more = true, room = "") => button({ class: `chip ${room}`, title: text, "aria-label": more ? undefined : text, onclick: menu }, icon(name, 15), text && h("span.cut", {}, text), more && icon("down", 12));
 

@@ -1,6 +1,6 @@
 // Menus, the search over everything, and the picker for a folder. On a phone they come up from the lower edge.
 import { ago, face, focused, folderName, h, icon, small } from "/kit.js";
-import { S, act, pauseAll, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, phone, readAs, remind, render, sameChoice, saveBot, saveRules, search, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
+import { S, act, pauseAll, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, dropPlace, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, phone, readAs, remind, render, sameChoice, saveBot, saveRules, search, setPlace, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
 import { approvalsName, approvalsNote, name } from "/talk.js";
 
 export const TABS = [["models", "cpu", "Models"], ["permissions", "shield", "Permissions"], ["memory", "note", "Shared memory"], ["skills", "skill", "Skills"], ["look", "sun", "Look"], ["web", "globe", "Web access"], ["deleted", "bin", "Recently deleted"]];
@@ -134,6 +134,8 @@ const ITEMS = {
   days: () => [...(S.edit?.job?.day ? [["once", "Once"]] : []), ...DAYS, ...(S.edit?.job?.every ? [["other", S.edit.when]] : [])].map(([id, title]) => ({ title, on: S.edit?.job?.days === id, act: () => { S.edit.job.days = id; } })),
   letters: ({ file, list }) => list.map((one) => ({ title: one.sample, side: one.letters, on: file.charset === one.charset, act: () => readAs(file, one.charset) })),
   later: ({ turn }) => (S.talk?.later ?? []).map((day) => ({ title: day.title, side: day.when, act: () => remind({ session: S.route.id, turn, kind: "reminder", title: S.talk.title, day: day.day }) })),
+  place: ({ place }) => [["look", "Look", "Reads what is in there. Any change asks you first"], ["change", "Look and change", "Changes follow the permissions of this bot"]].map(([id, title, note]) => ({ title, note, on: place.change === (id === "change"), act: () => setPlace(place.folder, id) }))
+    .concat({ group: " ", icon: "x", title: "Remove from the list", act: () => dropPlace(place) }),
   "rule-action": ({ index }) => {
     const now = S.settings.rules[index]?.action, site = S.settings.rules[index]?.kind === "site";
     return [["allow", "Allow", site ? "Opens without a question" : "Runs without a question"], ["ask", "Ask", "Asks every time, whatever the bot may do"], ["never", "Never", site ? "No bot can open it" : "No bot can run it"]].map(([id, title, note]) => ({ title, note, on: now === id, act: () => changeRule(index, { action: id }) }))
@@ -144,9 +146,9 @@ const ITEMS = {
     return [{ title: "Every folder", on: !now, act: () => changeRule(index, { folder: "" }) }, ...folders().map((path) => ({ icon: "folder", title: folderName(path), side: path, on: path === now, act: () => changeRule(index, { folder: path }) }))];
   },
 };
-const WIDTH = { model: 340, goes: 420, mode: 456, limits: 456, folder: 420, always: 480, skills: 420, "rule-action": 360, "rule-folder": 380, mention: 340, later: 300, letters: 460, days: 180, session: 190, bot: 190 };
-const TITLE = { model: "Model", goes: "Where this goes", mode: "Permissions", limits: "Limits", folder: "Works in", always: "Always allow", skills: "Skills", days: "When", later: "Come back to this", letters: "Which line looks right?", "rule-action": "What happens", "rule-folder": "Where it counts" };
-const TALL = new Set(["mode", "limits", "goes", "skills", "rule-action"]);
+const WIDTH = { model: 340, goes: 420, mode: 456, limits: 456, folder: 420, always: 480, skills: 420, place: 380, "rule-action": 360, "rule-folder": 380, mention: 340, later: 300, letters: 460, days: 180, session: 190, bot: 190 };
+const TITLE = { model: "Model", goes: "Where this goes", mode: "Permissions", limits: "Limits", folder: "Works in", always: "Always allow", skills: "Skills", days: "When", later: "Come back to this", letters: "Which line looks right?", place: "What it may do there", "rule-action": "What happens", "rule-folder": "Where it counts" };
+const TALL = new Set(["mode", "limits", "goes", "skills", "place", "rule-action"]);
 
 const items = () => ITEMS[S.menu.kind]?.(S.menu) ?? [];
 
@@ -253,7 +255,7 @@ export function palette() {
 
 // ---------- Choosing a folder on the computer that Bloody runs on
 
-export function askFolder(path, done) { S.ask = { path: path || "", names: [], done }; look(S.ask.path); }
+export function askFolder(path, done, why = "Work in this folder") { S.ask = { path: path || "", names: [], done, why }; S.toast = undefined; look(S.ask.path); }
 async function look(path) {
   const open = S.ask;
   open.path = path; open.names = []; open.typed = false; open.loading = true; open.problem = "";
@@ -272,7 +274,7 @@ export function folderDialog() {
   if (!open) return undefined;
   const up = open.path.replace(/\/+$/, "").split("/").slice(0, -1).join("/"), shut = () => { S.ask = undefined; render(); };
   return h("div.over-all.top", { key: "folders" }, h("div.veil.dim", { onclick: shut }),
-    h("div.dialog.folders", { role: "dialog", "aria-label": "Choose a folder" }, h("h2", {}, "Work in this folder"),
+    h("div.dialog.folders", { role: "dialog", "aria-label": open.why }, h("h2", {}, open.why),
       h("form", { onsubmit: (event) => { event.preventDefault(); look(open.path.trim().replaceAll("\\", "/")); } }, h("input.field", { value: open.path, "aria-label": "Folder", spellcheck: "false", autocomplete: "off", autocapitalize: "off", ref: phone() ? undefined : focused, oninput: (event) => { open.path = event.target.value; open.names = []; open.typed = true; render(); } })),
       h("div.list", {}, open.loading ? h("p.none", {}, "Looking") : open.problem ? h("p.none.bad", {}, open.problem) : [
         up && h("button.item", { key: "..", type: "button", onclick: () => look(up.includes("/") ? up : `${up}/`) }, icon("up", 16), h("span.title", {}, "The folder above")),

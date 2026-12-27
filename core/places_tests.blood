@@ -1,0 +1,160 @@
+namespace bloody
+
+/// One call of a tool by a bot that never asks, with what it heard.
+priv fn at_place(desk: Desk, name: str, arguments: str) -> str needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front } {
+    let value = try { provide { NoOthers } { run_tool(desk, genai.ToolCall { id: "c", name: name.clone(), arguments: arguments.clone() })? } } catch { Refused { why } => .Str(why.clone()) }
+    value.encode()
+}
+
+/// A bot named Patch with two places, and a few files in and around them.
+priv fn furnish() -> Desk needs { std.sys.Fs } fails { std.sys.IoError, BotError } {
+    let home = test_home()
+    home.prepare()?
+    for folder in ["/work/sub", "/look/deep", "/both", "/else", "/me/.ssh"] { std.sys.Fs.make_dir_all(folder)? }
+    for (path, text) in [("/work/a.txt", "apple in work"), ("/look/b.txt", "apple in look"), ("/both/c.txt", "apple in both"), ("/else/d.txt", "apple in else"), ("/work/.env", "apple=1"), ("/work/.env.example", "apple="), ("/me/.ssh/config", "apple in ssh")] { std.sys.write_text(path, text)? }
+    save_bot(home, Bot { name: "Patch" })?
+    add_place(home, FIRST_BOT, "/look")?
+    add_place(home, FIRST_BOT, "/both", true)?
+    Desk { home, workspace: "/work", mode: "auto" }
+}
+
+test "a bot looks and changes only as far as its places allow" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(false) } {
+        let desk = furnish()?
+        assert at_place(desk, "read_file", r#"{"path":"/look/b.txt"}"#).contains("apple") && at_place(desk, "read_file", r#"{"path":"/both/c.txt"}"#).contains("apple")
+        assert at_place(desk, "write_file", r#"{"path":"/both/new.txt","content":"x"}"#).contains("ok") && at_place(desk, "write_file", r#"{"path":"new.txt","content":"x"}"#).contains("ok")
+        assert Tally.asked() == 0
+        // Asks although the bot never asks for anything else.
+        assert at_place(desk, "write_file", r#"{"path":"/look/b.txt","content":"x"}"#).contains("declined")
+        assert Tally.asked() == 1 && Tally.last().strict && Tally.last().because == "Patch may only look here" && Tally.last().place.is_empty()
+        assert at_place(desk, "delete_files", r#"{"paths":["/look/b.txt"]}"#).contains("declined") && Tally.last().because == "Patch may only look here, and this cannot be undone"
+        assert at_place(desk, "move_files", r#"{"moves":[{"from":"a.txt","to":"/look/a.txt"}]}"#).contains("declined") && Tally.last().because == "Patch may only look here"
+        assert !at_place(desk, "read_file", r#"{"path":"/else/d.txt"}"#).contains("apple in")
+        assert Tally.last().title == "Read d.txt?" && Tally.last().because == "It isn’t in one of Patch’s places" && Tally.last().place == "/else" && Tally.last().ways[0].label == "Add else to Patch’s places"
+        assert at_place(desk, "list_files", r#"{"path":"/else"}"#).contains("declined") && Tally.last().title == "Look into else?"
+        assert at_place(desk, "write_file", r#"{"path":"/else/d.txt","content":"x"}"#).contains("declined") && Tally.last().ways.is_empty()
+        // A whole drive is nothing to add in passing.
+        assert at_place(desk, "list_files", r#"{"path":"/"}"#).contains("declined") && Tally.last().place.is_empty() && Tally.last().ways.is_empty()
+    }
+}
+
+test "the folder of a session does not open up a folder that is only to look at" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(false) } {
+        let desk = Desk { workspace: "/look/deep", ..furnish()? }
+        assert at_place(desk, "write_file", r#"{"path":"new.txt","content":"x"}"#).contains("declined") && Tally.last().because == "Patch may only look here"
+        // The other way round, too: a folder to look at goes away with the one around it.
+        std.sys.Fs.make_dir_all("/both/kept")?
+        add_place(desk.home, FIRST_BOT, "/both/kept")?
+        std.sys.Fs.make_dir_all("/both/x")?
+        assert at_place(Desk { workspace: "/work", ..desk.clone() }, "move_files", r#"{"moves":[{"from":"/both","to":"/work/both"}]}"#).contains("declined") && Tally.last().because == "Patch may only look at a part of it"
+    }
+}
+
+test "keys, browsers and Bloody itself are closed even with a yes" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        let desk = furnish()?
+        add_place(desk.home, FIRST_BOT, "/me", true)?
+        std.sys.write_text("/me/server.pem", "-----BEGIN RSA ${"PRIVATE"} KEY-----\nabc")?
+        std.sys.write_text("/me/public.pem", "-----BEGIN CERTIFICATE-----\nabc")?
+        for path in ["/me/.ssh/config", "/me/.ssh", "/me/.ssh/new", "/me/server.pem", "/me/id_ed25519", "/me/x.kdbx", "/me/.config/google-chrome/Default/Cookies", desk.home.keys_path(), "${desk.home.root}/bot.json"] {
+            for tool in ["read_file", "list_files", "write_file", "edit_file"] { assert at_place(desk, tool, "{\"path\":\"$path\",\"content\":\"x\",\"old\":\"a\",\"new\":\"b\"}").contains(if path == "/me/server.pem" && tool == "list_files" { "" } else { "No bot may use it" }) }
+        }
+        // Taking them somewhere else would open them.
+        assert at_place(desk, "move_files", r#"{"moves":[{"from":"/me/.ssh/config","to":"/work/config"}]}"#).contains("No bot may use it")
+        assert at_place(desk, "move_files", r#"{"moves":[{"from":"/me","to":"/you"}]}"#).contains("no bot may touch")
+        assert at_place(desk, "delete_files", r#"{"paths":["/me"]}"#).contains("no bot may touch")
+        assert Tally.asked() == 0
+        assert at_place(desk, "read_file", r#"{"path":"/me/public.pem"}"#).contains("CERTIFICATE") && Tally.asked() == 1
+        // What the person sent along stays open.
+        assert at_place(Desk { given: ["/me/.ssh/config"], ..desk.clone() }, "read_file", r#"{"path":"/me/.ssh/config"}"#).contains("apple") && Tally.asked() == 1
+    }
+}
+
+test "a file with passwords asks each time, and once for all of its keys" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        let desk = Desk { to: "DeepSeek", ..furnish()? }
+        let key = "ghp_${odd(36)}"
+        std.sys.write_text("/work/.env", "GITHUB=$key")?
+        for n in 1..=2 {
+            assert at_place(desk, "read_file", r#"{"path":".env"}"#).contains(key) && Tally.asked() == n
+            assert Tally.last().title == "Read .env?" && Tally.last().because == "It may hold passwords or keys, and they would go to DeepSeek" && Tally.last().ways.is_empty()
+        }
+        // One question for one change.
+        assert at_place(desk, "edit_file", r#"{"path":".env","old":"GITHUB","new":"HUB"}"#).contains("ok") && Tally.asked() == 3 && Tally.last().title == "Change .env?"
+        // Whether a text is in there is part of what it says.
+        assert at_place(desk, "edit_file", r#"{"path":".env","old":"guess","new":"HUB"}"#).contains("not in") && Tally.asked() == 4 && Tally.last().title == "Read .env?"
+        assert at_place(desk, "read_file", r#"{"path":".env.example"}"#).contains("apple") && Tally.asked() == 4
+    }
+}
+
+test "a search leaves out passwords and names the places where it did not look" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        let desk = furnish()?
+        let seen = at_place(desk, "search_files", r#"{"text":"apple"}"#)
+        assert seen.contains("a.txt:1") && seen.contains(".env.example") && !seen.contains(".env:1") && seen.contains("1 file that may hold passwords")
+        assert seen.contains("/look") && seen.contains("/both") && Tally.asked() == 0
+        // A yes for one folder is no yes for what is closed in it.
+        let all = at_place(desk, "search_files", r#"{"text":"apple","path":"/me"}"#)
+        assert Tally.asked() == 1 && !all.contains("in ssh")
+    }
+}
+
+test "a link that leads out of a place is outside of it" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(false) } {
+        let desk = furnish()?
+        std.sys.Fs.symlink("/else", "/work/way")?
+        std.sys.Fs.symlink("/me/.ssh", "/work/keys")?
+        std.sys.Fs.symlink("/else/d.txt", "/work/one.txt")?
+        std.sys.Fs.symlink("/work", "/work/sub/round")?
+        assert at_place(desk, "read_file", r#"{"path":"way/d.txt"}"#).contains("declined") && at_place(desk, "read_file", r#"{"path":"one.txt"}"#).contains("declined") && Tally.asked() == 2
+        assert at_place(desk, "write_file", r#"{"path":"way/d.txt","content":"x"}"#).contains("declined") && Tally.asked() == 3
+        assert at_place(desk, "read_file", r#"{"path":"keys/config"}"#).contains("No bot may use it") && Tally.asked() == 3
+        // A folder that leads to itself ends the search all the same.
+        let seen = at_place(desk, "search_files", r#"{"text":"apple"}"#)
+        assert seen.contains("a.txt:1") && !seen.contains("in else") && !seen.contains("in ssh")
+    }
+}
+
+test "a person gives and takes places, and nobody gives away the keys" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let desk = furnish()?
+        let home = desk.home
+        // In the order of their names, and once each.
+        add_place(home, FIRST_BOT, "/else")?
+        add_place(home, FIRST_BOT, "/look", true)?
+        let .Some(bot) = load_bot(home) else { assert false; return }
+        assert [place.folder.clone() for place in bot.places] == ["/both", "/else", "/look"] && [place.change for place in bot.places] == [true, false, true]
+        for folder in ["/me/.ssh", home.root.clone(), "/nowhere", "look", "/work/a.txt"] { assert (try add_place(home, FIRST_BOT, folder)) is .Err(_) }
+        // A window that does not know the newest places cannot undo them.
+        save_bot(home, Bot { shape: "puddle", places: [], ..bot.clone() })?
+        drop_place(home, FIRST_BOT, "/else")?
+        let .Some(now) = load_bot(home) else { assert false; return }
+        assert now.shape == "puddle" && now.places.len() == 2
+        assert load_bot(home.of(copy_bot(home, FIRST_BOT, 5)?.id)) is .Some(twin) && twin.places.is_empty()
+        assert place_note(home, "Patch", "/look").is_empty() && place_note(home, "Patch", "/").starts_with("Patch can then read everything") && place_note(home, "Patch", "/nowhere") == "Not there right now"
+        assert system_prompt(home, now, "/work", local_now(), [])?.contains("You may also read and change files in: /both, /look.")
+    }
+}
+
+test "a yes for a folder answers the other questions about it, but none about a change" {
+    provide { std.sys.MemFs, Board.Memory } {
+        let home = furnish()?.home
+        let _ = Board.begin(FIRST_BOT, "a", 0)
+        let of = Question { tool: "read_file", kind: "outside", title: "Read d.txt?", path: "/else/d.txt", place: "/else", asker: FIRST_BOT, strict: true }
+        let first = Board.ask("a", of)
+        let same = Board.ask("a", Question { path: "/else/e.txt", ..of.clone() })
+        let change = Board.ask("a", Question { tool: "write_file", place: "", ..of.clone() })
+        let other = Board.ask("a", Question { asker: "scout", ..of.clone() })
+        assert !decide(home, "a", change, "place", "")?
+        assert decide(home, "a", first, "place", "")? && Board.answered("a", first) == .Some(Verdict { allow: true }) && Board.answered("a", same) == .Some(Verdict { allow: true })
+        assert Board.answered("a", change) is .None && Board.answered("a", other) is .None
+        assert load_bot(home) is .Some(bot) && bot.places.contains(Place { folder: "/else" })
+    }
+}
+
+test "a path in a folder with Windows slashes stays whole" {
+    if !(std.os.target() is .Windows) { return }
+    let desk = Desk { home: test_home(), workspace: r"C:\work\bloody" }
+    assert desk.full("../Invoices/a.txt") == "C:/work/Invoices/a.txt" && desk.full(r"core\a.blood") == "C:/work/bloody/core/a.blood" && desk.full(r"D:\x\..\y") == "D:/y"
+    assert inside(r"C:\Work", "c:/work/a") && !inside(r"C:\work", r"C:\work\..\else")
+}

@@ -68,12 +68,13 @@ priv fn find_target(desk: Desk, raw: str) -> Target needs { std.sys.Fs } fails {
 }
 
 /// Counts what is in a folder. Links are not followed.
-priv fn count_in(desk: Desk, folder: str, mut files: u64, mut size: u64) needs { std.sys.Fs, Front } {
+priv fn count_in(desk: Desk, folder: str, mut files: u64, mut size: u64) needs { std.sys.Fs, Front } fails { Refused } {
     let left: Vec<str> = [folder.clone()]
     while files < COUNTED && !Front.cancelled(desk.branch) {
         let at = left.pop() catch { NotFound { .. } => return }
         for entry in std.sys.Fs.list(at) ?? [] {
             let path = std.path.join(at, entry.name)
+            if is_sealed(path) { fail Refused { why: "$path is where keys, passwords or a browser are kept, so no bot may touch $folder." } }
             if entry.kind == .Dir { left.push(move path); continue }
             files += 1
             let stat = std.sys.Fs.stat(path) catch { _ => continue }
@@ -102,19 +103,16 @@ priv fn delete_files(desk: Desk, input: DeleteInput) -> std.json.Value needs { s
     let again = false
     loop {
         let found: Vec<Target> = []
-        let mine = false
-        let outside = false
         for raw in input.paths {
             let one = find_target(desk, raw)?
-            if desk.guard(one.path)? { mine = true }
-            if !desk.owns(one.path) { outside = true }
             // A folder takes everything in it along.
             if found.any({ other => inside(other.path, one.path) }) { continue }
             found = [other.clone() for other in found if !inside(one.path, other.path)]
-            if one.stat.kind == .Dir { count_in(desk, one.path, mut one.files, mut one.size) } else { one.files = 1; one.size = one.stat.len }
+            if one.stat.kind == .Dir { count_in(desk, one.path, mut one.files, mut one.size)? } else { one.files = 1; one.size = one.stat.len }
             found.push(one)
         }
         found.sort_by({ a, b => b.size.cmp(a.size) })
+        let leave = leave_to_change(desk, [one.path.clone() for one in found])?
         // One drive has a bin and another one may have none.
         let bins: Vec<(u64, Option<Bin>)> = []
         for one in found { if !bins.any({ bin => bin.0 == one.stat.dev }) { bins.push((one.stat.dev, bin_for(one.path))) } }
@@ -130,11 +128,11 @@ priv fn delete_files(desk: Desk, input: DeleteInput) -> std.json.Value needs { s
         } for one in found]
         let them = if found.len() == 1 { "it" } else { "them" }
         let verdict = ask_first(desk, Question {
-            tool: "delete_files", past: "Deleted ${many(found)}", kind: if outside { "outside" } else { "delete" }, title: "Delete ${many(found)}?"
+            tool: "delete_files", past: "Deleted ${many(found)}", kind: if leave.kind == "change" { "delete" } else { leave.kind.clone() }, title: "Delete ${many(found)}?"
             why: if again { "Something changed in the meantime, so look at this once more. ${input.why}" } else { input.why.clone() }
             detail: std.text.join(["${item.label}  ${item.amount}" for item in items], "\n"), items
             sum: if found.len() == 1 && found[0].stat.kind != .Dir { "" } else { "${if files >= COUNTED { "More than " } else { "" }}${things_words(files, 0)}, ${size_words(size)}" }
-            because: if good { "This cannot be undone" } else { "" }, strict: mine || good
+            because: if !good { leave.because.clone() } else if leave.because.is_empty() { "This cannot be undone" } else { "${leave.because}, and this cannot be undone" }, strict: leave.strict || good
             note: if good { "This drive has no $BIN" } else { "You can get $them back from the $BIN" }
             yes: if good { "Delete for good" } else { "Move to $BIN" }, ways: if good { [] } else { [Way { label: "Delete for good", choice: "forever" }] }
         })?
@@ -166,7 +164,7 @@ priv fn delete_files(desk: Desk, input: DeleteInput) -> std.json.Value needs { s
 priv fn items_label(desk: Desk, path: str) -> str { plain(short_path(desk.workspace, path)) }
 
 /// Where each thing goes, or why that cannot be. Nothing is ever replaced.
-priv fn plan_moves(desk: Desk, moves: Vec<Pair>) -> Vec<Target> needs { std.sys.Fs } fails { Refused } {
+priv fn plan_moves(desk: Desk, moves: Vec<Pair>) -> Vec<Target> needs { std.sys.Fs, Front } fails { Refused } {
     let found: Vec<Target> = []
     for pair in moves {
         let one = find_target(desk, pair.from)?
@@ -182,6 +180,8 @@ priv fn plan_moves(desk: Desk, moves: Vec<Pair>) -> Vec<Target> needs { std.sys.
         while !(std.sys.Fs.exists(near) ?? false) && !folder_of(near).is_empty() && folder_of(near) != near { near = folder_of(near) }
         let there = std.sys.Fs.stat(near) catch { std.sys.IoError { kind, .. } => fail Refused { why: "${io_reason(kind, near)} Nothing was moved." } }
         if there.dev != one.stat.dev { fail Refused { why: "$to is on another drive. move_files works within one drive only." } }
+        // A folder under another name would no longer say that it holds keys.
+        if one.stat.kind == .Dir { count_in(desk, one.path, mut one.files, mut one.size)? }
         found.push(Target { to, ..one })
     }
     found
@@ -213,9 +213,9 @@ priv fn move_files(desk: Desk, input: MoveInput) -> std.json.Value needs { std.s
     loop {
         let found = plan_moves(desk, left)?
         if found.is_empty() { fail Refused { why: "Everything is where it should be already." } }
-        let mine = false
-        let outside = false
-        for one in found { for path in [one.path, one.to] { if desk.guard(path)? { mine = true }; if !desk.owns(path) { outside = true } } }
+        let paths: Vec<str> = []
+        for one in found { paths.push(one.path.clone()); paths.push(one.to.clone()) }
+        let leave = leave_to_change(desk, paths)?
         let renames = !found.any({ one => !beside(one) })
         let target = folder_of(found[0].to)
         let word = if renames { "Rename" } else { "Move" }
@@ -224,7 +224,7 @@ priv fn move_files(desk: Desk, input: MoveInput) -> std.json.Value needs { std.s
         let items = [Item { path: one.path.clone(), label: items_label(desk, one.path), to: to_label(desk, one), folder: one.stat.kind == .Dir } for one in found]
         let example = "${items[0].label} → ${items[0].to}"
         let verdict = ask_first(desk, Question {
-            tool: "move_files", past: if tried.is_empty() { "${word}d ${many(found)}$place" } else { "Did the other ${count_words(n)}" }, kind: if outside { "outside" } else { "change" }, strict: mine
+            tool: "move_files", past: if tried.is_empty() { "${word}d ${many(found)}$place" } else { "Did the other ${count_words(n)}" }, kind: leave.kind.clone(), because: leave.because.clone(), strict: leave.strict
             title: if tried.is_empty() { "$word ${many(found)}$place?" } else { "Do the other ${count_words(n)}?" }
             why: if again { "Something changed in the meantime, so look at this once more. ${input.why}" } else if tried.is_empty() { input.why.clone() } else { "One is done, so you can see how it looks: $tried" }
             detail: std.text.join(["${item.label} → ${item.to}" for item in items], "\n"), items, spared: [one_line(plain(name), 160) for name in input.unclear]

@@ -57,6 +57,9 @@ pub struct Question {
     pub no: str = "",
     pub other: str = "",
     pub ways: Vec<Way> = [],
+    /// The folder that the way "place" gives to the bot with the ID `asker`.
+    pub place: str = "",
+    pub asker: str = "",
     /// What to say once it is done, such as "Renamed 12 files".
     pub past: str = "",
     /// The bot that asks, if it helps another one.
@@ -201,7 +204,7 @@ pub fn tool_list(others: bool) -> Vec<genai.Tool> {
             schema: r#"{"type":"object","properties":{"path":{"type":"string","description":"Use . for the workspace"}},"required":["path"],"additionalProperties":false}"#,
         },
         genai.Tool {
-            name: "search_files", description: "Find the lines that contain a text in all text files below a folder. Upper and lower case count as the same. Folders that Git usually ignores are left out.",
+            name: "search_files", description: "Find the lines that contain a text in all text files below a folder. Upper and lower case count as the same. Folders that Git usually ignores are left out. Search the workspace first, and the other places you may read only if it is not there.",
             schema: r#"{"type":"object","properties":{"text":{"type":"string","minLength":2},"path":{"type":"string","description":"Use . for the workspace"}},"required":["text"],"additionalProperties":false}"#,
         },
         genai.Tool {
@@ -287,17 +290,17 @@ pub fn tool_list(others: bool) -> Vec<genai.Tool> {
 }
 
 priv fn fold_path(path: str) -> str {
-    let clean = std.path.normalize(path)
-    if std.os.target() is .Windows { std.text.ascii_lower_str(clean.replace("\\", "/")) } else { clean }
+    let clean = std.path.normalize(forward(path))
+    if std.os.target() is .Windows { std.text.ascii_lower_str(clean) } else { clean }
 }
 
 /// Follows links as far as the path exists, so a link cannot lead out of the workspace unnoticed.
 priv fn real_path(path: str) -> str needs { std.sys.Fs } {
     let rest = ""
-    let at = std.path.normalize(path)
+    let at = std.path.normalize(forward(path))
     loop {
         if (try std.path.resolve(at)) is .Ok(found) {
-            return if rest.is_empty() { found.clone() } else { std.path.join(found, rest) }
+            return if rest.is_empty() { forward(found) } else { std.path.join(forward(found), rest) }
         }
         let parent = std.path.parent(at) ?? ""
         let name = std.path.file_name(at) ?? ""
@@ -321,24 +324,12 @@ pub fn inside(folder: str, path: str) -> bool {
     target.starts_with(if root.ends_with("/") { root } else { "$root/" })
 }
 
+/// The same path with the one kind of slash that everything here understands.
+priv fn forward(path: str) -> str { if std.os.target() is .Windows { path.replace("\\", "/") } else { path.clone() } }
+
 pub fn Desk.full(desk: Desk, path: str) -> str {
-    std.path.normalize(if is_full(path) { path.clone() } else { std.path.join(desk.workspace, path) })
-}
-
-pub fn Desk.owns(desk: Desk, path: str) -> bool needs { std.sys.Fs } { inside(real_path(desk.workspace), real_path(path)) }
-
-pub fn Desk.was_given(desk: Desk, path: str) -> bool needs { std.sys.Fs } {
-    let real = real_path(path)
-    desk.given.any({ file => inside(real_path(file), real) })
-}
-
-/// Nobody gets the keys, not even with a yes. Everything else that Bloody keeps about itself is `mine`.
-pub fn Desk.guard(desk: Desk, path: str) -> bool needs { std.sys.Fs } fails { Refused } {
-    let real = real_path(path)
-    for secret in [desk.home.keys_path(), "${desk.home.keys_path()}.new", desk.home.token_path()] {
-        if inside(real_path(secret), real) { fail Refused { why: "This file holds the person's keys. No bot may use it." } }
-    }
-    inside(real_path(desk.home.root), real)
+    // The slashes come first, because `..` after a folder like `C:\work` would take away all of it.
+    std.path.normalize(if is_full(path) { forward(path) } else { std.path.join(forward(desk.workspace), forward(path)) })
 }
 
 /// The mode that asks more often.
@@ -375,26 +366,17 @@ priv fn ask_first(desk: Desk, move question: Question) -> Verdict needs { std.sy
     }
     if !question.strict && (desk.mode == "auto" || (desk.mode == "edits" && question.kind == "change")) { return Verdict { allow: true } }
     question.because = if !question.because.is_empty() { question.because.clone() }
-        else if question.strict && question.kind != "run" { "One of Bloody’s own files" }
-        else if question.kind == "outside" { "Outside this folder" }
         else if !judged.because.is_empty() { judged.because.clone() }
         else if question.kind == "run" { "This bot asks before every command" }
         else if question.kind == "change" { "This bot asks before every change" }
         else if question.kind == "delete" { "This bot asks before it deletes anything" }
         else { "" }
-    question.folder = if question.kind == "site" { "" } else { desk.workspace.clone() }
+    question.folder = if question.kind == "site" || question.kind == "outside" { "" } else { desk.workspace.clone() }
     question.bot = desk.helper.clone()
     question.branch = desk.branch.clone()
     question.step = desk.step.clone()
+    question.asker = desk.home.bot_id()
     Front.approve(question)
-}
-
-/// Reads are free in the workspace and for files that the person sent along.
-priv fn permit_read(desk: Desk, tool: str, path: str) needs { std.sys.Fs, Front } fails { Refused } {
-    let mine = desk.guard(path)?
-    if desk.owns(path) || desk.was_given(path) { return }
-    let what = if tool == "read_file" { "Read ${name_of(path)}?" } else { "Look into ${name_of(path)}?" }
-    permit(desk, Question { tool: tool.clone(), kind: "outside", title: what, detail: path.clone(), path: path.clone(), strict: mine })?
 }
 
 priv fn name_of(path: str) -> str { std.path.file_name(path.replace("\\", "/")) ?? path.clone() }
@@ -431,22 +413,27 @@ priv enum Writing { All { text: str }, Piece { edit: EditInput } }
 /// Asks for a change with its comparison, makes it, and remembers what was there before. The person may take
 /// their time, so if the file is another one after the answer, the change is made anew and they are asked again.
 priv fn change_file(desk: Desk, tool: str, path: str, why: str, writing: Writing) -> std.json.Value needs { std.sys.Fs, Front } fails { Refused } {
-    let mine = desk.guard(path)?
-    let owned = desk.owns(path)
+    let leave = leave_to_change(desk, [path.clone()])?
+    let real = true_path(path)?
     // UTF-8 is what every file has that names nothing else, and then old letters would not be read as such.
     let charset = match writing { .Piece(edit) => { let named = std.text.ascii_lower_str(edit.charset.trim()); if named == "utf-8" || named == "utf8" { "" } else { named } }, .All(_) => "" }
     let again = false
     loop {
         let before = read_if_there(path, charset)?
         let old = before.clone() ?? ""
-        let text = match writing { .All(all) => all.clone(), .Piece(edit) => edited(before, edit, path)? }
+        let text = match writing { .All(all) => all.clone(), .Piece(edit) => edited(before, edit, path) catch {
+            // Even that a text is not there says something about a file.
+            Refused { why } => { let _ = permit_read(desk, tool, path)?; fail Refused { why } }
+        } }
         if text.contains(LEFT_OUT) && !old.contains(LEFT_OUT) { fail Refused { why: "Your text says \"$LEFT_OUT\" where a key stood that you did not get. Use edit_file and leave the lines with keys alone, or the key is lost." } }
         if before is .Some(_) && old == text { return changed(0, 0) }
         let diff = compare(old, text)
         permit(desk, Question {
-            tool: tool.clone(), kind: if owned { "change" } else { "outside" }, title: "${if before is .Some(_) { "Change" } else { "Create" }} ${name_of(path)}?"
-            why: if again { "The file was changed in the meantime, so look at this once more. $why" } else { why.clone() }, detail: path.clone(), path: path.clone(), diff: diff.clone(), strict: mine
+            tool: tool.clone(), kind: leave.kind.clone(), because: leave.because.clone(), title: "${if before is .Some(_) { "Change" } else { "Create" }} ${name_of(path)}?"
+            why: if again { "The file was changed in the meantime, so look at this once more. $why" } else { why.clone() }, detail: path.clone(), path: path.clone(), diff: diff.clone(), strict: leave.strict
         })?
+        // The person may take a day to answer.
+        if true_path(path)? != real { fail Refused { why: "$path leads somewhere else than when the person was asked. Try again." } }
         if read_if_there(path, charset)? != before { again = true; continue }
         try {
             let folder = std.path.parent(path) ?? ""
@@ -555,7 +542,7 @@ priv fn run_command(desk: Desk, input: CommandInput) -> std.json.Value
 
 priv fn read_file(desk: Desk, input: ReadInput) -> std.json.Value needs { std.sys.Fs, std.sys.Process, Front } fails { Refused } {
     let path = desk.full(input.path)
-    permit_read(desk, "read_file", path)?
+    path = permit_read(desk, "read_file", path)?
     let _ = std.sys.Fs.stat(path) catch { std.sys.IoError { kind, .. } => fail Refused { why: io_reason(kind, path) } }
     let words = read_words(path, input.charset) catch {
         Unread { why } => fail Refused { why: if why != "Not text" { "$why: $path" } else if paper_kind(path).is_empty() { "$path is not a text file." } else { "$path is not a text file. Use read_document." } }
@@ -579,7 +566,7 @@ priv fn read_file(desk: Desk, input: ReadInput) -> std.json.Value needs { std.sy
 /// Some pages of a document, with how to point to them.
 priv fn read_document(desk: Desk, input: PaperInput) -> std.json.Value needs { std.sys.Fs, std.sys.Process, Front } fails { Refused } {
     let path = desk.full(input.path)
-    permit_read(desk, "read_file", path)?
+    path = permit_read(desk, "read_file", path)?
     if paper_kind(path).is_empty() { fail Refused { why: "Bloody cannot open this kind of document. Use read_file for text." } }
     let paper = read_paper(if desk.base.root.is_empty() { desk.home.clone() } else { desk.base.clone() }, path, input.charset) catch { Unread { why } => fail Refused { why: "$why: $path" } }
     let first = std.num.clamp(input.page, 1, paper.pages.len())
@@ -609,7 +596,7 @@ priv fn title_of(path: str) -> str {
 
 priv fn list_files(desk: Desk, input: PathInput) -> std.json.Value needs { std.sys.Fs, Front } fails { Refused } {
     let path = desk.full(input.path)
-    permit_read(desk, "list_files", path)?
+    path = permit_read(desk, "list_files", path)?
     let found = std.sys.Fs.list(path) catch {
         std.sys.IoError { kind, .. } => fail Refused { why: io_reason(kind, path) },
     }
@@ -630,17 +617,28 @@ priv const SKIPPED: [str; 11] = [".git", ".hg", ".blood", "node_modules", "targe
 
 priv fn search_files(desk: Desk, input: FindInput) -> std.json.Value needs { std.sys.Fs, std.sys.Process, Front } fails { Refused } {
     let root = desk.full(input.path)
-    permit_read(desk, "search_files", root)?
+    let real = permit_read(desk, "search_files", root)?
+    let ground = ground_of(desk)
+    // The person said yes to all of this folder, if it is no place.
+    let open = reach_at(ground, real) is .Outside
     let wanted = fold(input.text)
     if wanted.trim().is_empty() { fail Refused { why: "Say which text to find." } }
     let hits: Vec<str> = []
     let left: Vec<str> = [root.clone()]
+    // A link can lead back to a folder above it.
+    let seen: Set<str> = Set.new()
     let files: u64 = 0
+    // Files that may hold keys. They are left out, and the bot knows how many.
+    let sealed: u64 = 0
     let full = false
     // Looked up once, and only if there is an old file.
     let own = ""
     while !full {
         let folder = left.pop() catch { NotFound { .. } => break }
+        // Every folder is looked up again, because it can be a link that leads out of here.
+        let there = true_path(folder) catch { Refused { .. } => continue }
+        let allowed = match reach_at(ground, there) { .Never(_) => false, .Outside => open && inside(real, there), _ => true }
+        if !allowed || !seen.insert(fold_path(there)) { continue }
         for entry in std.sys.Fs.list(folder) ?? [] {
             let path = std.path.join(folder, entry.name)
             if entry.kind == .Dir {
@@ -651,8 +649,8 @@ priv fn search_files(desk: Desk, input: FindInput) -> std.json.Value needs { std
             files += 1
             let stat = std.sys.Fs.stat(path) catch { _ => continue }
             if stat.len > 1000000 { continue }
-            // The files that hold keys, and those that are not text, are passed over in silence.
-            let _ = desk.guard(path) catch { Refused { .. } => continue }
+            if is_sealed(path) || is_touchy(path) { sealed += 1; continue }
+            // What is not text is passed over in silence.
             let bytes = std.sys.Fs.read(path) catch { _ => continue }
             let known = sure_words(bytes.view_of()) catch { Unread { .. } => continue }
             if known is .None && own.is_empty() { own = own_charset() }
@@ -677,13 +675,14 @@ priv fn search_files(desk: Desk, input: FindInput) -> std.json.Value needs { std
     out.push("matches", count_value(hits.len()))
     out.push("text", text_value(std.text.join(hits, "\n")))
     if full || files >= 20000 { out.push("truncated", .Bool(true)) }
+    if sealed > 0 { out.push("left_out", text_value("${count_words(sealed)} ${if sealed == 1 { "file" } else { "files" }} that may hold passwords")) }
+    let others = [place.folder.clone() for place in ground.places if !inside(real, place.folder) && !inside(place.folder, real)]
+    if !others.is_empty() { out.push("not_searched", text_value(std.text.join(others, "\n"))) }
     out.finish()
 }
 
 priv fn edit_file(desk: Desk, input: EditInput) -> std.json.Value needs { std.sys.Fs, Front } fails { Refused } {
-    let path = desk.full(input.path)
-    permit_read(desk, "edit_file", path)?
-    change_file(desk, "edit_file", path, input.why, .Piece(input.clone()))?
+    change_file(desk, "edit_file", desk.full(input.path), input.why, .Piece(input.clone()))?
 }
 
 /// The text of a file with one piece replaced.

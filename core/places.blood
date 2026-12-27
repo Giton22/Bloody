@@ -1,0 +1,209 @@
+/// Where a bot may look. The folder of its session is always one of its places, and a person can add others, to
+/// look only or to change things too. Anything else is asked for each time, whatever the mode of the bot.
+/// Keys, passwords, browser data and what Bloody keeps about itself are out of reach for the file tools.
+namespace bloody
+
+/// A folder that a person gave to a bot.
+@derive(std.Json, Eq)
+pub struct Place {
+    pub folder: str,
+    /// False if the bot may only look there.
+    pub change: bool = false,
+}
+
+/// What a bot may do at a path.
+priv enum Reach { Never { why: str }, Change, Look, Outside }
+
+/// The places of one bot with all links followed, for one call of a tool.
+priv struct Ground {
+    /// The bot, for the words of a question.
+    name: str,
+    home: str,
+    work: str,
+    given: Vec<str>,
+    places: Vec<Place>,
+}
+
+/// Folders that hold keys, passwords or a browser. Each one is a piece of a path in small letters.
+priv const SEALED: [str; 34] = [
+    "/.ssh/", "/.aws/", "/.gnupg/", "/.azure/", "/.kube/", "/.password-store/", "/.config/gcloud/", "/.config/gh/", "/gcloud/", "/github cli/"
+    "/microsoft/credentials/", "/microsoft/protect/", "/microsoft/vault/", "/microsoft/crypto/", "/keyrings/", "/library/keychains/"
+    "/1password/", "/bitwarden/", "/keepass/", "/keepassxc/"
+    "/google/chrome/user data/", "/microsoft/edge/user data/", "/chromium/user data/", "/brave-browser/user data/", "/vivaldi/user data/", "/opera software/", "/mozilla/firefox/", "/.mozilla/"
+    "/.config/google-chrome/", "/.config/chromium/", "/.config/microsoft-edge/", "/.config/bravesoftware/", "/application support/google/chrome/", "/application support/firefox/"
+]
+priv const SEALED_NAMES: [str; 11] = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".netrc", "_netrc", ".git-credentials", ".pgpass", "key4.db", "logins.json", "login data"]
+priv const SEALED_ENDS: [str; 7] = [".kdbx", ".kdb", ".ppk", ".pfx", ".p12", ".keychain-db", ".agekey"]
+/// Files that often hold passwords but are part of ordinary work. They are asked for each time.
+priv const TOUCHY_NAMES: [str; 12] = [
+    ".envrc", ".npmrc", ".pypirc", "credentials", "credentials.json", "credentials.toml", "secrets.json", "secrets.yaml", "secrets.yml", "secrets.toml", "local.settings.json", "terraform.tfstate"
+]
+
+/// Whether the name says that this is nothing for a bot, not even with a yes.
+priv fn is_sealed(path: str) -> bool {
+    let low = "${std.text.ascii_lower_str(path.replace("\\", "/"))}/"
+    for piece in SEALED { if low.contains(piece) { return true } }
+    let name = std.text.ascii_lower_str(name_of(path))
+    one_of(SEALED_NAMES[..], name) || SEALED_ENDS.any({ end => name.ends_with(end) })
+}
+
+/// Whether it is a file like `.env`. An example of one holds nothing.
+priv fn is_touchy(path: str) -> bool {
+    let name = std.text.ascii_lower_str(name_of(path))
+    for end in [".example", ".sample", ".template", ".dist"] { if name.ends_with(end) { return false } }
+    one_of(TOUCHY_NAMES[..], name) || name == ".env" || name.starts_with(".env.") || name.ends_with(".env") || name.ends_with(".pem") || name.ends_with(".key")
+}
+
+/// A `.pem` can be a public paper or a private key, and only what is in it tells.
+priv fn is_private_key(path: str) -> bool needs { std.sys.Fs } {
+    let name = std.text.ascii_lower_str(name_of(path))
+    if !name.ends_with(".pem") && !name.ends_with(".key") { return false }
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    stat.kind == .File && stat.len < 1000000 && std.text.from_utf8_lossy((std.sys.Fs.read(path) ?? []).view_of()).contains("PRIVATE KEY-----")
+}
+
+/// The path with every link followed. What cannot be followed is nothing for a bot.
+priv fn true_path(path: str) -> str needs { std.sys.Fs } fails { Refused } {
+    // On Windows, `name::$$DATA` is another way to open the file `name`.
+    if std.os.target() is .Windows && path.len() > 2 && path[2..path.len()].contains(":") { fail Refused { why: "$path is no path to a file." } }
+    let real = std.path.resolve(path) catch { std.sys.IoError { .. } => fail Refused { why: "Nobody can tell where $path leads, so no bot may use it." } }
+    forward(real)
+}
+
+priv fn ground_of(desk: Desk) -> Ground needs { std.sys.Fs } {
+    // The person may add a place in the middle of a turn, so they are read each time.
+    let bot = load_bot(desk.home) ?? Bot { name: "this bot" }
+    let places: Vec<Place> = []
+    // One that is not there right now counts for nothing.
+    for place in bot.places { if (try std.path.resolve(place.folder)) is .Ok(folder) { places.push(Place { folder: forward(folder), change: place.change }) } }
+    Ground { name: bot.name.clone(), home: real_path(desk.home.root), work: real_path(desk.workspace), given: [real_path(file) for file in desk.given], places }
+}
+
+/// What the bot may do at this path, which has no links in it any more.
+priv fn reach_at(ground: Ground, real: str) -> Reach {
+    if ground.given.any({ file => inside(file, real) }) { return .Look }
+    if inside(ground.home, real) { return .Never("Bloody keeps everything about itself and the person's keys in ${ground.home}. No bot may use it.") }
+    if is_sealed(real) { return .Never("$real is where keys, passwords or a browser are kept. No bot may use it.") }
+    // The place right around the path counts, so that a folder to look at stays one, also below the folder of the session.
+    let nearest: Option<Place> = .None
+    for place in ground.places {
+        if !inside(place.folder, real) { continue }
+        if nearest is .Some(other) { if other.folder.len() >= place.folder.len() { continue } }
+        nearest = .Some(place.clone())
+    }
+    if nearest is .Some(place) { return if place.change { .Change } else { .Look } }
+    if inside(ground.work, real) { .Change } else { .Outside }
+}
+
+/// Whether it is a folder with nearly everything of a person in it: a whole drive, or one around what Bloody keeps.
+priv fn is_big(home: Home, folder: str) -> bool {
+    let above = std.path.parent(folder) ?? ""
+    above.is_empty() || above == folder || inside(folder, home.root)
+}
+
+/// What a person has to know about a place, else "".
+pub fn place_note(home: Home, name: str, folder: str) -> str needs { std.sys.Fs } {
+    if !is_folder(folder) { "Not there right now" } else if is_big(home, folder) { "$name can then read everything in it, and what it reads goes to your model provider" } else { "" }
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let real = std.path.resolve(path) catch { std.sys.IoError { .. } => return false }
+    let stat = std.sys.Fs.stat(real) catch { std.sys.IoError { .. } => return false }
+    stat.kind == .Dir
+}
+
+/// Asks for something outside the places of the bot and returns the path to open, with every link followed.
+priv fn permit_read(desk: Desk, tool: str, path: str) -> str needs { std.sys.Fs, Front } fails { Refused } {
+    let real = true_path(path)?
+    let ground = ground_of(desk)
+    let reach = reach_at(ground, real)
+    if reach is .Never(why) { fail Refused { why: why.clone() } }
+    let sent = ground.given.any({ file => inside(file, real) })
+    if !sent && is_private_key(real) { fail Refused { why: "$path holds a private key. No bot may use it." } }
+    let touchy = !sent && tool != "list_files" && is_touchy(real)
+    let outside = reach is .Outside
+    if !outside && !touchy { return real }
+    let file = tool == "read_file" || tool == "edit_file"
+    let folder = if file { folder_of(real) } else { real.clone() }
+    // A whole drive is only given on the page of the bot, where it says what that means.
+    let gives = !touchy && is_folder(folder) && !is_big(desk.home, folder)
+    permit(desk, Question {
+        tool: tool.clone(), kind: "outside", title: if file { "Read ${name_of(path)}?" } else { "Look into ${name_of(path)}?" }, detail: if fold_path(real) == fold_path(path) { path.clone() } else { "$path\nleads to $real" }, path: real.clone(), strict: true
+        because: if touchy { if desk.to.is_empty() { "It may hold passwords or keys" } else { "It may hold passwords or keys, and they would go to ${desk.to}" } } else { "It isn’t in one of ${ground.name}’s places" }
+        place: if gives { folder.clone() } else { "" }
+        ways: if !gives { [] } else { [Way { label: "Add ${name_of(folder)} to ${ground.name}’s places", choice: "place" }] }
+    })?
+    // The answer can take a day, and a link can lead somewhere else by then.
+    if true_path(path)? != real { fail Refused { why: "$path is not what it was when the person was asked. Try again." } }
+    // The yes was for the keys too, so nobody has to say it again for each one.
+    if touchy && !desk.to.is_empty() {
+        let text = std.text.from_utf8_lossy((std.sys.Fs.read(real) ?? []).view_of())
+        for leak in find_keys(text, desk.secrets) {
+            let mark = key_mark(text[leak.start..leak.end])
+            if !leak.own && Front.key_ruling(mark, desk.to, true) is .None { Front.rule_key(mark, desk.to, true) }
+        }
+    }
+    real
+}
+
+/// How a change at some paths has to be asked for.
+priv struct Leave {
+    /// "change" if the mode of the bot decides, or "outside" if the person is asked in any case.
+    kind: str = "change", strict: bool = false, because: str = "",
+}
+
+priv fn leave_to_change(desk: Desk, paths: Vec<str>) -> Leave needs { std.sys.Fs } fails { Refused } {
+    let ground = ground_of(desk)
+    let leave = Leave {}
+    let all: Vec<str> = []
+    // A link goes away from the folder where it is, and what it leads to counts as well.
+    for path in paths { all.push(true_path(path)?); all.push(std.path.join(true_path(folder_of(path))?, name_of(path))) }
+    for real in all {
+        match reach_at(ground, real) {
+            .Never(why) => fail Refused { why: why.clone() },
+            // What was found first may be the harder one.
+            .Change => if is_touchy(real) && !leave.strict { leave.strict = true; leave.because = "It may hold passwords or keys" },
+            .Look => leave = Leave { kind: "outside", strict: true, because: "${ground.name} may only look here" },
+            .Outside => leave = Leave { kind: "outside", strict: true, because: "It isn’t in one of ${ground.name}’s places" },
+        }
+        if is_private_key(real) { fail Refused { why: "$real holds a private key. No bot may use it." } }
+        // What goes away with a folder counts too.
+        if ground.places.any({ place => !place.change && place.folder != real && inside(real, place.folder) }) { leave = Leave { kind: "outside", strict: true, because: "${ground.name} may only look at a part of it" } }
+    }
+    leave
+}
+
+/// Adds a folder to the places of a bot. One that is there already only changes what the bot may do.
+pub fn add_place(home: Home, bot: str, folder: str, change: bool = false) needs { std.sys.Fs } fails { BotError } {
+    let .Some(own) = load_bot(home.of(bot)) else { fail .Bad("There is no bot $bot.") }
+    let clean = std.path.normalize(forward(folder))
+    if !is_full(clean) || !is_folder(clean) { fail .Bad("There is no folder $folder.") }
+    let real = real_path(clean)
+    if inside(real_path(home.root), real) || is_sealed(real) { fail .Bad("No bot may use ${name_of(clean)}, because it holds keys, passwords or what Bloody keeps about itself.") }
+    let next = [place.clone() for place in own.places if fold_path(place.folder) != fold_path(clean)]
+    next.push(Place { folder: clean, change })
+    next.sort_by { a, b => fold_path(a.folder).cmp(fold_path(b.folder)) }
+    own.places = move next
+    write_bot(home, own)?
+}
+
+/// Takes a folder off the places of a bot. Nothing happens to the folder.
+pub fn drop_place(home: Home, bot: str, folder: str) needs { std.sys.Fs } fails { BotError } {
+    let .Some(own) = load_bot(home.of(bot)) else { fail .Bad("There is no bot $bot.") }
+    own.places = [place.clone() for place in own.places if fold_path(place.folder) != fold_path(folder)]
+    write_bot(home, own)?
+}
+
+/// What a person has to know about commands, which no list of folders can hold back.
+pub const PLACES_NOTE: str = "Commands can reach anything your account can reach. Allowed commands and “Never asks” can run without asking"
+
+/// What the bot reads about its places, or "".
+priv fn places_words(places: Vec<Place>) -> str {
+    if places.is_empty() { return "" }
+    let look = [place.folder.clone() for place in places if !place.change]
+    let change = [place.folder.clone() for place in places if place.change]
+    let out = ""
+    if !look.is_empty() { out.push(" You may also read in: ${std.text.join(look, ", ")}.") }
+    if !change.is_empty() { out.push(" You may also read and change files in: ${std.text.join(change, ", ")}.") }
+    out
+}

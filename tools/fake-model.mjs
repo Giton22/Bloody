@@ -13,6 +13,7 @@
 //   offer NAME              offers a skill with this name
 //   fix ...                 works for a while in the project of tools/seed.mjs, and changes two files there
 //   read: FILE & FILE        reads documents and says how each begins, with links to the pages
+//   open: FILE & FILE        reads text files, and find: TEXT looks for a text everywhere
 //   ... by when ...         reads the two papers of tools/seed.mjs, with sources, a table, dates and a letter
 //   free up space ...       looks around, then wants to delete three folders
 //   show: FILE & FILE       shows pictures in its answer
@@ -136,6 +137,8 @@ const plan = (messages) => {
     if ((found = /^cron (.+?): (.+)/s.exec(text))) return { calls: [call("add_job", { text: found[2], days: "other", at: "08:00", every: found[1] })] };
     if ((found = /^every (day|weekday|hour) (.+)/s.exec(text))) return { calls: [call("add_job", { text: found[2], days: { day: "daily", weekday: "weekdays", hour: "hourly" }[found[1]], at: "08:00" })] };
     if ((found = /^read: (.+)/s.exec(text))) return { calls: found[1].split("\n")[0].split(" & ").map((path) => call("read_document", { path })) };
+    if ((found = /^open: (.+)/s.exec(text))) return { calls: found[1].split(" & ").map((path) => call("read_file", { path })) };
+    if ((found = /^find: (.+)/s.exec(text))) return { calls: [call("search_files", { text: found[1] })] };
     if ((found = /^web: (.+)/s.exec(text))) return { calls: [call("search_web", { query: found[1], goal: `Find out about ${found[1]}` })] };
     if ((found = /^pages: (.+)/s.exec(text))) return { calls: [call("read_pages", { addresses: found[1].split(" & "), why: "These say it at first hand." })] };
     if ((found = /^offer (\S+)/.exec(text))) return { calls: [call("offer_skill", { name: found[1], description: "When a release is due.", body: "1. Read `CHANGELOG.md` and the commits since the last tag.\n2. Group them: **New**, **Better**, **Fixed**.\n3. Write one line for each, in plain words.\n4. Leave out what nobody can see.\n5. Show the text before you publish anything.\n6. Wait for a yes.\n7. Publish it." })] };

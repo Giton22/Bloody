@@ -95,8 +95,10 @@ Everything is in `~/.bloody`, or in the folder that `BLOODY_HOME` names. Bots, n
 
 ## Safety
 
-- A command that you allow has all of your rights. The folder of a session limits the file tools, not the commands. "Never asks" is for folders that you can lose.
-- Keys are saved without encryption, and only your user can read the file on macOS and Linux. On Windows it has the rights of your user folder. The file tools cannot open it, but a command that you allow can.
+- A bot reads files in the folder of its session and in its **Places**, a list on its page. You add a folder to look at, or also to change things in. Anywhere else it asks each time, even with "Never asks", and so does a change where it may only look. Links that lead out of a place count as outside.
+- No bot gets to password stores, browser data, `.ssh` and the like, private keys or the files of Bloody itself with the file tools. A file such as `.env` asks each time, and a search leaves it out and says so.
+- A command that you allow has all of your rights and can reach anything your account can reach. Places limit the file tools, not the commands. "Never asks" is for folders that you can lose.
+- On Windows the Credential Manager keeps the keys. On macOS and Linux they are in a file without encryption that only your user can read. The file tools cannot get to them, but a command that you allow can.
 - A web search sends its words to [Exa](https://exa.ai), without an account or a key. A page is fetched straight from its site, without cookies, and never from an address inside your network.
 - Web access is off at first. The first switch opens it for this computer only, the second for your network. The address holds the key, and whoever has it can use your bots, so treat it like a password.
 - The connection in your network is not encrypted, and Blood's cryptography is unaudited. Do not put Bloody on the internet.

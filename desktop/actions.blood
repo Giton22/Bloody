@@ -118,6 +118,8 @@ pub fn load_bot_page(mut s: State) needs { std.sys.Fs, bloody.Board } {
     s.notes = bloody.list_notes(s.own(), .Own) ?? []
     s.jobs = bloody.load_jobs(s.own()) ?? []
     s.job_runs = [bloody.last_run(s.own(), job) for job in s.jobs]
+    let bot = s.open_bot()
+    s.place_notes = [bloody.place_note(s.home, bot.name, place.folder) for place in bot.places]
     s.skills = bloody.list_skills(s.home) ?? []
     s.soul_text = bloody.soul_text(s.own()) ?? ""
 }
@@ -427,10 +429,11 @@ pub fn checked(mut s: State, files: Vec<bloody.Attached>) {
     for file in files { for i in 0..s.files.len() { if s.files[i].path == file.path && s.files[i].state.is_empty() { s.files[i] = file.clone() } } }
 }
 
-pub fn pick_folder(mut s: State, path: str, whose: Works) needs { std.sys.Fs } {
+pub fn pick_folder(mut s: State, path: str, whose: Works) needs { std.sys.Fs, bloody.Board } {
     match whose {
         .Here => { s.folder = path.clone(); keep_folder(mut s, path) },
         .Bot => change_bot(mut s) { mut open => open.folder = path.clone() },
+        .Place => set_place(mut s, s.bot.clone(), bloody.Place { folder: path.clone() }),
         .Job => if s.job is .Some(open) { s.job = .Some(JobEdit { job: bloody.Job { folder: path.clone(), ..open.job.clone() }, ..open.clone() }) },
     }
 }
@@ -440,6 +443,19 @@ priv fn change_bot(mut s: State, change: |mut bloody.Bot| -> ()) needs { std.sys
     change(mut bot)
     try { bloody.save_bot(s.home, bot)? } catch { e => { complain(mut s, e.explain()); return } }
     load_mates(mut s)
+}
+
+/// Gives a bot a place, or says what it may do there.
+priv fn set_place(mut s: State, bot: str, place: bloody.Place) needs { std.sys.Fs, bloody.Board } {
+    try { bloody.add_place(s.home, bot, place.folder, place.change)? } catch { e => { complain(mut s, e.explain()); return } }
+    load_mates(mut s)
+    load_bot_page(mut s)
+}
+
+priv fn drop_place(mut s: State, bot: str, folder: str) needs { std.sys.Fs, bloody.Board } {
+    try { bloody.drop_place(s.home, bot, folder)? } catch { e => { complain(mut s, e.explain()); return } }
+    load_mates(mut s)
+    load_bot_page(mut s)
 }
 
 priv fn change_config(mut s: State, change: |mut bloody.Config| -> ()) needs { std.sys.Fs } {
@@ -459,8 +475,10 @@ priv fn decide(mut s: State, id: u64, choice: str) needs { std.sys.Fs, std.sys.C
     end_remark(mut s)
     let takes = choice == "no" && s.asks_about_lines()
     let instead = if takes { bloody.with_remarks(s.instead, s.remarks) } else { s.instead.clone() }
+    let gets = if s.question() is .Some(open) { if choice == "place" { open.question.clone() } else { bloody.Question { tool: "", title: "" } } } else { bloody.Question { tool: "", title: "" } }
     let done = bloody.decide(s.home, s.session, id, choice, instead) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
     if done {
+        if !gets.place.is_empty() { load_mates(mut s); tell(mut s, "${folder_name(gets.place)} is one of ${s.mate(gets.asker).bot.name}’s places now", .NoPlace { bot: gets.asker.clone(), folder: gets.place.clone() }) }
         let said = std.mem.take(mut s.instead).trim()
         s.instead_for = 0
         if takes { s.remarks = [] }
@@ -666,6 +684,8 @@ priv fn take_back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.
         .Back { bot, session, copy, text } => come_back(mut s, bot, session, copy, text, mut cmds),
         .Files { bot, session, paths, turn } => bring_files_back(mut s, bot, session, paths, turn),
         .Held { session, message } => { bloody.Board.put_back(session, message); load_matters(mut s) },
+        .NoPlace { bot, folder } => drop_place(mut s, bot, folder),
+        .Place { bot, place } => set_place(mut s, bot, place),
     }
 }
 
@@ -1287,6 +1307,19 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .TryCommand(text) => s.trial = text,
         .RuleAction { at, action } => { close_menu(mut s); change_rules(mut s) { mut rules => if at < rules.len() { rules[at].action = action.clone() } } },
         .RuleFolder { at, folder } => { close_menu(mut s); change_rules(mut s) { mut rules => if at < rules.len() { rules[at].folder = folder.clone() } } },
+        .SetPlace { at, change } => {
+            close_menu(mut s)
+            let places = s.open_bot().places
+            if at < places.len() { set_place(mut s, s.bot.clone(), bloody.Place { change, ..places[at].clone() }) }
+        },
+        .DropPlace(at) => {
+            close_menu(mut s)
+            let places = s.open_bot().places
+            if at < places.len() {
+                drop_place(mut s, s.bot.clone(), places[at].folder)
+                tell(mut s, "${s.open_bot().name} asks again before it looks into ${folder_name(places[at].folder)}", .Place { bot: s.bot.clone(), place: places[at].clone() })
+            }
+        },
         .DeleteRule(at) => if at < s.rules.len() {
             let rule = s.rules[at].clone()
             close_menu(mut s)
@@ -1324,7 +1357,7 @@ priv fn changes_something(msg: Msg) -> bool {
     match msg {
         .Unqueue { .. } | .DropEdit | .Rewind { .. } | .Fork { .. } | .GoOnWith { .. } | .UndoFile { .. } | .UndoTurn { .. } | .UndoAll | .PickModel { .. } | .PickMode { .. } | .PickFolder { .. } | .ToggleSkill { .. } => true,
         .SaveName | .DeleteSession { .. } | .Create | .Shape { .. } | .SaveSoul | .CopyBot { .. } | .DeleteBot { .. } | .BringGone { .. } | .DropGone { .. } => true,
-        .SaveNote | .Forget { .. } | .SaveJob | .DeleteJob { .. } | .ToggleJob { .. } | .Connect | .Disconnect => true,
+        .SetPlace { .. } | .DropPlace { .. } | .SaveNote | .Forget { .. } | .SaveJob | .DeleteJob { .. } | .ToggleJob { .. } | .Connect | .Disconnect => true,
         .SaveRule | .RuleAction { .. } | .RuleFolder { .. } | .DeleteRule { .. } | .Undo => true,
         .Notify | .Theme { .. } | .TextSize { .. } | .Steps { .. } | .Motion { .. } => true,
         // Leaving a page saves what is written there.
