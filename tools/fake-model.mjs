@@ -30,6 +30,7 @@
 //   endless                 looks around until it has no steps left
 //   stuck                   tries to read a file that is not there until somebody says something
 //   slow ...                answers a word at a time
+//   ponder ...              thinks for 20 seconds first
 //   tour                    reads six files, 4 seconds for each, and ends early if it hears something in between
 //   markdown                answers with every kind of block
 //   Which ...               answers with a question back
@@ -242,6 +243,7 @@ createServer(async (request, response) => {
   const send = (delta, finish_reason = null) =>
     response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
   if (model === "thinking") send({ reasoning_content: "Let me see. " });
+  if (/^ponder/.test(String(messages.at(-1)?.content ?? ""))) await pause(20000);
   const next = plan(messages);
   const wait = /slow/.test(text) ? 400 : /^fix |^free up/i.test(JSON.stringify(messages.at(-1)?.content ?? "").slice(1)) || next.calls ? 25 : 8;
   for (const word of (next.say ?? "").split(/(?<= )/)) {
