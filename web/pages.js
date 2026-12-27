@@ -4,6 +4,7 @@ import { pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots
 import { inbox, inboxRow } from "/inbox.js";
 import { DAYS, HUB, TABS, askFolder, browserOf, chosen, countModels, folderDialog, callsOf, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { goTools, serverCards, sourceCard, toolsLine } from "/servers.js";
+import { boxes, mailCard, mailLevel, mailRest } from "/mail.js";
 import { shownDialog } from "/shown.js";
 import { approvalsName, approvalsNote, chip, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
 
@@ -130,6 +131,7 @@ const choices = (bot) => {
     ["Works in", "Where new sessions start", bot.folder ? folderName(bot.folder) : "The last one", { kind: "folder", whose: "bot" }], ["Skills", !all.length ? "Bots save one when something worked and may come up again" : on.length ? on.map((skill) => skill.name).join(", ") : "It uses none of them", all.length ? `${on.length} of ${all.length}` : "None yet", all.length ? { kind: "skills" } : undefined],
     ["Can search the web", mate(bot.id).web, "", undefined, toggle("Can search the web", !bot.no_web, () => saveBot(bot.id, { no_web: !bot.no_web }))],
     ...(browser ? [["Browser", ...browser, { kind: "browser" }]] : []),
+    ...(boxes().length ? [["Mail", mailLevel(bot).note, mailLevel(bot).title, { kind: "mail", id: bot.id }]] : []),
     ...(S.home.github.way ? [["GitHub", HUB[bot.github || "look"][1], HUB[bot.github || "look"][0], { kind: "hub", id: bot.id }]] : []), ...(tools ? [["Connections", tools[0], tools[1], () => goTools(bot.id)]] : [])];
 };
 const moreAbout = (bot) => button({ class: "small sign-only", "aria-label": `Copy or delete ${bot.name}`, title: `Copy or delete ${bot.name}`, onclick: (event) => openMenu(event, { kind: "bot", id: bot.id }) }, icon("dots", 16));
@@ -244,7 +246,7 @@ function connections() {
   const hub = S.hub ?? { token: "" }, link = hub.state?.link ?? S.home.github, gh = hub.state?.gh ?? "", there = Boolean(link.way), bad = there && link.problem, ready = gh === "ready", when = there && agoWords(link.checked_ms), busy = Boolean(hub.busy);
   const note = bad ? `${link.problem}. It last worked ${when}` : there ? `As ${link.account} · checked ${when}` : !gh ? "Looking for a login on that computer" : ready ? `GitHub CLI is signed in there as ${hub.state.gh_account}` : "Issues, pull requests, code and releases";
   const form = () => { Object.assign(hub, { open: !hub.open, token: "", problem: "" }); S.hub = hub; render(); }, act = (text, what, main) => button({ class: `small ${main ? "main" : ""}`, disabled: busy, onclick: () => (typeof what === "string" ? tendHub(what) : what()) }, text);
-  return [title("Connections", "What your bots can reach, and when they last could."), sourceCard(),
+  return [title("Connections", "What your bots can reach, and when they last could."), sourceCard(), mailCard(), mailRest(label, row, picker, word),
     h("div.card.reach", {}, h("div.setting.place", {}, icon("branch", 18), h("div.about", {}, h("b", {}, "GitHub"), h("span", { class: bad ? "plain" : "" }, note)), there && act(S.sure === "hub" ? "Really?" : "Disconnect", "drop"), !there && ready && act(hub.busy === "gh" ? "Asking" : "Use my GitHub login", "gh", true), bad && (ready || link.way === "token") && act("Sign in again", link.way === "token" ? form : "gh", true)),
       (!there || (bad && link.way === "gh")) && !ready && gh && h("div.setting.way", {}, gh === "out" ? [h("div.about", {}, h("p", {}, "Run ", h("code", {}, "gh auth login"), " in a terminal on that computer")), act("Copy", () => copyText("gh auth login")), act(hub.busy === "check" ? "Looking" : "Look again", "check")] : [h("div.about", {}, h("p", {}, "With GitHub’s own program you need no token")), h("a.small", { href: "https://cli.github.com", target: "_blank", rel: "noopener noreferrer" }, "Get GitHub CLI")]),
       hub.open && h("form.key-form", { key: "hub-form", onsubmit: (event) => { event.preventDefault(); if (hub.token.trim() && !busy) tendHub("token"); } }, h("div.typed", {}, field({ type: "password", value: hub.token, placeholder: "Paste a token", "aria-label": "Token", autocomplete: "off", ref: focused, oninput: (event) => { hub.token = event.target.value; hub.problem = ""; render(); } }), h("button.connect", { type: "submit", disabled: busy || !hub.token.trim() }, hub.busy === "token" ? "Asking" : "Connect")),

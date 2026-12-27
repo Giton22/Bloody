@@ -81,7 +81,7 @@ ICONS = {
     "left": "M15 6l-6 6 6 6",
     "link": "M10 14a4.5 4.5 0 0 0 6.4 0l3-3A4.5 4.5 0 0 0 13 4.6l-1.2 1.2M14 10a4.5 4.5 0 0 0-6.4 0l-3 3A4.5 4.5 0 0 0 11 19.4l1.2-1.2",
     "branch": "M7 4v10M7 20a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM17 10a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM17 10a7 7 0 0 1-7 7",
-    "flag": "M5 21V4M5 5h13l-3 4.5 3 4.5H5",
+    "flag": "M5 21V4M5 5h13l-3 4.5 3 4.5H5", "mail": "M3.5 6h17v12.5h-17zM4 6.8l8 6.4 8-6.4",
 }
 PEN = 1.84
 HEAVY = {"up": 2.3, "x": 2.3, "dots": 2.6}
@@ -197,9 +197,31 @@ def signs():
     return list(ICONS)
 
 
+def dots():
+    """Every letter is a dot, for fields that nobody should read over a shoulder. Lines are as high as in Sans-Regular."""
+    pen = TTGlyphPen(None)
+    points = [(round(260 + 135 * math.sin(i / 32 * math.tau)), round(350 + 135 * math.cos(i / 32 * math.tau))) for i in range(32)]
+    pen.moveTo(points[0])
+    for point in points[1:]:
+        pen.lineTo(point)
+    pen.closePath()
+    glyphs = {".notdef": TTGlyphPen(None).glyph(), "dot": pen.glyph()}
+    build = FontBuilder(1000, isTTF=True)
+    build.setupGlyphOrder(list(glyphs))
+    build.setupCharacterMap({code: "dot" for part in (range(0x20, 0x250), range(0x370, 0x530), range(0x2010, 0x2040), range(0x20A0, 0x20C0)) for code in part})
+    build.setupGlyf(glyphs)
+    build.setupHorizontalMetrics({".notdef": (520, 0), "dot": (520, 125)})
+    build.setupHorizontalHeader(ascent=1083, descent=-384)
+    build.setupNameTable({"familyName": "Bloody Dots", "styleName": "Regular", "psName": "BloodyDots-Regular", "fullName": "Bloody Dots"})
+    build.setupOS2(sTypoAscender=1083, sTypoDescender=-384, sTypoLineGap=0, usWinAscent=1083, usWinDescent=384)
+    build.setupPost()
+    build.save(OUT / "Dots-Regular.ttf")
+
+
 for name, source, *rest in FACES:
     face(sys.argv[1 + source], name, *rest)
 print(" ".join(signs()))
+dots()
 # A browser has line height and tracking of its own, so it gets one file for every weight.
 for name, source in (("HostGrotesk", sys.argv[1]), ("GeistMono", sys.argv[2])):
     font = TTFont(source)

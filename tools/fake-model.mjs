@@ -17,6 +17,8 @@
 //   ... by when ...         reads the two papers of tools/seed.mjs, with sources, a table, dates and a letter
 //   github: WHAT            reads something on GitHub, github? WORDS searches there, github! REPO#N TEXT comments, and
 //   what waits on GitHub    lists that
+//   mail? WORDS             looks through the mail, mail: REF [FILE] reads one, mail> REF FOLDER saves what is attached, mail! REF|ADDRESS TEXT drafts
+//   dates: PATH.ics         writes three events
 //   use: TOOL {"a":1}       calls any tool, such as one of a connected program
 //   look for a tool: WORDS  searches the tools, and calls the first one that it finds
 //   free up space ...       looks around, then wants to delete three folders
@@ -170,13 +172,18 @@ const plan = (messages) => {
     if ((found = /^github! ([^#\s]+)#(\d+) (.+)/s.exec(text))) return { calls: [call("github_write", { action: "comment", repo: found[1], number: Number(found[2]), text: found[3], why: "You asked me to answer there." })] };
     if ((found = /^use: (\S+) ?(.*)/s.exec(text))) return { calls: [call(found[1], JSON.parse(found[2] || "{}"))] };
     if ((found = /^look for a tool: (.+)/s.exec(text))) return { calls: [call("tool_search", { query: found[1] })] };
+    if ((found = /^mail\? ?(.*)/s.exec(text))) return { calls: [call("mail_search", found[1] ? { words: found[1] } : {})] };
+    if ((found = /^mail: (\S+) ?(.*)/s.exec(text))) return { calls: [call("mail_read", { mail: found[1], ...(found[2] ? { file: found[2] } : {}) })] };
+    if ((found = /^mail> (\S+) (\S+)/.exec(text))) return { calls: [call("mail_save", { mail: found[1], to: found[2], why: "Then it lies with your other papers." })] };
+    if ((found = /^mail! (\S+) (.+)/s.exec(text))) return { calls: [call("mail_draft", { ...(found[1].includes("/") ? { reply_to: found[1] } : { to: found[1], subject: "About Friday" }), text: found[2], why: "Your answer, ready to send." })] };
+    if ((found = /^dates: (\S+)/.exec(text))) return { calls: [call("write_calendar", { path: found[1], events: [{ title: "Handover of the flat", day: "2027-01-14", at: "10:00", place: "Lindengasse 4" }, { title: "Swimming", day: "2027-01-12", at: "17:30", minutes: 90, every: "week", until: "2027-03-30" }, { title: "School holidays", day: "2027-02-01", days: 7 }], why: "Three dates from the letter." })] };
     if (/^what waits on github/i.test(text)) return { calls: [call("github_mine", {})] };
     if ((found = /^pages: (.+)/s.exec(text))) return { calls: [call("read_pages", { addresses: found[1].split(" & "), why: "These say it at first hand." })] };
     if ((found = /^offer (\S+)/.exec(text))) return { calls: [call("offer_skill", { name: found[1], description: "When a release is due.", body: "1. Read `CHANGELOG.md` and the commits since the last tag.\n2. Group them: **New**, **Better**, **Fixed**.\n3. Write one line for each, in plain words.\n4. Leave out what nobody can see.\n5. Show the text before you publish anything.\n6. Wait for a yes.\n7. Publish it." })] };
     if ((found = /^remember (.+)/s.exec(text))) return { calls: [call("remember", { book: "user", text: found[1] })] };
   }
   if (/^look for a tool: /.test(text) && done === 1) { const [first] = JSON.parse(results[0]).tools ?? []; return first ? { calls: [call(first.name, {})] } : { say: "There is no such tool." }; }
-  if (/^read: /.test(text) && results.length) return { say: results.map((one) => { try { const { text, link_to_a_page } = JSON.parse(one); return `${link_to_a_page ?? ""} begins with: ${text.slice(0, 200).replace(/\s+/g, " ")}`; } catch { return one.slice(0, 300); } }).join("\n\n") };
+  if (/^(read|mail): /.test(text) && results.length) return { say: results.map((one) => { try { const { text, link_to_a_page } = JSON.parse(one); return `${link_to_a_page ?? ""} begins with: ${text.slice(0, 200).replace(/\s+/g, " ")}`; } catch { return one.slice(0, 300); } }).join("\n\n") };
   if (/^(web: |pages: |github[:?!] )/.test(text) && results.length && !results.at(-1).includes('"error"')) {
     const pages = JSON.parse(results.at(-1)).text.split(/^# /m).filter((page) => /^Link to cite: /m.test(page)).map((page) => { const [, link, words] = /^Link to cite: (.+?)\n+([\s\S]*)/m.exec(page); const quote = (words.replace(/^\[Part.+$/m, "").match(/[A-Za-z ]{25,60}\b/) ?? [""])[0].trim(); return { link: link.replace("a few exact words from there", quote), quote }; });
     return { say: `This is what ${text.startsWith("github") ? "GitHub" : "the web"} says:\n\n${pages.map((page) => `- ${page.quote || "Nothing much"} ${page.link}`).join("\n")}\n\nThe first one is the best place to start ${pages[0].link}.` };

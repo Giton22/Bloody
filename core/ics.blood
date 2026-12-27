@@ -1,0 +1,200 @@
+/// Calendar files (.ics): read as a list of what happens when, and written for the person's own calendar.
+namespace bloody
+
+/// One entry of a calendar file. The times are as they stand there, such as "20270114T100000".
+priv struct Happening {
+    kind: str = "event", title: str = "", place: str = "", notes: str = "", from: str = "", to: str = "", zone: str = "", lasts: str = "", every: str = ""
+    without: Vec<str> = [], state: str = "", link: str = "",
+}
+
+@derive(std.Json)
+priv struct DatesInput { path: str, events: Vec<NewDate>, add: bool = false, why: str = "" }
+/// `days` counts for an event without a time, and `minutes` for one with a time.
+@derive(std.Json, Eq)
+struct NewDate { title: str, day: str, at: str = "", minutes: u64 = 60, days: u64 = 1, place: str = "", notes: str = "", every: str = "", until: str = "" }
+
+/// A line goes on in the next one behind a space.
+priv fn unfolded_lines(text: str) -> Vec<str> { text.replace("\r\n", "\n").replace("\n ", "").replace("\n\t", "").split("\n") }
+
+/// `NAME;SETTING=value:what it says`, where a setting between quotes may hold a colon.
+priv fn split_field(line: str) -> (str, str) {
+    let quoted = false
+    for i in 0..line.len() {
+        if line.byte(i) == '"' { quoted = !quoted }
+        if line.byte(i) == ':' && !quoted { return (line[0..i].clone(), line[i + 1..line.len()].clone()) }
+    }
+    (line.clone(), "")
+}
+
+priv fn unescaped(text: str) -> str { plain(text.replace("\\\\", "\u{1}").replace("\\n", "\n").replace("\\N", "\n").replace("\\,", ",").replace("\\;", ";").replace("\u{1}", "\\")).trim() }
+
+priv fn read_happenings(text: str) -> Vec<Happening> {
+    let found: Vec<Happening> = []
+    let now: Option<Happening> = .None
+    // An alarm inside of an event has a text of its own.
+    let inner: u64 = 0
+    for line in unfolded_lines(text) {
+        let (field, value) = split_field(line.trim_end())
+        let name = std.text.ascii_upper_str(field.split(";")[0])
+        let low = std.text.ascii_upper_str(value.trim())
+        if name == "BEGIN" {
+            if now.is_some() { inner += 1 } else if low == "VEVENT" || low == "VTODO" { now = .Some(Happening { kind: if low == "VTODO" { "to do" } else { "event" } }); inner = 0 }
+            continue
+        }
+        let .Some(open) = now else { continue }
+        if name == "END" {
+            if inner > 0 { inner -= 1; continue }
+            found.push(open.clone())
+            now = .None
+            continue
+        }
+        if inner > 0 { continue }
+        let one = open.clone()
+        match name {
+            "SUMMARY" => one.title = one_line(unescaped(value), 300),
+            "LOCATION" => one.place = one_line(unescaped(value), 300),
+            "DESCRIPTION" => one.notes = clip(unescaped(value), 2000),
+            "DTSTART" => { one.from = value.trim(); one.zone = setting(field, "TZID") },
+            "DTEND" | "DUE" => { one.to = value.trim(); if one.zone.is_empty() { one.zone = setting(field, "TZID") } },
+            "DURATION" => one.lasts = low,
+            "RRULE" => one.every = low,
+            "EXDATE" => for day in value.split(",") { one.without.push(day.trim()) },
+            "STATUS" => one.state = low,
+            "URL" => one.link = one_line(plain(value), 400),
+            _ => {},
+        }
+        now = .Some(one)
+    }
+    found.sort_by { a, b => (if a.from.is_empty() { a.to } else { a.from }).cmp(if b.from.is_empty() { b.to } else { b.from }) }
+    found
+}
+
+/// The day of "20270114T100000".
+priv fn stamp_day(stamp: str) -> Option<std.time.Date> { if stamp.len() < 8 || !stamp.is_char_boundary(8) || !stamp.is_char_boundary(4) || !stamp.is_char_boundary(6) { .None } else { day_of("${stamp[0..4]}-${stamp[4..6]}-${stamp[6..8]}") } }
+
+priv fn full_day(day: std.time.Date) -> str { "${std.time.weekday_short(std.time.weekday(day))} ${day.day.to_u64()} ${std.time.month_short(day.month)} ${day.year}" }
+
+/// "10:00" of "20270114T100000", or "" for a whole day.
+priv fn stamp_time(stamp: str) -> str { if stamp.len() < 13 || !stamp.is_char_boundary(9) || !stamp.is_char_boundary(11) || !stamp.is_char_boundary(13) || stamp.byte(8) != 'T' { "" } else { "${stamp[9..11]}:${stamp[11..13]}" } }
+
+/// "Thu 14 Jan 2027, 10:00-11:00 (Europe/Vienna)".
+priv fn when_words(one: Happening) -> str {
+    let .Some(day) = stamp_day(if one.from.is_empty() { one.to } else { one.from }) else { return "Without a date" }
+    let out = "${if one.from.is_empty() { "Until " } else { "" }}${full_day(day)}"
+    let start = stamp_time(if one.from.is_empty() { one.to } else { one.from })
+    if start.is_empty() {
+        // The end of whole days is the first day after them.
+        if !one.from.is_empty() { if stamp_day(one.to) is .Some(end) { let last = std.time.civil_from_days(std.num.max(std.time.days_from_civil(end) - 1, std.time.days_from_civil(day))); if last != day { out.push(" to ${full_day(last)}") } } }
+        return "$out, all day"
+    }
+    out.push(", $start")
+    let end = stamp_time(one.to)
+    if !one.from.is_empty() && !end.is_empty() && one.to != one.from { let last = stamp_day(one.to) ?? day; out.push(if last == day { "-$end" } else { " to ${full_day(last)}, $end" }) }
+    if !one.lasts.is_empty() { out.push(", for ${std.text.ascii_lower_str(one.lasts.replace("P", "").replace("T", " ").trim()).replace("h", " h ").replace("m", " min").replace("d", " days").trim()}") }
+    if one.from.ends_with("Z") || one.to.ends_with("Z") { out.push(" (UTC)") } else if !one.zone.is_empty() { out.push(" (${one_line(plain(one.zone), 80)})") }
+    out
+}
+
+priv const SHORT_DAYS: [(str, str); 7] = [("MO", "Mon"), ("TU", "Tue"), ("WE", "Wed"), ("TH", "Thu"), ("FR", "Fri"), ("SA", "Sat"), ("SU", "Sun")]
+
+/// "every 2 weeks on Mon and Wed, until Wed 30 Jun 2027".
+priv fn every_words(rule: str) -> str {
+    let (unit, step, on, end) = ("", "1", "", "")
+    for part in rule.split(";") {
+        let at = part.find("=") ?? part.len()
+        if at == part.len() { continue }
+        let value = part[at + 1..part.len()].clone()
+        match part[0..at].clone() {
+            "FREQ" => unit = match value { "DAILY" => "day", "WEEKLY" => "week", "MONTHLY" => "month", "YEARLY" => "year", _ => "time" },
+            "INTERVAL" => step = value,
+            "BYDAY" => {
+                let days: Vec<str> = []
+                for day in value.split(",") {
+                    let word = day.clone()
+                    for (code, name) in SHORT_DAYS { if day.ends_with(code) { let which = day[0..day.len() - 2].clone(); word = if which.is_empty() { name.clone() } else if which == "-1" { "the last $name" } else { "$name number $which" } } }
+                    days.push(word)
+                }
+                on = " on ${std.text.join(days, ", ")}"
+            },
+            "UNTIL" => if stamp_day(value) is .Some(day) { end = ", until ${full_day(day)}" },
+            "COUNT" => end = ", $value times",
+            _ => {},
+        }
+    }
+    if unit.is_empty() { return "" }
+    "${if step == "1" { "every $unit" } else { "every $step ${unit}s" }}$on$end"
+}
+
+/// A calendar file as text, the earliest first.
+priv fn calendar_words(text: str) -> str {
+    let out = ""
+    for one in read_happenings(text) {
+        out.push("- **${when_words(one)}** ${if one.kind == "to do" { "To do: " } else { "" }}${if one.title.is_empty() { "Without a title" } else { one.title }}${if one.state == "CANCELLED" { " (cancelled)" } else if one.state == "COMPLETED" { " (done)" } else { "" }}\n")
+        let every = every_words(one.every)
+        let without = [full_day(stamp_day(day) ?? continue) for day in one.without]
+        for (word, value) in [("Repeats", if without.is_empty() { every.clone() } else { "$every, but not on ${std.text.join(without, ", ")}" }), ("Place", one.place.clone()), ("Link", one.link.clone()), ("Notes", one.notes.replace("\n", " / "))] { if !value.is_empty() { out.push("  $word: $value\n") } }
+    }
+    out.trim_end()
+}
+
+/// Why a new event cannot be right, or "".
+fn NewDate.problem(one: NewDate) -> str {
+    let name = one_line(plain(one.title), 80)
+    if name.is_empty() { return "Every event needs a title." }
+    if day_of(one.day.trim()) is .None { return "The day of \"$name\" has to be like 2027-01-14." }
+    if !one.at.trim().is_empty() && parse_clock(one.at.trim()) is .None { return "The time of \"$name\" has to be like 09:30." }
+    if !one_of(["", "day", "week", "month", "year"][..], one.every) { return "\"$name\" can repeat every day, week, month or year." }
+    if !one.until.trim().is_empty() && day_of(one.until.trim()) is .None { return "The last day of \"$name\" has to be like 2027-06-30." }
+    ""
+}
+
+/// One event as it stands in a calendar file.
+priv fn event_text(one: NewDate, id: str, now: std.time.Timestamp) -> str {
+    let day = day_of(one.day.trim()) ?? std.time.utc(now).date
+    let compact = std.time.format_date(day).replace("-", "")
+    let stamp = std.time.utc(now)
+    let made = "${std.time.format_date(stamp.date).replace("-", "")}T${std.time.format_time(stamp.time)[0..8].clone().replace(":", "")}Z"
+    let after = std.time.days_from_civil(day)
+    let times = if parse_clock(one.at.trim()) is .Some(from) {
+        // Without a zone it is the time on the wall, wherever the person is.
+        let end = from + std.num.clamp(one.minutes, 5, 20160)
+        "DTSTART:${compact}T${clock_text(from).replace(":", "")}00\r\nDTEND:${std.time.format_date(std.time.civil_from_days(after + (end / 1440).to_i64())).replace("-", "")}T${clock_text(end % 1440).replace(":", "")}00\r\n"
+    } else { "DTSTART;VALUE=DATE:$compact\r\nDTEND;VALUE=DATE:${std.time.format_date(std.time.civil_from_days(after + std.num.clamp(one.days, 1, 366).to_i64())).replace("-", "")}\r\n" }
+    let every = match one.every { "day" => "DAILY", "week" => "WEEKLY", "month" => "MONTHLY", "year" => "YEARLY", _ => "" }
+    if !every.is_empty() { times.push("RRULE:FREQ=$every${if day_of(one.until.trim()) is .Some(last) { ";UNTIL=${std.time.format_date(last).replace("-", "")}${if parse_clock(one.at.trim()) is .Some(_) { "T235959" } else { "" }}" } else { "" }}\r\n") }
+    let place = if one.place.trim().is_empty() { "" } else { folded_line("LOCATION:${calendar_text(one.place)}") }
+    let notes = if one.notes.trim().is_empty() { "" } else { folded_line("DESCRIPTION:${std.text.join([calendar_text(line) for line in plain(one.notes).trim().split("\n")], "\\n")}") }
+    "BEGIN:VEVENT\r\n${folded_line("UID:$id@bloody")}DTSTAMP:$made\r\n$times${folded_line("SUMMARY:${calendar_text(one.title)}")}$place${notes}END:VEVENT\r\n"
+}
+
+priv const CALENDAR_HEAD: str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Bloody//EN\r\n"
+priv const CALENDAR_END: str = "END:VCALENDAR"
+
+priv fn dates_tool() -> genai.Tool {
+    genai.Tool {
+        name: "write_calendar", description: "Write events into a calendar file (.ics) that the person can open in any calendar. It makes the file if there is none, so do not look for it first. Use it for several dates, or when they want a file. For a single date that came up, use offer_date.",
+        schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Ends with .ics\"},\"events\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":200,\"items\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"minLength\":1},\"day\":{\"type\":\"string\",\"description\":\"Such as 2027-01-14\"},\"at\":{\"type\":\"string\",\"description\":\"The local time, such as 09:30. Leave it out for a whole day\"},\"minutes\":{\"type\":\"integer\",\"minimum\":5},\"days\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"How many whole days, if there is no time\"},\"place\":{\"type\":\"string\"},\"notes\":{\"type\":\"string\"},\"every\":{\"type\":\"string\",\"enum\":[\"day\",\"week\",\"month\",\"year\"]},\"until\":{\"type\":\"string\",\"description\":\"The last day, if it repeats\"}},\"required\":[\"title\",\"day\"],\"additionalProperties\":false}},\"add\":{\"type\":\"boolean\",\"description\":\"Keep what the file has already\"},$WHY},\"required\":[\"path\",\"events\"],\"additionalProperties\":false}",
+    }
+}
+
+priv fn write_calendar(desk: Desk, input: DatesInput) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, Front } fails { Refused } {
+    let path = desk.full(input.path)
+    if paper_kind(path) != "Calendar" { fail Refused { why: "The name of a calendar file ends with .ics." } }
+    if input.events.is_empty() { fail Refused { why: "Say what is in it." } }
+    let now = std.sys.Clock.wall()
+    let text = ""
+    for i in 0..input.events.len() {
+        let wrong = input.events[i].problem()
+        if !wrong.is_empty() { fail Refused { why: wrong } }
+        text.push(event_text(input.events[i], "${now.ns / 1000000}-${i + 1}", now))
+    }
+    let head = CALENDAR_HEAD.clone()
+    if input.add {
+        if read_if_there(path, "")? is .Some(old) {
+            let end = old.rfind(CALENDAR_END) catch { NotFound { .. } => fail Refused { why: "$path is no calendar file." } }
+            head = old[0..end].clone()
+            if !head.ends_with("\n") { head.push("\r\n") }
+        }
+    }
+    change_file(desk, "write_calendar", path, input.why, .All("$head$text$CALENDAR_END\r\n"))?
+}

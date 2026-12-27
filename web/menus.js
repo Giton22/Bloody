@@ -80,7 +80,7 @@ function goesItems() {
     // Turning this on in the middle would take away what is there already.
     (!had || now.brief) && { title: "Keep nothing", note: "Gone when you leave it, and no notes are saved", on: now.brief, stays: true, act: () => setTerms({ brief: !now.brief }) }].filter(Boolean);
 }
-const GOES = { talk: "cpu", title: "pen", help: "arrow", file: "file", photo: "image", note: "note", web: "globe", key: "shield" };
+const GOES = { talk: "cpu", title: "pen", help: "arrow", file: "file", photo: "image", note: "note", web: "globe", mail: "mail", key: "shield" };
 const goesLines = () => h("div.goes", {}, S.goes.map((one) => h("div", { key: one.kind }, icon(GOES[one.kind], 14), h("span", {}, one.text, one.to && h("b", {}, one.to), one.rest))));
 
 const setMode = (whose, mode) => { if (whose === "every") setting("approvals", mode); else if (whose === "draft") S.draft.approvals = mode; else saveBot(openBot().id, { approvals: mode }); };
@@ -157,6 +157,7 @@ const ITEMS = {
   later: ({ turn }) => (S.talk?.later ?? []).map((day) => ({ title: day.title, side: day.when, act: () => remind({ session: S.route.id, turn, kind: "reminder", title: S.talk.title, day: day.day }) })),
   place: ({ place }) => [["look", "Look", "Reads what is in there. Any change asks you first"], ["change", "Look and change", "Changes follow the permissions of this bot"]].map(([id, title, note]) => ({ title, note, on: place.change === (id === "change"), act: () => setPlace(place.folder, id) }))
     .concat({ group: " ", icon: "x", title: "Remove from the list", act: () => dropPlace(place) }),
+  mail: ({ id }) => S.home.mail_levels.map(({ name, title, note }) => ({ title, note, on: (mate(id).bot.mail || "draft") === name, act: () => saveBot(id, { mail: name }) })),
   hub: ({ id }) => Object.entries(HUB).map(([choice, [title, note]]) => ({ title, note, on: (mate(id).bot.github || "look") === choice, act: () => saveBot(id, { github: choice }) })),
   "rule-action": ({ index }) => {
     const now = S.settings.rules[index]?.action, site = S.settings.rules[index]?.kind === "site";
@@ -168,9 +169,9 @@ const ITEMS = {
     return [{ title: "Every folder", on: !now, act: () => changeRule(index, { folder: "" }) }, ...folders().map((path) => ({ icon: "folder", title: folderName(path), side: path, on: path === now, act: () => changeRule(index, { folder: path }) }))];
   },
 };
-const WIDTH = { model: 340, goes: 420, mode: 456, limits: 456, calls: 480, browser: 420, folder: 420, always: 480, skills: 420, place: 380, hub: 360, tool: 380, whose: 260, "rule-action": 360, "rule-folder": 380, mention: 340, later: 300, letters: 460, days: 180, session: 190, bot: 190 };
-const TITLE = { model: "Model", goes: "Where this goes", mode: "Permissions", limits: "Limits", calls: "When it works by itself", browser: "What it may do in its browser", folder: "Works in", always: "Always allow", skills: "Skills", days: "When", later: "Come back to this", letters: "Which line looks right?", place: "What it may do there", hub: "What it may do on GitHub", tool: "What a bot may do with it", whose: "Whose choices", "rule-action": "What happens", "rule-folder": "Where it counts" };
-const TALL = new Set(["calls", "browser", "mode", "limits", "goes", "skills", "place", "hub", "tool", "rule-action"]);
+const WIDTH = { model: 340, goes: 420, mode: 456, limits: 456, calls: 480, browser: 420, folder: 420, always: 480, skills: 420, place: 380, hub: 360, mail: 400, tool: 380, whose: 260, "rule-action": 360, "rule-folder": 380, mention: 340, later: 300, letters: 460, days: 180, session: 190, bot: 190 };
+const TITLE = { model: "Model", goes: "Where this goes", mode: "Permissions", limits: "Limits", calls: "When it works by itself", browser: "What it may do in its browser", folder: "Works in", always: "Always allow", skills: "Skills", days: "When", later: "Come back to this", letters: "Which line looks right?", place: "What it may do there", hub: "What it may do on GitHub", mail: "What it may do with your mail", tool: "What a bot may do with it", whose: "Whose choices", "rule-action": "What happens", "rule-folder": "Where it counts" };
+const TALL = new Set(["calls", "browser", "mode", "limits", "goes", "skills", "place", "hub", "mail", "tool", "rule-action"]);
 
 const items = () => ITEMS[S.menu.kind]?.(S.menu) ?? [];
 
