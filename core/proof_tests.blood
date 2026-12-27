@@ -1,0 +1,96 @@
+namespace bloody
+
+test "amounts are read in both ways of writing them" {
+    assert parse_amount("1,284.60 EUR") == .Some(12846000)
+    assert parse_amount("1.284,60") == .Some(12846000)
+    assert parse_amount("1,284") == .Some(12840000)
+    assert parse_amount("12.5") == .Some(125000)
+    assert parse_amount("12,50 €") == .Some(125000)
+    assert parse_amount("1.234.567") == .Some(12345670000)
+    assert parse_amount("-3") == .Some(0 - 30000)
+    assert parse_amount(".5") == .Some(5000)
+    assert parse_amount("free") is .None
+    assert parse_amount("2026-12-01") is .None
+    assert amount_words(12846000) == "1,284.60" && amount_words(0 - 12345670000) == "-1,234,567" && amount_words(5) == "0.0005"
+}
+
+test "only commands that prove something count" {
+    for yes in ["npm test", "npm run build", "cargo clippy", "blood check", "npx tsc --noEmit", "python -m pytest -q", "go vet ./...", "cd web && npm test"] { assert proves(yes) }
+    for no in ["npm test | tail", "npm test; echo ok", "ls", "node contest.js", "npm test &"] { assert !proves(no) }
+}
+
+test "Bloody looks itself, and says what is there" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        fill([("/work/list.csv", "Shop,Amount\nPenny,\"1,200.50\"\nLidl,84.10\nTotal,1284.60\n"), ("/work/a.json", "{\"a\": }"), ("/work/b.md", "The Walls are **white**"), ("/work/pics/a.jpg", "x"), ("/work/pics/b.JPG", "x"), ("/work/pics/c.txt", "x")])?
+        let home = test_home()
+        assert look_into(home, Check { kind: "rows", path: "/work/list.csv" }).text == "list.csv has 3 rows"
+        let wrong = look_into(home, Check { kind: "rows", path: "/work/list.csv", count: .Some(4) })
+        assert wrong.state == "wrong" && wrong.text == "list.csv has 3 rows, not 4"
+        let sum = look_into(home, Check { kind: "sum", path: "/work/list.csv", column: "amount", amount: "1.284,60" })
+        assert sum.state == "right" && sum.text == "“Amount” in list.csv adds up to 1,284.60"
+        assert look_into(home, Check { kind: "sum", path: "/work/list.csv", column: "amount", amount: "1300" }).text == "“Amount” in list.csv adds up to 1,284.60, not 1,300"
+        assert look_into(home, Check { kind: "sum", path: "/work/list.csv", column: "Shop" }).state == "wrong"
+        assert look_into(home, Check { kind: "sum", path: "/work/list.csv", column: "Price" }).text == "list.csv has no column “Price”"
+        assert look_into(home, Check { kind: "opens", path: "/work/a.json" }).text == "a.json is not valid JSON"
+        assert look_into(home, Check { kind: "opens", path: "/work/none.md" }).text == "none.md is not there"
+        assert look_into(home, Check { kind: "text", path: "/work/b.md", text: "walls ARE" }).state == "right"
+        assert look_into(home, Check { kind: "text", path: "/work/b.md", text: "black" }).text == "“black” is not in b.md"
+        let files = look_into(home, Check { kind: "files", path: "/work/pics", text: "*.jpg", count: .Some(2) })
+        assert files.state == "right" && files.text == "There are 2 .jpg files in pics" && files.output == "a.jpg\nb.JPG"
+    }
+}
+
+priv fn ran(command: str, failed: bool) -> Step { Step { id: "r", name: "run_command", label: command.clone(), output: "3 passed", over: true, failed } }
+priv fn wrote(path: str) -> Step { Step { id: "w", name: "write_file", path: path.clone(), over: true } }
+
+test "the recorded steps make the lines, and a bot cannot tick one" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        fill([("/work/a.ts", "let a = 1"), ("/work/list.csv", "Shop,Amount\nPenny,2\n")])?
+        let home = test_home()
+        // A small change to a text needs no card.
+        assert prove(home, [wrote("/work/notes.txt")]).is_empty()
+        assert prove(home, [wrote("/work/a.ts")])[0].text == "Nothing ran the code after the last change"
+        let good = prove(home, [wrote("/work/a.ts"), ran("npm test", false)])
+        assert good.len() == 1 && good[0] == Proof { state: "right", text: "`npm test` ended without an error", output: "3 passed" }
+        assert prove(home, [ran("npm test", false), wrote("/work/a.ts")])[0].state == "open"
+        assert prove(home, [wrote("/work/a.ts"), ran("node a.js", false)]).is_empty()
+        // The last run counts, not an earlier one.
+        let bad = prove(home, [wrote("/work/a.ts"), ran("npm test", false), ran("npm test", true)])
+        assert bad.len() == 1 && bad[0].state == "wrong"
+        let asked = Step { id: "c", name: "check_work", over: true, checks: [Check { kind: "rows", path: "/work/list.csv", count: .Some(9) }], unsure: ["One amount was hard to read"] }
+        let list = prove(home, [wrote("/work/list.csv"), asked])
+        assert list.len() == 2 && list[0].state == "wrong" && list[1] == Proof { state: "open", text: "One amount was hard to read", said: true }
+        let twice = Step { id: "c", name: "check_work", over: true, checks: [Check { kind: "rows", path: "/work/no.csv" }, Check { kind: "opens", path: "/work/no.csv" }] }
+        assert prove(home, [twice]).len() == 1
+        // A file that Bloody can open gets a line without being asked for.
+        assert prove(home, [wrote("/work/list.csv")])[0].text == "list.csv opens and has 1 row"
+        assert prove(home, [wrote("/work/gone.csv")]).is_empty()
+    }
+}
+
+test "checking again keeps the new lines with the turn they belong to" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        fill([("/work/list.csv", "Shop,Amount\nPenny,2\n")])?
+        let home = test_home()
+        let steps: Vec<Step> = [wrote("/work/list.csv")]
+        append_entries(home, "s-1", [Entry { speaker: .User, at_ms: 5, text: "go" }, Entry { speaker: .Note, at_ms: 6, end: .Some(TurnEnd { proofs: prove(home, steps), steps }) }, Entry { speaker: .User, at_ms: 7, text: "thanks" }, Entry { speaker: .Note, at_ms: 8, end: .Some(TurnEnd {}) }])?
+        std.sys.write_text("/work/list.csv", "Shop,Amount\nPenny,2\nLidl,3\n")?
+        assert check_again(home, "s-1", 5)?
+        assert !check_again(home, "s-1", 7)?
+        let turns = turn_views(load_entries(home, "s-1")?, LiveView {})
+        assert turns.len() == 2 && turns[0].proofs[0].text == "list.csv opens and has 2 rows" && turns[1].proofs.is_empty()
+        assert open_proof(home, "s-1", "/work/list.csv") is .Some(source) && source.name == "list.csv" && source.found
+        // Only a file that a line names opens this way.
+        std.sys.write_text("/work/else.csv", "a,b\n")?
+        assert open_proof(home, "s-1", "/work/else.csv") is .None
+    }
+}
+
+test "what is wrong is what the person asks about first" {
+    let unsure: Vec<Proof> = [Proof { state: "open", text: "One amount was hard to read", said: true }]
+    let more: Vec<Proof> = [unsure[0].clone(), unsure[0].clone(), unsure[0].clone()]
+    assert next_ask([unsure[0].clone(), Proof { state: "wrong", text: "a.csv is not there" }]).0 == "Fix it"
+    assert next_ask(unsure).0 == "Show it" && next_ask(more).0 == "Show the three"
+    assert next_ask([Proof { state: "open", text: "Nothing ran the code after the last change" }]).0 == "Test it"
+    assert next_ask([Proof { state: "right", text: "a.csv opens" }]).0.is_empty()
+}

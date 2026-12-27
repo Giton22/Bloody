@@ -35,6 +35,8 @@
 
 `core/pause.blood` stops all bots with a file, `paused.json`, so that every process obeys the same pause. `send` and `start_jobs` refuse while it is there. A turn that it ended has the state "cut" with an error of its own, and nothing goes on by itself afterwards.
 
+`core/proof.blood` makes the lines below an answer when a turn closes, from the recorded steps and from looking at the files. The tool `check_work` only names what to look at. Every sentence of a checked line is written there, and the words of a bot only ever stand under “Not checked”. `check_again` adds a note to the session, and the last one counts.
+
 `core/limits.blood` stops a turn that costs too much or gets nowhere. The meter is on the board, one per turn, and the helpers of a turn count on the same one. `Watch` in `core/turn.blood` looks at it before each step and asks a normal question of the kind "limit" or "stuck", so every front end can answer. A job's own limits come before those of its bot, and a bot's before the general ones.
 
 `core/bots.blood` has the bots. A `Home` opened with `of(bot)` points at the files of that bot.

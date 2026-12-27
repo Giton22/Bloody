@@ -296,6 +296,10 @@ pub fn tool_list(others: bool, hub: Hub = Hub {}, linked: Vec<Linked> = []) -> V
             schema: r#"{"type":"object","properties":{"kind":{"type":"string","enum":["event","reminder"]},"title":{"type":"string","minLength":1,"maxLength":120,"description":"What it is, such as: Confirm the lease"},"day":{"type":"string","description":"Such as 2027-01-14"},"at":{"type":"string","description":"The local time, such as 14:30, if it has one"},"minutes":{"type":"integer","minimum":5,"description":"How long an event takes"},"place":{"type":"string"}},"required":["kind","title","day"],"additionalProperties":false}"#,
         })
         tools.push(genai.Tool {
+            name: "check_work", description: "Before your last message, let Bloody check files that you made or changed. It looks itself and shows the person a line for each. opens: the file can be read. text: it has these words. rows: a table has this many rows below its header. sum: a column adds up to this amount. files: a folder has this many files, with an ending in text if you like. Say in not_sure what you could not make sure of, in one short sentence each, such as: Three amounts were hard to read.",
+            schema: r#"{"type":"object","properties":{"checks":{"type":"array","maxItems":8,"items":{"type":"object","properties":{"kind":{"type":"string","enum":["opens","text","rows","sum","files"]},"path":{"type":"string"},"text":{"type":"string"},"column":{"type":"string"},"count":{"type":"integer","minimum":0},"amount":{"type":"string","description":"Such as 1,284.60"}},"required":["kind","path"],"additionalProperties":false}},"not_sure":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":200}}},"additionalProperties":false}"#,
+        })
+        tools.push(genai.Tool {
             name: "add_job", description: "Do something by yourself at set times from now on. Use it when the person wants something done regularly.",
             schema: r#"{"type":"object","properties":{"text":{"type":"string","minLength":1,"description":"What to do, as a message to yourself"},"days":{"type":"string","enum":["daily","weekdays","hourly","mon","tue","wed","thu","fri","sat","sun","other"]},"at":{"type":"string","description":"The local time, such as 08:00. For hourly, 00:15 means a quarter past every hour."},"every":{"type":"string","description":"With days other, a cron expression of five fields, such as 0 9 1 * * for the first of every month at 09:00. The person sees it in words."}},"required":["text","days","at"],"additionalProperties":false}"#,
         })
@@ -841,6 +845,7 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
             put_offer(desk.home, offer) catch { std.sys.IoError { path, .. } => fail Refused { why: "Could not write $path." } }
             done()
         },
+        "check_work" => check_work(desk, read_input<WorkInput>(call)?)?,
         "offer_date" => {
             let input = read_input<DateInput>(call)?
             let plan = Plan { session: desk.session.clone(), turn: desk.turn, kind: if input.kind == "reminder" { "reminder" } else { "event" }, title: one_line(plain(input.title), 120), day: input.day.trim(), at: input.at.trim(), minutes: input.minutes, place: one_line(plain(input.place), 200) }
@@ -864,6 +869,7 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
 pub fn call_label(call: genai.ToolCall, workspace: str) -> str {
     if call.name == "delete_files" || call.name == "move_files" || call.name == "photo_details" { return list_label(call, workspace) }
     if call.name == "read_pages" { return pages_label(call) }
+    if call.name == CHECK_WORK { let input = std.json.decode<WorkInput>(call.arguments) ?? WorkInput {}; return if input.checks.is_empty() { "" } else { count_of(input.checks.len(), "thing", "things") } }
     if is_hub_tool(call.name) { return hub_label(call) }
     if is_server_tool(call.name) { return server_label(call) }
     let input = std.json.Value.parse(call.arguments) catch { std.json.Bad { .. } => return "" }
@@ -928,6 +934,11 @@ pub layer DeskTools(desk: Desk): genai.Tools needs { std.sys.Fs, std.sys.Dns, st
         step.ms = std.num.max(std.sys.Clock.wall().ns / 1000000 - start, 0).to_u64()
         step.added = (value.get("lines_added") ?? .Null).as_u64() ?? 0
         if call.name == "remember" && !failed && value.get_view("known") is .None { let input = std.json.decode<NoteInput>(call.arguments) ?? NoteInput { text: "" }; step.note = clean_note(input.text); step.book = input.book.clone() }
+        if call.name == "check_work" && !failed {
+            let input = std.json.decode<WorkInput>(call.arguments) ?? WorkInput {}
+            step.checks = [Check { path: desk.full(check.path), ..check.clone() } for check in input.checks]
+            step.unsure = [sift_all(desk, one_line(plain(text), 200), "what the bot is not sure about", false) for text in input.not_sure if !text.trim().is_empty()]
+        }
         step.removed = (value.get("lines_removed") ?? .Null).as_u64() ?? 0
         Front.on_step(desk.branch, step)
         if !failed { if makes_progress(call.name) { Front.forget_failures() }; return json }

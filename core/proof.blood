@@ -1,0 +1,321 @@
+/// What stands behind "done". A finished turn ends with lines that Bloody checked itself and lines that nobody checked.
+/// They come from the recorded steps and from looking at the files. A bot can name something to check, and say what it
+/// is not sure about, but it can never tick a line.
+namespace bloody
+
+/// Something that Bloody can look at itself.
+@derive(std.Json, Eq)
+pub struct Check {
+    /// "opens", "text" for words in a file, "rows" for a table, "sum" for a column of it, or "files" for a folder.
+    pub kind: str,
+    pub path: str,
+    /// The words, or the ending of the files to count.
+    pub text: str = "",
+    pub column: str = "",
+    pub count: Option<u64> = .None,
+    pub amount: str = "",
+}
+
+/// A line below an answer.
+@derive(std.Json, Eq)
+pub struct Proof {
+    /// "right" and "wrong" for what Bloody checked, or "open".
+    pub state: str,
+    pub text: str,
+    /// What to show for it, such as the output of a command.
+    pub output: str = "",
+    /// The file to open for it.
+    pub path: str = "",
+    /// How Bloody looks at it once more.
+    pub check: Option<Check> = .None,
+    /// The bot said this itself.
+    pub said: bool = false,
+}
+
+/// The lines of one turn, looked at again.
+@derive(std.Json, Eq)
+pub struct Proven { pub turn: i64, pub at_ms: i64, pub proofs: Vec<Proof> }
+
+@derive(std.Json)
+priv struct WorkInput { checks: Vec<Check> = [], not_sure: Vec<str> = [] }
+
+priv const CHECK_WORK: str = "check_work"
+priv const PROOFS_SHOWN: u64 = 8
+/// Amounts are counted in ten-thousandths.
+priv const WHOLE: i64 = 10000
+
+/// "1,284.60 EUR" as a number, or `.None`. With one kind of mark, three digits behind a comma are thousands.
+fn parse_amount(text: str) -> Option<i64> {
+    let digits = ""
+    let minus = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if (c >= '0' && c <= '9') || c == '.' || c == ',' { digits.push(text[i..i + 1].clone()) }
+        // A date or a time is no amount.
+        if (c == '-' || c == '/' || c == ':') && !digits.is_empty() { return .None }
+        if c == '-' { minus = true }
+    }
+    while digits.ends_with(".") || digits.ends_with(",") { digits = digits[0..digits.len() - 1].clone() }
+    if digits.is_empty() { return .None }
+    let (dot, comma) = (digits.rfind(".") ?? digits.len(), digits.rfind(",") ?? digits.len())
+    let both = dot < digits.len() && comma < digits.len()
+    let last = if both { std.num.max(dot, comma) } else { std.num.min(dot, comma) }
+    let tail = if last < digits.len() { digits.len() - last - 1 } else { 0 }
+    let mark = if last < digits.len() { digits[last..last + 1].clone() } else { "" }
+    let many = !mark.is_empty() && digits.split(mark).len() > 2
+    let cut = if tail == 0 || many || (!both && mark == "," && tail == 3) { digits.len() } else { last }
+    let front = digits[0..cut].clone().replace(".", "").replace(",", "").clone()
+    let whole: i64 = 0
+    if !front.is_empty() { whole = std.num.parse_i64(front) catch { _ => return .None } }
+    let part: i64 = 0
+    if cut < digits.len() { let rest = "${digits[cut + 1..digits.len()]}0000"; part = std.num.parse_i64(rest[0..4].clone()) ?? 0 }
+    if whole > 900000000000000 { return .None }
+    let all = whole * WHOLE + part
+    .Some(if minus { 0 - all } else { all })
+}
+
+/// 12846000 as "1,284.60".
+fn amount_words(amount: i64) -> str {
+    let all = if amount < 0 { 0 - amount } else { amount }
+    let whole = "${all / WHOLE}"
+    let out = ""
+    for i in 0..whole.len() { if i > 0 && (whole.len() - i) % 3 == 0 { out.push(",") }; out.push(whole[i..i + 1].clone()) }
+    let part = "${WHOLE + all % WHOLE}"[1..5].clone()
+    if part != "0000" { out.push("."); out.push(if part.ends_with("00") { part[0..2].clone() } else { part }) }
+    if amount < 0 { "-$out" } else { out }
+}
+
+/// The cells of a line of a table in Markdown.
+priv fn cells_of(line: str) -> Vec<str> {
+    let parts = [cell.replace("\u{1}", "|").trim().clone() for cell in line.trim().replace("\\|", "\u{1}").split("|")]
+    if parts.len() < 3 { return [] }
+    parts.slice(1, parts.len() - 1)
+}
+
+/// The rows of the first table in a document, the names of the columns first.
+priv fn table_of(paper: Paper) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    let ruled = false
+    for page in paper.pages { for line in page.split("\n") {
+        if !line.trim().starts_with("|") { if ruled && rows.len() > 1 && !line.trim().is_empty() { return rows }; continue }
+        let cells = cells_of(line)
+        if cells.all({ cell => !cell.is_empty() && cell.replace("-", "").replace(":", "").trim().is_empty() }) { ruled = true; continue }
+        // A row without anything in it is none.
+        if cells.any({ cell => !cell.is_empty() }) { rows.push(cells) }
+    } }
+    rows
+}
+
+/// The text of any file that Bloody can read, as pages.
+priv fn any_paper(home: Home, path: str) -> Paper needs { std.sys.Fs, std.sys.Process } fails { Unread } {
+    if !paper_kind(path).is_empty() { return read_paper(home, path, "")? }
+    let stamp = stamp_of(path) catch { _ => fail Unread { why: "It is gone" } }
+    let words = read_words(path, "")?
+    let paper = Paper { id: paper_id(path), path: path.replace("\\", "/"), kind: "Text", stamp, pages: parts_of(words.text) }
+    if paper.pages.is_empty() { paper.pages.push("") }
+    try { keep_paper(home, paper)? } catch { std.sys.IoError { .. } => {} }
+    paper
+}
+
+/// The file of a line below an answer, to look at it. Only files that such a line names open this way.
+pub fn open_proof(home: Home, session: str, path: str) -> Option<Source> needs { std.sys.Fs, std.sys.Process } {
+    for turn in turn_views(load_entries(home, session) ?? [], LiveView {}) { for one in turn.proofs {
+        if one.path != path { continue }
+        let paper = any_paper(home, path) catch { Unread { .. } => return .None }
+        let words = if one.check is .Some(check) && check.kind == "text" { check.text.clone() } else { "" }
+        let page: u64 = 1
+        for i in 0..paper.pages.len() { if !words.is_empty() && fold_words(paper.pages[i]).0.contains(fold_words(words).0) { page = i + 1; break } }
+        return open_source(home, "${paper.id}#$page#$words")
+    } }
+    .None
+}
+
+/// What a person can ask for after looking at the lines: the words on the button, and the message. Empty if there is nothing.
+fn next_ask(proofs: Vec<Proof>) -> (str, str) {
+    let wrong = [one.text.clone() for one in proofs if one.state == "wrong"]
+    if !wrong.is_empty() { return ("Fix it", "This is not right yet:\n\n${listed(wrong)}\n\nCorrect it, and check once more.") }
+    let unsure = [one.text.clone() for one in proofs if one.said]
+    if !unsure.is_empty() {
+        let names = ["", "it", "both", "the three", "the four", "the five", "the six", "the seven", "the eight"]
+        return ("Show ${names[std.num.min(unsure.len(), 8)]}", "Show me what you were not sure about, so that I can decide:\n\n${listed(unsure)}")
+    }
+    if proofs.any({ one => one.state == "open" }) { return ("Test it", "Test what you changed, and tell me what came out.") }
+    ("", "")
+}
+
+priv fn listed(lines: Vec<str>) -> str { std.text.join(["- $line" for line in lines], "\n") }
+
+fn put_proofs(mut turn: TurnView, proofs: Vec<Proof>, at_ms: i64) {
+    let (label, ask) = next_ask(proofs)
+    turn.proofs = proofs.clone()
+    turn.proven_ms = at_ms
+    turn.next_label = label.clone()
+    turn.next_ask = ask.clone()
+}
+
+/// Looks at one thing and says what is there, right or wrong.
+fn look_into(home: Home, check: Check) -> Proof needs { std.sys.Fs, std.sys.Process } {
+    let name = name_of(check.path)
+    let (state, text) = ("wrong", "")
+    let output = ""
+    if check.kind == "files" {
+        let list = std.sys.Fs.list(check.path) catch { std.sys.IoError { .. } => return Proof { state, text: "The folder $name is not there", check: .Some(check.clone()) } }
+        let end = std.text.ascii_lower_str(check.text.replace("*", "").trim())
+        let names = [entry.name.clone() for entry in list if entry.kind == .File && !entry.name.starts_with(".") && std.text.ascii_lower_str(entry.name).ends_with(end)]
+        names.sort()
+        let what = if end.is_empty() { "" } else { "$end " }
+        let has = "There ${if names.len() == 1 { "is" } else { "are" }} ${count_of(names.len(), "${what}file", "${what}files")} in $name"
+        output = clip(std.text.join(names, "\n"), OUTPUT_SHOWN)
+        if check.count is .Some(wanted) { if names.len() == wanted { state = "right"; text = has } else { text = "$has, not $wanted" } } else { state = if names.is_empty() { "wrong" } else { "right" }; text = has }
+        return Proof { state, text, output, check: .Some(check.clone()) }
+    }
+    if !(std.sys.Fs.exists(check.path) ?? false) { return Proof { state, text: "$name is not there", check: .Some(check.clone()) } }
+    if !picture_type(check.path).is_empty() { return Proof { state: "right", text: "$name is there", check: .Some(check.clone()) } }
+    let paper = any_paper(home, check.path) catch { Unread { why } => return Proof { state, text: "$name does not open. $why", check: .Some(check.clone()) } }
+    match check.kind {
+        "text" => {
+            let words = one_line(check.text, 80)
+            let found = !words.is_empty() && paper.pages.any({ page => fold_words(page).0.contains(fold_words(words).0) })
+            state = if found { "right" } else { "wrong" }
+            text = if found { "$name says “$words”" } else { "“$words” is not in $name" }
+        },
+        "rows" | "sum" => {
+            let rows = table_of(paper)
+            let count = if rows.is_empty() { 0 } else { rows.len() - 1 }
+            if rows.is_empty() { text = "There is no table in $name" }
+            else if check.kind == "rows" {
+                let has = "$name has ${count_of(count, "row", "rows")}"
+                if check.count is .Some(wanted) { if count == wanted { state = "right"; text = has } else { text = "$has, not $wanted" } } else { state = "right"; text = has }
+            } else { let (found, line) = sum_line(rows, check, name); state = found.clone(); text = line.clone() }
+        },
+        _ => {
+            state = "right"
+            text = "$name opens"
+            if paper.path.ends_with(".json") && (try std.json.Value.parse(std.text.join(paper.pages, "\n"))) is .Err(_) { state = "wrong"; text = "$name is not valid JSON" }
+            else if paper.paged { text = "$name opens and has ${count_of(paper.pages.len(), "page", "pages")}" }
+            else if paper.kind == "Spreadsheet" || paper.kind == "Table" { let rows = table_of(paper); if rows.len() > 1 { text = "$name opens and has ${count_of(rows.len() - 1, "row", "rows")}" } }
+        },
+    }
+    Proof { state, text, path: check.path.clone(), check: .Some(check.clone()) }
+}
+
+/// Adds up a column. A row for the total does not count, and every other cell has to be a number.
+priv fn sum_line(rows: Vec<Vec<str>>, check: Check, name: str) -> (str, str) {
+    let at: Option<u64> = .None
+    for i in 0..rows[0].len() { if std.text.lower(rows[0][i]) == std.text.lower(check.column.trim()) { at = .Some(i) } }
+    let .Some(column) = at else { return ("wrong", "$name has no column “${one_line(check.column, 60)}”") }
+    let (sum, used, odd): (i64, u64, u64) = (0, 0, 0)
+    for i in 1..rows.len() {
+        let row = rows[i]
+        if column >= row.len() || row[column].is_empty() { continue }
+        if row.any({ cell => is_total(cell) }) { continue }
+        if parse_amount(row[column]) is .Some(amount) { sum += amount; used += 1 } else { odd += 1 }
+    }
+    let what = "“${rows[0][column]}” in $name"
+    if odd > 0 { return ("wrong", "$what has ${count_of(odd, "cell", "cells")} without a number") }
+    let wanted = parse_amount(check.amount)
+    if wanted is .Some(amount) { if amount == sum { return ("right", "$what adds up to ${amount_words(sum)}") }; return ("wrong", "$what adds up to ${amount_words(sum)}, not ${amount_words(amount)}") }
+    ("right", "$what adds up to ${amount_words(sum)} in ${count_of(used, "row", "rows")}")
+}
+
+priv fn is_total(cell: str) -> bool { let word = std.text.lower(cell.trim().replace(":", "")); one_of(["total", "sum", "all", "összesen", "gesamt", "summe"][..], word) }
+
+/// Whether the end of a command says that work is right: tests, builds and the like. Behind a pipe or a second command
+/// its exit code would be that of something else.
+fn proves(command: str) -> bool {
+    if command.contains("|") || command.contains(";") || command.contains("\n") || command.trim().ends_with("&") { return false }
+    let words = std.text.ascii_lower_str(command).replace(":", " ").replace("&&", " ").replace("/", " ").replace("\\", " ").replace("-", " ").split(" ")
+    words.any({ word => one_of(["test", "tests", "pytest", "unittest", "check", "typecheck", "tsc", "lint", "eslint", "ruff", "mypy", "clippy", "vet", "verify", "build", "vitest", "jest"][..], word) })
+}
+
+priv fn is_code(path: str) -> bool {
+    one_of(["blood", "js", "mjs", "ts", "tsx", "jsx", "py", "rs", "go", "java", "kt", "kts", "cs", "cpp", "cc", "c", "h", "hpp", "swift", "rb", "php", "scala", "dart", "vue", "svelte"][..], std.text.ascii_lower_str(std.path.extension(path) ?? ""))
+}
+
+/// The steps with those of the bots that helped, in the order in which they ended up.
+priv fn all_steps(steps: Vec<Step>, mut out: Vec<Step>) { for step in steps { all_steps(step.inner, mut out); out.push(step.clone()) } }
+
+/// The lines for a turn that is over.
+fn prove(home: Home, turn_steps: Vec<Step>) -> Vec<Proof> needs { std.sys.Fs, std.sys.Process } {
+    let steps: Vec<Step> = []
+    all_steps(turn_steps, mut steps)
+    let list: Vec<Proof> = []
+    let changed: Vec<str> = []
+    // Where the last change to code stands.
+    let last: Option<u64> = .None
+    for i in 0..steps.len() {
+        let step = steps[i]
+        if step.failed || step.path.is_empty() { continue }
+        if !changed.contains(step.path) { changed.push(step.path.clone()) }
+        if is_code(step.path) { last = .Some(i) }
+    }
+    let (ran, late): (Vec<str>, bool) = ([], false)
+    for back in 0..steps.len() {
+        let i = steps.len() - 1 - back
+        let step = steps[i]
+        if step.name != "run_command" || step.output == STOPPED || declined(step) is .Some(_) { continue }
+        let fresh = if last is .Some(at) { i > at } else { true }
+        // Any other command may have run the code too. Bloody cannot tell, so it says nothing about that.
+        if fresh { late = true }
+        if ran.contains(step.label) || !proves(step.label) { continue }
+        ran.push(step.label.clone())
+        let shown = "`${one_line(step.label, 60)}`"
+        list.push(Proof { state: if step.failed { "wrong" } else if fresh { "right" } else { "open" }, text: if step.failed { "$shown ended with an error" } else if fresh { "$shown ended without an error" } else { "$shown ran only before the last change" }, output: last_lines(step.output) })
+    }
+    if last is .Some(_) && !late && ran.is_empty() { list.push(Proof { state: "open", text: "Nothing ran the code after the last change" }) }
+    let (asked, unsure): (Vec<Check>, Vec<str>) = ([], [])
+    // Only the last word of a bot about its work counts.
+    for step in steps { if step.name == CHECK_WORK && !step.failed { asked = step.checks.clone(); unsure = step.unsure.clone() } }
+    for path in changed {
+        let plain_file = paper_kind(path).is_empty() && !path.ends_with(".json")
+        if plain_file || !(std.sys.Fs.exists(path) ?? false) { continue }
+        if !asked.any({ check => fold_path(check.path) == fold_path(path) }) && asked.len() < PROOFS_SHOWN { asked.push(Check { kind: "opens", path: path.clone() }) }
+    }
+    for check in asked { let one = look_into(home, check); if !list.any({ old => old.text == one.text }) { list.push(move one) } }
+    for text in unsure { list.push(Proof { state: "open", text: text.clone(), said: true }) }
+    in_order(list)
+}
+
+/// What is wrong comes first, then what is right, then what nobody checked.
+priv fn in_order(list: Vec<Proof>) -> Vec<Proof> {
+    let out: Vec<Proof> = []
+    for state in ["wrong", "right", "open"] { for one in list { if one.state == state { out.push(one.clone()) } } }
+    out
+}
+
+/// The end of an output says how it went.
+priv fn last_lines(text: str) -> str {
+    let clean = text.trim_end()
+    if clean.len() <= 1600 { return clean }
+    let start = clean.floor_char_boundary(clean.len() - 1600)
+    "…${clean[start..clean.len()]}"
+}
+
+/// Looks again at everything in the lines of a turn that Bloody can look at.
+pub fn check_again(home: Home, session: str, turn: i64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let entries = load_entries(home, session)?
+    for view in turn_views(entries, LiveView {}) {
+        if view.at_ms != turn || !view.proofs.any({ one => one.check is .Some(_) }) { continue }
+        let proofs = in_order([if one.check is .Some(check) { look_into(home, check) } else { one.clone() } for one in view.proofs])
+        let now = std.sys.Clock.wall().ns / 1000000
+        append_entries(home, session, [Entry { speaker: .Note, at_ms: now, proven: .Some(Proven { turn, at_ms: now, proofs }) }])?
+        return true
+    }
+    false
+}
+
+/// The tool: a bot names what can be checked, and Bloody looks and tells it what it found.
+priv fn check_work(desk: Desk, input: WorkInput) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front } fails { Refused } {
+    if input.checks.len() > PROOFS_SHOWN || input.not_sure.len() > PROOFS_SHOWN { fail Refused { why: "At most $PROOFS_SHOWN of each." } }
+    let home = if desk.base.root.is_empty() { desk.home.clone() } else { desk.base.clone() }
+    let lines: Vec<str> = []
+    for check in input.checks {
+        let path = permit_read(desk, if check.kind == "files" { "list_files" } else { "read_file" }, desk.full(check.path))?
+        let proof = look_into(home, Check { path, ..check.clone() })
+        lines.push("${proof.state}: ${proof.text}")
+    }
+    let out = std.json.object()
+    out.push("text", text_value(sift_clip(desk, std.text.join(lines, "\n"), OUTPUT_LIMIT, "what stands in the files")))
+    if lines.any({ line => line.starts_with("wrong") }) { out.push("note", text_value("Correct what is wrong and check once more, or tell the person.")) }
+    out.finish()
+}

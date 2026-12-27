@@ -1,6 +1,6 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ago, agoWords, area, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
-import { pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
+import { pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
 import { isShown, shot, shots } from "/shown.js";
@@ -209,7 +209,7 @@ export function passages(all, lead, acts) {
   });
 }
 
-const TOOL = { github_search: "branch", github_read: "branch", github_mine: "branch", github_write: "branch", run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note", held: "shield", told: "up" };
+const TOOL = { github_search: "branch", github_read: "branch", github_mine: "branch", github_write: "branch", run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note", held: "shield", told: "up", check_work: "check" };
 
 function did(one) {
   const no = one.state === "declined", more = no ? "" : one.output.trim(), there = !more && one.path && S.talk?.changed.some((file) => file.path === one.path), open = more && S.unfolded.has(one.id), live = one.state === "live" || one.state === "asks", bad = one.state === "failed";
@@ -301,9 +301,27 @@ function offered({ offer, preview, replaces }) {
 /** The pages that the answer points to, with the numbers that stand in it. */
 const sites = (list) => list.length > 0 && h("div.sites", { key: "sites", role: "group", "aria-label": "Where this comes from" }, list.map((one) => h(one.address ? "a" : "span", { key: one.n, title: one.address, ...(one.address && { href: one.address, target: "_blank", rel: "noopener noreferrer" }) }, h("i", {}, one.n), h("b", {}, one.title), one.site && h("small", {}, one.site))));
 
-/** What the bot could not look at. Bloody noted it itself, so it stands here even if the answer says nothing about it. */
-const missed = (list) => list.length > 0 && h("section.proof", { key: "missed", "aria-label": "Not checked" }, h("h3", {}, "Not checked"), list.map((one) => h("div.proof-row", { key: `${one.kind} ${one.id}` }, icon("dots", 15), h("p", {}, h("b", {}, one.name), h("span", {}, one.problem)),
-  one.kind === "site" && one.address ? h("a.word", { href: one.address, target: "_blank", rel: "noopener noreferrer" }, "Open it") : button({ class: "word", onclick: () => goSettings("connections") }, "Connections"))));
+/** Command words stand in code letters. */
+const marked = (text) => text.split("`").map((part, i) => (i % 2 ? h("code", {}, part) : part));
+const outputBox = (text) => { const lines = text.trim().split("\n"); return h("pre.output", {}, lines.slice(-60).map((line, i) => [i > 0 && "\n", /error|failed|cannot find/i.test(line) ? h("span.del", {}, line) : line])); };
+
+/** What Bloody checked itself after the work, and what nobody checked. The bot cannot tick a line here. */
+function proof(turn, last) {
+  const { proofs, missed } = turn, looked = proofs.filter((one) => one.state !== "open"), left = proofs.filter((one) => one.state === "open");
+  if (!proofs.length && !missed.length) return undefined;
+  const row = (one, i) => {
+    const key = `${turn.id}-proof-${one.state}-${i}`, open = one.output && S.unfolded.has(key);
+    return [h("div.proof-row", { key, class: one.state }, icon(one.state === "right" ? "check" : one.state === "wrong" ? "x" : "dots", 15), h("p", {}, marked(one.text)),
+      one.output ? button({ class: "word", "aria-expanded": String(open), onclick: () => unfold(key) }, open ? "Hide" : "Show") : one.path && button({ class: "word", onclick: () => openProof(one.path) }, "Open it")),
+      open && h("div.proof-output", { key: `${key}-output` }, outputBox(one.output))];
+  };
+  const again = proofs.some((one) => one.check), ask = last && !busy() && turn.next_label, at = S.proving === turn.at_ms;
+  return h("section.proof", { key: "proof", "aria-label": "What was checked" },
+    looked.length > 0 && [h("h3", {}, turn.proven_ms ? `Checked again ${agoWords(turn.proven_ms)}` : "Checked"), looked.map(row)],
+    left.length + missed.length > 0 && [h("h3", {}, "Not checked"), left.map(row), missed.map((one) => h("div.proof-row", { key: `${one.kind} ${one.id}` }, icon("dots", 15), h("p", {}, h("b", {}, one.name), h("span", {}, one.problem)),
+      one.kind === "site" && one.address ? h("a.word", { href: one.address, target: "_blank", rel: "noopener noreferrer" }, "Open it") : button({ class: "word", onclick: () => goSettings("connections") }, "Connections")))],
+    (ask || again) && h("div.acts", {}, ask && small(turn.next_label, () => send(turn.next_ask, []), true), again && h("button.small", { type: "button", disabled: at, onclick: () => checkAgain(turn.at_ms) }, at ? "Checking" : "Check again")));
+}
 
 /** Where the bot begins to read, and what it knows about the rest. */
 function foldRow(fold) {
@@ -324,7 +342,7 @@ function turnView(turn, last) {
       done && turn.took && steps !== "full" && button({ class: "took", "aria-expanded": String(shows), onclick: () => unfold(key) }, turn.took, icon(shows ? "down" : "right", 13)),
       shows && turn.work.length > 0 && h("div.steps", {}, pieces(work)),
       live && !moves && h("div.thinks", {}, turn.work.length ? "Thinks" : `Thinks, ${lasts(S.talk?.began_ms || turn.at_ms)}`),
-      h("div.said", {}, passages(turn.answer, true, done)), done && sites(turn.sites), done && shots(turn.pictures, turn.ended_ms), done && missed(turn.missed), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.plans.map(planned), done && ending(turn, last)));
+      h("div.said", {}, passages(turn.answer, true, done)), done && sites(turn.sites), done && shots(turn.pictures, turn.ended_ms), done && proof(turn, last), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.plans.map(planned), done && ending(turn, last)));
 }
 
 // ---------- A question that waits for the person

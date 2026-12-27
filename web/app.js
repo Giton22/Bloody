@@ -815,6 +815,17 @@ export const readings = async (file) => (await call("/api/do/readings", { bot: S
 export async function openSource(to) {
   try { S.source = (await call("/api/do/source", { bot: S.route.bot, text: to })).source; if (!S.source) complain("This document is no longer kept"); render(); } catch (problem) { complain(problem.message); }
 }
+/** Opens a file that a line below an answer names. */
+export async function openProof(path) {
+  try { S.source = (await call("/api/do/proof", { bot: S.route.bot, session: S.route.id, path })).source; if (!S.source) complain("This file cannot be shown here"); render(); } catch (problem) { complain(problem.message); }
+}
+/** Bloody looks once more at what stands below an answer. */
+export async function checkAgain(turn) {
+  if (S.proving) return;
+  S.proving = turn; render();
+  try { await call("/api/do/check", { bot: S.route.bot, session: S.route.id, turn }); await loadTalk(S.talk?.from); } catch (problem) { complain(problem.message); }
+  S.proving = undefined; render();
+}
 export async function turnPage(by) {
   const at = S.source, page = at ? at.page + by : 0;
   if (page < 1 || page > at.count) return;
