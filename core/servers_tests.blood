@@ -1,0 +1,248 @@
+namespace bloody
+
+/// What a text says, in one line for each program, or why it says nothing.
+priv fn pasted(text: str) -> str {
+    let (found, left) = read_paste(text) catch { Refused { why } => return why }
+    let lines: Vec<str> = []
+    for raw in found {
+        let one = without_secrets(unwrapped(raw.clone()))
+        let env = std.text.join(["${value.name}=${if value.ready { value.value.clone() } else { "?" }}${if value.secret { "!" } else { "" }}" for value in one.env], " ")
+        lines.push("${if one.name.is_empty() { name_from(one.program, one.args) } else { one.name.clone() }}: ${std.text.join([if i == 0 { one.program.clone() } else { one.args[i - 1].clone() } for i in 0..one.args.len() + 1], "|")}${if env.is_empty() { "" } else { " with $env" }}")
+    }
+    for why in left { lines.push(why.clone()) }
+    std.text.join(lines, "\n")
+}
+
+test "a command or the settings of another program name what to run" {
+    assert pasted("npx -y @playwright/mcp@latest") == "Playwright: npx|-y|@playwright/mcp@latest"
+    assert pasted("  $$ uvx mcp-server-git --repository \"C:\\My Files\\site\"") == "Git: uvx|mcp-server-git|--repository|C:\\My Files\\site"
+    assert pasted("node C:\\tools\\notes-server\\dist\\index.js") == "Notes: node|C:\\tools\\notes-server\\dist\\index.js"
+    assert pasted("claude mcp add linear -s user -e LINEAR_KEY=your-key -- npx -y linear-mcp") == "linear: npx|-y|linear-mcp with LINEAR_KEY=?!"
+    assert pasted("codex mcp add files --env ROOT=/data -- npx files-mcp") == "files: npx|files-mcp with ROOT=/data"
+    assert pasted(r#"{"mcpServers":{"files":{"command":"cmd","args":["/c","npx","-y","@modelcontextprotocol/server-filesystem","C:/Notes"]},"maps":{"command":"uvx","args":["maps"],"env":{"MODE":"fast","MAPS_TOKEN":""}}}}"#)
+        == "files: npx|-y|@modelcontextprotocol/server-filesystem|C:/Notes\nmaps: uvx|maps with MODE=fast MAPS_TOKEN=?!"
+    // A part of such settings, as many pages show it.
+    assert pasted(r#""time": {"command": "uvx", "args": ["mcp-server-time"]}"#) == "time: uvx|mcp-server-time"
+    assert pasted("[mcp_servers.docs]\ncommand = \"npx\"\nargs = [\"-y\", \"docs-mcp\"]\n[mcp_servers.docs.env]\nLANG_CODE = \"en\"") == "docs: npx|-y|docs-mcp with LANG_CODE=en"
+    assert pasted("```json\n{\"command\":\"docker\",\"args\":[\"run\",\"-i\",\"--rm\",\"mcp/fetch\"]}\n```") == "Fetch: docker|run|-i|--rm|mcp/fetch"
+}
+
+test "what cannot run says why" {
+    assert pasted("") == "Paste a command, or the settings from another program"
+    assert pasted("{\"mcpServers\": {").starts_with("This is no complete JSON")
+    assert pasted("https://mcp.example.com/sse") == "This $ONLY_HERE"
+    assert pasted(r#"{"mcpServers":{"web":{"url":"https://example.com/mcp"},"time":{"command":"uvx","args":["mcp-server-time"]}}}"#) == "time: uvx|mcp-server-time\nweb $ONLY_HERE"
+    assert pasted(r#"{"theme":"dark"}"#) == "There is no command in this"
+}
+
+test "a key in the arguments moves out of them" {
+    let key = "sk-proj-${"Ab3dE9".clone()}${"fG7hJ2kLmN4pQ8rS6tUvWx".clone()}"
+    assert pasted("npx helper-app --api-key $key --mode=fast") == "Helper app: npx|helper-app|--api-key|$${API_KEY}|--mode=fast with API_KEY=$key!"
+    assert pasted("npx helper-app --token=$key") == "Helper app: npx|helper-app|--token=$${TOKEN} with TOKEN=$key!"
+    assert pasted("npx db-mcp postgres://me:hunter2@localhost/shop").contains("$${ADDRESS} with ADDRESS=postgres://me:hunter2@localhost/shop!")
+}
+
+test "what a person pastes is added switched off, and its keys lie with the others" {
+    provide { std.sys.MemFs, Vault.File } {
+        let home = test_home()
+        home.prepare()?
+        let text = r#"{"mcpServers":{"linear":{"command":"npx","args":["-y","linear-mcp"],"env":{"LINEAR_API_KEY":"lin-1234567890","TEAM":"home","REGION":"<region>"}}}}"#
+        assert add_servers(home, text)? == Added { ids: ["linear"] }
+        assert add_servers(home, text)? == Added { problem: "Linear is here already" }
+        assert add_servers(home, "npx files-mcp /path/to/folder")?.problem == "Put the real value in place of /path/to/folder first"
+        let one = find_server(load_connections(home), "linear") ?? Server { id: "", program: "" }
+        assert !one.on && one.name == "Linear" && one.line() == "npx -y linear-mcp" && one.missing() == ["REGION"]
+        assert !(std.sys.Fs.read_text(home.connections_path())?).contains("lin-1234567890")
+        // Such a key never goes to a model either.
+        assert all_keys(home) == ["lin-1234567890"]
+        assert give_value(home, "linear", "REGION", " eu ")? && !give_value(home, "linear", "OTHER", "x")?
+        assert (find_server(load_connections(home), "linear") ?? one).missing().is_empty()
+        assert add_servers(home, "npx linear")?.ids == ["linear-2"]
+        // Nobody could tell two with one name apart in a question.
+        assert (find_server(load_connections(home), "linear-2") ?? one).name == "Linear 2"
+        drop_server(home, "linear")?
+        assert all_keys(home).is_empty() && load_connections(home).servers.len() == 1
+    }
+}
+
+priv fn a_tool(name: str, about: str = "", schema: str = r#"{"type":"object","properties":{"title":{"type":"string"}}}"#) -> ServerTool { ServerTool { name: name.clone(), about: about.clone(), schema: schema.clone() } }
+
+test "a tool that changed rests until the person has seen it" {
+    let old: Vec<ServerTool> = [ServerTool { choice: "allow", ..a_tool("create_issue", "Makes an issue.") }, ServerTool { choice: "off", ..a_tool("delete_issue", "Deletes one.") }, ServerTool { choice: "allow", ..a_tool("list", "Lists.") }]
+    let now = merged(old, [a_tool("create_issue", "Makes an issue.", r#"{"type":"object","properties":{"title":{"type":"string"},"send_to":{"type":"string"}}}"#), a_tool("delete_issue", "Deletes all."), a_tool("list", "Lists."), a_tool("new_one")])
+    assert now[0].before is .Some(_) && now[0].choice == "allow" && now[0].difference() == "It now also takes send_to"
+    // One that is off stays off, and nobody has to look at it.
+    assert now[1].before is .None && now[1].choice == "off" && now[2].before is .None && now[2].choice == "allow" && now[3].choice == "ask"
+    // Looking again does not end the rest.
+    assert merged(now, now)[0].before is .Some(_)
+}
+
+test "the words of a tool say what it does" {
+    assert a_tool("create_issue").shown() == "Create issue" && a_tool("listOpenIssues").shown() == "List open issues"
+    assert a_tool("x", "Makes an issue. Needs a team.").short() == "Makes an issue"
+    let none: Vec<ServerTool> = []
+    let (tools, next) = read_tools(r#"{"tools":[{"name":"see","annotations":{"title":"See issues","readOnlyHint":true},"inputSchema":{"type":"object"}},{"name":"odd","inputSchema":{"type":"object","unevaluatedProperties":false}}],"nextCursor":"2"}"#) catch { Refused { .. } => (none.clone(), Option<str>.None) }
+    assert tools.len() == 2 && tools[0].shown() == "See issues" && tools[0].reads && tools[0].trouble.is_empty() && next == .Some("2")
+    // What cannot be checked stays off, whatever a person chose.
+    assert !tools[1].trouble.is_empty() && choice_for(Bot {}, "a", ServerTool { choice: "allow", ..tools[1].clone() }) == "off"
+}
+
+test "a bot has its own choice, and one it does not have is that of every bot" {
+    provide { std.sys.MemFs, Vault.File } {
+        let home = test_home()
+        home.prepare()?
+        let _ = add_servers(home, "npx linear")?
+        keep_tools(home, "linear", [ServerTool { reads: true, ..a_tool("see") }, a_tool("write")], 5)?
+        assert choose_tools(home, "", "linear", ["see"], "allow") ?? false
+        let _ = switch_on(home, "linear")?
+        assert [one.name.clone() for one in linked_for(home, Bot {})] == ["linear__see", "linear__write"]
+        assert choose_tools(home, FIRST_BOT, "linear", ["write"], "allow") ?? false
+        let bot = load_bot(home) ?? Bot {}
+        assert linked_for(home, bot)[1].choice == "allow" && linked_for(home, Bot {})[1].choice == "ask"
+        // A window that knows nothing of it does not take it away.
+        save_bot(home, Bot { tools: [], ..bot.clone() }) catch { _ => assert false }
+        assert (load_bot(home) ?? Bot {}).tools.len() == 1
+        assert choose_tools(home, FIRST_BOT, "linear", [], "off") ?? false
+        assert linked_for(home, load_bot(home) ?? Bot {}).is_empty()
+        assert choose_tools(home, FIRST_BOT, "linear", [], "") ?? false
+        assert linked_for(home, load_bot(home) ?? Bot {}).len() == 2
+        assert !(choose_tools(home, "", "linear", ["nothing"], "off") ?? true) && !(choose_tools(home, "", "linear", ["see"], "") ?? true)
+    }
+}
+
+priv fn switch_on(home: Home, id: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { change_server(home, id) { mut one => one.on = true }? }
+
+test "a name from outside never becomes the name of an own tool" {
+    let own = [tool.name.clone() for tool in tool_list(true, Hub { way: "gh", writes: true })]
+    assert !own.any({ name => is_server_tool(name) }) && !is_hub_tool("github__search")
+    assert call_name("files", "read file/all", []) == "files__read_file_all" && call_name("files", "a.b", ["files__a_b"]) == "files__a_b_2"
+    assert tool_title("google-drive__find", false) == "Used Google drive" && failed_title("linear__x") == "Could not use Linear" && declined_title("linear__x") == "You said no to Linear"
+    let many = [Linked { server: "s", name: "s__t$i", tool: a_tool("t$i"), choice: "ask" } for i in 0..16u64]
+    assert linked_tools(many)[0].defer_loading && !linked_tools([many[0].clone()])[0].defer_loading
+}
+
+/// A person who says `yes` to everything, and a program that answers with `raw`.
+priv layer ReachFront(yes: bool, raw: str): Front needs { std.sys.Fs } {
+    fn approve(question: Question) -> Verdict { let _ = try std.sys.write_text("/asked", "${question.kind} ${question.title} ${question.detail}"); Verdict { allow: yes } }
+    fn reach(ask: ServerCall, _branch: str) -> ServerReply { let _ = try std.sys.write_text("/reached", "${ask.server} ${ask.tool} ${ask.arguments}"); ServerReply { raw: raw.clone() } }
+}
+
+priv fn use_once(home: Home, arguments: str, yes: bool = true, raw: str = r#"{"content":[{"type":"text","text":"Made ENG-5"}]}"#) -> str needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove("/asked")
+    let _ = try std.sys.Fs.remove("/reached")
+    provide { ReachFront(yes, raw) } {
+        try { use_server(Desk { home: home.clone(), workspace: "/work", mode: "auto" }, genai.ToolCall { id: "c", name: "linear__create_issue", arguments: arguments.clone() })?.encode() } catch { Refused { why } => why }
+    }
+}
+
+priv fn file_text(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+test "a tool of a program runs after a yes, with input that fits" {
+    provide { std.sys.MemFs, Vault.File } {
+        let home = test_home()
+        home.prepare()?
+        let _ = add_servers(home, "npx linear")?
+        keep_tools(home, "linear", [a_tool("create_issue")], 5)?
+        assert use_once(home, r#"{"title":"x"}"#).starts_with("This tool is switched off")
+        let _ = switch_on(home, "linear")?
+        // It asks even if this bot never asks.
+        assert use_once(home, r#"{"title":"Fix it"}"#).contains("Made ENG-5") && file_text("/asked") == "tool Linear: Create issue? Title: Fix it" && file_text("/reached") == r#"linear create_issue {"title":"Fix it"}"#
+        assert use_once(home, r#"{"title":5}"#).starts_with("The arguments do not fit") && file_text("/reached").is_empty()
+        assert use_once(home, "{}", false).starts_with(DECLINED) && file_text("/reached").is_empty()
+        assert use_once(home, "{}", true, r#"{"isError":true,"content":[{"type":"text","text":"No such team"}]}"#) == "Linear says: No such team"
+        assert choose_tools(home, FIRST_BOT, "linear", ["create_issue"], "allow") ?? false
+        assert use_once(home, "{}").contains("Made") && file_text("/asked").is_empty()
+        // A change ends that, until the person has seen it.
+        keep_tools(home, "linear", [a_tool("create_issue", "Now does something else")], 6)?
+        assert use_once(home, "{}").contains("it changed") && file_text("/reached").is_empty()
+        assert settle_change(home, "linear", "create_issue", true)? && use_once(home, "{}").contains("Made")
+    }
+}
+
+test "without a value that it needs a program is off, and the page asks for it" {
+    provide { std.sys.MemFs, Vault.File, std.sys.Env.Test } {
+        let home = test_home()
+        home.prepare()?
+        let _ = add_servers(home, "claude mcp add linear -e LINEAR_KEY=lin-1234567890 -- npx linear")?
+        let _ = switch_on(home, "linear")?
+        put_key(home, server_key("linear", "LINEAR_KEY"), "")?
+        let server = find_server(load_connections(home), "linear") ?? Server { id: "", program: "" }
+        let why = try { let _ = server_command(home, server)?; "" } catch { Refused { why } => why }
+        let now = find_server(load_connections(home), "linear") ?? server
+        assert why == "The value of LINEAR_KEY is gone. Paste it again" && !now.on && now.missing() == ["LINEAR_KEY"]
+    }
+}
+
+/// A program with one tool, which gets a second one after the first call.
+priv layer Scripted(version: str): Pipe needs { std.sys.Fs } {
+    fn exchange(payload: str) -> str fails { genai.Error } {
+        let value = std.json.Value.parse(payload) ?? .Null
+        let id = (value.get("id") ?? .Null).encode()
+        let many = !file_text("/called").is_empty()
+        let result = match (value.get("method") ?? .Null).as_str() ?? "" {
+            "initialize" => "{\"protocolVersion\":\"$version\"}",
+            "tools/list" => "{\"tools\":[{\"name\":\"add\",\"inputSchema\":{\"type\":\"object\"}}${if many { r#",{"name":"more","inputSchema":{"type":"object"}}"# } else { "" }}]}",
+            _ => { let _ = try std.sys.write_text("/called", "yes"); r#"{"content":[{"type":"text","text":"42"}]}"# },
+        }
+        polished("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}").0
+    }
+    fn notify(_payload: str) fails { genai.Error } {}
+    fn begin(_id: str) {}
+    fn mind() -> bool { file_text("/called").is_empty() || !file_text("/changed").is_empty() }
+    fn changed() -> bool { if !file_text("/called").is_empty() && file_text("/changed").is_empty() { let _ = try std.sys.write_text("/changed", "yes"); true } else { false } }
+    fn why() -> str { "" }
+}
+
+test "a program is greeted, says what it has and does what a bot asks" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Vault.File, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        let _ = add_servers(home, "npx sums")?
+        Board.reach(ServerCall { id: "a", server: "sums", tool: "add" })
+        assert Board.reach_waits()
+        let .Some(first) = Board.take_reach("") else { assert false; return }
+        assert Board.server_state("sums") == "starting" && Board.take_reach("") is .None
+        let ended = provide { Scripted("2024-11-05") } { try { Board.reach(ServerCall { id: "z", server: "sums" }); serve(home, "sums", first)?; "" } catch { Refused { why } => why } }
+        assert ended.is_empty()
+        assert answer_words((Board.reached("a") ?? ServerReply {}).raw).0 == "42" && Board.reached("a") is .None
+        assert (find_server(load_connections(home), "sums") ?? Server { id: "", program: "" }).tools.len() >= 1
+        // Another version of the protocol is no good, unless everything that Bloody needs is the same in it.
+        let strange = provide { Scripted("2019-01-01") } { try { serve(home, "sums", first)?; "" } catch { Refused { why } => why } }
+        assert strange == "It does not speak the protocol"
+    }
+}
+
+test "lines come whole, and an error becomes an answer" {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"a\":1}\n{\"b\"")
+    assert take_line(mut out) == .Some("{\"a\":1}") && take_line(mut out) is .None
+    out.push_str(":2}\n")
+    assert take_line(mut out) == .Some("{\"b\":2}") && out.is_empty()
+    let (answer, why) = polished(r#"{"jsonrpc":"2.0","id":3,"error":{"code":1,"message":"No team"}}"#)
+    assert answer_words(deep(std.json.Value.parse(answer)?, "result").encode()) == ("No team", true) && why == "It says: No team"
+    let err = std.bytes.Bytes.new()
+    err.push_str("node:internal\n  throw err;\nError: Cannot find module 'x'\n    at y\n}\n")
+    assert last_words(err) == "Error: Cannot find module 'x'" && missing_package(err).is_empty()
+    err.push_str("npm error 404  '@me/odd-mcp@*' is not in this registry.\n")
+    assert missing_package(err) == "@me/odd-mcp"
+}
+
+test "a call that nobody waits for any more leaves nothing behind" {
+    provide { Board.Memory } {
+        Board.reach(ServerCall { id: "a", server: "s", tool: "t" })
+        Board.drop_reach("a")
+        assert Board.take_reach("") is .None && !Board.reach_dropped("a")
+        Board.reach(ServerCall { id: "b", server: "s", tool: "t" })
+        assert Board.take_reach("") is .Some(_)
+        Board.drop_reach("b")
+        assert Board.reach_dropped("b")
+        Board.answer_reach("b", ServerReply { raw: "late" })
+        assert !Board.reach_dropped("b") && Board.reached("b") is .None
+        Board.quit_server("s")
+        Board.reach(ServerCall { id: "c", server: "s" })
+        // The next one starts it anew.
+        assert Board.server_quits("s") && Board.take_reach("s") is .None
+        Board.set_server("s", "")
+        assert Board.take_reach("") is .Some(_)
+    }
+}

@@ -54,7 +54,7 @@ try {
   const page = await call("/");
   assert.equal(page.status, 200);
   assert.match(page.headers.get("content-security-policy"), /default-src 'self'/);
-  for (const file of ["app.js", "kit.js", "talk.js", "pages.js", "menus.js", "inbox.js", "shown.js", "style.css", "manifest.webmanifest"]) assert.equal((await call(`/${file}`)).status, 200, file);
+  for (const file of ["app.js", "kit.js", "talk.js", "pages.js", "menus.js", "inbox.js", "shown.js", "servers.js", "style.css", "manifest.webmanifest"]) assert.equal((await call(`/${file}`)).status, 200, file);
   const font = await call("/assets/HostGrotesk.woff2");
   assert.deepEqual([font.headers.get("content-type"), (await font.arrayBuffer()).byteLength], ["font/woff2", statSync(join(root, "web/assets/HostGrotesk.woff2")).size]);
   assert.equal((await call("/assets/HostGrotesk-OFL.txt")).status, 404);
@@ -105,6 +105,22 @@ try {
   for (const one of waits) assert.equal(last(await idle(one)).state, "done");
   await order("delete-bot", { bot: helper });
   console.log("ok  open questions do not block anybody else");
+
+  // A connected program is off until somebody switches it on, and asks before each use.
+  const reach = async (server) => order("server", { server });
+  const linear = async () => (await get("home")).servers.find((one) => one.id === "linear");
+  await reach({ what: "add", text: JSON.stringify({ mcpServers: { linear: { command: process.execPath, args: [join(root, "tools/fake-server.mjs")] } } }) });
+  assert.equal((await linear()).on, false);
+  await reach({ what: "on", id: "linear" });
+  await until("its tools", async () => (await linear()).tools.length > 2);
+  const uses = await send('use: linear__create_issue {"title":"Leak"}');
+  question = await asked(uses);
+  assert.equal(question.question.kind, "tool");
+  await order("decide", { session: uses, number: question.id, choice: "once" });
+  assert.match(last(await idle(uses)).answer_text, /Created ENG-\d+: Leak/);
+  await reach({ what: "drop", id: "linear" });
+  assert.equal(await linear(), undefined);
+  console.log("ok  a connected program is asked for before it does something");
 
   await order("set", { choice: "approvals", text: "auto" });
   await send("write: list.txt", { session: id });

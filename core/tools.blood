@@ -25,7 +25,7 @@ pub fn Way.near(way: Way) -> bool { way.choice == "one" || way.choice == "anothe
 pub struct Question {
     pub tool: str,
     /// "run" for a command, "change" for a file in the folder, "delete" for files that go, "outside" for what is
-    /// not in the folder, "site" for the web, "github" for a text that goes there, "key" for a key on its way to a
+    /// not in the folder, "site" for the web, "github" for a text that goes there, "tool" for one of a connected program, "key" for a key on its way to a
     /// model, "limit" when a task used what it may, "stuck" when the same thing failed too often, "other" for the rest.
     pub kind: str = "other",
     /// The question itself, such as "Run this command?".
@@ -60,6 +60,9 @@ pub struct Question {
     /// The folder that the way "place" gives to the bot with the ID `asker`.
     pub place: str = "",
     pub asker: str = "",
+    /// The connected program and its tool that the way "tool" allows to the bot with the ID `asker`.
+    pub server: str = "",
+    pub server_tool: str = "",
     /// What to say once it is done, such as "Renamed 12 files".
     pub past: str = "",
     /// The bot that asks, if it helps another one.
@@ -114,6 +117,8 @@ pub shareable service Front {
     /// What the person said about a key on its way to a provider, if somebody asked. An earlier "no" does not count for `fresh`.
     fn key_ruling(_mark: str, _to: str, _fresh: bool) -> Option<bool> { .None }
     fn rule_key(_mark: str, _to: str, _yes: bool) {}
+    /// Lets a connected program do something, and waits for it.
+    fn reach(_ask: ServerCall, _branch: str) -> ServerReply { ServerReply { why: "It does not run." } }
 }
 
 /// Work that one bot gives another.
@@ -144,6 +149,8 @@ pub struct Desk {
     pub given: Vec<str> = [],
     /// The way to GitHub, if the bot may use it.
     pub hub: Hub = Hub {},
+    /// The tools of connected programs that the bot has.
+    pub linked: Vec<Linked> = [],
     /// The session that the changes belong to, and the home of the bot it was opened with.
     pub session: str = "",
     pub base: Home = Home { root: "" },
@@ -204,7 +211,7 @@ priv struct Refused { why: str }
 priv const WHY: str = r#""why":{"type":"string","description":"One short sentence for the person, in the language they write in: why, and what cannot be undone"}"#
 
 /// The tools of a bot. Only the bot that a person talks to can ask others for help.
-pub fn tool_list(others: bool, hub: Hub = Hub {}) -> Vec<genai.Tool> {
+pub fn tool_list(others: bool, hub: Hub = Hub {}, linked: Vec<Linked> = []) -> Vec<genai.Tool> {
     let tools: Vec<genai.Tool> = [
         genai.Tool {
             name: "list_files", description: "List a folder. Folder names end with a slash.",
@@ -294,6 +301,7 @@ pub fn tool_list(others: bool, hub: Hub = Hub {}) -> Vec<genai.Tool> {
         })
     }
     for tool in hub_tools(hub) { tools.push(tool.clone()) }
+    for tool in linked_tools(linked) { tools.push(tool.clone()) }
     tools
 }
 
@@ -379,7 +387,7 @@ priv fn ask_first(desk: Desk, move question: Question) -> Verdict needs { std.sy
         else if question.kind == "change" { "This bot asks before every change" }
         else if question.kind == "delete" { "This bot asks before it deletes anything" }
         else { "" }
-    question.folder = if question.kind == "site" || question.kind == "github" || question.kind == "outside" { "" } else { desk.workspace.clone() }
+    question.folder = if question.kind == "site" || question.kind == "github" || question.kind == "tool" || question.kind == "outside" { "" } else { desk.workspace.clone() }
     question.bot = desk.helper.clone()
     question.branch = desk.branch.clone()
     question.step = desk.step.clone()
@@ -766,8 +774,9 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
     needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front, Others } fails { Refused }
 {
     // What a search or an address holds goes to somebody else than the model.
-    if (call.name == "search_web" || call.name == "read_pages" || is_hub_tool(call.name)) && find_keys(call.arguments, desk.secrets).any({ leak => leak.own || leak.kind != "password" }) { fail Refused { why: "This holds what looks like a key, and a key does not belong on the web. Leave it out." } }
+    if (call.name == "search_web" || call.name == "read_pages" || is_hub_tool(call.name) || is_server_tool(call.name)) && find_keys(call.arguments, desk.secrets).any({ leak => leak.own || leak.kind != "password" }) { fail Refused { why: "This holds what looks like a key, and a key does not belong on the web. Leave it out." } }
     if desk.terms.brief && one_of(SAVING[..], call.name) { fail Refused { why: "The person wants to keep nothing of this session, so nothing is saved." } }
+    if is_server_tool(call.name) { return use_server(desk, call)? }
     match call.name {
         "github_search" | "github_read" | "github_mine" | "github_write" => hub_step(desk, call)?,
         "list_files" => list_files(desk, read_input<PathInput>(call)?)?,
@@ -848,6 +857,7 @@ pub fn call_label(call: genai.ToolCall, workspace: str) -> str {
     if call.name == "delete_files" || call.name == "move_files" || call.name == "photo_details" { return list_label(call, workspace) }
     if call.name == "read_pages" { return pages_label(call) }
     if is_hub_tool(call.name) { return hub_label(call) }
+    if is_server_tool(call.name) { return server_label(call) }
     let input = std.json.Value.parse(call.arguments) catch { std.json.Bad { .. } => return "" }
     for key in ["command", "path", "name", "title", "query", "text"] {
         let .Some(value) = input.get_view(key) else { continue }

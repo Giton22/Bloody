@@ -1,0 +1,355 @@
+/// Runs the programs that give the bots more tools, and talks to them over their standard input and output. A few
+/// workers do that, because a turn ends and a program with a browser or a login in it should go on.
+namespace bloody
+
+/// Something that a connected program is asked for. Without a `tool` it only says what it has.
+pub struct ServerCall {
+    pub id: str,
+    pub server: str,
+    pub tool: str = "",
+    pub arguments: str = "{}",
+}
+
+/// What came of it: the raw answer, or one sentence about why there is none.
+pub struct ServerReply { pub raw: str = "", pub why: str = "", pub stopped: bool = false }
+
+/// How many of these programs run at once, how long one waits for more to do, and how long it may take for an answer.
+priv const PIPES: u64 = 6
+priv const IDLE_S: i64 = 300
+priv const ANSWER_S: i64 = 180
+priv const LONGEST_LINE: u64 = 12000000
+
+/// The version that the library speaks, and older ones in which everything that Bloody uses looks the same.
+priv const SPEAKS: str = "2025-11-25"
+priv const OLDER: [str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"]
+
+/// A program that runs. Tests answer in its place.
+priv service Pipe {
+    /// Sends one request and returns the line that answers it.
+    fn exchange(payload: str) -> str fails { genai.Error }
+    fn notify(payload: str) fails { genai.Error }
+    /// The one that is worked on, so that it can be given up.
+    fn begin(id: str)
+    /// Reads what it says by itself. False if it ended.
+    fn mind() -> bool
+    /// Whether it has other tools than before. True once for each time.
+    fn changed() -> bool
+    /// Why the last thing did not work, in one sentence.
+    fn why() -> str
+}
+
+priv linear struct Piped {
+    child: std.sys.IoChild,
+    out: std.bytes.Bytes,
+    err: std.bytes.Bytes,
+    current: str,
+    why: str,
+    changed: bool,
+    ended: bool,
+}
+
+priv fn hold_pipe(move child: std.sys.IoChild) -> std.sync.Mutex<Piped> {
+    std.sync.Mutex.new(Piped { child, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), current: "", why: "", changed: false, ended: false })
+}
+
+priv fn end_pipe(move state: std.sync.Mutex<Piped>) needs { std.sys.Process } {
+    let Piped { child, .. } = std.sync.Mutex.into_inner(move state)
+    child.abort()
+}
+
+priv layer Pipe.Child(move child: std.sys.IoChild, server: str): Pipe needs { std.sys.Process, std.sys.Clock, Board } {
+    let state: std.sync.Mutex<Piped> = hold_pipe(move child)
+    defer end_pipe(move state)
+
+    fn exchange(payload: str) -> str fails { genai.Error } { state.with { mut s => ask_child(mut s, server, payload)? } }
+    fn notify(payload: str) fails { genai.Error } { state.with { mut s => tell_child(mut s, payload)? } }
+    fn begin(id: str) { state.with { mut s => { s.current = id.clone(); s.why = "" } } }
+    fn mind() -> bool { state.with { mut s => { let _ = hear_child(mut s, "", 40); !s.ended } } }
+    fn changed() -> bool { state.with { mut s => std.mem.replace(mut s.changed, false) } }
+    fn why() -> str { state.with { mut s => s.why.clone() } }
+}
+
+/// The library speaks through the same pipe.
+priv layer OverPipe: genai.MCPTransport needs { Pipe } {
+    fn exchange(payload: str) -> str fails { genai.Error } { Pipe.exchange(payload)? }
+    fn notify(payload: str) fails { genai.Error } { Pipe.notify(payload)? }
+}
+
+priv fn tell_child(mut s: Piped, text: str) fails { genai.Error } {
+    s.child.write_all(std.bytes.of_str("$text\n")) catch { _ => { s.ended = true; if s.why.is_empty() { s.why = "It stopped" }; fail .TransportFailed(.None) } }
+}
+
+/// The last line that a program wrote about itself, which often says what is wrong.
+priv fn last_words(err: std.bytes.Bytes) -> str {
+    let lines = [line.trim() for line in std.text.from_utf8_lossy(err.view_of()).lines() if !line.trim().is_empty()]
+    // Below an error of Node stands only where it happened.
+    for line in lines { if line.contains("Error: ") || line.starts_with("error: ") || line.starts_with("npm error") { return one_line(plain(line), 240) } }
+    if lines.is_empty() { "" } else { one_line(plain(lines[lines.len() - 1]), 240) }
+}
+
+/// The package that npm or uv looked for in vain, or "".
+priv fn missing_package(err: std.bytes.Bytes) -> str {
+    for line in std.text.from_utf8_lossy(err.view_of()).lines() {
+        if !(line.contains("is not in this registry") || line.contains("was not found in the package registry")) { continue }
+        let words = line.replace("`", "'").split("'")
+        for word in words { if !word.contains(" ") && !word.is_empty() { let at = word.rfind("@") ?? 0; return if at > 0 { word[0..at].clone() } else { word.clone() } } }
+        for word in line.split(" ") { if word.contains("@") { let at = word.rfind("@") ?? 0; if at > 0 { return word[0..at].clone() } } }
+        let words = line.trim().split(" ")
+        for i in 0..words.len() { if words[i] == "was" && i > 0 { return words[i - 1].clone() } }
+    }
+    ""
+}
+
+/// Reads for a moment. Returns the answer to the request `id`, and deals with everything else that comes.
+priv fn hear_child(mut s: Piped, id: str, wait_ms: u64) -> Option<str> {
+    loop {
+        if take_line(mut s.out) is .Some(line) {
+            let value = std.json.Value.parse(line) catch { std.json.Bad { .. } => continue }
+            let own = if value.get_view("id") is .Some(one) { one.encode() } else { "" }
+            if (value.get("method") ?? .Null).as_str() is .Some(method) {
+                if own.is_empty() { if method == "notifications/tools/list_changed" { s.changed = true } }
+                else {
+                    let answer = if method == "ping" { "\"result\":{}" } else { "\"error\":{\"code\":-32601,\"message\":\"Not supported\"}" }
+                    let _ = try tell_child(mut s, "{\"jsonrpc\":\"2.0\",\"id\":$own,$answer}")
+                }
+                continue
+            }
+            if !id.is_empty() && own == id { return .Some(line.clone()) }
+            continue
+        }
+        break
+    }
+    if s.ended { return .None }
+    let got = s.child.read_stdout_within(mut s.out, wait_ms * 1000000) catch { std.sys.IoError { kind, .. } => if kind == .TimedOut { 1 } else { 0 } }
+    if got == 0 || s.out.len() > LONGEST_LINE { s.ended = true }
+    let _ = try s.child.read_stderr_within(mut s.err, if s.ended { 300000000 } else { 1000000 })
+    if s.err.len() > 20000 && !s.ended { let text = std.text.from_utf8_lossy(s.err.view_of()); let from = text.floor_char_boundary(text.len() - 4000); s.err.clear(); s.err.push_str(text[from..text.len()]) }
+    .None
+}
+
+/// The next whole line, taken out of what was read.
+priv fn take_line(mut out: std.bytes.Bytes) -> Option<str> {
+    let all = out.view_of()
+    let end: Option<u64> = .None
+    for i in 0..all.len() { if all[i] == '\n' { end = .Some(i); break } }
+    let .Some(at) = end else { return .None }
+    let line = std.text.from_utf8_lossy(all[0..at])
+    let rest = std.bytes.Bytes.with_capacity(all.len() - at)
+    rest.push_bytes(all[at + 1..all.len()])
+    out = move rest
+    .Some(line)
+}
+
+priv fn ask_child(mut s: Piped, server: str, payload: str) -> str needs { std.sys.Clock, Board } fails { genai.Error } {
+    let id = ((std.json.Value.parse(payload) ?? .Null).get("id") ?? .Null).encode()
+    tell_child(mut s, payload)?
+    let until = std.sys.Clock.wall().ns / 1000000000 + ANSWER_S
+    loop {
+        if hear_child(mut s, id, 40) is .Some(line) { let (answer, why) = polished(line); if !why.is_empty() { s.why = why }; return answer }
+        if s.ended {
+            let said = last_words(s.err)
+            let gone = missing_package(s.err)
+            s.why = if !gone.is_empty() { "There is no package named $gone" } else if said.is_empty() { "It stopped" } else { "It stopped. Its last words: $said" }
+            fail .TransportFailed(.None)
+        }
+        let late = std.sys.Clock.wall().ns / 1000000000 > until
+        if !late && !Board.reach_dropped(s.current) && !Board.server_quits(server) && !Board.closing() { continue }
+        let _ = try tell_child(mut s, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id}}")
+        if late { s.why = "It does not answer"; fail .Timeout }
+        fail .Cancelled
+    }
+}
+
+/// An answer the way the library takes it, and what is wrong with it. An error becomes the answer of a tool that failed, so that its words reach the bot.
+priv fn polished(line: str) -> (str, str) {
+    let value = std.json.Value.parse(line) ?? .Null
+    let id = (value.get("id") ?? .Null).encode()
+    if value.get_view("error") is .Some(_) {
+        let said = one_line(plain(deep(value, "error.message").as_str() ?? "It has an error"), 600)
+        return ("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":${text_value(said).encode()}}]}}", "It says: $said")
+    }
+    let .Some(version) = deep(value, "result.protocolVersion").as_str() else { return (line.clone(), "") }
+    if version == SPEAKS { return (line.clone(), "") }
+    if !one_of(OLDER[..], version) { return (line.clone(), "It speaks a version of the protocol that Bloody does not know: ${one_line(plain(version), 40)}") }
+    ("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"$SPEAKS\"}}", "")
+}
+
+// ---------- The start
+
+/// Where Windows finds a program that has only a name.
+priv fn on_path(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let ends = if name.contains(".") { ["", ".exe", ".cmd", ".bat"] } else { [".exe", ".cmd", ".bat", ".com"] }
+    for folder in (std.sys.Env.var("PATH") ?? std.sys.Env.var("Path") ?? "").split(";") {
+        let clean = forward(folder.trim())
+        if clean.is_empty() || !is_full(clean) { continue }
+        for end in ends { let path = std.path.join(clean, "$name$end"); if std.sys.Fs.exists(path) ?? false { return path } }
+    }
+    ""
+}
+
+/// The command for a program and its arguments. Windows cannot start a script by itself, and its shell would read some
+/// letters in the arguments as orders, so those are refused.
+priv fn started(program: str, args: Vec<str>) -> std.sys.Command needs { std.sys.Fs, std.sys.Env } fails { Refused } {
+    let bare = !program.contains("/") && !program.contains("\\")
+    if !(std.os.target() is .Windows) { let cmd = std.sys.command(program); cmd.args = args.clone(); return cmd }
+    let path = if bare { on_path(program) } else { forward(program) }
+    let low = std.text.ascii_lower_str(program)
+    if path.is_empty() || !(std.sys.Fs.exists(path) ?? false) {
+        fail Refused { why: "There is no program named $program on this computer${match low { "npx" | "node" | "npm" => ". It comes with Node.js", "uvx" | "uv" => ". It comes with uv", "docker" => ". It comes with Docker Desktop", _ => "" }}" }
+    }
+    let kind = std.text.ascii_lower_str(path)
+    if !kind.ends_with(".cmd") && !kind.ends_with(".bat") { let cmd = std.sys.command(path); cmd.args = args.clone(); return cmd }
+    let folder = std.path.parent(path) ?? ""
+    let script = "$folder/node_modules/npm/bin/${if low == "npm" { "npm" } else { "npx" }}-cli.js"
+    if (low == "npx" || low == "npm" || low == "npx.cmd") && (std.sys.Fs.exists(script) ?? false) {
+        let node = if std.sys.Fs.exists("$folder/node.exe") ?? false { "$folder/node.exe" } else { on_path("node") }
+        if !node.is_empty() {
+            let cmd = std.sys.command(node)
+            cmd.args = [move script]
+            for arg in args { cmd.args.push(arg.clone()) }
+            return cmd
+        }
+    }
+    let line = "\"${path.replace("/", "\\")}\""
+    for arg in args {
+        for bad in ["\"", "%", "&", "|", "<", ">", "^", "!", "\n", "\r"] { if arg.contains(bad) { fail Refused { why: "Windows would read a part of this as an order: ${one_line(arg, 80)}" } } }
+        line.push(" \"$arg\"")
+    }
+    let cmd = std.sys.command("cmd.exe")
+    cmd.raw_win_args = .Some(" /d /s /c \"$line\"")
+    cmd
+}
+
+/// Without a value that it needs it cannot run, and only one that is off shows the field for it.
+priv fn switch_off_without(home: Home, id: str, name: str) needs { std.sys.Fs } {
+    let _ = try change_server(home, id) { mut server =>
+        server.on = false
+        server.env = [EnvValue { ready: one.ready && one.name != name, ..one.clone() } for one in server.env]
+    }
+}
+
+/// Everything that a program gets to start. Of the surroundings of Bloody it gets nothing that looks like a key.
+priv fn server_command(home: Home, server: Server) -> std.sys.Command needs { std.sys.Fs, std.sys.Env, Vault } fails { Refused } {
+    let missing = server.missing()
+    if !missing.is_empty() { fail Refused { why: "It still needs ${std.text.join(missing, " and ")}" } }
+    let own: Vec<(str, str)> = []
+    for one in server.env {
+        let value = if one.secret { get_key(home, server_key(server.id, one.name)) ?? "" } else { one.value.clone() }
+        if value.is_empty() { switch_off_without(home, server.id, one.name); fail Refused { why: "The value of ${one.name} is gone. Paste it again" } }
+        own.push((one.name.clone(), value))
+    }
+    let args: Vec<str> = []
+    for arg in server.args { let full = arg.clone(); for one in own { full = full.replace("$${${one.0}}", one.1) }; args.push(full) }
+    let cmd = started(server.program, args)?
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let name = pair.0.clone()
+        if (secret_name(name) && name != "SSH_AUTH_SOCK") || secret_value(pair.1) || own.any({ one => std.text.ascii_lower_str(one.0) == std.text.ascii_lower_str(name) }) { continue }
+        env.push("$name=${pair.1}")
+    }
+    for one in own { env.push("${one.0}=${one.1}") }
+    cmd.env = .Some(env)
+    cmd.cwd = if server.folder.is_empty() { "${home.root}/servers/${server.id}" } else { server.folder.clone() }
+    if server.folder.is_empty() { std.sys.Fs.make_dir_all(cmd.cwd) catch { std.sys.IoError { path, .. } => fail Refused { why: "Could not write $path" } } }
+    else if !(std.sys.Fs.exists(server.folder) ?? false) { fail Refused { why: "The folder ${server.folder} is not there" } }
+    cmd
+}
+
+// ---------- The workers
+
+/// Runs one program after another until the board closes.
+priv fn mind_servers(home: Home) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Board, Vault } {
+    while !Board.closing() {
+        if Board.take_reach("") is .Some(first) {
+            let why = try { run_server(home, first)?; "" } catch { Refused { why } => why }
+            if !why.is_empty() {
+                keep_problem(home, first.server, why)
+                Board.answer_reach(first.id, ServerReply { why: "$why." })
+            }
+            Board.set_server(first.server, "")
+            Board.touch()
+        } else { std.sys.Clock.sleep(std.time.millis(60)) }
+    }
+}
+
+/// Starts one and stays with it. It fails with one sentence, without a full stop, if that did not work.
+priv fn run_server(home: Home, first: ServerCall) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Board, Vault } fails { Refused } {
+    let .Some(server) = find_server(load_connections(home), first.server) else { fail Refused { why: "This connection is gone" } }
+    if !server.on { fail Refused { why: "It is switched off" } }
+    let command = server_command(home, server)?
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => fail Refused { why: "${server.program} did not start" } }
+    provide { Pipe.Child(move child, server.id.clone()) } { serve(home, server.id, first)? }
+}
+
+/// Greets a program, asks what it has, and then does what comes until nothing came for a while.
+priv fn serve(home: Home, id: str, first: ServerCall) needs { std.sys.Fs, std.sys.Clock, Board, Pipe } fails { Refused } {
+    provide { OverPipe } {
+        Pipe.begin(first.id)
+        let client = genai.MCPClient.connect() catch { e => fail pipe_trouble(e) }
+        look_again(home, id, mut client)?
+        Board.set_server(id, "running")
+        Board.touch()
+        let next: Option<ServerCall> = .Some(first.clone())
+        let since = std.sys.Clock.wall().ns / 1000000000
+        while !Board.closing() && !Board.server_quits(id) {
+            if next is .Some(ask) {
+                do_reach(home, id, mut client, ask)
+                since = std.sys.Clock.wall().ns / 1000000000
+            } else {
+                if !Pipe.mind() { break }
+                if Pipe.changed() { look_again(home, id, mut client) catch { Refused { .. } => break }; Board.touch() }
+                let idle = std.sys.Clock.wall().ns / 1000000000 - since
+                if idle > IDLE_S || (idle > 2 && Board.reach_waits()) { break }
+            }
+            next = Board.take_reach(id)
+        }
+    }
+}
+
+priv fn pipe_trouble(e: genai.Error) -> Refused needs { Pipe } {
+    let why = Pipe.why()
+    Refused { why: if !why.is_empty() { why } else if e == genai.Error.Cancelled { STOPPED.clone() } else { "It does not speak the protocol" } }
+}
+
+/// Asks for all tools, page by page, and keeps them.
+priv fn look_again(home: Home, id: str, mut client: genai.MCPClient) needs { std.sys.Fs, std.sys.Clock, Pipe, genai.MCPTransport } fails { Refused } {
+    let found: Vec<ServerTool> = []
+    let cursor: Option<str> = .None
+    for _ in 0..40 {
+        let page = client.list(cursor) catch { e => fail pipe_trouble(e) }
+        let (tools, next) = read_tools(page)?
+        for tool in tools { if found.len() < 400 { found.push(tool.clone()) } }
+        if next is .None { break }
+        cursor = next
+    }
+    keep_tools(home, id, found, std.sys.Clock.wall().ns / 1000000) catch { std.sys.IoError { path, .. } => fail Refused { why: "Could not write $path" } }
+}
+
+priv fn do_reach(home: Home, id: str, mut client: genai.MCPClient, ask: ServerCall) needs { std.sys.Fs, std.sys.Clock, Board, Pipe, genai.MCPTransport } {
+    if ask.tool.is_empty() { Board.answer_reach(ask.id, ServerReply {}); return }
+    // A change that the program told of counts before the call.
+    if Pipe.changed() { let _ = try look_again(home, id, mut client) }
+    let resting = if find_server(load_connections(home), id) is .Some(server) { !server.tools.any({ tool => tool.name == ask.tool && tool.before is .None }) } else { true }
+    if resting { Board.answer_reach(ask.id, ServerReply { why: "The tool changed just now, and the person has to look at it first." }); Board.touch(); return }
+    Pipe.begin(ask.id)
+    let back = try { ServerReply { raw: client.call(ask.tool, ask.arguments)? } } catch {
+        genai.Error.Cancelled => ServerReply { stopped: true },
+        e => ServerReply { why: "${pipe_trouble(e).why}." },
+    }
+    Board.answer_reach(ask.id, back)
+}
+
+/// Starts a program that is on and asks what it has, without waiting for it.
+pub fn look_at_server(id: str) needs { Board, std.sys.Clock } {
+    if Board.server_state(id).is_empty() { Board.reach(ServerCall { id: "look-$id-${std.sys.Clock.wall().ns}", server: id.clone() }) }
+}
+
+/// Switches one on or off. It starts at once, so that the person sees whether it works. Returns one sentence if it cannot.
+pub fn switch_server(home: Home, id: str, on: bool) -> str needs { std.sys.Fs, std.sys.Clock, Board } fails { std.sys.IoError } {
+    let .Some(server) = find_server(load_connections(home), id) else { return "This connection is gone" }
+    let missing = server.missing()
+    if on && !missing.is_empty() { return "It still needs ${std.text.join(missing, " and ")}" }
+    let _ = change_server(home, id) { mut one => { one.on = on; one.problem = "" } }?
+    if on { look_at_server(id) } else { Board.quit_server(id) }
+    ""
+}

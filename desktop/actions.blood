@@ -138,6 +138,7 @@ pub fn load_bot_page(mut s: State) needs { std.sys.Fs, bloody.Board } {
     s.job_runs = [bloody.last_run(s.own(), job) for job in s.jobs]
     let bot = s.open_bot()
     s.hub.state.link = bloody.load_connections(s.home).github
+    load_servers(mut s)
     s.place_notes = [bloody.place_note(s.home, bot.name, place.folder) for place in bot.places]
     s.skills = bloody.list_skills(s.home) ?? []
     s.soul_text = bloody.soul_text(s.own()) ?? ""
@@ -162,7 +163,8 @@ pub fn got_hub(mut s: State, next: bloody.HubState, problem: str) needs { bloody
     touch(mut s)
 }
 
-priv fn load_settings(mut s: State) needs { std.sys.Fs, std.sys.Env, bloody.Vault } {
+priv fn load_settings(mut s: State) needs { std.sys.Fs, std.sys.Env, bloody.Board, bloody.Vault } {
+    load_servers(mut s)
     s.rules = bloody.load_rules(s.home) ?? []
     s.user_notes = bloody.list_notes(s.home, .User) ?? []
     s.work_notes = bloody.list_notes(s.home, .Work) ?? []
@@ -614,6 +616,7 @@ priv fn edit(mut s: State, spot: Spot, event: AreaEvent, mut cmds: ui.Cmds<Msg>)
         .Soul => if s.soul is .Some(open) { let area = open.clone(); let need = area.take(event, now); s.soul = .Some(move area); need } else { Need.Nothing },
         .Draft => if s.draft is .Some(open) { let draft = open.clone(); let need = draft.soul.take(event, now); s.draft = .Some(move draft); need } else { Need.Nothing },
         .Skill => if s.skill is .Some(open) { let edit = open.clone(); edit.problem = ""; let need = edit.body.take(event, now); s.skill = .Some(move edit); need } else { Need.Nothing },
+        .Paste => set_paste(mut s, event, now),
         .Errand => if s.job is .Some(open) { let job = open.clone(); let need = job.text.take(event, now); s.job = .Some(move job); need } else { Need.Nothing },
     }
     if event is .Point { x, y, clicks, extend } { s.wants.push(.Point { spot, x, y, clicks, extend }) }
@@ -642,6 +645,7 @@ pub fn State.area(s: State, spot: Spot) -> Area {
         .Quick => s.quick.area.clone(),
         .Soul => s.soul.clone() ?? Area {},
         .Draft => if s.draft is .Some(draft) { draft.soul.clone() } else { Area {} },
+        .Paste => s.reach.paste.clone(),
         .Errand => if s.job is .Some(job) { job.text.clone() } else { Area {} },
         .Skill => if s.skill is .Some(edit) { edit.body.clone() } else { Area {} },
     }
@@ -653,6 +657,7 @@ pub fn State.with_area(mut s: State, spot: Spot, change: |mut Area| -> ()) {
         .Quick => change(mut s.quick.area),
         .Soul => if s.soul is .Some(open) { let area = open.clone(); change(mut area); s.soul = .Some(move area) },
         .Draft => if s.draft is .Some(open) { let draft = open.clone(); change(mut draft.soul); s.draft = .Some(move draft) },
+        .Paste => change(mut s.reach.paste),
         .Errand => if s.job is .Some(open) { let job = open.clone(); change(mut job.text); s.job = .Some(move job) },
         .Skill => if s.skill is .Some(open) { let edit = open.clone(); change(mut edit.body); s.skill = .Some(move edit) },
     }
@@ -696,7 +701,7 @@ priv fn save_note(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
     if !note.turn.is_empty() { load_session(mut s); if note.text != note.old && !note.text.is_empty() { tell(mut s, "Note saved") } }
 }
 
-priv fn take_back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
+priv fn take_back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board, bloody.Vault } {
     let .Some(toast) = s.toast else { return }
     let undo = toast.undo.clone()
     s.toast = .None
@@ -726,6 +731,8 @@ priv fn take_back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.
         .Held { session, message } => { bloody.Board.put_back(session, message); load_matters(mut s) },
         .NoPlace { bot, folder } => drop_place(mut s, bot, folder),
         .Place { bot, place } => set_place(mut s, bot, place),
+        .Program(id) => change_reach(mut s, .On(id), ""),
+        .Tools { server, bot, was } => undo_tools(mut s, server, bot, was),
     }
 }
 
@@ -965,6 +972,11 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
                 cmds.send(.PickModel { whose: .Every, choice: catalog.choice.clone(), id })
             }
             else if s.page == .Waiting { if !s.reply_at.is_empty() { let to = s.reply_at.clone(); let _ = send_there(mut s, to, s.reply_of(to), [], "", queue) } }
+            else if s.page == .Settings && s.tab == .Connections {
+                if s.reach.paste.focused { cmds.send(.Reach(.Add)) }
+                else if !s.just_filled().is_empty() { cmds.send(.Reach(.On(s.just_filled()))) }
+                else if s.hub.open && !s.hub.token.trim().is_empty() { cmds.send(.TendHub("token")) }
+            }
             else if s.page == .Settings && s.tab != .Models {}
             else if s.page == .Settings || !s.has_model() { if !s.account.key.is_empty() || s.account.choice.provider == "compatible" { connect(mut s, queue, looks) } }
             else if s.page == .Talk {
@@ -1369,6 +1381,8 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .HubOpen => { s.hub.open = !s.hub.open; s.hub.problem = ""; s.hub.token = ""; if s.hub.open { cmds.focus(hub_id()) } },
         .HubToken(text) => { s.hub.token = text; s.hub.problem = "" },
         .TendHub(what) => if what == "drop" && sure != "hub" { s.sure = "hub" } else { tend_hub(mut s, what) },
+        .Reach(what) => change_reach(mut s, what, sure),
+        .GoTools(bot) => { s.reach.whose = bot; cmds.send(.GoSettings(.Connections)) },
         .SetHub { bot, to } => {
             close_menu(mut s)
             let next = s.mate(bot).bot
@@ -1413,7 +1427,7 @@ priv fn changes_something(msg: Msg) -> bool {
     match msg {
         .Unqueue { .. } | .DropEdit | .Rewind { .. } | .Fork { .. } | .GoOnWith { .. } | .UndoFile { .. } | .UndoTurn { .. } | .UndoAll | .PickModel { .. } | .PickMode { .. } | .PickFolder { .. } | .ToggleSkill { .. } => true,
         .SaveName | .DeleteSession { .. } | .Create | .Shape { .. } | .SaveSoul | .CopyBot { .. } | .DeleteBot { .. } | .BringGone { .. } | .DropGone { .. } => true,
-        .SetHub { .. } | .SetPlace { .. } | .DropPlace { .. } | .SaveNote | .Forget { .. } | .SaveJob | .DeleteJob { .. } | .ToggleJob { .. } | .Connect | .Disconnect => true,
+        .Reach { .. } | .SetHub { .. } | .SetPlace { .. } | .DropPlace { .. } | .SaveNote | .Forget { .. } | .SaveJob | .DeleteJob { .. } | .ToggleJob { .. } | .Connect | .Disconnect => true,
         .SaveRule | .RuleAction { .. } | .RuleFolder { .. } | .DeleteRule { .. } | .Undo => true,
         .Notify | .Theme { .. } | .TextSize { .. } | .Steps { .. } | .Motion { .. } => true,
         // Leaving a page saves what is written there.

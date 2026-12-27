@@ -3,6 +3,7 @@ import { ago, agoWords, area, button, count, dayName, drips, face, focused, fold
 import { pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, setPlace, setting, showProvider, takeOffer, saveFold, tell, tendHub, tryCommand, turnOf, turnPage, unlock } from "/app.js";
 import { inbox, inboxRow } from "/inbox.js";
 import { DAYS, HUB, TABS, askFolder, chosen, countModels, folderDialog, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
+import { goTools, serverCards, toolsLine } from "/servers.js";
 import { shownDialog } from "/shown.js";
 import { approvalsName, approvalsNote, chip, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
 
@@ -119,11 +120,11 @@ function stateOf(mate) {
 }
 
 const choices = (bot) => {
-  const config = configOf(bot), all = S.bot.skills, on = all.filter((skill) => !bot.skills_off.includes(skill.name));
+  const config = configOf(bot), all = S.bot.skills, on = all.filter((skill) => !bot.skills_off.includes(skill.name)), tools = toolsLine(bot);
   return [["Model", bot.model ? "Its own, whatever the others use" : "The same as new bots", modelName(config, config.model), { kind: "model", whose: "bot" }], ["Permissions", approvalsNote(config.approvals), approvalsName(config.approvals), { kind: "mode", whose: "bot" }],
     ["Limits", limitsOf(config.limits).note + (bot.day_tokens ? `, and after ${S.home.day_limits.find((one) => one.tokens === bot.day_tokens)?.title ?? `${bot.day_tokens} tokens in a day`}` : ""), limitsOf(config.limits).title, { kind: "limits", whose: "bot" }],
     ["Works in", "Where new sessions start", bot.folder ? folderName(bot.folder) : "The last one", { kind: "folder", whose: "bot" }], ["Skills", !all.length ? "Bots save one when something worked and may come up again" : on.length ? on.map((skill) => skill.name).join(", ") : "It uses none of them", all.length ? `${on.length} of ${all.length}` : "None yet", all.length ? { kind: "skills" } : undefined],
-    ...(S.home.github.way ? [["GitHub", HUB[bot.github || "look"][1], HUB[bot.github || "look"][0], { kind: "hub", id: bot.id }]] : [])];
+    ...(S.home.github.way ? [["GitHub", HUB[bot.github || "look"][1], HUB[bot.github || "look"][0], { kind: "hub", id: bot.id }]] : []), ...(tools ? [["Connections", tools[0], tools[1], () => goTools(bot.id)]] : [])];
 };
 const moreAbout = (bot) => button({ class: "small sign-only", "aria-label": `Copy or delete ${bot.name}`, title: `Copy or delete ${bot.name}`, onclick: (event) => openMenu(event, { kind: "bot", id: bot.id }) }, icon("dots", 16));
 
@@ -134,7 +135,7 @@ function botPage() {
   if (phone()) return phoneBotPage(all, text, own);
   return h("div.bot-page", { key: `bot-${bot.id}` }, h("section.who-is", {}, h("div.big-face", {}, face(bot.shape, S.high < 640 ? 96 : 132, moodOf(all))), name(bot), whatFor(bot), stateOf(all), shapes(bot.shape, (shape) => saveBot(bot.id, { shape })), h("span.grow"), h("div.acts", {}, small("New session", fresh, true), moreAbout(bot))),
     h("div.scroll", {}, h("div.room", {}, label("Instructions", text.acts), text.card,
-      h("div.card.choices", {}, choices(bot).map(([what, note, now, open]) => row(what, note, open ? picker(now, (event) => openMenu(event, open)) : h("span.dim", {}, now)))),
+      h("div.card.choices", {}, choices(bot).map(([what, note, now, open]) => row(what, note, open ? picker(now, (event) => (typeof open === "function" ? open() : openMenu(event, open))) : h("span.dim", {}, now)))),
       label("Places", word("Add", "plus", addPlace)), places(), label("Its own memory", word("Add", "plus", () => own.open())), own.card, label("Does by itself", word("Add", "plus", () => editJob())), jobs())));
 }
 
@@ -151,7 +152,7 @@ function phoneBotPage(all, text, own) {
   return h("div.phone-bot", { key: `bot-${bot.id}` }, h("header.head", {}, iconButton("left", "Back", () => goBot(bot.id), 20), h("span.grow"), iconButton("dots", `Copy or delete ${bot.name}`, (event) => openMenu(event, { kind: "bot", id: bot.id }), 20)),
     h("div.scroll", {}, button({ class: "looks", "aria-label": "Change its name and shape", onclick: () => goPage(bot.id, "look") }, face(bot.shape, 108, moodOf(all)), h("h1", {}, h("span.cut", {}, bot.name), icon("pen", 16))), h("p.job", {}, bot.job || "Does anything you ask"),
       h("div.card", {}, line("Instructions", S.bot.soul || "None yet", () => goPage(bot.id, "soul")), line("Places", S.bot.places.length ? S.bot.places.map((one) => folderName(one.folder)).join(", ") : "Only the folder of its session", () => goPage(bot.id, "places")), line("Its own memory", S.bot.notes.length ? count(S.bot.notes.length, "thing") : "Nothing yet", () => goPage(bot.id, "notes")), line("Does by itself", list.length ? `${list[0].job.text}, ${list[0].when.toLowerCase()}` : "Nothing yet", () => goPage(bot.id, "jobs"))),
-      h("div.card", {}, choices(bot).map(([what, , now, open]) => line(what, "", open && ((event) => openMenu(event, open)), now)))),
+      h("div.card", {}, choices(bot).map(([what, , now, open]) => line(what, "", open && ((event) => (typeof open === "function" ? open() : openMenu(event, open))), now)))),
     h("div.foot", {}, button({ class: "huge", onclick: fresh }, "New session")));
 }
 
@@ -239,7 +240,7 @@ function connections() {
         h("p.rights", {}, "Choose the repositories that your bots may see. It needs to read Contents, Issues and Pull requests, and to write the last two if a bot may write."), h("div.form-foot", {}, h("span.grow", {}, S.settings?.windows_keeps ? "Windows keeps it on that computer" : "Stays on that computer"), h("a", { href: "https://github.com/settings/personal-access-tokens/new", target: "_blank", rel: "noopener noreferrer" }, "Make one on GitHub"))),
       hub.problem && h("p.bad", { role: "alert" }, hub.problem)),
     !there && gh && !hub.open && word("Use a token instead", undefined, form),
-    there && [label("What each bot may do on GitHub"), h("div.card", {}, bots().map(({ bot }) => row(bot.name, HUB[bot.github || "look"][1], picker(HUB[bot.github || "look"][0], (event) => openMenu(event, { kind: "hub", id: bot.id })), "whole")))]];
+    there && [label("What each bot may do on GitHub"), h("div.card", {}, bots().map(({ bot }) => row(bot.name, HUB[bot.github || "look"][1], picker(HUB[bot.github || "look"][0], (event) => openMenu(event, { kind: "hub", id: bot.id })), "whole")))], serverCards()];
 }
 
 const PAGES = { models, permissions, connections, memory, skills, look, web, deleted };

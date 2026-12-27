@@ -1,0 +1,290 @@
+/// The programs that give the bots more tools, on the page of the connections: what a person pastes, what starts, and what each bot may do with it.
+namespace bloody.desktop
+
+/// What was typed for a value of a program that is switched off.
+pub struct Typed { pub server: str, pub name: str, pub text: str }
+
+pub struct ReachPage {
+    pub servers: Vec<bloody.ServerView> = [],
+    pub paste: Area = Area {},
+    /// Why something could not be added.
+    pub problem: str = "",
+    /// The bot whose choices are shown, or "" for what every bot may do.
+    pub whose: str = "",
+    pub typed: Vec<Typed> = [],
+    /// Servers that show all their tools, and changed tools that the person looks at.
+    pub whole: Vec<str> = [],
+    pub seen: Vec<str> = [],
+}
+
+/// How many tools a card shows before somebody asks for the rest.
+priv const FIRST_TOOLS: u64 = 7
+
+pub fn paste_id() -> ui.Id { panel_id().child("settings").child("page").child("inner").child("add-server").child("area") }
+
+pub fn load_servers(mut s: State) needs { std.sys.Fs, bloody.Board } {
+    s.reach.servers = bloody.server_views(s.home)
+    if !s.reach.whose.is_empty() && !s.mates.any({ mate => mate.bot.id == s.reach.whose }) { s.reach.whose = "" }
+}
+
+priv fn State.reached(s: State, id: str) -> Option<bloody.ServerView> {
+    for one in s.reach.servers { if one.id == id { return .Some(one.clone()) } }
+    .None
+}
+
+/// What was typed for this value, or nothing if its field was not opened.
+priv fn State.typed_for(s: State, server: str, name: str) -> Option<str> {
+    for one in s.reach.typed { if one.server == server && one.name == name { return .Some(one.text.clone()) } }
+    .None
+}
+
+/// What the person chose for the bot whose choices are shown. "" is what every bot does.
+priv fn State.own_tool(s: State, server: str, tool: str) -> str { if s.reach.whose.is_empty() { "" } else { s.mate(s.reach.whose).bot.own_choice(server, tool) } }
+
+priv fn State.tool_choice(s: State, server: str, tool: bloody.ToolView) -> str {
+    if !tool.trouble.is_empty() { return "off" }
+    let own = s.own_tool(server, tool.name)
+    if own.is_empty() { tool.choice.clone() } else { own }
+}
+
+/// Does something about a program. Returns false, with a message, if that was not possible.
+priv fn tend(mut s: State, order: bloody.ServerOrder) -> bool needs { std.sys.Fs, std.sys.Clock, bloody.Board, bloody.Vault } {
+    let done = bloody.tend_server(s.home, order)
+    load_servers(mut s)
+    if order.what == "choose" { load_mates(mut s) }
+    if done.problem.is_empty() { return true }
+    complain(mut s, done.problem)
+    false
+}
+
+pub fn set_paste(mut s: State, event: AreaEvent, now: i64) -> Need { s.reach.problem = ""; s.reach.paste.take(event, now) }
+
+priv fn State.can_start(s: State, server: bloody.ServerView) -> bool { server.env.all({ one => one.ready || !(s.typed_for(server.id, one.name) ?? "").trim().is_empty() }) }
+
+/// The program that Enter switches on: one whose last value was just typed.
+pub fn State.just_filled(s: State) -> str {
+    for one in s.reach.typed { if s.reached(one.server) is .Some(server) { if !server.on && !one.text.trim().is_empty() && s.can_start(server) { return server.id.clone() } } }
+    ""
+}
+
+pub fn change_reach(mut s: State, move what: Reach, sure: str) needs { std.sys.Fs, std.sys.Clock, bloody.Board, bloody.Vault } {
+    match what {
+        .Add => {
+            if s.reach.paste.is_blank() { return }
+            let done = bloody.tend_server(s.home, bloody.ServerOrder { what: "add", text: s.reach.paste.text.clone() })
+            s.reach.problem = done.problem.clone()
+            if !done.ids.is_empty() || done.problem.is_empty() { s.reach.paste = Area { focused: s.reach.paste.focused, wide: s.reach.paste.wide } }
+            load_servers(mut s)
+        },
+        .Value { server, name, text } => {
+            let rest = [one.clone() for one in s.reach.typed if one.server != server || one.name != name]
+            rest.push(Typed { server, name, text })
+            s.reach.typed = move rest
+        },
+        .On(id) => {
+            for one in s.reach.typed.clone() {
+                if one.server == id && !one.text.trim().is_empty() && !tend(mut s, bloody.ServerOrder { what: "value", id: id.clone(), name: one.name.clone(), text: one.text.trim().clone() }) { return }
+            }
+            s.reach.typed = [one.clone() for one in s.reach.typed if one.server != id]
+            let _ = tend(mut s, bloody.ServerOrder { what: "on", id })
+        },
+        .Off(id) => {
+            let name = if s.reached(id) is .Some(server) { server.name.clone() } else { "It" }
+            if tend(mut s, bloody.ServerOrder { what: "off", id: id.clone() }) { tell(mut s, "$name is off", .Program(id)) }
+        },
+        .Drop(id) => {
+            if sure != "server-$id" { s.sure = "server-$id"; return }
+            let name = if s.reached(id) is .Some(server) { server.name.clone() } else { "It" }
+            if tend(mut s, bloody.ServerOrder { what: "drop", id }) { tell(mut s, "$name is removed") }
+        },
+        .Whole(id) => s.reach.whole.push(id),
+        .See(key) => s.reach.seen.push(key),
+        .Settle { server, tool, title, keep } => if tend(mut s, bloody.ServerOrder { what: if keep { "keep" } else { "block" }, id: server, name: tool }) && !keep { tell(mut s, "“$title” is off now") },
+        .Whose(bot) => { close_menu(mut s); s.reach.whose = bot },
+        .Choose { server, tools, choice, said } => {
+            close_menu(mut s)
+            let was: Vec<(str, str)> = []
+            let mine = !s.reach.whose.is_empty()
+            if s.reached(server) is .Some(view) { for tool in view.tools { if tools.contains(tool.name) { was.push((tool.name.clone(), if mine { s.own_tool(server, tool.name) } else { tool.choice.clone() })) } } }
+            let bot = s.reach.whose.clone()
+            if tend(mut s, bloody.ServerOrder { what: "choose", id: server.clone(), bot: bot.clone(), tools, choice }) && !said.is_empty() { tell(mut s, said, .Tools { server, bot, was }) }
+        },
+    }
+}
+
+/// Puts choices back the way they were.
+pub fn undo_tools(mut s: State, server: str, bot: str, was: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Clock, bloody.Board, bloody.Vault } {
+    for choice in ["", "allow", "ask", "off"] {
+        let tools = [name.clone() for (name, old) in was if old == choice]
+        if !tools.is_empty() && !tend(mut s, bloody.ServerOrder { what: "choose", id: server.clone(), bot: bot.clone(), tools, choice: choice.clone() }) { return }
+    }
+}
+
+pub fn tool_menu(s: State, server: str, name: str) -> Vec<Item> {
+    let .Some(view) = s.reached(server) else { return [] }
+    let list: Vec<Item> = []
+    for tool in view.tools {
+        if tool.name != name { continue }
+        let own = if s.reach.whose.is_empty() { tool.choice.clone() } else { s.own_tool(server, name) }
+        if !s.reach.whose.is_empty() { list.push(Item { title: "Like every bot", note: "${bloody.choice_title(tool.choice)}, right now", on: own.is_empty(), msg: .Reach(.Choose { server: server.clone(), tools: [name.clone()], choice: "", said: "" }) }) }
+        for choice in bloody.tool_choices() { list.push(Item { title: bloody.choice_title(choice), note: bloody.choice_note(choice), on: own == choice, msg: .Reach(.Choose { server: server.clone(), tools: [name.clone()], choice: choice.clone(), said: "" }) }) }
+    }
+    list
+}
+
+pub fn whose_menu(s: State) -> Vec<Item> {
+    let list = [Item { title: "Every bot", on: s.reach.whose.is_empty(), msg: .Reach(.Whose("")) }]
+    for mate in s.mates { list.push(Item { title: mate.bot.name.clone(), side: if mate.bot.tools.is_empty() { "" } else { "Has its own" }, on: s.reach.whose == mate.bot.id, msg: .Reach(.Whose(mate.bot.id.clone())) }) }
+    list
+}
+
+/// The row on the page of a bot, if a program is on.
+pub fn tools_row(mut v: ui.View<Msg>, s: State, bot: bloody.Bot, t: Ink, room: f32) {
+    let on = [one.clone() for one in s.reach.servers if one.on]
+    if on.is_empty() { return }
+    let uses: Vec<str> = []
+    for server in on { if server.tools.any({ tool => tool.trouble.is_empty() && (let_or(bot.own_choice(server.id, tool.name), tool.choice)) != "off" }) { uses.push(server.name.clone()) } }
+    setting_row(mut v, "tools", "Connections", if uses.is_empty() { "It uses none of them" } else { std.text.join(uses, ", ") }, t, room, false, 160.0, 60.0) { mut v =>
+        small_button(mut v, "open", if bot.tools.is_empty() { "Like every bot" } else { "Its own" }, t, false, .GoTools(bot.id.clone()))
+    }
+}
+
+priv fn let_or(own: str, other: str) -> str { if own.is_empty() { other.clone() } else { own.clone() } }
+
+/// A line at the top of a card: its name, what is known about it, and what can be done.
+priv fn head(mut v: ui.View<Msg>, name: str, note: str, bad: bool, t: Ink, room: f32, ways: Vec<(str, bool, bool, Msg)>) {
+    let rest = room - 36.0 - 48.0
+    for (label, _, _, _) in ways { rest -= v.measure_text(label, font(13.5, MEDIUM)) + 42.0 }
+    let look = words(13.5, REGULAR, if bad { t.ink } else { t.muted })
+    let lines = break_lines(note, rest) { text => v.measure_text(text, look.font) }.len()
+    v.row("head", ui.Box { h: .Fixed(46.0 + std.num.max(lines, 1).to_f32() * 20.0), gap: 8.0, align: .Center, pad: around(20.0, 0.0, 16.0, 0.0) }) { mut v =>
+        v.row("mark", ui.Box { w: .Fixed(24.0) }) { mut v => sign(mut v, "icon", .Link, 18.0, t.second) }
+        v.col("about", ui.Box { w: .Fixed(rest) }) { mut v =>
+            line(mut v, "name", name, words(15.0, MEDIUM, t.ink), rest)
+            v.text_box("note", note, .Fixed(rest), .Hug, v.style(look))
+        }
+        v.space()
+        for i in 0..ways.len() { small_button(mut v, "way-$i", ways[i].0, t, ways[i].1, ways[i].3.clone(), ways[i].2) }
+    }
+}
+
+/// What starts, and what it gets. Nothing of it has run before.
+priv fn draw_resting(mut v: ui.View<Msg>, s: State, server: bloody.ServerView, t: Ink, room: f32) {
+    let inner = room - 72.0
+    let quiet = words(13.5, REGULAR, t.second)
+    v.col(server.id, ui.Box { style: v.style(card(t, 14.0, sides(0.0))) }) { mut v =>
+        head(mut v, server.name, if server.problem.is_empty() { "Switched off" } else { server.problem }, !server.problem.is_empty(), t, room, [(if s.sure == "server-${server.id}" { "Really?" } else { "Remove" }, false, true, Msg.Reach(.Drop(server.id.clone()))), ("Switch on", true, s.can_start(server), Msg.Reach(.On(server.id.clone())))])
+        rule(mut v, "edge", t)
+        v.col("runs", ui.Box { gap: 8.0, pad: around(52.0, 14.0, 18.0, 18.0) }) { mut v =>
+            v.text("say", "This starts on this computer", v.style(quiet))
+            v.col("line", ui.Box { w: .Fixed(inner), pad: sides(14.0, 12.0), style: v.style(ui.Style { bg: .Some(paint(t.panel)), radius: 9.0, pad: sides(14.0, 12.0) }) }) { mut v => v.text_box("text", server.line, .Fixed(inner - 28.0), .Hug, v.style(words(13.0, MONO, t.ink))) }
+            if !server.folder.is_empty() { line(mut v, "where", "In ${near_home(server.folder)}", quiet, inner) }
+            for one in server.env {
+                let typed = s.typed_for(server.id, one.name)
+                let (id, name) = (server.id.clone(), one.name.clone())
+                v.row("value-${one.name}", ui.Box { h: .Fixed(44.0), gap: 12.0, align: .Center }) { mut v =>
+                    v.col("name", ui.Box { w: .Fixed(200.0) }) { mut v => line(mut v, "text", one.name, words(13.0, MONO, t.ink), 200.0) }
+                    if typed is .Some(_) || !one.ready {
+                        entry(mut v, "field", if one.secret { "Paste it here" } else { "What it should be" }, typed ?? "", t, t.panel, 38.0, 14.0) { move text => Msg.Reach(.Value { server: id.clone(), name: name.clone(), text }) }
+                    } else {
+                        line(mut v, "now", if !one.secret { one.value } else if s.windows_keeps { "Windows keeps it" } else { "Kept with your keys" }, quiet, inner - 300.0)
+                        v.space()
+                        plain_word(mut v, "change", "Change", t, .Reach(.Value { server: id.clone(), name: name.clone(), text: one.value.clone() }))
+                    }
+                }
+            }
+            // Whoever switched it on before has read this.
+            if server.checked_ms == 0 { v.text_box("rights", bloody.SERVER_RIGHTS, .Fixed(inner), .Hug, v.style(words(13.5, REGULAR, t.muted))) }
+        }
+    }
+}
+
+priv fn draw_tool(mut v: ui.View<Msg>, s: State, server: bloody.ServerView, tool: bloody.ToolView, t: Ink, room: f32) {
+    if !tool.change.is_empty() {
+        let key = "${server.id} ${tool.name}"
+        let open = s.reach.seen.contains(key)
+        let rest = room - 52.0 - 200.0
+        v.row(tool.name, ui.Box { gap: 8.0, align: .Center, pad: around(52.0, 13.0, 16.0, 13.0) }) { mut v =>
+            v.col("about", ui.Box { w: .Fixed(rest) }) { mut v =>
+                v.text_box("name", "${server.name} changed what “${tool.title}” does", .Fixed(rest), .Hug, v.style(words(15.0, MEDIUM, t.ink)))
+                v.text_box("note", if open { "${tool.change}." } else { "No bot uses it until you have looked" }, .Fixed(rest), .Hug, v.style(words(13.5, REGULAR, if open { t.second } else { t.muted })))
+            }
+            v.space()
+            plain_word(mut v, "block", "Block", t, .Reach(.Settle { server: server.id.clone(), tool: tool.name.clone(), title: tool.title.clone(), keep: false }))
+            if open { small_button(mut v, "keep", "Use it", t, true, .Reach(.Settle { server: server.id.clone(), tool: tool.name.clone(), title: tool.title.clone(), keep: true })) }
+            else { small_button(mut v, "see", "Review", t, true, .Reach(.See(key))) }
+        }
+        return
+    }
+    let choice = s.tool_choice(server.id, tool)
+    let quiet = choice == "off" || (!s.reach.whose.is_empty() && s.own_tool(server.id, tool.name).is_empty())
+    let rest = room - 52.0 - 124.0
+    v.row(tool.name, ui.Box { h: .Fixed(56.0), align: .Center, pad: around(52.0, 0.0, 16.0, 0.0) }) { mut v =>
+        v.col("about", ui.Box { w: .Fixed(rest) }) { mut v =>
+            line(mut v, "name", tool.title, words(15.0, MEDIUM, t.ink), rest)
+            let note = if tool.trouble.is_empty() { tool.note.clone() } else { tool.trouble.clone() }
+            if !note.is_empty() { line(mut v, "note", note, words(13.5, REGULAR, t.muted), rest) }
+        }
+        v.space()
+        if !tool.trouble.is_empty() { v.text("off", "Off", v.style(words(13.5, REGULAR, t.muted))); v.spacer("edge", .Fixed(12.0), .Fixed(1.0)) }
+        else { picker(mut v, "pick", t, bloody.choice_title(choice), 50.0, .Open { menu: .Tool { server: server.id.clone(), tool: tool.name.clone() }, at: v.scope_id().child("pick") }, .None, 92.0, quiet) }
+    }
+}
+
+priv fn draw_running(mut v: ui.View<Msg>, s: State, server: bloody.ServerView, t: Ink, room: f32) {
+    let starting = server.state == "starting" || (server.checked_ms == 0 && server.problem.is_empty())
+    let bad = !server.problem.is_empty() && !starting
+    let when = bloody.ago_words(s.now_ms, server.checked_ms, s.zone_ms)
+    let note = if starting { "Starting" } else if bad { if server.checked_ms > 0 { "${server.problem}. It last worked $when" } else { server.problem.clone() } } else { "${if server.tools.len() == 1 { "1 tool" } else { "${server.tools.len()} tools" }} · checked $when" }
+    let list = [tool.clone() for tool in server.tools if !tool.change.is_empty()]
+    for tool in server.tools { if tool.change.is_empty() { list.push(tool.clone()) } }
+    let open = s.reach.whole.contains(server.id) || list.len() <= FIRST_TOOLS + 1
+    let count = if open { list.len() } else { FIRST_TOOLS }
+    let looks = [tool.name.clone() for tool in server.tools if tool.reads && tool.trouble.is_empty() && tool.change.is_empty() && s.tool_choice(server.id, tool) == "ask"]
+    let mine = !s.reach.whose.is_empty()
+    v.col(server.id, ui.Box { style: v.style(card(t, 14.0, sides(0.0))) }) { mut v =>
+        let ways: Vec<(str, bool, bool, Msg)> = [("Switch off", false, true, Msg.Reach(.Off(server.id.clone())))]
+        if bad { ways.push(("Try again", true, true, Msg.Reach(.On(server.id.clone())))) }
+        head(mut v, server.name, note, bad, t, room, ways)
+        for i in 0..count { rule(mut v, "edge-$i", t); draw_tool(mut v, s, server, list[i], t, room) }
+        if list.is_empty() || (open && looks.is_empty() && !mine) { return }
+        rule(mut v, "edge-foot", t)
+        v.row("foot", ui.Box { h: .Fixed(44.0), gap: 6.0, align: .Center, pad: around(44.0, 0.0, 12.0, 0.0) }) { mut v =>
+            if !open { plain_word(mut v, "all", "Show all ${list.len()}", t, .Reach(.Whole(server.id.clone()))) }
+            v.space()
+            if !looks.is_empty() {
+                let one = looks.len() == 1
+                plain_word(mut v, "looks", if one { "Allow the one that only looks" } else { "Allow the ${looks.len()} that only look" }, t, .Reach(.Choose { server: server.id.clone(), tools: looks.clone(), choice: "allow", said: if one { "1 tool goes ahead by itself now" } else { "${looks.len()} tools go ahead by themselves now" } }))
+            }
+            if mine {
+                let bot = s.mate(s.reach.whose).bot
+                if bot.tools.any({ one => one.server == server.id }) { plain_word(mut v, "like", "Like every bot", t, .Reach(.Choose { server: server.id.clone(), tools: [], choice: "", said: "" })) }
+                else if server.tools.any({ tool => s.tool_choice(server.id, tool) != "off" }) { plain_word(mut v, "not", "Not for ${bot.name}", t, .Reach(.Choose { server: server.id.clone(), tools: [], choice: "off", said: "" })) }
+            }
+        }
+    }
+}
+
+pub fn draw_servers(mut v: ui.View<Msg>, s: State, t: Ink, room: f32) {
+    let any = s.reach.servers.any({ one => one.on })
+    let at = v.scope_id()
+    gap(mut v, "gap-servers", 20.0)
+    label(mut v, "servers-label", "Programs with more tools", t, room) { mut v =>
+        if any {
+            picker(mut v, "whose", t, if s.reach.whose.is_empty() { "For every bot" } else { "For ${s.mate(s.reach.whose).bot.name}" }, 180.0, .Open { menu: .Whose, at: at.child("servers-label").child("whose") })
+            v.spacer("edge", .Fixed(8.0), .Fixed(1.0))
+        }
+    }
+    v.col("servers", ui.Box { gap: 12.0 }) { mut v => for one in s.reach.servers { if one.on { draw_running(mut v, s, one, t, room) } else { draw_resting(mut v, s, one, t, room) } } }
+    if !s.reach.servers.is_empty() { gap(mut v, "gap-add", 12.0) }
+    v.row("add-server", ui.Box { gap: 14.0, align: .Start, style: v.style(card(t, 14.0, around(20.0, 12.0, 16.0, 12.0))) }) { mut v =>
+        v.col("mark", ui.Box { w: .Fixed(18.0), pad: around(0.0, 8.0, 0.0, 0.0) }) { mut v => sign(mut v, "icon", .Plus, 18.0, t.muted) }
+        v.col("typed", ui.Box { w: .Fixed(room - 38.0 - 32.0 - 28.0 - 54.0), pad: around(0.0, 6.0, 0.0, 0.0) }) { mut v => draw_area(mut v, "area", s.reach.paste, .Paste, "Paste a command or a config, such as npx some-mcp-server", t, 14.5, room - 38.0 - 32.0 - 28.0 - 54.0, 1, 10, s.now_ms) }
+        v.space()
+        small_button(mut v, "add", "Add", t, true, .Reach(.Add), !s.reach.paste.is_blank())
+    }
+    v.row("servers-note", ui.Box { pad: around(0.0, 10.0, 0.0, 0.0) }) { mut v =>
+        if s.reach.problem.is_empty() { v.text_box("text", "Any MCP server that runs on this computer. It stays off until you have seen what it starts", .Fixed(room), .Hug, v.style(words(13.0, REGULAR, t.muted))) }
+        else { v.text_box("problem", "${s.reach.problem}.", .Fixed(room), .Hug, v.style(words(13.5, MEDIUM, t.del))) }
+    }
+}

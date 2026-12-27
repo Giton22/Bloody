@@ -197,11 +197,11 @@ priv fn add_pictures(home: Home, entries: Vec<Entry>, mut messages: Vec<genai.Me
     }
 }
 
-priv fn agent_options(home: Home, config: Config, session: str, system: str, others: bool, hub: Hub) -> genai.AgentOptions {
+priv fn agent_options(home: Home, config: Config, session: str, system: str, others: bool, hub: Hub, linked: Vec<Linked>) -> genai.AgentOptions {
     let compatible = config.provider == OPENCODE_GO || config.provider == "compatible"
     let options = genai.Options {
         system: system.clone(),
-        tools: tool_list(others, hub),
+        tools: tool_list(others, hub, linked),
         max_tokens: config.max_tokens,
         max_retries: 2,
         allow_empty: true,
@@ -211,7 +211,7 @@ priv fn agent_options(home: Home, config: Config, session: str, system: str, oth
         // Models that think can take minutes.
         timeouts: genai.Timeouts { total_ms: 900000, first_chunk_ms: 180000, idle_ms: 120000 },
     }
-    genai.AgentOptions { options, max_steps: MOST_CALLS, recover_invalid_tools: true }
+    genai.AgentOptions { options, max_steps: MOST_CALLS, recover_invalid_tools: true, search: if linked.len() > PLAIN_TOOLS { .Some(genai.ToolSearch {}) } else { .None } }
 }
 
 /// The limits for a task that begins now.
@@ -241,7 +241,7 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
     for entry in whole { for file in entry.files { given.push(file.path.clone()) } }
     let bot = load_bot(home) ?? Bot { name: "Bloody" }
     let desk = Desk {
-        home: home.clone(), workspace: turn.workspace.clone(), mode: config.approvals.clone(), given, hub: hub_for(home, bot)
+        home: home.clone(), workspace: turn.workspace.clone(), mode: config.approvals.clone(), given, hub: hub_for(home, bot), linked: linked_for(home, bot)
         session: turn.session.clone(), base: home.clone(), turn: asked.at_ms
         to: leaves_for(config), secrets: own_keys(home, config), alone: turn.by_itself, terms: terms_of(whole), reins: reins_of(home, config)
     }
@@ -254,9 +254,9 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
             else { "It is $time, and this is one of the things that you do by yourself. The person is not here. If there is nothing that they need to know, begin your answer with: Nothing to report\n\n${turn.text}" }
     }
     let others = [other.clone() for other in list_bots(home) if other.id != bot.id]
-    let system = sift_all(desk, system_prompt(home, bot, turn.workspace, local_now(), others, desk.terms)?, "your notes and instructions", false)
+    let system = sift_all(desk, "${system_prompt(home, bot, turn.workspace, local_now(), others, desk.terms)?}${more_tools(home, desk.linked)}", "your notes and instructions", false)
     if Front.cancelled("") { fail .Cancelled }
-    let run = provide { DeskTools(desk), Watch(desk.clone(), config.clone()) } { genai.stream_agent(model, history, agent_options(home, config, turn.session, system, true, desk.hub))? }
+    let run = provide { DeskTools(desk), Watch(desk.clone(), config.clone()) } { genai.stream_agent(model, history, agent_options(home, config, turn.session, system, true, desk.hub, desk.linked))? }
     check_run(run)?
     append_entries(home, turn.session, from_messages(run.history, history.len(), std.sys.Clock.wall().ns / 1000000, Front.all_told()))?
     Answer {
@@ -315,14 +315,14 @@ priv fn help_once(home: Home, desk: Desk, id: str, errand: Errand) -> str
         let own = home.of(bot.id)
         let config = bot_config(own) catch { e => fail CallFailed { why: e.explain() } }
         let model = config.model(own) catch { e => fail CallFailed { why: e.explain() } }
-        let system = "${system_prompt(own, bot, desk.workspace, local_now(), [], desk.terms)?}\n\nAnother bot asks you for help with a task for the person. It gets your last message, so put the whole result in there."
+        let system = "${system_prompt(own, bot, desk.workspace, local_now(), [], desk.terms)?}\n\nAnother bot asks you for help with a task for the person. It gets your last message, so put the whole result in there.${more_tools(own, linked_for(own, bot))}"
         let inner = Desk {
-            home: own, workspace: desk.workspace.clone(), mode: stricter(desk.mode, config.approvals), given: desk.given.clone(), hub: hub_for(own, bot)
+            home: own, workspace: desk.workspace.clone(), mode: stricter(desk.mode, config.approvals), given: desk.given.clone(), hub: hub_for(own, bot), linked: linked_for(own, bot)
             session: desk.session.clone(), base: desk.base.clone(), turn: desk.turn, branch: id.clone(), helper: bot.id.clone()
             to: leaves_for(config), secrets: own_keys(own, config), alone: desk.alone, terms: desk.terms.clone(), reins: desk.reins.clone()
         }
         let ask: Vec<genai.Message> = [genai.Message { role: .User, text: sift_all(inner, errand.task, "the task for ${bot.name}", true) }]
-        let options = agent_options(home, config, desk.session, sift_all(inner, system, "your notes and instructions", false), false, inner.hub)
+        let options = agent_options(home, config, desk.session, sift_all(inner, system, "your notes and instructions", false), false, inner.hub, inner.linked)
         let run = provide { Relay(id.clone()), NoOthers } { provide { genai.StreamCurl, DeskTools(inner), Watch(inner.clone(), config.clone()) } { genai.stream_agent(model, ask, options)? } }
         check_run(run)?
         answer_in(run)

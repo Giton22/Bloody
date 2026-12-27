@@ -59,7 +59,7 @@ export function render() {
 
 class Refusal extends Error { constructor(text, status = 0) { super(text); this.status = status; } }
 
-async function call(path, body, raw) {
+export async function call(path, body, raw) {
   let answer;
   try {
     answer = await fetch(path, { method: body === undefined ? "GET" : "POST", headers: { authorization: `Bearer ${S.token}` }, body: body === undefined ? undefined : raw ? body : JSON.stringify(body) });

@@ -139,6 +139,13 @@ priv struct BoardState {
     helpers: u64 = 0,
     handed: Vec<Handed> = [],
     back: Map<str, str> = Map.new(),
+    /// What connected programs are asked for, what they answered, and what nobody waits for any more.
+    reaches: Vec<ServerCall> = [],
+    reached: Map<str, ServerReply> = Map.new(),
+    dropped: Vec<str> = [],
+    /// "starting" or "running" for each of them, and the ones that have to end.
+    servers: Map<str, str> = Map.new(),
+    quitting: Vec<str> = [],
     slots: Map<str, Slot> = Map.new(),
     next_id: u64 = 1,
     closing: bool = false,
@@ -232,6 +239,25 @@ pub shareable service Board {
     fn hand_back(id: str, answer: str)
     /// The answer to an errand, once. It is gone after this.
     fn handed_back(id: str) -> Option<str>
+    /// Asks a connected program for something.
+    fn reach(ask: ServerCall)
+    /// The next one for this program, or for any that nobody runs if `server` is "". It counts as starting then.
+    fn take_reach(server: str) -> Option<ServerCall>
+    /// Whether one waits that nobody runs a program for.
+    fn reach_waits() -> bool
+    /// Nobody waits for the answer to an ID that begins with "look-".
+    fn answer_reach(id: str, back: ServerReply)
+    /// The answer, once.
+    fn reached(id: str) -> Option<ServerReply>
+    /// Nobody waits for this one any more.
+    fn drop_reach(id: str)
+    fn reach_dropped(id: str) -> bool
+    /// "starting", "running" or "" for a connected program.
+    fn server_state(id: str) -> str
+    fn set_server(id: str, now: str)
+    /// Ends one that runs.
+    fn quit_server(id: str)
+    fn server_quits(id: str) -> bool
     /// Counts changes to bots, notes and settings that somebody else made, so that a window reads them again.
     fn touch()
     fn touches() -> u64
@@ -608,6 +634,44 @@ pub layer Board.Memory: Board {
     }
     fn hand_back(id: str, answer: str) { state.with { mut s => s.back.insert(id.clone(), answer.clone()) } }
     fn handed_back(id: str) -> Option<str> { state.with { mut s => s.back.remove(id) } }
+    fn reach(ask: ServerCall) { state.with { mut s => s.reaches.push(ask.clone()) } }
+    fn take_reach(server: str) -> Option<ServerCall> {
+        state.with { mut s =>
+            let found: Option<ServerCall> = .None
+            let rest: Vec<ServerCall> = []
+            for ask in s.reaches {
+                let mine = if server.is_empty() { !s.servers.contains(ask.server) } else { ask.server == server && !s.quitting.contains(server) }
+                if found is .None && mine { found = .Some(ask.clone()) } else { rest.push(ask.clone()) }
+            }
+            s.reaches = move rest
+            if server.is_empty() { if found is .Some(ask) { s.servers.insert(ask.server.clone(), "starting") } }
+            found
+        }
+    }
+    fn reach_waits() -> bool { state.with { s => s.reaches.any({ ask => !s.servers.contains(ask.server) }) } }
+    fn answer_reach(id: str, back: ServerReply) {
+        state.with { mut s =>
+            if id.starts_with("look-") { return }
+            if s.dropped.contains(id) { s.dropped = [one.clone() for one in s.dropped if one != id] } else { s.reached.insert(id.clone(), back.clone()) }
+        }
+    }
+    fn reached(id: str) -> Option<ServerReply> { state.with { mut s => s.reached.remove(id) } }
+    fn drop_reach(id: str) {
+        state.with { mut s =>
+            let waits = s.reaches.any({ ask => ask.id == id })
+            s.reaches = [ask.clone() for ask in s.reaches if ask.id != id]
+            if !waits && s.reached.remove(id) is .None { s.dropped.push(id.clone()) }
+        }
+    }
+    fn reach_dropped(id: str) -> bool { state.with { s => s.dropped.contains(id) } }
+    fn server_state(id: str) -> str { state.with { s => s.servers.lookup(id) ?? "" } }
+    fn set_server(id: str, now: str) {
+        state.with { mut s =>
+            if now.is_empty() { let _ = s.servers.remove(id); s.quitting = [one.clone() for one in s.quitting if one != id] } else { s.servers.insert(id.clone(), now.clone()) }
+        }
+    }
+    fn quit_server(id: str) { state.with { mut s => if s.servers.contains(id) && !s.quitting.contains(id) { s.quitting.push(id.clone()) } } }
+    fn server_quits(id: str) -> bool { state.with { s => s.quitting.contains(id) } }
     fn touch() { state.with { mut s => s.touches += 1 } }
     fn touches() -> u64 { state.with { s => s.touches } }
     fn paused() -> i64 { state.with { s => s.paused } }
@@ -657,6 +721,14 @@ pub layer BoardFront(bot: str, session: str): Front needs { Board, std.sys.Clock
     fn cancelled(branch: str) -> bool { Board.stopping(session) || (!branch.is_empty() && Board.help_stopped(session, branch)) }
     fn key_ruling(mark: str, to: str, fresh: bool) -> Option<bool> { Board.key_ruling(session, mark, to, fresh) }
     fn rule_key(mark: str, to: str, yes: bool) { Board.rule_key(session, mark, to, yes) }
+    fn reach(ask: ServerCall, branch: str) -> ServerReply {
+        Board.reach(ask)
+        loop {
+            if Board.reached(ask.id) is .Some(back) { return back.clone() }
+            if Board.stopping(session) || (!branch.is_empty() && Board.help_stopped(session, branch)) { Board.drop_reach(ask.id); return ServerReply { stopped: true } }
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+    }
 }
 
 /// Answers the question `id` the way a person chose: "once", "no", one of `Question.ways`, or for longer: "command", "like",
@@ -678,6 +750,10 @@ pub fn decide(home: Home, session: str, id: u64, choice: str, instead: str) -> b
             if question.place.is_empty() { return false }
             add_place(home, question.asker, question.place) catch { BotError.Io { path } => fail std.sys.IoError { kind: .Denied, path: path.clone() }, BotError.Bad { .. } => return false }
         },
+        "tool" => {
+            if question.server.is_empty() { return false }
+            let _ = choose_tools(home, question.asker, question.server, [question.server_tool.clone()], "allow") catch { BotError.Io { path } => fail std.sys.IoError { kind: .Denied, path: path.clone() }, BotError.Bad { .. } => return false }
+        },
         "command" | "commands" | "changes" => Board.grant(session, choice, question),
         "like" => {
             let words = words_like(question.detail)
@@ -694,6 +770,7 @@ pub fn decide(home: Home, session: str, id: u64, choice: str, instead: str) -> b
     for ask in Board.view(session).asks {
         let covered = Board.granted(session, ask.question)
         if !covered && choice == "like" && ask.question.kind == "run" && !ask.question.strict { covered = judge(load_rules(home)?, ask.question.detail, ask.question.folder) == .Allow }
+        if choice == "tool" && ask.question.asker == question.asker && ask.question.server == question.server && ask.question.server_tool == question.server_tool { covered = true }
         if choice == "place" && ask.question.asker == question.asker && !ask.question.place.is_empty() && inside(question.place, ask.question.path) { covered = true }
         if covered { let _ = Board.answer(session, ask.id, Verdict { allow: true }) }
     }
@@ -823,6 +900,7 @@ pub fn work(queue: std.sync.Channel<Turn>, home: Home)
         let others = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..OPEN_TURNS { workers.push_linear(fork { do_turns(queue, home) }) }
         for _ in 0..OPEN_TURNS { others.push_linear(fork { help_out() }) }
+        for _ in 0..PIPES { others.push_linear(fork { mind_servers(home) }) }
         others.push_linear(fork { mind_pause(home) })
         workers.drain_with { move worker => worker.join_ok() }
         // The others only work for turns, and without this they would wait for one forever.

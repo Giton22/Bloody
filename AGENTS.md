@@ -12,6 +12,7 @@
 5. `core/view.blood` turns saved entries and live steps into what a person sees: Markdown, names of tools, times. The window, the browser and the terminal draw the same, so change wording there. `Tail` holds the open turn, so the window draws it many times a second without reading the session again.
    `core/places.blood` says what the file tools may do where. Every new tool that opens a file goes through `permit_read`, which returns the path to open, and every change through `leave_to_change`. Both follow links first, because only the real path counts. The places are read from the bot's file for each call. `save_bot` never changes them, `add_place` and `drop_place` do.
    `core/github.blood` is the way to GitHub, `core/octo.blood` the tools on top of it. A bot names things, and only core builds the path, the method and the arguments of `gh`. Every part of a path goes through `escaped` or `repo_of`. The token goes to `curl` on its input, never as an argument. `github_write` is the only one that sends anything, always with `strict`. Test against the stand-in in `core/github_tests.blood`, never with a real login.
+   `core/servers.blood` has the connected MCP servers: it reads what a person pastes, keeps the tools of each and what bots may do with them, and `use_server` is the only way to call one. The names of their tools always have a "__", which no tool of Bloody may have. It checks the input itself and asks with `strict` unless the choice is "allow". A tool with a schema that it cannot check has a `trouble` and stays off, and one that changed has a `before` and rests. `core/pipes.blood` runs the programs. A turn never talks to one: it puts a `ServerCall` on the board, and one of the `mind_servers` workers takes it.
    `core/filing.blood` deletes and moves files by exact paths, in a loop that asks again if a file changed while the person decided. Only what stood in `Question.items` is touched. `core/bin.blood` puts things into the Recycle Bin by a rename on the same drive, so that it knows where they are and can bring them back. `Question.ways` are other ways to say yes, such as "Try one first".
 6. `note_change` keeps the old text of a file before a tool changes it. `undo_changes` puts it back, for one turn or for all, unless somebody else changed the file since. A move or a deletion is a `Change` with `moved`. Undoing goes backwards through the list, and `things_in` follows a file through its names. `core/rewind.blood` goes back to an earlier message: `go_back` keeps the whole session as a copy, so that `return_from` can undo it, and `fork_session` leaves the session as it is. What a person writes about a line is a `Remark`, and `with_remarks` puts it behind their message or their "no". `web/app.js` has a copy of it.
 7. `core/unsent.blood` keeps drafts of the window in `unsent.json` and messages that wait in `waiting.json`. The browser keeps its own drafts. After a stop, a failure or a restart a waiting message is `held`: it goes only when the person says so. Never send one by itself.
@@ -58,7 +59,7 @@
 
 ## The browser
 
-- `app.js` holds the state and talks to the gateway, `talk.js`, `inbox.js`, `shown.js`, `menus.js` and `pages.js` draw, and `kit.js` has the small parts. There is no build step.
+- `app.js` holds the state and talks to the gateway, `talk.js`, `inbox.js`, `shown.js`, `menus.js`, `servers.js` and `pages.js` draw, and `kit.js` has the small parts. There is no build step.
 - The page asks for `/api/pulse` all the time. `touches` says that something changed, `began` that Bloody was started again.
 - Under 720 wide it is a phone: menus come from below, Enter makes a new line, and `hold` gives the back button something to close.
 - Under 960 the sidebar of the browser lies over the page and closes again (`docked`). Every page needs a button that shows it. Rules in `@container` stand after the rules they change, because both count the same.
@@ -84,6 +85,7 @@ node tools/smoke.mjs dist/bloody-gateway.exe
 `tools/fake-model.mjs` stands in for a model, and its first lines say what it understands. Try a change where a person would see it:
 
 - `pwsh tools/window.ps1` uses the window without a mouse, off the screen, and takes pictures of it.
+- `node tools/fake-server.mjs` is a small MCP server to connect. Its first lines say what makes it change, fail or stop.
 - `node tools/browser.mjs` does the same for the browser, wide or as a phone.
 - `node tools/seed.mjs FOLDER` fills a folder with bots and sessions. Never try things out in `~/.bloody`.
 
