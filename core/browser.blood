@@ -59,13 +59,27 @@ pub fn take_page(home: Home, session: str) -> bool needs { Board } {
     true
 }
 
+/// What a bot hears when it left a page ready.
+fn stays() -> str { STAYS.clone() }
+priv const STAYS: str = "The page stays open for them."
+
+/// Whether a page waits for the person or is in their hands. Then nothing takes it away.
+fn holds(page: PageView) -> bool { !page.ready.is_empty() || page.filled || page.whose == "you" }
+
+/// Closes the page of a session, unless it waits for the person.
+fn end_page(home: Home, session: str) needs { Board } {
+    let page = Board.view(session).page
+    if page.whose.is_empty() || holds(page) { return }
+    Board.reach(ServerCall { id: "end-$session", server: browser_of(home.bot_id()), arguments: std.json.encode(Move { act: "end", session: session.clone() }) })
+}
+
 fn is_browser_tool(name: str) -> bool { name == "open_page" || name == "use_page" || name == "hand_over" }
 
 fn browser_tools(may: str) -> Vec<genai.Tool> {
     if may.is_empty() { return [] }
     let rule = match may {
         "look" => "You may follow links and search, and press nothing else.",
-        "ready" => "You may fill in and press what leads there, but the last step, such as ordering, paying or sending, is for the person. Stop before it and say that it is ready.",
+        "ready" => "You may fill in and press what leads there, but the last step, such as ordering, paying or sending, is for the person. Before it, use ready with the number of that button, and then say what is ready.",
         _ => "The person sees every button before you press it.",
     }
     [
@@ -74,8 +88,8 @@ fn browser_tools(may: str) -> Vec<genai.Tool> {
             schema: r#"{"type":"object","properties":{"address":{"type":"string","minLength":1},"why":{"type":"string","description":"One short sentence for the person"}},"required":["address"],"additionalProperties":false}"#,
         }
         genai.Tool {
-            name: "use_page", description: "Do something on the page that is open in your browser, with the number of a thing on it. press: a link or a button. type: write text into a field. enter: press Enter in a field. choose: pick text in a list. read, scroll and back need no number. You get the page as it is then. $rule",
-            schema: r#"{"type":"object","properties":{"act":{"type":"string","enum":["read","press","type","enter","choose","scroll","back"]},"number":{"type":"integer","minimum":1},"text":{"type":"string","maxLength":4000},"why":{"type":"string","description":"One short sentence for the person"}},"required":["act"],"additionalProperties":false}"#,
+            name: "use_page", description: "Do something on the page that is open in your browser, with the number of a thing on it. press: a link or a button. type: write text into a field. enter: press Enter in a field. choose: pick text in a list. ready: everything is filled in, and the last button, with this number, is left to the person. The page stays open for them. read, scroll and back need no number. You get the page as it is then. $rule",
+            schema: r#"{"type":"object","properties":{"act":{"type":"string","enum":["read","press","type","enter","choose","ready","scroll","back"]},"number":{"type":"integer","minimum":1},"text":{"type":"string","maxLength":4000},"why":{"type":"string","description":"One short sentence for the person"}},"required":["act"],"additionalProperties":false}"#,
         }
         genai.Tool {
             name: "hand_over", description: "Let the person do something in your browser that only they can do: sign_in, code for a code that they get, check if the page wants to know whether a person is there, or other. You see nothing until they are done. Never ask for a password or a code in the chat, and never try to get around such a check.",
@@ -167,7 +181,7 @@ priv fn open_page(desk: Desk, input: OpenInput) -> std.json.Value needs { std.sy
 
 priv fn use_page(desk: Desk, input: UseInput) -> std.json.Value needs { std.sys.Fs, std.sys.Dns, std.sys.Clock, Front } fails { Refused } {
     if desk.browser.is_empty() { fail Refused { why: "You have no browser." } }
-    let numbered = input.act == "press" || input.act == "type" || input.act == "enter" || input.act == "choose"
+    let numbered = input.act == "press" || input.act == "type" || input.act == "enter" || input.act == "choose" || input.act == "ready"
     if !numbered {
         if input.act != "read" && input.act != "scroll" && input.act != "back" { fail Refused { why: "There is nothing like ${input.act}." } }
         return page_answer(go_on(desk, Move { act: input.act.clone() })?)
@@ -179,6 +193,14 @@ priv fn use_page(desk: Desk, input: UseInput) -> std.json.Value needs { std.sys.
     let target = std.json.decode<Aim>(seen.about) catch { std.json.Bad { .. } => fail Refused { why: "The page cannot be read." } }
     if target.gone { fail Refused { why: "Nothing on the page has the number ${input.number} any more. Read it again." } }
     if target.off { fail Refused { why: "“${target.name}” is switched off on the page." } }
+    if input.act == "ready" {
+        if desk.browser == "look" { fail Refused { why: "You may only look around here. Tell the person what they could press." } }
+        leave_ready(desk, input.number, target)?
+        let out = std.json.object()
+        out.push("did", text_value("left ${button_name(target)} to the person"))
+        out.push("next", text_value("Say in your answer what is ready, and stop here."))
+        return out.finish()
+    }
     if target.secret && input.act != "press" { fail Refused { why: "Only the person fills in this field. Use hand_over." } }
     if input.act == "type" || input.act == "choose" {
         // A look around needs no more than a search.
@@ -197,9 +219,18 @@ priv fn use_page(desk: Desk, input: UseInput) -> std.json.Value needs { std.sys.
             because: if last { "Nobody can take this back" } else { "This bot asks before it presses anything" }, sites: [site.clone()], strict: last
             ways: if last { [] } else { [Way { label: "Allow in this session", choice: "press" }] }
         })?
-    } else if ruling != "go" { fail Refused { why: ruling } }
+    } else if ruling != "go" {
+        if desk.browser == "look" || !(is_last(target) || (desk.alone && target.submits)) { fail Refused { why: ruling } }
+        let _ = try leave_ready(desk, input.number, target)
+        fail Refused { why: "$ruling $STAYS" }
+    }
     page_answer(go_on(desk, Move { act: input.act.clone(), number: input.number, expected: seen.about.clone() })?, if enter { "pressed Enter in ${one_line(target.name, 60)}" } else if target.kind == "link" { "followed “${one_line(target.name, 80)}”" } else { "${if target.kind == "check" { "ticked" } else { "pressed" }} “${one_line(target.name, 80)}”" })
 }
+
+priv fn button_name(target: Aim) -> str { if target.name.trim().is_empty() { "the last step" } else { "“${one_line(plain(target.name), 60)}”" } }
+
+/// Everything is filled in. The page stays for the person, with a frame around what is left to do.
+priv fn leave_ready(desk: Desk, number: u64, target: Aim) needs { Front } fails { Refused } { let _ = in_browser(desk, Move { act: "mark", number, ready: button_name(target) })? }
 
 /// Whether a field belongs to a search.
 priv fn in_search(desk: Desk, number: u64) -> bool needs { Front } fails { Refused } {
@@ -260,7 +291,7 @@ priv fn browser_label(call: genai.ToolCall) -> str {
     let text = (input.get("text") ?? .Null).as_str() ?? ""
     match call.name {
         "open_page" => site_of((input.get("address") ?? .Null).as_str() ?? ""),
-        "use_page" => match (input.get("act") ?? .Null).as_str() ?? "" { "type" => "wrote “${one_line(plain(text), 80)}”", "choose" => "chose “${one_line(plain(text), 80)}”", "press" => PRESSES, "enter" => "pressed Enter", "scroll" => "scrolled", "back" => "went back", _ => "read it" },
+        "use_page" => match (input.get("act") ?? .Null).as_str() ?? "" { "type" => "wrote “${one_line(plain(text), 80)}”", "choose" => "chose “${one_line(plain(text), 80)}”", "press" => PRESSES, "enter" => "pressed Enter", "ready" => "left the last step to you", "scroll" => "scrolled", "back" => "went back", _ => "read it" },
         _ => "",
     }
 }

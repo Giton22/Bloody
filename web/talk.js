@@ -290,6 +290,13 @@ function planned({ plan, when, files }) {
   return h("section.plan", { key, "aria-label": "A reminder" }, icon("clock", 16), h("div.grow", {}, h("b", {}, "Follow this up?"), h("p", {}, `${plan.title}. ${when}${files.length ? `, with ${files.length === 1 ? files[0] : count(files.length, "file")}` : ""}.`)), small("Remind me", () => remind(plan)), iconButton("x", "Leave it out", () => dropPlan(plan), 13));
 }
 
+/** What the bot left for the person to finish. */
+function readyCard() {
+  const { page } = S.talk;
+  return h("section.plan.unclear", { key: "ready", "aria-label": "Ready for you" }, icon("globe", 16), h("div.grow", {}, h("b", {}, "Ready for you"), h("p", {}, `I stopped before ${page.ready} on ${page.site}${phone() ? ". The page is open on your computer" : ""}`),
+    h("div.acts", {}, phone() ? small("Look at it", openPage, true) : small("Open the page", takePage, true), small("Change something", focusWrite))));
+}
+
 /** A step that Bloody closed in the middle of. Nothing does it again by itself. */
 function unclear(one) {
   const { bot, id } = S.route;
@@ -374,7 +381,7 @@ function turnView(turn, last) {
       done && turn.took && steps !== "full" && button({ class: "took", "aria-expanded": String(shows), onclick: () => unfold(key) }, turn.took, icon(shows ? "down" : "right", 13)),
       shows && turn.work.length > 0 && h("div.steps", {}, pieces(work)),
       live && !moves && h("div.thinks", {}, turn.work.length ? "Thinks" : `Thinks, ${lasts(S.talk?.began_ms || turn.at_ms)}`),
-      h("div.said", {}, passages(turn.answer, true, done)), done && sites(turn.sites), done && shots(turn.pictures, turn.ended_ms), done && proof(turn, last), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.plans.map(planned), done && want?.goal.state === "offered" && want.goal.turn === turn.at_ms && !(S.edit?.kind === "goal") && wanted(want), done && ending(turn, last)));
+      h("div.said", {}, passages(turn.answer, true, done)), done && sites(turn.sites), done && shots(turn.pictures, turn.ended_ms), done && proof(turn, last), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.plans.map(planned), done && last && !busy() && S.talk?.page?.ready && readyCard(), done && want?.goal.state === "offered" && want.goal.turn === turn.at_ms && !(S.edit?.kind === "goal") && wanted(want), done && ending(turn, last)));
 }
 
 // ---------- A question that waits for the person
@@ -449,9 +456,9 @@ function changesPanel() {
 function pagePanel() {
   const { page } = S.talk, bot = openBot(), yours = page.whose === "you", sight = !yours && S.sight?.url;
   return h("aside.changes.page-pane", { key: "page", class: roomy() ? "" : "covers", "aria-label": "The page in its browser" },
-    h("header", {}, icon("globe", 15), h("b.cut", { title: page.address }, page.site || "Its browser"), h("span.grow"), yours ? h("small", {}, "Yours") : busy() ? h("small", {}, `${bot.name} works here`) : !phone() && button({ class: "word", title: "Opens its window on your computer", onclick: takePage }, "Take over"), iconButton("x", "Close the page", shutPage, phone() ? 18 : 14)),
+    h("header", {}, icon("globe", 15), h("b.cut", { title: page.address }, page.site || "Its browser"), h("span.grow"), page.ready && !busy() && h("small.cut", {}, `Stopped before ${page.ready}`), yours ? h("small", {}, "Yours") : busy() ? h("small", {}, `${bot.name} works here`) : !phone() && button({ class: "word", title: "Opens its window on your computer", onclick: takePage }, "Take over"), iconButton("x", "Close the page", shutPage, phone() ? 18 : 14)),
     yours ? h("div.away", {}, face(bot.shape, 72, "sleep"), h("b", {}, `${bot.name} doesn’t look`), h("p", {}, "The page is in the browser window on your computer"), !phone() && small("Show the window", takePage))
-      : h("div.sight", {}, sight ? h("div.view", {}, h("img", { src: sight, alt: page.title || page.site, draggable: "false" }), S.talk.asks[0]?.question.kind === "press" && S.sight.shot === page.shot && page.mark.length === 4 && h("i.mark", { style: `left:${page.mark[0] / 100}%;top:${page.mark[1] / 100}%;width:${page.mark[2] / 100}%;height:${page.mark[3] / 100}%` })) : h("div.blank"), page.title && h("p.cut", {}, page.title)));
+      : h("div.sight", {}, sight ? h("div.view", {}, h("img", { src: sight, alt: page.title || page.site, draggable: "false" }), (S.talk.asks[0]?.question.kind === "press" || page.ready) && S.sight.shot === page.shot && page.mark.length === 4 && h("i.mark", { style: `left:${page.mark[0] / 100}%;top:${page.mark[1] / 100}%;width:${page.mark[2] / 100}%;height:${page.mark[3] / 100}%` })) : h("div.blank"), page.title && h("p.cut", {}, page.title)));
 }
 
 // ---------- A session

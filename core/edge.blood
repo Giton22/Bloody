@@ -11,7 +11,7 @@ fn is_browser(server: str) -> bool { server.starts_with(BROWSER) }
 /// One thing that the worker does in the browser. `Front.reach` carries it as JSON.
 @derive(std.Json)
 priv struct Move {
-    /// "open", "read", "about", "mark", "press", "enter", "type", "choose", "scroll", "back", "leave" to look away, "return", or "end".
+    /// "open", "read", "about", "mark", "press", "enter", "type", "choose", "scroll", "back", "leave" to look away, "return", or "end" to close the page.
     act: str,
     session: str = "",
     address: str = "",
@@ -21,6 +21,8 @@ priv struct Move {
     expected: str = "",
     /// Nothing of this stays, see `Bot.forgets`.
     forgets: bool = false,
+    /// With "mark", the button that is left to the person, see `PageView.ready`.
+    ready: str = "",
 }
 
 /// What came of it, with the page as it is now.
@@ -47,9 +49,14 @@ priv const EDGE_ANSWER_MS: u64 = 15000
 priv const SETTLE_MS: i64 = 9000
 /// How long a browser waits for more to do.
 priv const BROWSER_IDLE_S: i64 = 600
+/// The same if something waits there for the person.
+priv const BROWSER_HELD_S: i64 = 86400
 
 /// The way to the browser.
 priv linear struct EdgeLine { conn: http.WsConn, next: u64, ended: bool }
+
+/// A page that waits for the person while the bot works in another session.
+priv struct Kept { session: str, page: str, shelter: str }
 
 /// What the worker knows about it.
 priv struct EdgeTab {
@@ -71,6 +78,13 @@ priv struct EdgeTab {
     blocked: str = "",
     /// A page that was opened by this one just now.
     popped: str = "",
+    kept: Vec<Kept> = [],
+    /// Pages that the person has. Bloody does not look at them, and does not decide what they load.
+    theirs: Vec<str> = [],
+    /// Something was written on the page since it opened.
+    filled: bool = false,
+    /// Whether the next new page is one of Bloody.
+    makes: bool = false,
 }
 
 /// Where Edge is, or "".
@@ -224,7 +238,14 @@ priv fn mind_event(mut w: EdgeLine, mut t: EdgeTab, value: std.json.Value) needs
         },
         "Target.attachedToTarget" => {
             let (kind, page, inner) = (string_at(value, "params.targetInfo.type"), string_at(value, "params.targetInfo.targetId"), string_at(value, "params.sessionId"))
-            if kind == "page" { t.lines.insert(page.clone(), inner.clone()); if !t.page.is_empty() && string_at(value, "params.targetInfo.openerId") == t.page { t.popped = page.clone() } }
+            let opener = string_at(value, "params.targetInfo.openerId")
+            if kind == "page" && (t.theirs.contains(page) || t.theirs.contains(opener) || (!t.theirs.is_empty() && opener.is_empty() && !t.makes && !t.lines.contains(page) && page != t.page && !t.kept.any({ one => one.page == page }))) {
+                if !t.theirs.contains(page) { t.theirs.push(page.clone()) }
+                let _ = tell_edge(mut w, inner, "Runtime.runIfWaitingForDebugger", "{}")
+                let _ = tell_edge(mut w, "", "Target.detachFromTarget", "{\"sessionId\":\"$inner\"}")
+                return
+            }
+            if kind == "page" { t.lines.insert(page.clone(), inner.clone()); if !t.page.is_empty() && opener == t.page { t.popped = page.clone() } }
             guard_line(mut w, inner, kind)
         },
         "Target.targetDestroyed" => {
@@ -233,6 +254,9 @@ priv fn mind_event(mut w: EdgeLine, mut t: EdgeTab, value: std.json.Value) needs
             if page == t.page { t.page = ""; t.line = "" }
             t.below = [one.clone() for one in t.below if one != page]
             if page == t.popped { t.popped = "" }
+            t.theirs = [one.clone() for one in t.theirs if one != page]
+            for one in t.kept { if one.page == page { Board.show_page(one.session, PageView {}, []); drop_shelter(mut w, one.shelter) } }
+            t.kept = [Kept { ..one.clone() } for one in t.kept if one.page != page]
         },
         "Page.javascriptDialogOpening" => {
             let (kind, said) = (string_at(value, "params.type"), one_line(plain(string_at(value, "params.message")), 300))
@@ -255,15 +279,29 @@ priv fn guard_line(mut w: EdgeLine, line: str, kind: str) needs { std.sys.Net, s
 
 // ---------- The page
 
+/// Forgets everything that a place knew. Its pages close with it.
+priv fn drop_shelter(mut w: EdgeLine, shelter: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } { if !shelter.is_empty() { let _ = tell_edge(mut w, "", "Target.disposeBrowserContext", "{\"browserContextId\":\"$shelter\"}") } }
+
+/// Closes the page and forgets where it was.
+priv fn shut_page(mut w: EdgeLine, mut t: EdgeTab) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if !t.shelter.is_empty() { drop_shelter(mut w, t.shelter) } else if !t.page.is_empty() { let _ = tell_edge(mut w, "", "Target.closeTarget", "{\"targetId\":\"${t.page}\"}") }
+    t.page = ""
+    t.line = ""
+    t.shelter = ""
+    t.below = []
+    t.filled = false
+}
+
 /// Opens an empty page, watched from the start.
 priv fn open_tab(mut w: EdgeLine, mut t: EdgeTab, forgets: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, Board } fails { Refused } {
     if forgets && t.shelter.is_empty() { t.shelter = string_at(ask_edge(mut w, mut t, "", "Target.createBrowserContext", "{\"disposeOnDetach\":true}")?, "browserContextId") }
     let place = if t.shelter.is_empty() { "" } else { ",\"browserContextId\":\"${t.shelter}\"" }
     let _ = ask_edge(mut w, mut t, "", "Target.setAutoAttach", "{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true}")?
     let _ = ask_edge(mut w, mut t, "", "Browser.setDownloadBehavior", "{\"behavior\":\"deny\",\"eventsEnabled\":true$place}")?
-    t.page = string_at(ask_edge(mut w, mut t, "", "Target.createTarget", "{\"url\":\"about:blank\",\"newWindow\":true,\"background\":true$place}")?, "targetId")
-    t.below = []
-    hold_page(mut w, mut t)?
+    t.makes = true
+    let made = try { t.page = string_at(ask_edge(mut w, mut t, "", "Target.createTarget", "{\"url\":\"about:blank\",\"newWindow\":true,\"background\":true$place}")?, "targetId"); t.below = []; hold_page(mut w, mut t)? }
+    t.makes = false
+    if made is .Err(wrong) { fail Refused { why: wrong.why.clone() } }
 }
 
 /// Takes hold of the open page. The guard is there before anything loads.
@@ -337,8 +375,10 @@ priv fn see_page(mut w: EdgeLine, mut t: EdgeTab) -> PageNow needs { std.sys.Net
 }
 
 /// Shows the person what the bot sees. Its answer does not wait for this.
-priv fn show_sight(mut w: EdgeLine, mut t: EdgeTab, now: PageNow) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, Board } {
-    let page = PageView { whose: "bot", address: now.address.clone(), site: site_of(now.address), title: one_line(plain(now.title), 200), mark: now.mark.clone() }
+priv fn show_sight(mut w: EdgeLine, mut t: EdgeTab, now: PageNow, order: Move) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, Board } {
+    // Reading it again changes nothing about what is ready.
+    let ready = if !order.ready.is_empty() { order.ready.clone() } else if order.act == "read" || order.act == "scroll" { Board.view(t.session).page.ready } else { "" }
+    let page = PageView { whose: "bot", ready, filled: t.filled, address: now.address.clone(), site: site_of(now.address), title: one_line(plain(now.title), 200), mark: now.mark.clone() }
     Board.show_page(t.session, page, [])
     let line = t.line.clone()
     let shot = string_at((ask_edge(mut w, mut t, line, "Page.captureScreenshot", "{\"format\":\"jpeg\",\"quality\":72,\"optimizeForSpeed\":true}") ?? .Null), "data")
@@ -348,14 +388,47 @@ priv fn show_sight(mut w: EdgeLine, mut t: EdgeTab, now: PageNow) needs { std.sy
 // ---------- What a bot asks for
 
 priv fn do_move(mut w: EdgeLine, mut t: EdgeTab, move_: Move) -> PageNow needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, Board } fails { Refused } {
+    let other = move_.session != t.session
+    if move_.act == "end" {
+        if !other && !holds(Board.view(t.session).page) { shut_page(mut w, mut t); Board.show_page(t.session, PageView {}, []) }
+        return PageNow {}
+    }
+    let back: Option<Kept> = .None
+    if other { for one in t.kept { if one.session == move_.session { back = .Some(Kept { ..one.clone() }) } } }
+    if back is .Some(one) && move_.act == "leave" {
+        // The bot goes on in its other session, and this page alone is let go.
+        let line = t.lines.remove(one.page) ?? ""
+        t.theirs.push(one.page.clone())
+        if !line.is_empty() { let _ = tell_edge(mut w, "", "Target.detachFromTarget", "{\"sessionId\":\"$line\"}") }
+        let _ = ask_edge(mut w, mut t, "", "Target.activateTarget", "{\"targetId\":\"${one.page}\"}")?
+        Board.show_page(one.session, PageView { whose: "you", ready: "", filled: false, ..Board.view(one.session).page.clone() }, [])
+        return PageNow {}
+    }
     // Another session begins with a page of its own, and so does a bot that began to forget.
     if move_.session != t.session || (t.page.is_empty() && move_.act == "open") || (move_.forgets && t.shelter.is_empty() && move_.act == "open") {
-        if move_.act != "open" { fail Refused { why: "No page is open. Open one first" } }
-        if move_.session != t.session && !t.session.is_empty() && Board.view(t.session).busy { fail Refused { why: "Another session of yours works in the browser right now. Do without it, or tell the person" } }
-        let old = t.page.clone()
-        if !t.session.is_empty() && t.session != move_.session { Board.show_page(t.session, PageView {}, []) }
+        if move_.act != "open" && back is .None { fail Refused { why: "No page is open. Open one first" } }
+        if other && !t.session.is_empty() && Board.view(t.session).busy { fail Refused { why: "Another session of yours works in the browser right now. Do without it, or tell the person" } }
+        if other && !t.page.is_empty() && holds(Board.view(t.session).page) {
+            t.kept.push(Kept { session: t.session.clone(), page: t.page.clone(), shelter: t.shelter.clone() })
+            t.page = ""
+            t.line = ""
+            t.shelter = ""
+            t.below = []
+            t.filled = false
+        } else if other && !t.session.is_empty() { Board.show_page(t.session, PageView {}, []) }
         t.session = move_.session.clone()
-        if t.page.is_empty() || move_.forgets != !t.shelter.is_empty() { open_tab(mut w, mut t, move_.forgets)?; if !old.is_empty() { let _ = tell_edge(mut w, "", "Target.closeTarget", "{\"targetId\":\"$old\"}") } }
+        if back is .Some(one) {
+            shut_page(mut w, mut t)
+            t.page = one.page.clone()
+            t.shelter = one.shelter.clone()
+            t.filled = Board.view(one.session).page.filled
+            t.line = t.lines.lookup(one.page) ?? ""
+            t.kept = [Kept { ..rest.clone() } for rest in t.kept if rest.session != one.session]
+        } else if t.page.is_empty() || move_.forgets != !t.shelter.is_empty() || (other && move_.forgets) {
+            // Somebody who closed the page is still signed in for this task.
+            if other || !t.page.is_empty() { shut_page(mut w, mut t) }
+            open_tab(mut w, mut t, move_.forgets)?
+        }
     }
     // The person may have closed the page and left another one.
     if t.page.is_empty() && move_.act == "return" {
@@ -365,7 +438,8 @@ priv fn do_move(mut w: EdgeLine, mut t: EdgeTab, move_: Move) -> PageNow needs {
     if t.page.is_empty() { fail Refused { why: "The page was closed. Open it again" } }
     if move_.act == "leave" {
         let _ = ask_edge(mut w, mut t, "", "Target.activateTarget", "{\"targetId\":\"${t.page}\"}")?
-        Board.show_page(t.session, PageView { whose: "you", ..Board.view(t.session).page.clone() }, [])
+        Board.show_page(t.session, PageView { whose: "you", ready: "", filled: false, ..Board.view(t.session).page.clone() }, [])
+        if !t.theirs.contains(t.page) { t.theirs.push(t.page.clone()) }
         if t.line.is_empty() { return PageNow {} }
         // This cuts every connection to a page. What the person opens now is theirs.
         let _ = ask_edge(mut w, mut t, "", "Target.setAutoAttach", "{\"autoAttach\":false,\"waitForDebuggerOnStart\":false,\"flatten\":true}")?
@@ -375,6 +449,10 @@ priv fn do_move(mut w: EdgeLine, mut t: EdgeTab, move_: Move) -> PageNow needs {
         return PageNow {}
     }
     if t.line.is_empty() {
+        t.theirs = [one.clone() for one in t.theirs if one != t.page]
+        // Edge tells of every page once more after that.
+        let _ = ask_edge(mut w, mut t, "", "Target.setAutoAttach", "{\"autoAttach\":false,\"waitForDebuggerOnStart\":false,\"flatten\":true}")?
+        t.lines = Map.new()
         let _ = ask_edge(mut w, mut t, "", "Target.setAutoAttach", "{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true}")?
         hold_page(mut w, mut t)?
     }
@@ -425,6 +503,10 @@ priv fn do_move(mut w: EdgeLine, mut t: EdgeTab, move_: Move) -> PageNow needs {
         "return" => {},
         _ => fail Refused { why: "There is no such move" },
     }
+    if move_.act == "type" || move_.act == "choose" { t.filled = true } else if move_.act == "open" || move_.act == "press" || move_.act == "enter" || move_.act == "back" {
+        // A tick in a box leaves the rest as it is.
+        if move_.act != "press" || !move_.expected.contains("\"kind\":\"check\"") { t.filled = false }
+    }
     see_page(mut w, mut t)?
 }
 
@@ -453,6 +535,7 @@ priv fn run_browser(root: Home, first: ServerCall) needs { std.sys.Fs, std.sys.E
             Board.touch()
             mind_browser(mut w, mut t, first)
             if !t.session.is_empty() { Board.show_page(t.session, PageView {}, []) }
+            for one in t.kept { Board.show_page(one.session, PageView {}, []) }
             let _ = tell_edge(mut w, "", "Browser.close", "{}")
             let EdgeLine { conn, .. } = move w
             conn.abort()
@@ -470,21 +553,23 @@ priv fn mind_browser(mut w: EdgeLine, mut t: EdgeTab, first: ServerCall) needs {
     while !w.ended && !Board.closing() && !Board.server_quits(first.server) {
         if next is .Some(ask) {
             let sight = PageNow {}
+            let order = Move { act: "" }
             let back = try {
-                let order = std.json.decode<Move>(ask.arguments) catch { std.json.Bad { .. } => fail Refused { why: "There is no such move" } }
+                order = std.json.decode<Move>(ask.arguments) catch { std.json.Bad { .. } => fail Refused { why: "There is no such move" } }
                 sight = do_move(mut w, mut t, order)?
                 ServerReply { raw: std.json.encode(sight) }
             } catch { Refused { why } => ServerReply { why: "$why." } }
             Board.answer_reach(ask.id, back)
-            if !sight.address.is_empty() && !t.line.is_empty() { show_sight(mut w, mut t, sight) }
+            if !sight.address.is_empty() && !t.line.is_empty() { show_sight(mut w, mut t, sight, order) }
             since = std.sys.Clock.wall().ns / 1000000000
         } else {
             pause_edge(mut w, mut t, 60)
             if t.page.is_empty() && !t.session.is_empty() && !Board.view(t.session).page.whose.is_empty() { Board.show_page(t.session, PageView {}, []) }
             let idle = std.sys.Clock.wall().ns / 1000000000 - since
             // While the person has it, it stays.
-            if idle > BROWSER_IDLE_S && !t.line.is_empty() { return }
-            if idle > 5 && t.page.is_empty() { return }
+            let held = !t.kept.is_empty() || holds(Board.view(t.session).page)
+            if idle > (if held { BROWSER_HELD_S } else { BROWSER_IDLE_S }) && !t.line.is_empty() { return }
+            if idle > 5 && t.page.is_empty() && t.kept.is_empty() { return }
         }
         next = Board.take_reach(first.server)
     }
