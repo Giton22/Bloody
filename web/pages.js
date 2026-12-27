@@ -2,7 +2,7 @@
 import { ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
 import { pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, disconnect, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, setPlace, setting, showProvider, takeOffer, saveFold, tell, tendHub, tryCommand, turnOf, turnPage, unlock } from "/app.js";
 import { inbox, inboxRow } from "/inbox.js";
-import { DAYS, HUB, TABS, askFolder, chosen, countModels, folderDialog, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
+import { DAYS, HUB, TABS, askFolder, chosen, countModels, folderDialog, callsOf, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { goTools, serverCards, sourceCard, toolsLine } from "/servers.js";
 import { shownDialog } from "/shown.js";
 import { approvalsName, approvalsNote, chip, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
@@ -123,6 +123,7 @@ const choices = (bot) => {
   const config = configOf(bot), all = S.bot.skills, on = all.filter((skill) => !bot.skills_off.includes(skill.name)), tools = toolsLine(bot);
   return [["Model", bot.model ? "Its own, whatever the others use" : "The same as new bots", modelName(config, config.model), { kind: "model", whose: "bot" }], ["Permissions", approvalsNote(config.approvals), approvalsName(config.approvals), { kind: "mode", whose: "bot" }],
     ["Limits", limitsOf(config.limits).note + (bot.day_tokens ? `, and after ${S.home.day_limits.find((one) => one.tokens === bot.day_tokens)?.title ?? `${bot.day_tokens} tokens in a day`}` : ""), limitsOf(config.limits).title, { kind: "limits", whose: "bot" }],
+    ["By itself", callsOf(bot.calls).note, callsOf(bot.calls).title, { kind: "calls" }],
     ["Works in", "Where new sessions start", bot.folder ? folderName(bot.folder) : "The last one", { kind: "folder", whose: "bot" }], ["Skills", !all.length ? "Bots save one when something worked and may come up again" : on.length ? on.map((skill) => skill.name).join(", ") : "It uses none of them", all.length ? `${on.length} of ${all.length}` : "None yet", all.length ? { kind: "skills" } : undefined],
     ...(S.home.github.way ? [["GitHub", HUB[bot.github || "look"][1], HUB[bot.github || "look"][0], { kind: "hub", id: bot.id }]] : []), ...(tools ? [["Connections", tools[0], tools[1], () => goTools(bot.id)]] : [])];
 };
@@ -186,6 +187,11 @@ async function notify() {
   if ((await Notification.requestPermission()) !== "granted") { tell("Your browser does not allow it"); return; }
   setting("notify", "on");
 }
+const clock = (at) => `${String(Math.floor(at / 60)).padStart(2, "0")}:${String(at % 60).padStart(2, "0")}`;
+function quietHours() {
+  const { quiet, quiet_from: from, quiet_to: to } = S.home.config, time = (name, at, says) => field({ class: "clock", type: "time", value: clock(at), "aria-label": says, onchange: (event) => { if (event.target.value) setting(name, event.target.value); } });
+  return row("Quiet hours", quiet ? "No notifications, except for what you send then" : "Off, so a notification can come at any time", h("div.quiet-hours", {}, quiet && [time("quiet_from", from, "Quiet from"), h("span", {}, "to"), time("quiet_to", to, "Quiet until")], toggle("Quiet hours", quiet, () => setting("quiet", quiet ? "off" : "on"))));
+}
 /** Like `site_of` in the core. */
 const siteName = (text) => { const site = text.trim().toLowerCase().replace(/^[a-z]+:\/\//, "").split(/[/?#:]/)[0].replace(/^\*\./, "").replace(/^www\./, ""); return site === "*" || /^[^\s@*.][^\s@*]*\.[^\s@*]*[^\s@*.]$/.test(site) ? site : ""; };
 const goodRule = (rule) => ({ allow: "Allow", ask: "Ask", never: "Never" })[rule.action];
@@ -203,7 +209,7 @@ function permissions() {
     label("Commands", small("Add a rule", () => add(""))), listed("", "The words a command starts with, such as git push", "Command", "None. “Always allow” in a question makes one too"),
     h("div.card.try", {}, h("input.plain.mono", { value: S.trial?.text ?? "", placeholder: "Try a command to see what happens", "aria-label": "Try a command", autocapitalize: "off", autocomplete: "off", spellcheck: "false", oninput: (event) => tryCommand(event.target.value) }), S.trial?.action && h("p", { role: "status" }, h("b", {}, S.trial.action), S.trial.because)),
     label("Websites", small("Add a site", () => add("site"))), listed("site", "docs.rs, or * for every site", "Site", "None. A bot asks before it reads a site for the first time"),
-    h("div.card.alone", {}, row("Limits for one task", limitsOf(S.home.config.limits).note, picker(limitsOf(S.home.config.limits).title, (event) => openMenu(event, { kind: "limits", whose: "every" }))), row("Tell me when a bot waits or is done", globalThis.Notification ? "A notification, if this page is not in front" : "This browser only allows it over https", toggle("Notifications", S.home.config.notify && globalThis.Notification?.permission === "granted", notify)))];
+    h("div.card.alone", {}, row("Limits for one task", limitsOf(S.home.config.limits).note, picker(limitsOf(S.home.config.limits).title, (event) => openMenu(event, { kind: "limits", whose: "every" }))), row("Tell me when a bot waits or is done", globalThis.Notification ? "A notification, if this page is not in front" : "This browser only allows it over https", toggle("Notifications", S.home.config.notify && globalThis.Notification?.permission === "granted", notify)), quietHours())];
 }
 
 function memory() {

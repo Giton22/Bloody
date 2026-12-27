@@ -433,7 +433,7 @@ async function pulse() {
   for (const item of next.news) {
     S.news = Math.max(S.news, item.id);
     stale = true;
-    if (first || item.kind === "named") continue;
+    if (first || item.rings === "no") continue;
     const here = !document.hidden && S.route.page === "talk" && S.route.id === item.session;
     if (here) { if (item.kind !== "asks") await call("/api/do/seen", { session: item.session }).catch(() => {}); continue; }
     // The list on the page shows it already.
@@ -464,6 +464,7 @@ async function keepUp() {
 function ring(item) {
   const { name } = mate(item.bot).bot, title = item.kind === "asks" ? `${name} asks` : item.kind === "failed" ? `${name} got stuck` : `${name} is done`;
   const open = () => { focus(); goSession(item.bot, item.session); };
+  if (document.hidden && item.rings === "later") return;
   if (document.hidden && S.home?.config.notify && globalThis.Notification?.permission === "granted") {
     try { const note = new Notification(title, { body: item.text, tag: item.session, icon: "/assets/icon-192.png" }); note.onclick = () => { open(); note.close(); }; return; } catch { /* some phones only allow this from a service worker */ }
   }
@@ -920,7 +921,7 @@ export async function deleteBot(id) {
   await loadHome();
   tell(`${name} is deleted`, async () => { await act("restore-bot", { bot: id, path: gone.id }); await loadHome(); goBot(id); });
 }
-export async function setting(choice, text) { S.home.config[choice] = choice === "motion" || choice === "notify" ? text === "on" : text; S.menu = undefined; render(); await act("set", { choice, text }); await loadHome(); }
+export async function setting(choice, text) { S.home.config[choice] = ["motion", "notify", "quiet"].includes(choice) ? text === "on" : /^quiet_/.test(choice) ? text.split(":").reduce((hours, minutes) => hours * 60 + Number(minutes), 0) : text; S.menu = undefined; render(); await act("set", { choice, text }); await loadHome(); }
 export const reloadNotes = () => (S.route.page === "talk" ? loadTalk(S.talk?.from) : S.route.page === "settings" ? loadSettings() : loadBot());
 export async function saveNote(book, old, text) {
   const changed = text.trim() && text.trim() !== old;

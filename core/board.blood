@@ -45,6 +45,8 @@ pub struct LiveView {
     pub output_tokens: u64 = 0,
     /// Why the latest turn could not run, or "".
     pub error: str = "",
+    /// Nobody asked for this turn right now.
+    pub by_itself: bool = false,
 }
 
 /// Something that a person may want to know while they look elsewhere.
@@ -56,6 +58,13 @@ pub struct News {
     /// "asks", "done" or "failed".
     pub kind: str,
     pub text: str,
+    /// Nobody asked for the turn right now, and the bot says that it cannot wait.
+    pub by_itself: bool = false,
+    pub urgent: bool = false,
+    /// When the turn began.
+    pub began_ms: i64 = 0,
+    /// Whether a notification may tell of it, see `rings`. Only `news_for` fills this in.
+    pub rings: str = "",
 }
 
 /// What a search over every session found.
@@ -224,7 +233,9 @@ pub shareable service Board {
     fn help_stopped(session: str, branch: str) -> bool
     fn view(session: str) -> LiveView
     fn running() -> Vec<Running>
-    fn tell(bot: str, session: str, kind: str, text: str)
+    fn tell(bot: str, session: str, kind: str, text: str, by_itself: bool, urgent: bool, began_ms: i64)
+    /// Says that nobody asked for the turn that runs.
+    fn alone(session: str)
     /// The news after the one with this number, oldest first.
     fn news(after: u64) -> Vec<News>
     /// The model list of a provider, if somebody asked for it.
@@ -596,9 +607,10 @@ pub layer Board.Memory: Board {
             found
         }
     }
-    fn tell(bot: str, session: str, kind: str, text: str) {
+    fn alone(session: str) { state.with { mut s => change_slot(mut s, session) { mut slot => slot.view.by_itself = true } } }
+    fn tell(bot: str, session: str, kind: str, text: str, by_itself: bool, urgent: bool, began_ms: i64) {
         state.with { mut s =>
-            s.news.push(News { id: s.next_id, bot: bot.clone(), session: session.clone(), kind: kind.clone(), text: text.clone() })
+            s.news.push(News { id: s.next_id, bot: bot.clone(), session: session.clone(), kind: kind.clone(), text: text.clone(), by_itself, urgent, began_ms })
             s.next_id += 1
             if s.news.len() > 50 { s.news = [s.news[i].clone() for i in s.news.len() - 50..s.news.len()] }
         }
@@ -694,7 +706,8 @@ pub layer BoardFront(bot: str, session: str): Front needs { Board, std.sys.Clock
         if Board.granted(session, question) { return Verdict { allow: true } }
         if !question.branch.is_empty() && Board.help_stopped(session, question.branch) { return Verdict { allow: false } }
         let id = Board.ask(session, Question { why: plain(question.why), detail: plain(question.detail), ..question.clone() })
-        Board.tell(bot, session, "asks", question.title)
+        let live = Board.view(session)
+        Board.tell(bot, session, "asks", question.title, live.by_itself, false, live.began_ms)
         // The person may take an hour. Somebody else can work in the meantime.
         let helper = !question.bot.is_empty()
         Board.rise(helper)
@@ -825,6 +838,10 @@ pub fn run_claimed(home: Home, first: Turn)
         keep_ended(home, Ended { bot: own.bot_id(), session: turn.session.clone(), at_ms: std.sys.Clock.wall().ns / 1000000, kind: "cut", text: CLOSED })
         if !turn.job.is_empty() { let _ = try job_began(own, turn.job, turn.session, std.sys.Clock.wall().ns / 1000000) }
         if turn.terms != (Terms {}) && !has_session(own, turn.session) { let _ = try set_terms(own, turn.session, turn.terms) }
+        // Whoever set a reminder wants to hear of it at that time.
+        let alone = turn.by_itself && !turn.text.starts_with(REMINDER)
+        if alone { Board.alone(turn.session) }
+        let began_ms = Board.view(turn.session).began_ms
         let started = false
         let used = Config {}
         let state = "failed"
@@ -861,20 +878,21 @@ pub fn run_claimed(home: Home, first: Turn)
         let steps = close_turn(own, turn.session, if cut { "cut" } else { state }, error, unfinished, used)
         let said = answer_of(steps)
         let quiet = turn.by_itself && std.text.ascii_lower_str(said.trim()).starts_with("nothing to report") && missed.is_empty()
+        let calls = (load_bot(own) ?? Bot {}).calls
         if state != "done" || paused_since(home) != 0 { Board.hold_back(turn.session) }
         let end = ending_of(own.bot_id(), turn.session, std.sys.Clock.wall().ns / 1000000, state, error, unfinished, said, turn.by_itself)
         if end.kind == "done" { end.text = with_missed(end.text, missed) }
         // Closing Bloody stops it too, and then the job says that it was cut short.
         if !cut || paused { let _ = try job_ended(own, turn.session, if paused { "cut" } else if quiet { "quiet" } else if state == "stopped" { state } else { end.kind }, end.text) }
-        if cut { keep_ended(home, Ended { bot: own.bot_id(), session: turn.session.clone(), at_ms: std.sys.Clock.wall().ns / 1000000, kind: "cut", text: if paused { "You paused all bots in the middle of it." } else { CLOSED } }) } else if state == "stopped" || quiet { let _ = see(home, turn.session) } else { keep_ended(home, end) }
+        if cut { keep_ended(home, Ended { bot: own.bot_id(), session: turn.session.clone(), at_ms: std.sys.Clock.wall().ns / 1000000, kind: "cut", text: if paused { "You paused all bots in the middle of it." } else { CLOSED } }) } else if state == "stopped" || quiet || (alone && end.kind == "done" && calls == "asked") { let _ = see(home, turn.session) } else { keep_ended(home, end) }
         let next = Board.finish(turn.session, "", state == "done" && !unfinished, std.sys.Clock.wall().ns / 1000000)
         if next is .Some(waiting) {
             turn = Turn { text: waiting.text.clone(), files: waiting.files.clone(), by_itself: false, job: "", once: .None, now: false, workspace: if waiting.folder.is_empty() { turn.workspace.clone() } else { waiting.folder.clone() }, ..turn.clone() }
             continue
         }
-        if state == "failed" { Board.tell(own.bot_id(), turn.session, "failed", error) }
+        if state == "failed" { Board.tell(own.bot_id(), turn.session, "failed", error, alone, false, began_ms) }
         if state == "done" {
-            if !quiet { Board.tell(own.bot_id(), turn.session, "done", with_missed(first_words(said), missed)) }
+            if !quiet { Board.tell(own.bot_id(), turn.session, "done", with_missed(first_words(said), missed), alone, is_urgent(said), began_ms) }
             name_session(own, turn, said)
         }
         return
@@ -893,7 +911,7 @@ priv fn name_session(home: Home, turn: Turn, answered: str) needs { std.sys.Fs, 
     let title = think_title(home, turn.text, answered)
     if title.is_empty() { return }
     let _ = try rename_session(home, turn.session, capital(title))
-    Board.tell(home.bot_id(), turn.session, "named", title)
+    Board.tell(home.bot_id(), turn.session, "named", title, false, false, 0)
 }
 
 /// Waits for a seat, or takes one anyway once the session is stopped, so that it can end.

@@ -784,9 +784,9 @@ priv fn is_job_day(days: str) -> bool { days == "hourly" }
 priv fn job_clock(job: bloody.Job) -> str { if is_job_day(job.days) { "${job.at}" } else { bloody.clock_text(job.at) } }
 
 /// Reads the news, and rings only if nobody looks. Returns true if a session has a new name.
-priv fn read_news(mut s: State) -> bool needs { std.sys.Fs, bloody.Board } {
+priv fn read_news(mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
     let named = false
-    let news = bloody.Board.news(s.news)
+    let news = bloody.news_for(s.home, s.news)
     if !news.is_empty() {
         load_matters(mut s)
         // What a job said last stands on the page of its bot.
@@ -798,7 +798,14 @@ priv fn read_news(mut s: State) -> bool needs { std.sys.Fs, bloody.Board } {
         let looks = s.focused && s.page == .Talk && item.session == s.session
         if looks { see_open(mut s); continue }
         // Who asked from another program waits for the answer there.
-        if (s.config.notify || s.asked.contains(item.session)) && !s.focused { s.alerts.push(item.clone()) }
+        if s.focused { continue }
+        if s.asked.contains(item.session) { s.alerts.push(item.clone()) } else if s.config.notify && item.rings == "now" { s.alerts.push(item.clone()) } else if s.config.notify && item.rings == "later" { s.hushed += 1 }
+    }
+    // One word in the morning for all that came in.
+    if s.hushed > 0 && !bloody.is_quiet(s.config, s.now_ms, s.zone_ms) {
+        let waits = s.waiting_list().len()
+        if !s.focused && waits > 0 { s.alerts.push(bloody.News { id: s.news, bot: s.bot.clone(), session: "", kind: "hushed", text: if waits == 1 { "1 thing waits for you" } else { "$waits things wait for you" } }) }
+        s.hushed = 0
     }
     named
 }
@@ -869,7 +876,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
     match msg.clone() {
         .Tick => {
             tick(mut s, queue, looks)
-            if std.mem.take(mut s.called) { if s.alerted is .Some(item) { if s.matters.any({ one => one.session == item.session }) { cmds.send(.GoSession { bot: item.bot.clone(), id: item.session.clone() }) } } }
+            if std.mem.take(mut s.called) { if s.alerted is .Some(item) { if item.kind == "hushed" { cmds.send(.GoWaiting) } else if s.matters.any({ one => one.session == item.session }) { cmds.send(.GoSession { bot: item.bot.clone(), id: item.session.clone() }) } } }
             if s.adrift { s.adrift = false; cmds.focus(if s.question() is .Some(_) && !s.typing { instead_id() } else if s.has_model() { composer_id(s) } else { key_id(s) }) }
             if s.palette || s.menu is .Some(_) { s.items = items(s) }
             return
@@ -927,6 +934,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             close_forms(mut s)
             s.page = .Settings
             s.tab = tab
+            s.quiet_typed = .None
             if s.account.choice.provider.is_empty() { show_provider(mut s, bloody.current_choice(s.home), queue, looks) }
             load_settings(mut s)
             want_all_models(mut s, queue, looks)
@@ -1139,6 +1147,12 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .PickLimits { whose, name } => {
             if whose == .Open { change_bot(mut s) { mut bot => bot.limits = name.clone() } } else { change_config(mut s) { mut config => config.limits = name.clone() } }
             close_menu(mut s)
+        },
+        .PickCalls(name) => { change_bot(mut s) { mut bot => bot.calls = name.clone() }; close_menu(mut s) },
+        .Quiet => { s.quiet_typed = .None; change_config(mut s) { mut config => config.quiet = !config.quiet } },
+        .QuietTime { late, text } => {
+            if bloody.parse_clock(text) is .Some(at) { change_config(mut s) { mut config => if late { config.quiet_to = at } else { config.quiet_from = at } } }
+            s.quiet_typed = .Some((late, text))
         },
         .PickDay(tokens) => { change_bot(mut s) { mut bot => bot.day_tokens = tokens }; close_menu(mut s) },
         .JobLimits(name) => { close_menu(mut s); if s.job is .Some(job) { s.job = .Some(JobEdit { job: bloody.Job { limits: name.clone(), ..job.job.clone() }, ..job.clone() }) } },
