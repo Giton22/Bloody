@@ -162,14 +162,33 @@ priv fn search_web(desk: Desk, input: WebInput) -> std.json.Value needs { std.sy
     let query = one_line(input.query, 400)
     if query.is_empty() { fail Refused { why: "Say what to look for." } }
     let goal = one_line(input.goal, 400)
-    permit_sites(desk, [SEARCH_SITE.clone()], Question {
-        tool: "search_web", kind: "site", title: "Search the web?", detail: if goal.is_empty() || goal == query { query.clone() } else { "$query\n$goal" }, yes: "Search"
-        because: "$SEARCH_NAME looks it up and gets these words, nothing else", ways: [Way { label: "Always let bots search", choice: "site" }]
-    })?
+    let detail = if goal.is_empty() || goal == query { query.clone() } else { "$query\n$goal" }
+    let finder = desk.finder.clone()
+    let failed = ""
+    if !finder.models.is_empty() {
+        permit_search(desk, finder.site, "${finder.name} looks it up and may charge for it", detail)?
+        for model in finder.models {
+            let hits = try { provide { Hushed(desk.branch) } { provide { genai.StreamCurl } { find_with(finder, model, query, goal)? } } } catch { e => { if Front.cancelled(desk.branch) { fail Refused { why: STOPPED } }; failed = explain_error(e); continue } }
+            if hits.is_empty() { failed = "Nothing was found."; continue }
+            return hits_text(desk, hits, "The search wrote what each page says, so these are not its exact words")
+        }
+    }
+    permit_search(desk, SEARCH_SITE, if failed.is_empty() { "$SEARCH_NAME looks it up and gets these words, nothing else" } else { "${finder.name} could not look it up. $SEARCH_NAME would get these words, nothing else" }, detail)?
     let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"web_search_exa\",\"arguments\":{\"query\":${text_value(query).encode()},\"objective\":${text_value(if goal.is_empty() { query } else { goal }).encode()},\"numResults\":6}}}"
     let got = ask_search(desk, body)?
     let hits = read_hits(std.text.from_utf8_lossy(got.body))
     if hits.is_empty() { fail Refused { why: "Nothing was found. Try other words." } }
+    hits_text(desk, hits, "These are pieces of the pages")
+}
+
+priv fn permit_search(desk: Desk, site: str, because: str, detail: str) needs { std.sys.Fs, Front } fails { Refused } {
+    permit_sites(desk, [site.clone()], Question {
+        tool: "search_web", kind: "site", title: "Search the web?", detail: detail.clone(), yes: "Search", because: because.clone(), ways: [Way { label: "Always let bots search", choice: "site" }]
+    })?
+}
+
+/// Keeps what a search found as sources, and gives it to the bot.
+priv fn hits_text(desk: Desk, hits: Vec<Paper>, what: str) -> std.json.Value needs { std.sys.Fs } {
     let home = if desk.base.root.is_empty() { desk.home.clone() } else { desk.base.clone() }
     let text = ""
     for hit in hits {
@@ -180,7 +199,7 @@ priv fn search_web(desk: Desk, input: WebInput) -> std.json.Value needs { std.sy
     }
     let out = std.json.object()
     out.push("text", text_value(text.trim()))
-    out.push("note", text_value("These are pieces of the pages. Read a page with read_pages before you rely on it. $LINK_HABIT"))
+    out.push("note", text_value("$what. Read a page with read_pages before you rely on it. $LINK_HABIT"))
     out.finish()
 }
 
@@ -210,7 +229,11 @@ priv fn read_hits(reply: str) -> Vec<Paper> {
     for line in reply.split("\n") { if line.starts_with("data:") { json = line[5..line.len()].trim() } }
     let value = std.json.Value.parse(json) catch { std.json.Bad { .. } => return [] }
     let content = (value.get("result") ?? .Null).get("content") ?? .Null
-    let words = ((content.at(0) ?? .Null).get("text") ?? .Null).as_str() ?? ""
+    pages_in(((content.at(0) ?? .Null).get("text") ?? .Null).as_str() ?? "")
+}
+
+/// The hits in a text with a block for each page.
+priv fn pages_in(words: str) -> Vec<Paper> {
     let hits: Vec<Paper> = []
     for part in words.split("\n---\n") {
         let (title, address, text) = ("", "", "")
@@ -218,7 +241,7 @@ priv fn read_hits(reply: str) -> Vec<Paper> {
         for line in part.trim().split("\n") {
             if body { text.push(line); text.push("\n") }
             else if line.starts_with("Title:") { title = one_line(plain(line[6..line.len()].clone()), 160) }
-            else if line.starts_with("URL:") { address = line[4..line.len()].trim() }
+            else if line.starts_with("URL:") { address = bare_address(line[4..line.len()].clone()) }
             else if line.starts_with("Highlights:") || line.starts_with("Text:") { body = true }
         }
         if site_of(address).is_empty() || !(address.starts_with("http://") || address.starts_with("https://")) { continue }

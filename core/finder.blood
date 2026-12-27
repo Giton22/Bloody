@@ -1,0 +1,100 @@
+/// The web search of the provider that a bot has its model from. It is a short call of its own, so that the question
+/// before it, the sources and the history are the same as for every other bot.
+namespace bloody
+
+/// Who can look things up for a bot besides Exa.
+pub struct Finder {
+    /// The name that a person knows, or "" if there is nobody.
+    pub name: str = "",
+    /// What a rule names.
+    pub site: str = "",
+    pub choice: Choice = Choice {},
+    /// The models to try, the one for short jobs first. A Model cannot cross threads, so each search builds its own.
+    pub models: Vec<str> = [],
+    pub key: str = "",
+}
+
+/// Gemini has a search too, but Google wants its own suggestions shown with it, so those bots use Exa.
+priv fn finder_site(provider: str) -> str {
+    match provider { "openai" | "responses" => "openai.com", "anthropic" => "anthropic.com", _ => "" }
+}
+
+/// Whether bots that take their model from this provider search through it.
+pub fn finds_itself(provider: str) -> bool { !finder_site(provider).is_empty() }
+
+/// Who looks things up for a bot, as a person reads it.
+pub fn finder_name(config: Config) -> str {
+    if finds_itself(config.provider) { if find_provider(config.provider) is .Some(provider) { return provider.name.clone() } }
+    SEARCH_NAME.clone()
+}
+
+/// One line about what a bot may do on the web.
+pub fn web_line(bot: Bot, config: Config, rules: Vec<Rule>) -> str {
+    if bot.no_web { return "It works with what it knows and what you give it" }
+    let who = finder_name(config)
+    match weigh_site(rules, searches_at(config)) { .Allow => "Through $who, without asking", .Never => "Your rules never allow $who", _ => "Through $who, after your yes" }
+}
+
+/// What a rule about the searches of a bot names.
+priv fn searches_at(config: Config) -> str { if finds_itself(config.provider) { finder_site(config.provider) } else { SEARCH_SITE.clone() } }
+
+/// Whether a rule about this site is about searches.
+pub fn is_search_site(site: str) -> bool { site == SEARCH_SITE || site == "openai.com" || site == "anthropic.com" }
+
+priv fn finder_for(home: Home, config: Config) -> Finder needs { std.sys.Fs, std.sys.Env, Vault } {
+    if !finds_itself(config.provider) { return Finder {} }
+    // The search is a part of the newer API of OpenAI only.
+    let own = if config.provider == "openai" { Config { provider: "responses", ..config.clone() } } else { config.clone() }
+    let key = own.key(home) catch { _ => return Finder {} }
+    let names: Vec<str> = []
+    if small_config(config) is .Some(small) { if finder_site(small.provider) == finder_site(config.provider) { names.push(small.model.clone()) } }
+    if !names.contains(config.model) { names.push(config.model.clone()) }
+    Finder { name: finder_name(config), site: finder_site(config.provider), choice: config.choice(), models: names, key }
+}
+
+/// Nothing of a search shows while it runs, but it ends when the person stops the turn.
+priv layer Hushed(branch: str): genai.Observer needs { Front } {
+    fn on_event(_event: genai.Event) {}
+    fn cancelled() -> bool { Front.cancelled(branch) }
+}
+
+priv const HITS: u64 = 8
+
+/// Asks the provider. It is paid for like every other call, so it counts like one.
+priv fn find_with(finder: Finder, id: str, query: str, goal: str) -> Vec<Paper> needs { genai.StreamTransport, genai.Observer, Front } fails { genai.Error } {
+    let model = genai.Model { provider: if finder.choice.provider == "anthropic" { .Anthropic } else { .Responses }, id: id.clone(), api_key: finder.key.clone() }
+    let ask = "Search the web for: $query${if goal.is_empty() || goal == query { "" } else { "\nWhat it is for: $goal" }}\n\nSearch once, and a second time only if that finds nothing useful. Then write one block for each page that helps, $HITS at most, the best one first, and nothing before or after them:\n\nTitle: the title of the page\nURL: its whole address, as the search gave it\nText:\nWhat the page says about it, close to its own words, with the numbers and dates, in 120 words at most.\n---"
+    let args = std.json.object()
+    let tool = if model.provider is .Anthropic { args.push("maxUses", count_value(2)); genai.provider_tool("anthropic.web_search_20250305", "web_search", args.finish()) } else { genai.provider_tool("openai.web_search", "web_search", args.finish()) }
+    let said = genai.stream_text(model, [genai.Message { role: .User, text: ask }], genai.Options {
+        tools: [tool], max_tokens: 6000, max_retries: 1, timeouts: genai.Timeouts { total_ms: 120000, first_chunk_ms: 60000, idle_ms: 60000 }
+        // Without these defaults the library leaves out the sources.
+        ..genai.Options.sdk()
+    })?
+    Front.on_usage(finder.choice, model.id, said.input_tokens ?? 0, said.output_tokens ?? 0)
+    let known: Vec<(str, str)> = []
+    for source in said.sources {
+        let (address, title) = (bare_address(text_in(source, "url")), one_line(plain(text_in(source, "title")), 160))
+        if !address.is_empty() && !known.any({ one => same_address(one.0, address) }) { known.push((address, title)) }
+    }
+    // A model can make up an address, so only those that the search gave count.
+    let hits: Vec<Paper> = []
+    for hit in pages_in("\n${said.text}".replace("\nTitle:", "\n---\nTitle:")) { if hits.len() < HITS && known.any({ one => same_address(one.0, hit.path) }) { hits.push(hit.clone()) } }
+    if hits.is_empty() { for (address, title) in known { if hits.len() < HITS { hits.push(Paper { title: if title.is_empty() { site_of(address) } else { title.clone() }, path: address.clone(), pages: ["The search found this page. Read it to see what it says."] }) } } }
+    hits
+}
+
+priv fn text_in(value: std.json.Value, name: str) -> str { (value.get(name) ?? .Null).as_str() ?? "" }
+
+/// The web address in a line, without what the search of OpenAI adds to it, or "".
+priv fn bare_address(line: str) -> str {
+    let at = line.find("http") catch { NotFound { .. } => return "" }
+    let rest = line[at..line.len()].clone()
+    let address = rest.split(" ")[0].split("]")[0].split(">")[0].clone()
+    // The end of a link in Markdown, but not one inside an address.
+    if !address.contains("(") { address = address.split(")")[0].clone() }
+    if !address.starts_with("http://") && !address.starts_with("https://") { return "" }
+    address.replace("?utm_source=openai&", "?").replace("?utm_source=openai", "").replace("&utm_source=openai", "")
+}
+
+priv fn same_address(a: str, b: str) -> bool { trim_slash(a.split("#")[0]) == trim_slash(b.split("#")[0]) }

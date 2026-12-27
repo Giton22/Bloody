@@ -125,6 +125,7 @@ const choices = (bot) => {
     ["Limits", limitsOf(config.limits).note + (bot.day_tokens ? `, and after ${S.home.day_limits.find((one) => one.tokens === bot.day_tokens)?.title ?? `${bot.day_tokens} tokens in a day`}` : ""), limitsOf(config.limits).title, { kind: "limits", whose: "bot" }],
     ["By itself", callsOf(bot.calls).note, callsOf(bot.calls).title, { kind: "calls" }],
     ["Works in", "Where new sessions start", bot.folder ? folderName(bot.folder) : "The last one", { kind: "folder", whose: "bot" }], ["Skills", !all.length ? "Bots save one when something worked and may come up again" : on.length ? on.map((skill) => skill.name).join(", ") : "It uses none of them", all.length ? `${on.length} of ${all.length}` : "None yet", all.length ? { kind: "skills" } : undefined],
+    ["Can search the web", mate(bot.id).web, "", undefined, toggle("Can search the web", !bot.no_web, () => saveBot(bot.id, { no_web: !bot.no_web }))],
     ...(browser ? [["Browser", ...browser, { kind: "browser" }]] : []),
     ...(S.home.github.way ? [["GitHub", HUB[bot.github || "look"][1], HUB[bot.github || "look"][0], { kind: "hub", id: bot.id }]] : []), ...(tools ? [["Connections", tools[0], tools[1], () => goTools(bot.id)]] : [])];
 };
@@ -137,7 +138,7 @@ function botPage() {
   if (phone()) return phoneBotPage(all, text, own);
   return h("div.bot-page", { key: `bot-${bot.id}` }, h("section.who-is", {}, h("div.big-face", {}, face(bot.shape, S.high < 640 ? 96 : 132, moodOf(all))), name(bot), whatFor(bot), stateOf(all), shapes(bot.shape, (shape) => saveBot(bot.id, { shape })), h("span.grow"), h("div.acts", {}, small("New session", fresh, true), moreAbout(bot))),
     h("div.scroll", {}, h("div.room", {}, label("Instructions", text.acts), text.card,
-      h("div.card.choices", {}, choices(bot).map(([what, note, now, open]) => row(what, note, open ? picker(now, (event) => (typeof open === "function" ? open() : openMenu(event, open))) : h("span.dim", {}, now)))),
+      h("div.card.choices", {}, choices(bot).map(([what, note, now, open, control]) => row(what, note, control ?? (open ? picker(now, (event) => (typeof open === "function" ? open() : openMenu(event, open))) : h("span.dim", {}, now))))),
       label("Places", word("Add", "plus", addPlace)), places(), label("Its own memory", word("Add", "plus", () => own.open())), own.card, label("Does by itself", word("Add", "plus", () => editJob())), jobs())));
 }
 
@@ -154,7 +155,7 @@ function phoneBotPage(all, text, own) {
   return h("div.phone-bot", { key: `bot-${bot.id}` }, h("header.head", {}, iconButton("left", "Back", () => goBot(bot.id), 20), h("span.grow"), iconButton("dots", `Copy or delete ${bot.name}`, (event) => openMenu(event, { kind: "bot", id: bot.id }), 20)),
     h("div.scroll", {}, button({ class: "looks", "aria-label": "Change its name and shape", onclick: () => goPage(bot.id, "look") }, face(bot.shape, 108, moodOf(all)), h("h1", {}, h("span.cut", {}, bot.name), icon("pen", 16))), h("p.job", {}, bot.job || "Does anything you ask"),
       h("div.card", {}, line("Instructions", S.bot.soul || "None yet", () => goPage(bot.id, "soul")), line("Places", S.bot.places.length ? S.bot.places.map((one) => folderName(one.folder)).join(", ") : "Only the folder of its session", () => goPage(bot.id, "places")), line("Its own memory", S.bot.notes.length ? count(S.bot.notes.length, "thing") : "Nothing yet", () => goPage(bot.id, "notes")), line("Does by itself", list.length ? `${list[0].job.text}, ${list[0].when.toLowerCase()}` : "Nothing yet", () => goPage(bot.id, "jobs"))),
-      h("div.card", {}, choices(bot).map(([what, , now, open]) => line(what, "", open && ((event) => (typeof open === "function" ? open() : openMenu(event, open))), now)))),
+      h("div.card", {}, choices(bot).map(([what, , now, open, control]) => control ? h("div.choice", { key: what }, h("span.about", {}, h("b", {}, what)), control) : line(what, "", open && ((event) => (typeof open === "function" ? open() : openMenu(event, open))), now)))),
     h("div.foot", {}, button({ class: "huge", onclick: fresh }, "New session")));
 }
 
@@ -202,7 +203,7 @@ function permissions() {
     const edit = S.edit?.kind === "rule" && (S.edit.of ?? "") === kind ? S.edit : undefined, own = rules.map((rule, index) => ({ rule, index })).filter(({ rule }) => (rule.kind ?? "") === kind);
     const put = () => { const text = kind ? siteName(edit.text) : edit.text.trim(); if (kind && !text && edit.text.trim()) complain("Write a site like docs.rs, or * for every site"); else if (hasRule(text, kind)) complain(`There is a rule for “${text}” already. Change that one.`); else if (text) saveRules([...rules, { text, kind, action: "allow", folder: "" }]); };
     return h("div.card", {}, edit ? h("div.edit-line", { key: "new" }, h("input.plain.mono", { value: edit.text, placeholder: holder, "aria-label": name, autocapitalize: "off", spellcheck: "false", ref: focused, oninput: (event) => { edit.text = event.target.value; }, onkeydown: enter(put) }), small("Add", put, true), iconButton("x", "Do not add it", () => { S.edit = undefined; render(); }, 14)) : !own.length && h("p.none", {}, none),
-      own.map(({ rule, index }) => h("div.rule", { key: `${index}-${rule.text}` }, rule.text === "*" && kind ? h("span.cut.every", {}, "Every site") : h("code.cut", { title: rule.text }, rule.text, kind && rule.text === "exa.ai" && h("span.dim", {}, "  looks things up")), !kind && picker(rule.folder ? folderName(rule.folder) : "Every folder", (event) => openMenu(event, { kind: "rule-folder", index }), "quiet"), picker(goodRule(rule), (event) => openMenu(event, { kind: "rule-action", index }), "short"))));
+      own.map(({ rule, index }) => h("div.rule", { key: `${index}-${rule.text}` }, rule.text === "*" && kind ? h("span.cut.every", {}, "Every site") : h("code.cut", { title: rule.text }, rule.text, kind && ["exa.ai", "openai.com", "anthropic.com"].includes(rule.text) && h("span.dim", {}, "  looks things up")), !kind && picker(rule.folder ? folderName(rule.folder) : "Every folder", (event) => openMenu(event, { kind: "rule-folder", index }), "quiet"), picker(goodRule(rule), (event) => openMenu(event, { kind: "rule-action", index }), "short"))));
   };
   const add = (of) => { S.edit = { kind: "rule", of, text: "" }; render(); };
   return [title("Permissions", "What bots may do without asking you first. A bot can have its own answer, on its page."),
