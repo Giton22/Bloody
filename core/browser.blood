@@ -108,7 +108,7 @@ priv const LAST_WORDS: [str; 63] = [
 
 /// Whether a press may be the last step, that nobody can take back.
 priv fn is_last(target: Aim) -> bool {
-    if target.kind == "link" { return false }
+    if target.kind == "link" { return link_ends(target.name) || (says_little(target.name) && address_ends(target.to, true)) }
     let name = std.text.lower(target.name)
     if target.submits && !target.search && target.fields.any({ field => field.len() > 1 && field[1] == "(filled in)" }) { return true }
     LAST_WORDS[..].any({ word => begins_word(name, word) })
@@ -128,10 +128,10 @@ priv fn begins_word(text: str, word: str) -> bool {
 
 /// What the choice of the person says to a press: "go", "ask", or why not.
 fn weigh_press(may: str, alone: bool, target: Aim) -> str {
-    if target.kind == "link" || target.search { return "go" }
+    let last = is_last(target)
+    if (target.kind == "link" && !last) || target.search { return "go" }
     if target.kind == "check" { return if may == "look" { "You may only look around here. Tell the person what you would tick." } else { "go" } }
     if may == "look" { return "You may only look around here, so nothing is pressed. Tell the person what you found, and what they could press." }
-    let last = is_last(target)
     if alone { return if last || target.submits { "Nobody is here to say yes, so you stop before this step. Say in your answer what is ready and what is left to do." } else if may == "ready" { "go" } else { "Nobody is here to say yes, so nothing is pressed. Say in your answer what you would press." } }
     if may == "ready" { return if last { "This is the last step, and it is for the person. Stop here, and tell them what is ready." } else { "go" } }
     "ask"
@@ -146,12 +146,14 @@ priv fn in_browser(desk: Desk, order: Move) -> PageNow needs { Front } fails { R
 }
 
 /// Asks for the site of an address if it is a new one, and refuses what is not on the public web.
-priv fn permit_page(desk: Desk, address: str, why: str) -> str needs { std.sys.Fs, std.sys.Dns, Front } fails { Refused } {
+/// An address that may do something as soon as it opens has the same question as a link that says so, unless the person `said` yes to that.
+priv fn permit_page(desk: Desk, address: str, why: str, said: bool = false) -> str needs { std.sys.Fs, std.sys.Dns, Front } fails { Refused } {
     let url = parse_address(address)?
     let _ = public_addresses(url.host)?
     let full = http.url_text(url)
     let site = site_of(full)
     if site.is_empty() { fail Refused { why: "$address is no address of a web page." } }
+    if !said { permit_last(desk, full, site, why)? }
     permit_sites(desk, [site.clone()], Question {
         tool: "open_page", kind: "site", title: "Open $site in its browser?", why: why.clone(), detail: full.clone(), yes: "Open it", ways: [Way { label: "Always for $site", choice: "site" }]
     })?
@@ -159,16 +161,37 @@ priv fn permit_page(desk: Desk, address: str, why: str) -> str needs { std.sys.F
     full
 }
 
+/// Stops at an address that may already be the last step: a link on a page said so, or the address itself does.
+priv fn permit_last(desk: Desk, address: str, site: str, why: str) needs { std.sys.Fs, Front } fails { Refused } {
+    let name = Front.last_at(address_key(address))
+    if name.is_empty() && !address_ends(address, false) { return }
+    let rules = load_rules(desk.home) ?? []
+    if weigh_site(rules, site) is .Never { return }
+    if desk.browser == "look" { fail Refused { why: "Opening this address may already do something, and you may only look around. Tell the person what it is, and give them the address." } }
+    if desk.alone || desk.browser == "ready" { fail Refused { why: "Opening this address may already be the last step, and it is for the person. Stop here, and give them the address." } }
+    permit(desk, Question {
+        tool: "open_page", kind: "site", title: if name.is_empty() || name == "a link without a name" { "Open this address?" } else { "Open “${one_line(plain(name), 80)}”?" }, why: why.clone(), detail: address.clone(), yes: "Open it"
+        because: LINK_MAY, sites: [site.clone()], strict: true
+    })?
+    Front.let_in([site.clone()])
+}
+
+priv const LINK_MAY: str = "This may already be the last step"
+
 /// Does something, and follows the page to another site if the person says yes to that.
-priv fn go_on(desk: Desk, order: Move) -> PageNow needs { std.sys.Fs, std.sys.Dns, Front } fails { Refused } {
+priv fn go_on(desk: Desk, order: Move, said: bool = false) -> PageNow needs { std.sys.Fs, std.sys.Dns, Front } fails { Refused } {
     let now = in_browser(desk, order)?
     for _ in 0..4 {
-        if now.blocked.is_empty() { return now }
-        let next = permit_page(desk, now.blocked, "The page leads there")?
+        if now.blocked.is_empty() { note_links(now); return now }
+        let next = permit_page(desk, now.blocked, "The page leads there", said)?
         now = in_browser(desk, Move { act: "open", address: next })?
     }
+    note_links(now)
     now
 }
+
+/// Remembers the links of a page that are a last step, so that nobody gets around the question with their address.
+priv fn note_links(now: PageNow) needs { Front } { for link in now.links { if is_last(Aim { kind: "link", name: link.name.clone(), to: link.to.clone() }) { Front.note_last(address_key(link.to), if plain_words(link.name).is_empty() { "a link without a name" } else { link.name.clone() }) } } }
 
 priv fn open_page(desk: Desk, input: OpenInput) -> std.json.Value needs { std.sys.Fs, std.sys.Dns, std.sys.Clock, Front } fails { Refused } {
     if desk.browser.is_empty() { fail Refused { why: "You have no browser. Use read_pages." } }
@@ -189,7 +212,7 @@ priv fn use_page(desk: Desk, input: UseInput) -> std.json.Value needs { std.sys.
     if input.number == 0 { fail Refused { why: "Name the number of a thing on the page." } }
     let enter = input.act == "enter"
     let seen = in_browser(desk, Move { act: "about", number: input.number, text: if enter { "enter" } else { "" } })?
-    if !seen.blocked.is_empty() { let _ = permit_page(desk, seen.blocked, "The page that is open")?; return page_answer(go_on(desk, Move { act: "read" })?) }
+    if !seen.blocked.is_empty() { let _ = permit_page(desk, seen.blocked, "The page that is open", true)?; return page_answer(go_on(desk, Move { act: "read" })?) }
     let target = std.json.decode<Aim>(seen.about) catch { std.json.Bad { .. } => fail Refused { why: "The page cannot be read." } }
     if target.gone { fail Refused { why: "Nothing on the page has the number ${input.number} any more. Read it again." } }
     if target.off { fail Refused { why: "“${target.name}” is switched off on the page." } }
@@ -209,14 +232,15 @@ priv fn use_page(desk: Desk, input: UseInput) -> std.json.Value needs { std.sys.
     }
     let ruling = weigh_press(desk.browser, desk.alone, target)
     if ruling == "ask" {
-        let (site, name) = (site_of(target.address), if target.name.is_empty() { "a button without a name" } else { "“${one_line(plain(target.name), 80)}”" })
+        let link = target.kind == "link"
+        let (site, name) = (site_of(target.address), if plain_words(target.name).is_empty() { if link { "a link without a name" } else { "a button without a name" } } else { "“${one_line(plain(target.name), 80)}”" })
         let last = is_last(target)
         // The person sees a frame around it.
         let _ = try in_browser(desk, Move { act: "mark", number: input.number })
         let lines = ["${one_line(plain(field[0]), 60)}${if field[1] == "on" { "" } else { ": ${one_line(plain(field[1]), 200)}" }}" for field in target.fields if field.len() > 1]
         permit(desk, Question {
-            tool: "use_page", kind: "press", title: if enter { "Send this?" } else { "Press $name?" }, note: site.clone(), why: input.why.clone(), detail: std.text.join(lines, "\n"), yes: if enter { "Send it" } else { "Press it" }
-            because: if last { "Nobody can take this back" } else { "This bot asks before it presses anything" }, sites: [site.clone()], strict: last
+            tool: "use_page", kind: "press", title: if link { "Follow $name?" } else if enter { "Send this?" } else { "Press $name?" }, note: site.clone(), why: input.why.clone(), detail: if link { target.to.clone() } else { std.text.join(lines, "\n") }, yes: if link { "Follow it" } else if enter { "Send it" } else { "Press it" }
+            because: if link { LINK_MAY } else if last { "Nobody can take this back" } else { "This bot asks before it presses anything" }, sites: [site.clone()], strict: last
             ways: if last { [] } else { [Way { label: "Allow in this session", choice: "press" }] }
         })?
     } else if ruling != "go" {
@@ -224,7 +248,7 @@ priv fn use_page(desk: Desk, input: UseInput) -> std.json.Value needs { std.sys.
         let _ = try leave_ready(desk, input.number, target)
         fail Refused { why: "$ruling $STAYS" }
     }
-    page_answer(go_on(desk, Move { act: input.act.clone(), number: input.number, expected: seen.about.clone() })?, if enter { "pressed Enter in ${one_line(target.name, 60)}" } else if target.kind == "link" { "followed “${one_line(target.name, 80)}”" } else { "${if target.kind == "check" { "ticked" } else { "pressed" }} “${one_line(target.name, 80)}”" })
+    page_answer(go_on(desk, Move { act: input.act.clone(), number: input.number, expected: seen.about.clone() }, ruling == "ask" && is_last(target))?, if enter && target.kind != "link" { "pressed Enter in ${one_line(target.name, 60)}" } else if target.kind == "link" { "followed “${one_line(target.name, 80)}”" } else { "${if target.kind == "check" { "ticked" } else { "pressed" }} “${one_line(target.name, 80)}”" })
 }
 
 priv fn button_name(target: Aim) -> str { if target.name.trim().is_empty() { "the last step" } else { "“${one_line(plain(target.name), 60)}”" } }
@@ -259,7 +283,7 @@ priv fn hand_page(desk: Desk, input: HandInput) -> std.json.Value needs { std.sy
         note: "In the browser window on your computer"
     })?
     if !verdict.allow { fail Refused { why: if verdict.instead.is_empty() { "The person does not want to do this now. Do without it, and say what is left to do." } else { no_words(verdict.instead) } } }
-    let now = go_on(desk, Move { act: "return" })?
+    let now = go_on(desk, Move { act: "return" }, true)?
     tried_site(desk, site, if now.door == "sign_in" { SIGN_IN } else { "" }, now.address)
     page_answer(now, "went on after you")
 }
