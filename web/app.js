@@ -4,6 +4,7 @@ import { page } from "/pages.js";
 import { putBack } from "/firsts.js";
 import { step as showNext } from "/shown.js";
 import { checkMail } from "/mail.js";
+import { openCopies } from "/copies.js";
 import { lookAround } from "/servers.js";
 
 const read = (name, or) => { try { return JSON.parse(localStorage.getItem(`bloody.${name}`)) ?? or; } catch { return or; } };
@@ -226,7 +227,7 @@ function arrive() {
     if (next.id) { see(next.id); loadTalk(); }
   }
   if (next.page === "bot") loadBot();
-  if (next.page === "settings") { loadSettings(); if (next.tab === "connections") { S.hub = { token: "" }; tendHub("check"); S.mail = undefined; if (S.home?.mail.length) checkMail(); lookAround(); } }
+  if (next.page === "settings") { loadSettings(); if (next.tab === "copies") openCopies(); if (next.tab === "connections") { S.hub = { token: "" }; tendHub("check"); S.mail = undefined; if (S.home?.mail.length) checkMail(); lookAround(); } }
   if (S.home && !bots().some((row) => row.bot.id === next.bot)) { go("/bloody", true); return; }
   render();
   // Only after the drawing is there a field to type in.

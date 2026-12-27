@@ -1,0 +1,167 @@
+/// Everything of Bloody in one file and back, and what other assistants on this computer know.
+namespace bloody.desktop
+
+pub struct CopyPage {
+    /// `.None` until the page was read the first time.
+    pub state: Option<bloody.CopyState> = .None,
+    /// What Bloody does right now, such as "save" or "look PATH".
+    pub busy: str = "",
+    /// What is open is in another assistant, and not in a copy.
+    pub moves: bool = false,
+    /// What stays out, by its ID.
+    pub off: Vec<str> = [],
+}
+
+pub enum CopyMove { Ask { what: str, text: str }, Flip { id: str }, Kind { kind: str, on: bool }, Bring, Close }
+
+pub fn CopyPage.look(page: CopyPage) -> Option<bloody.CopyLook> { if page.state is .Some(state) { state.look.clone() } else { .None } }
+
+pub fn tend_copies(mut s: State, what: str, text: str, parts: Vec<str> = []) {
+    if !s.copies.busy.is_empty() { return }
+    s.copies.busy = "$what $text"
+    s.wants.push(.Copies { ask: bloody.CopyAsk { what: what.clone(), text: text.clone(), parts: parts.clone() } })
+}
+
+pub fn change_copies(mut s: State, move what: CopyMove) {
+    match what {
+        .Ask { what, text } => if what == "show" { s.wants.push(.Show(text)) } else { tend_copies(mut s, what, text) },
+        .Flip(id) => if s.copies.off.contains(id) { s.copies.off = [one.clone() for one in s.copies.off if one != id] } else { s.copies.off.push(id) },
+        .Kind { kind, on } => if s.copies.look() is .Some(look) {
+            for part in look.parts { if part.kind == kind {
+                let out = s.copies.off.contains(part.id)
+                if on && out { s.copies.off = [one.clone() for one in s.copies.off if one != part.id] } else if !on && !out { s.copies.off.push(part.id.clone()) }
+            } }
+        },
+        .Bring => if s.copies.look() is .Some(look) { tend_copies(mut s, if s.copies.moves { "move-in" } else { "bring" }, look.from, s.copies.chosen(look)) },
+        .Close => if s.copies.state is .Some(state) { s.copies.state = .Some(bloody.CopyState { look: .None, ..state.clone() }) },
+    }
+}
+
+priv fn CopyPage.chosen(page: CopyPage, look: bloody.CopyLook) -> Vec<str> { [part.id.clone() for part in look.parts if !page.off.contains(part.id)] }
+
+/// Takes over what came of it. Returns whether other pages have to be read again.
+pub fn got_copies(mut s: State, what: str, next: bloody.CopyState) -> bool {
+    s.copies.busy = ""
+    let comes = what == "bring" || what == "move-in"
+    let kept = if next.problem.is_empty() { next.look.clone() } else { s.copies.look() }
+    if !next.problem.is_empty() { complain(mut s, "${next.problem}.") }
+    else if !next.said.is_empty() { tell(mut s, next.said, if comes && next.undo { .CameIn } else { .Nothing }) }
+    if next.look is .Some(look) { s.copies.moves = what == "look-in"; s.copies.off = [part.id.clone() for part in look.parts if !part.on] }
+    s.copies.state = .Some(bloody.CopyState { look: kept, ..next.clone() })
+    // The window saves its own settings as a whole, so it has to know these two.
+    if what == "folder" { s.config.copies = next.folder.clone() }
+    s.config.copy_weekly = next.weekly
+    comes || what == "undo"
+}
+
+priv fn why_copy(why: str) -> str { match why { "week" => " · made by itself", "update" => " · made before an update", _ => "" } }
+
+/// A row that names something and has one button.
+priv fn copy_row(mut v: ui.View<Msg>, key: str, title: str, note: str, label: str, t: Ink, room: f32, first: bool, main: bool, on: bool, msg: Msg) {
+    setting_row(mut v, key, title, note, t, room, first, 140.0, 66.0) { mut v => small_button(mut v, "do", label, t, main, msg.clone(), on); v.spacer("edge", .Fixed(4.0), .Fixed(1.0)) }
+}
+
+pub fn draw_copies(mut v: ui.View<Msg>, s: State, t: Ink, room: f32) {
+    let .Some(state) = s.copies.state else { page_title(mut v, "Copies", "", t, room); return }
+    if state.look is .Some(look) { draw_look_inside(mut v, s, look, t, room); return }
+    let busy = s.copies.busy.clone()
+    let free = busy.is_empty()
+    page_title(mut v, "Copies", "Everything of Bloody in one file, to keep somewhere safe or to take to another computer.", t, room)
+    v.col("save", ui.Box { style: v.style(card(t, 14.0, sides(0.0))) }) { mut v =>
+        copy_row(mut v, "now", "Save a copy", "Bots, memory, skills, jobs, settings and sessions. Never passwords or keys", if busy.starts_with("save") { "Saving" } else { "Save one now" }, t, room, true, true, free, .Copies(.Ask { what: "save", text: "" }))
+        let note = if state.late { "The last one is more than a week old. Is the folder still there?" } else if state.weekly { "Bloody keeps the last four" } else { "Off, so you save them yourself" }
+        setting_row(mut v, "weekly", "Every week", note, t, room, false, 80.0, 66.0) { mut v =>
+            switch(mut v, "on", "A copy every week", t, state.weekly, .Copies(.Ask { what: "weekly", text: if state.weekly { "off" } else { "on" } }))
+            v.spacer("edge", .Fixed(8.0), .Fixed(1.0))
+        }
+        setting_row(mut v, "folder", "Folder", "${near_home(state.folder)}${if state.cloud.is_empty() { "" } else { " · also goes to ${state.cloud}" }}", t, room, false, 180.0, 66.0) { mut v =>
+            small_button(mut v, "open", "Open", t, false, .Copies(.Ask { what: "show", text: state.folder.clone() }))
+            v.spacer("gap", .Fixed(8.0), .Fixed(1.0))
+            small_button(mut v, "change", "Change", t, false, .AskFolder(.Copies))
+            v.spacer("edge", .Fixed(4.0), .Fixed(1.0))
+        }
+    }
+    gap(mut v, "gap-1", 20.0)
+    label(mut v, "own-label", "Your copies", t, room) { _ => {} }
+    v.col("own", ui.Box { style: v.style(card(t, 14.0, sides(0.0))) }) { mut v =>
+        if state.rows.is_empty() { v.row("none", ui.Box { h: .Fixed(50.0), align: .Center, pad: sides(20.0) }) { mut v => v.text("text", "None yet", v.style(words(14.5, REGULAR, t.muted))) } }
+        for i in 0..state.rows.len() {
+            let one = state.rows[i]
+            copy_row(mut v, "copy-$i", bloody.day_time(one.made_ms, s.zone_ms), "${bloody.size_words(one.size)}${why_copy(one.why)}", if busy == "look ${one.path}" { "Checking" } else { "Look inside" }, t, room, i == 0, false, free, .Copies(.Ask { what: "look", text: one.path.clone() }))
+        }
+    }
+    v.col("own-hint", ui.Box { pad: around(0.0, 10.0, 0.0, 0.0) }) { mut v => v.text_box("text", "One from another computer shows up here once its file lies in the folder “${folder_name(state.folder)}”", .Fixed(room), .Hug, v.style(words(13.5, REGULAR, t.muted))) }
+    gap(mut v, "gap-2", 20.0)
+    label(mut v, "move-label", "Move in from another assistant", t, room) { _ => {} }
+    v.col("movers", ui.Box { style: v.style(card(t, 14.0, sides(0.0))) }) { mut v =>
+        if state.movers.is_empty() { v.row("none", ui.Box { h: .Fixed(50.0), align: .Center, pad: sides(20.0) }) { mut v => v.text("text", "None found. Bloody looks for Claude Code, Codex and Hermes", v.style(words(14.5, REGULAR, t.muted))) } }
+        for i in 0..state.movers.len() {
+            let one = state.movers[i]
+            copy_row(mut v, one.id, one.name, near_home(one.root), if busy == "look-in ${one.id}" { "Looking" } else { "Look inside" }, t, room, i == 0, false, free, .Copies(.Ask { what: "look-in", text: one.id.clone() }))
+        }
+    }
+    if state.undo { v.row("undo", ui.Box { h: .Fixed(28.0), gap: 4.0, align: .Center, pad: around(0.0, 10.0, 0.0, 0.0) }) { mut v =>
+        v.text("text", "Changed your mind about what came in last?", v.style(words(13.5, REGULAR, t.muted)))
+        plain_word(mut v, "out", "Take it out again", t, .Copies(.Ask { what: "undo", text: "" }))
+    } }
+}
+
+/// What would come in, with a box for each thing.
+priv fn draw_look_inside(mut v: ui.View<Msg>, s: State, look: bloody.CopyLook, t: Ink, room: f32) {
+    let moves = s.copies.moves
+    page_title(mut v, look.title, if moves { "What it knows, from ${near_home(look.about)}. Nothing changes there." } else { "${look.about}.${if look.parts.is_empty() { "" } else { " What you have here now stays, except where it says so." }}" }, t, room)
+    if look.parts.is_empty() {
+        v.row("none", ui.Box { h: .Fixed(52.0), align: .Center, style: v.style(card(t, 14.0, sides(20.0))) }) { mut v => v.text("text", if moves { "Nothing in there that Bloody does not have already" } else { "Everything in there is here already" }, v.style(words(14.5, REGULAR, t.muted))) }
+    }
+    if moves {
+        for (kind, name) in [("note", "Memory, for every bot"), ("skill", "Skills"), ("rule", "Rules, switched off until you switch them on")] {
+            let parts = [part.clone() for part in look.parts if part.kind == kind]
+            if parts.is_empty() { continue }
+            let all = parts.all({ part => !s.copies.off.contains(part.id) })
+            label(mut v, "$kind-label", name, t, room) { mut v => if parts.len() > 1 { plain_word(mut v, "all", if all { "Pick none" } else { "Pick all" }, t, .Copies(.Kind { kind: kind.clone(), on: !all })) } }
+            draw_parts(mut v, kind, parts, s, t, room)
+            gap(mut v, "gap-$kind", 20.0)
+        }
+    } else if !look.parts.is_empty() { draw_parts(mut v, "parts", look.parts, s, t, room) }
+    if !look.left.is_empty() { v.col("left", ui.Box { pad: around(0.0, 4.0, 0.0, 0.0) }) { mut v => v.text_box("text", look.left, .Fixed(room), .Hug, v.style(words(13.5, REGULAR, t.muted))) } }
+}
+
+priv fn draw_parts(mut v: ui.View<Msg>, key: str, parts: Vec<bloody.CopyPart>, s: State, t: Ink, room: f32) {
+    v.col(key, ui.Box { style: v.style(card(t, 14.0, ui.Insets.all(1.0))) }) { mut v =>
+        for i in 0..parts.len() {
+            let part = parts[i]
+            let on = !s.copies.off.contains(part.id)
+            if i > 0 { rule(mut v, "edge-$i", t) }
+            v.row(part.id, ui.Box { gap: 12.0, pad: sides(19.0, 12.0), style: v.style(press(t, .None, t.raise, 13.0, 0.0)) }) { mut v =>
+                v.on_click(.Copies(.Flip(part.id.clone())))
+                if on { v.describe(ui.SELECTED, "") }
+                v.stack("box", ui.Box { w: .Fixed(18.0), h: .Fixed(19.0) }) { mut v =>
+                    let _ = v.paint_rect(ui.PaintRect { at: at(0.0, 1.0, 18.0, 18.0), fill: paint(if on { t.white } else { t.card }), radius: 5.0, border_w: if on { 0.0 } else { 1.5 }, border_color: paint(t.muted) })
+                    if on { v.row("tick", ui.Box { w: .Fixed(18.0), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v => sign(mut v, "icon", .Check, 13.0, t.on_white) } }
+                }
+                v.col("about", ui.Box { w: .Fixed(room - 70.0) }) { mut v =>
+                    v.text_box("title", part.title, .Fixed(room - 70.0), .Hug, v.style(words(15.0, MEDIUM, if on { t.ink } else { t.second })))
+                    if !part.about.is_empty() { v.text_box("about", part.about, .Fixed(room - 70.0), .Hug, v.style(words(13.5, REGULAR, t.muted))) }
+                }
+            }
+        }
+    }
+}
+
+/// The bar below what is in there. It stays in view, however much there is.
+pub fn draw_copies_foot(mut v: ui.View<Msg>, s: State, look: bloody.CopyLook, t: Ink, left: f32) {
+    let count = s.copies.chosen(look).len()
+    v.row("foot", ui.Box { h: .Fixed(66.0), gap: 8.0, align: .Center, pad: sides(left, 0.0) }) { mut v =>
+        v.space()
+        small_button(mut v, "cancel", if look.parts.is_empty() { "Back" } else { "Cancel" }, t, false, .Copies(.Close))
+        if !look.parts.is_empty() { small_button(mut v, "bring", if !s.copies.busy.is_empty() { "One moment" } else { "${if s.copies.moves { "Bring in" } else { "Bring back" }}${if count == 0 { "" } else { " $count" }}" }, t, true, .Copies(.Bring), count > 0 && s.copies.busy.is_empty()) }
+    }
+}
+
+/// A way here for somebody who has another assistant already.
+pub fn draw_mover_line(mut v: ui.View<Msg>, s: State, t: Ink) {
+    if s.movers.is_empty() { return }
+    let last = s.movers[s.movers.len() - 1].clone()
+    let names = if s.movers.len() == 1 { last } else { "${std.text.join(s.movers.slice(0, s.movers.len() - 1), ", ")} and $last" }
+    v.row("movers", ui.Box { pad: around(0.0, 14.0, 0.0, 0.0) }) { mut v => v.spacer("edge", .Fixed(0.0), .Fixed(1.0)); plain_word(mut v, "go", "Bring in what $names ${if s.movers.len() == 1 { "knows" } else { "know" }}", t, .GoSettings(.Copies)) }
+}

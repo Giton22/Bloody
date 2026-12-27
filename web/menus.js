@@ -5,7 +5,7 @@ import { askFirst } from "/firsts.js";
 import { toolItems, whoseItems } from "/servers.js";
 import { approvalsName, approvalsNote, name } from "/talk.js";
 
-export const TABS = [["models", "cpu", "Models"], ["permissions", "shield", "Permissions"], ["connections", "link", "Connections"], ["memory", "note", "Shared memory"], ["skills", "skill", "Skills"], ["look", "sun", "Look"], ["web", "globe", "Web access"], ["deleted", "bin", "Recently deleted"]];
+export const TABS = [["models", "cpu", "Models"], ["permissions", "shield", "Permissions"], ["connections", "link", "Connections"], ["memory", "note", "Shared memory"], ["skills", "skill", "Skills"], ["look", "sun", "Look"], ["web", "globe", "Web access"], ["copies", "copy", "Copies"], ["deleted", "bin", "Recently deleted"]];
 /** What a bot may do on GitHub, like `hub_choices` in the core. */
 export const HUB = { off: ["Off", "Does nothing there"], look: ["Look", "Searches and reads, and never writes"], write: ["Look and write", "Shows you every text before it goes out"] };
 export const DAYS = [["daily", "Every day"], ["weekdays", "Weekdays"], ["hourly", "Every hour"], ["mon", "Mondays"], ["tue", "Tuesdays"], ["wed", "Wednesdays"], ["thu", "Thursdays"], ["fri", "Fridays"], ["sat", "Saturdays"], ["sun", "Sundays"]];
@@ -160,8 +160,8 @@ const ITEMS = {
   mail: ({ id }) => S.home.mail_levels.map(({ name, title, note }) => ({ title, note, on: (mate(id).bot.mail || "draft") === name, act: () => saveBot(id, { mail: name }) })),
   hub: ({ id }) => Object.entries(HUB).map(([choice, [title, note]]) => ({ title, note, on: (mate(id).bot.github || "look") === choice, act: () => saveBot(id, { github: choice }) })),
   "rule-action": ({ index }) => {
-    const now = S.settings.rules[index]?.action, site = S.settings.rules[index]?.kind === "site";
-    return [["allow", "Allow", site ? "Opens without a question" : "Runs without a question"], ["ask", "Ask", "Asks every time, whatever the bot may do"], ["never", "Never", site ? "No bot can open it" : "No bot can run it"]].map(([id, title, note]) => ({ title, note, on: now === id, act: () => changeRule(index, { action: id }) }))
+    const now = S.settings.rules[index]?.off ? "off" : S.settings.rules[index]?.action, site = S.settings.rules[index]?.kind === "site";
+    return [["allow", "Allow", site ? "Opens without a question" : "Runs without a question"], ["ask", "Ask", "Asks every time, whatever the bot may do"], ["never", "Never", site ? "No bot can open it" : "No bot can run it"], ["off", "Off", "Stays in the list and decides nothing"]].map(([id, title, note]) => ({ title, note, on: now === id, act: () => changeRule(index, id === "off" ? { off: true } : { action: id, off: false }) }))
       .concat({ group: " ", icon: "bin", title: "Delete this rule", act: () => saveRules(S.settings.rules.filter((_, i) => i !== index)) });
   },
   "rule-folder": ({ index }) => {

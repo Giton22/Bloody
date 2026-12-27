@@ -1,0 +1,557 @@
+/// Everything of Bloody in one file, so that a person can keep it somewhere else and get it back. Passwords and keys stay
+/// out of it. Bringing a copy back adds what is missing and never deletes anything, and one Undo takes it back.
+namespace bloody
+
+/// How Bloody keeps its files. A higher number means that an older version may not read them, so before the first start
+/// with a new one a copy is made, see `mind_format`.
+priv const FORMAT: u64 = 2
+priv const LIST_NAME: str = "bloody-copy.json"
+/// Pictures and other files that a person sent along stay out if there are more bytes of them than that.
+priv const FILES_LIMIT: u64 = 419430400
+priv const COPY_LIMIT: u64 = 2147483648
+priv const ENTRY_LIMIT: u64 = 536870912
+priv const WEEK_MS: i64 = 604800000
+/// So many of the ones that Bloody makes by itself stay.
+priv const OWN_COPIES: u64 = 4
+
+/// One file in a copy.
+@derive(std.Json, Eq)
+priv struct CopyFile { path: str, size: u64, hash: str }
+
+/// What a copy says about itself.
+@derive(std.Json, Eq)
+priv struct CopyList {
+    format: u64 = 0,
+    made_ms: i64 = 0,
+    /// The mark of the home that it is from.
+    home: str = "",
+    /// Where that home was, because sessions name the files that were sent along.
+    root: str = "",
+    files: Vec<CopyFile> = [],
+}
+
+@derive(std.Json, Eq)
+priv struct FormatNote { format: u64 = 1, home: str = "" }
+
+/// A copy in the list of a person.
+@derive(std.Json, Eq)
+pub struct CopyRow {
+    pub path: str,
+    pub made_ms: i64,
+    pub size: u64,
+    /// "" if a person made it, "week" or "update".
+    pub why: str = "",
+}
+
+/// Something that would come in, for a person to say yes or no to.
+@derive(std.Json, Eq)
+pub struct CopyPart {
+    pub id: str,
+    /// "bot", "sessions", "memory", "skill", "job", "rule", "server", "settings" or "note".
+    pub kind: str,
+    pub title: str,
+    pub about: str = "",
+    /// Whether it comes in if the person changes nothing.
+    pub on: bool = true,
+}
+
+/// What is in a copy or in another assistant.
+@derive(std.Json, Eq)
+pub struct CopyLook {
+    /// The path of the copy, or the ID of the assistant.
+    pub from: str,
+    pub title: str = "",
+    /// Such as "From this computer, 4 bots and 38 sessions".
+    pub about: str = "",
+    pub parts: Vec<CopyPart> = [],
+    /// What stays out, in one sentence, or "".
+    pub left: str = "",
+}
+
+/// A file that would be written, and the part that it belongs to.
+priv struct Incoming { part: str, path: str, bytes: Vec<u8> }
+
+@derive(std.Json, Eq)
+priv struct Came { path: str, had: bool = false, hash: str = "" }
+
+pub fn Home.copies_dir(home: Home) -> str { "${home.root}/copies" }
+priv fn came_dir(home: Home) -> str { "${home.copies_dir()}/undo" }
+priv fn format_path(home: Home) -> str { "${home.root}/format.json" }
+
+priv fn mark_of(bytes: Vec<u8>) -> str { std.enc.hex_32(std.hash.blake3(bytes.view_of())) }
+
+// ---------- What belongs into a copy
+
+/// Files that a bot has at most once, and the ones that all bots share.
+priv const OWN_FILES: [str; 6] = ["bot.json", "SOUL.md", "jobs.json", "goals.json", "plans.json", "offers.json"]
+priv const SHARED_FILES: [str; 4] = ["config.json", "rules.json", "connections.json", "reworded.json"]
+
+/// A name of one file, with nothing in it that leads elsewhere.
+priv fn plain_file(name: str) -> bool {
+    if name.is_empty() || name.len() > 200 || name.starts_with(".") || name.ends_with(".") || name.ends_with(" ") { return false }
+    for c in ["/", "\\", ":", "*", "?", "\"", "<", ">", "|", "$$"] { if name.contains(c) { return false } }
+    std.bytes.of_str(name).all({ b => b >= 32 })
+}
+
+/// Whether a copy may have a file at this path. Everything else in it is left where it is.
+priv fn may_come(path: str) -> bool {
+    let parts = path.split("/")
+    if parts.len() > 2 && parts[0] == "bots" {
+        if parts[1] == FIRST_BOT || !valid_bot_id(parts[1]) { return false }
+        return may_come_own(parts.slice(2, parts.len()))
+    }
+    if parts.len() == 1 && SHARED_FILES[..].any({ name => name == path }) { return true }
+    if parts.len() == 2 && parts[0] == "memory" && (parts[1] == "USER.md" || parts[1] == "WORK.md") { return true }
+    if parts.len() == 3 && parts[0] == "skills" { return valid_skill_name(parts[1]) && parts[2] == "SKILL.md" }
+    may_come_own(parts)
+}
+
+priv fn may_come_own(parts: Vec<str>) -> bool {
+    if parts.len() == 1 { return OWN_FILES[..].any({ name => name == parts[0] }) }
+    if parts.len() != 2 { return false }
+    match parts[0] {
+        "memory" => parts[1] == "MEMORY.md"
+        "sessions" => parts[1].ends_with(".jsonl") && valid_session_id(parts[1][0..parts[1].len() - 6].clone())
+        "papers" | "files" => plain_file(parts[1])
+        _ => false
+    }
+}
+
+/// The paths of all that belongs into a copy, below the home.
+priv fn all_files(home: Home) -> Vec<str> needs { std.sys.Fs } {
+    let found = [name.clone() for name in SHARED_FILES[..] if holds_file(home, name)]
+    for name in ["memory/USER.md", "memory/WORK.md"] { if holds_file(home, name) { found.push(name.clone()) } }
+    for skill in std.sys.Fs.list(home.skills_dir()) ?? [] { if valid_skill_name(skill.name) && holds_file(home, "skills/${skill.name}/SKILL.md") { found.push("skills/${skill.name}/SKILL.md") } }
+    for bot in list_bots(home) {
+        let own = if bot.id == FIRST_BOT { "" } else { "bots/${bot.id}/" }
+        for name in OWN_FILES[..] { if holds_file(home, "$own$name") { found.push("$own$name") } }
+        if holds_file(home, "${own}memory/MEMORY.md") { found.push("${own}memory/MEMORY.md") }
+        for folder in ["sessions", "papers", "files"] {
+            for file in std.sys.Fs.list("${home.root}/$own$folder") ?? [] { if file.kind != .Dir && may_come("$own$folder/${file.name}") { found.push("$own$folder/${file.name}") } }
+        }
+    }
+    found
+}
+
+priv fn holds_file(home: Home, name: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("${home.root}/$name") ?? false }
+
+/// A file as it goes into a copy. Lines of a session stay lines, also where a key stood in one.
+priv fn without_keys(path: str, bytes: Vec<u8>, keys: Vec<str>) -> Vec<u8> {
+    if path.contains("files/") { return bytes.clone() }
+    let text = std.text.from_utf8(bytes.clone()) catch { std.Malformed { .. } => return bytes.clone() }
+    if find_keys(text, keys).is_empty() { return bytes.clone() }
+    if !path.ends_with(".jsonl") {
+        let clean = cover(text, keys)
+        if path.ends_with(".json") && (try std.json.Value.parse(clean)) is .Err(_) { return std.bytes.of_str("") }
+        return std.bytes.of_str(clean)
+    }
+    let out = ""
+    for line in text.lines() {
+        let clean = cover(line, keys)
+        if (try std.json.Value.parse(clean)) is .Ok(_) { out.push(clean); out.push("\n") }
+    }
+    std.bytes.of_str(out)
+}
+
+// ---------- Making one
+
+/// Where the copies of a person go, if they said nothing else.
+pub fn copies_folder(config: Config) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !config.copies.is_empty() { return config.copies.clone() }
+    let person = (std.sys.Env.var_non_empty(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) ?? ".").replace("\\", "/")
+    for place in ["$person/Documents", "$person/OneDrive/Documents"] { if std.sys.Fs.exists(place) ?? false { return "$place/Bloody copies" } }
+    "$person/Bloody copies"
+}
+
+/// The home that this is, by a mark that says nothing about the computer.
+priv fn home_mark(home: Home) -> str needs { std.sys.Fs } { (std.json.decode<FormatNote>(read_or_empty(format_path(home)) ?? "") ?? FormatNote {}).home }
+
+priv fn copy_name(why: str) -> str needs { std.sys.Clock } {
+    let now = local_now()
+    "Bloody ${std.time.format_date(now.date)} ${pad_two(now.time.hour.to_u64())}${pad_two(now.time.minute.to_u64())}${match why { "week" => " weekly", "update" => " before an update", _ => "" }}.zip"
+}
+
+priv fn pad_two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Puts everything into one file in `folder`, reads it back, and only then gives it its name. Returns its path.
+pub fn save_copy(home: Home, folder: str, why: str, keys: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails { Unread } {
+    let list = CopyList { format: FORMAT, made_ms: std.sys.Clock.wall().ns / 1000000, home: home_mark(home), root: home.root.replace("\\", "/") }
+    let archive = zip.Archive.new()
+    let paths = all_files(home)
+    let heavy: u64 = 0
+    for path in paths { if path.contains("files/") { heavy += (std.sys.Fs.stat("${home.root}/$path") catch { _ => continue }).len } }
+    for path in paths {
+        if heavy > FILES_LIMIT && path.contains("files/") { continue }
+        let raw = std.sys.Fs.read("${home.root}/$path") catch { std.sys.IoError { kind, .. } if kind == .NotFound => continue, std.sys.IoError { path: at, .. } => fail Unread { why: "Could not read $at" } }
+        let bytes = without_keys(path, raw, keys)
+        if bytes.is_empty() { continue }
+        let packed = picture_type(path).is_empty() && !path.ends_with(".pdf") && !path.ends_with(".zip") && !path.ends_with("x")
+        archive.put(path, bytes, if packed { .Deflated } else { .Stored }) catch { _ => fail Unread { why: "$path does not fit into a copy" } }
+        list.files.push(CopyFile { path: path.clone(), size: bytes.len(), hash: mark_of(bytes) })
+    }
+    if list.files.is_empty() { fail Unread { why: "There is nothing to keep yet" } }
+    archive.put(LIST_NAME, std.bytes.of_str(std.json.encode(list)), .Deflated) catch { _ => fail Unread { why: "The copy could not be made" } }
+    let part = "$folder/.bloody-copy.part"
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write(part, archive.to_bytes())?
+        // What cannot be read again is no copy.
+        let _ = open_copy(part) catch { Unread { .. } => { let _ = try std.sys.Fs.remove(part); fail Unread { why: "The copy could not be read again, so it was thrown away. Is the disk full" } } }
+        let path = free_path(folder, copy_name(why))?
+        std.sys.Fs.rename(part, path)?
+        path
+    } catch { std.sys.IoError { .. } => fail Unread { why: "Could not write into $folder. Is there room left" }, Unread { why } => fail Unread { why } }
+}
+
+/// A copy with its list, once every file in it is what the list says.
+priv struct OpenCopy { list: CopyList, archive: zip.Archive }
+
+priv fn open_copy(path: str) -> OpenCopy needs { std.sys.Fs } fails { Unread } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Unread { why: "Could not read ${path_name(path)}" } }
+    let broken = "${path_name(path)} is damaged or no copy of Bloody"
+    let options = zip.Options { max_entries: 200000, max_archive_bytes: COPY_LIMIT, max_entry_bytes: ENTRY_LIMIT, max_inflated_bytes: COPY_LIMIT, max_inflate_bytes: ENTRY_LIMIT }
+    let archive = zip.Archive.from_bytes_with(bytes, options) catch { _ => fail Unread { why: broken } }
+    let raw = archive.bytes(LIST_NAME, options) catch { _ => fail Unread { why: broken } }
+    let list = std.json.decode<CopyList>(std.text.from_utf8_lossy(raw)) catch { std.json.Bad { .. } => fail Unread { why: broken } }
+    if list.format > FORMAT { fail Unread { why: "This copy is from a newer Bloody. Update this one first" } }
+    for file in list.files {
+        let one = archive.bytes(file.path, options) catch { _ => fail Unread { why: broken } }
+        if one.len() != file.size || mark_of(one) != file.hash { fail Unread { why: broken } }
+    }
+    OpenCopy { list, archive: move archive }
+}
+
+priv fn path_name(path: str) -> str { std.path.file_name(path.replace("\\", "/")) ?? path }
+
+/// The copies in a folder and the ones that Bloody made before an update, the newest first.
+pub fn list_copies(home: Home, folder: str) -> Vec<CopyRow> needs { std.sys.Fs } {
+    let found: Vec<CopyRow> = []
+    for place in [folder.clone(), home.copies_dir()] {
+        for file in std.sys.Fs.list(place) ?? [] {
+            if file.kind == .Dir || !file.name.ends_with(".zip") || !file.name.starts_with("Bloody ") { continue }
+            let stat = std.sys.Fs.stat("$place/${file.name}") catch { _ => continue }
+            found.push(CopyRow { path: "$place/${file.name}", made_ms: stat.modified.ns / 1000000, size: stat.len, why: if file.name.contains(" weekly") { "week" } else if file.name.contains(" before an update") { "update" } else { "" } })
+        }
+    }
+    found.sort_by { a, b => b.made_ms.cmp(a.made_ms) }
+    found
+}
+
+// ---------- Bringing one back
+
+/// What would come back, as a person reads it and as it is written.
+priv struct Arrival { parts: Vec<CopyPart>, files: Vec<Incoming> }
+
+priv fn Arrival.add(mut plan: Arrival, part: CopyPart, path: str, bytes: Vec<u8>) {
+    if !plan.parts.any({ one => one.id == part.id }) { plan.parts.push(part.clone()) }
+    plan.files.push(Incoming { part: part.id.clone(), path: path.clone(), bytes: bytes.clone() })
+}
+
+priv fn counted(n: u64, one: str, many: str) -> str { "$n ${if n == 1 { one } else { many }}" }
+
+/// The notes of `text` that are not in `here`, below the ones that are. As many as there is room for.
+priv fn more_notes(here: str, text: str) -> (str, u64) {
+    let (out, count) = (if here.is_empty() || here.ends_with("\n") { here.clone() } else { "$here\n" }, 0u64)
+    let known = [read_note(line).text.clone() for line in here.lines()]
+    for line in text.lines() {
+        let note = read_note(line).text
+        if note.is_empty() || known.contains(note) || out.len() + line.len() + 1 > MEMORY_LIMIT { continue }
+        known.push(note)
+        out.push("${line.trim()}\n")
+        count += 1
+    }
+    (out, count)
+}
+
+priv fn plan_copy(home: Home, copy: OpenCopy) -> Arrival needs { std.sys.Fs } fails { std.sys.IoError } {
+    let plan = Arrival { parts: [], files: [] }
+    let strange = copy.list.home.is_empty() || copy.list.home != home_mark(home)
+    let here = [bot.id.clone() for bot in list_bots(home)]
+    let old_root = copy.list.root.clone()
+    let sessions: Map<str, u64> = Map.new()
+    for file in copy.list.files { if file.path.contains("sessions/") { let who = owner_of(file.path); sessions.insert(who.clone(), (sessions.lookup(who) ?? 0) + 1) } }
+    let (back, back_files): (u64, Vec<Incoming>) = (0, [])
+    for file in copy.list.files {
+        let path = file.path.clone()
+        if !may_come(path) { continue }
+        let bytes = copy.archive.bytes(path, zip.Options { max_entries: 200000, max_archive_bytes: COPY_LIMIT, max_entry_bytes: ENTRY_LIMIT, max_inflated_bytes: COPY_LIMIT, max_inflate_bytes: ENTRY_LIMIT }) catch { _ => continue }
+        let full = "${home.root}/$path"
+        let now = std.sys.Fs.read(full) catch { std.sys.IoError { kind, .. } if kind == .NotFound => [], _ => ? }
+        if now == bytes { continue }
+        let text = if path.contains("files/") { "" } else { std.text.from_utf8_lossy(bytes) }
+        let old = if now.is_empty() || path.contains("files/") { "" } else { std.text.from_utf8_lossy(now) }
+        let who = owner_of(path)
+        let name = path_name(path)
+        // A session names the files that were sent along, and this home may lie somewhere else.
+        if path.ends_with(".jsonl") && !old_root.is_empty() && old_root != home.root.replace("\\", "/") { bytes = std.bytes.of_str(text.replace("$old_root/", "${home.root.replace("\\", "/")}/")) }
+        if !here.contains(who) {
+            // A whole bot. Nothing of it starts by itself.
+            let bot = std.json.decode<Bot>(std.text.from_utf8_lossy(copy.archive.bytes("bots/$who/bot.json", zip.Options.default()) catch { _ => continue })) catch { std.json.Bad { .. } => continue }
+            let count = sessions.lookup(who) ?? 0
+            let part = CopyPart { id: "bot-$who", kind: "bot", title: if bot.name.is_empty() { who.clone() } else { one_line(plain(bot.name), 40) }, about: "Comes back${if count > 0 { " with ${counted(count, "session", "sessions")}" } else { "" }}" }
+            if name == "jobs.json" { bytes = std.bytes.of_str(std.json.encode([Job { on: false, ..job.clone() } for job in std.json.decode<Vec<Job>>(text) ?? []])) }
+            if name == "bot.json" { bytes = std.bytes.of_str(std.json.encode(calm_bot(bot, strange))) }
+            plan.add(part, path, bytes)
+            continue
+        }
+        match name {
+            "config.json" => {
+                let (was, is) = (std.json.decode<Config>(text) catch { std.json.Bad { .. } => continue }, std.json.decode<Config>(old) ?? Config {})
+                // Whatever opens Bloody to others stays as it is here.
+                let next = Config { port: is.port, web: is.web, web_wide: is.web_wide, copies: is.copies.clone(), copy_weekly: is.copy_weekly, approvals: if strange { is.approvals.clone() } else { was.approvals.clone() }, ..was.clone() }
+                if next != is { plan.add(CopyPart { id: "settings", kind: "settings", title: "Settings", about: "Models, look and permissions go back to how they were" }, path, std.bytes.of_str(std.json.encode(next))) }
+            },
+            "bot.json" | "SOUL.md" => {
+                let bot = load_bot(home.of(who)) ?? Bot {}
+                if name == "bot.json" {
+                    let was = std.json.decode<Bot>(text) catch { std.json.Bad { .. } => continue }
+                    if was == (std.json.decode<Bot>(old) ?? Bot {}) { continue }
+                    bytes = std.bytes.of_str(std.json.encode(calm_bot(was, strange)))
+                }
+                plan.add(CopyPart { id: "bot-$who", kind: "bot", title: bot.name.clone(), about: "Its settings and instructions go back to how they were" }, path, bytes)
+            },
+            "MEMORY.md" | "USER.md" | "WORK.md" => {
+                let (all, count) = more_notes(old, text)
+                if count == 0 { continue }
+                let whose = if name == "USER.md" { "About you" } else if name == "WORK.md" { "About your work" } else { "What ${(load_bot(home.of(who)) ?? Bot {}).name} knows" }
+                plan.add(CopyPart { id: "memory-$path", kind: "memory", title: whose, about: "${counted(count, "note comes", "notes come")} back" }, path, std.bytes.of_str(all))
+            },
+            "SKILL.md" => { let skill = path.split("/")[1].clone(); plan.add(CopyPart { id: "skill-$skill", kind: "skill", title: skill, about: if old.is_empty() { "Comes back" } else { "Goes back to how it was" } }, path, bytes) },
+            "jobs.json" => {
+                let jobs = std.json.decode<Vec<Job>>(old) ?? []
+                let missing = [Job { on: false, ..job.clone() } for job in std.json.decode<Vec<Job>>(text) ?? [] if !jobs.any({ one => one.id == job.id || one.text == job.text })]
+                if missing.is_empty() { continue }
+                let count = missing.len()
+                for job in missing { jobs.push(job.clone()) }
+                plan.add(CopyPart { id: "jobs-$who", kind: "job", title: "${counted(count, "job", "jobs")} of ${(load_bot(home.of(who)) ?? Bot {}).name}", about: "Switched off, until you switch them on" }, path, std.bytes.of_str(std.json.encode(jobs)))
+            },
+            "rules.json" => {
+                let rules = std.json.decode<Vec<Rule>>(old) ?? []
+                let missing = [Rule { off: true, ..rule.clone() } for rule in std.json.decode<Vec<Rule>>(text) ?? [] if !same_rule(rules, rule)]
+                if missing.is_empty() { continue }
+                let count = missing.len()
+                for rule in missing { rules.push(rule.clone()) }
+                plan.add(CopyPart { id: "rules", kind: "rule", title: counted(count, "rule", "rules"), about: "Switched off, until you switch them on" }, path, std.bytes.of_str(std.json.encode(rules)))
+            },
+            "connections.json" => {
+                let all = std.json.decode<Connections>(old) ?? Connections {}
+                let missing = [Server { on: false, checked_ms: 0, problem: "", ..one.clone() } for one in (std.json.decode<Connections>(text) ?? Connections {}).servers if !all.servers.any({ known => known.id == one.id })]
+                if missing.is_empty() { continue }
+                let names = std.text.join([one_line(plain(one.name), 40) for one in missing], ", ")
+                for one in missing { all.servers.push(Server { ..one.clone() }) }
+                plan.add(CopyPart { id: "servers", kind: "server", title: names, about: "Switched off, and without its keys" }, path, std.bytes.of_str(std.json.encode(all)))
+            },
+            // These stay as they are, and come only where there is nothing.
+            _ => if now.is_empty() {
+                if path.contains("sessions/") { back += 1 }
+                back_files.push(Incoming { part: "sessions", path: path.clone(), bytes: bytes.clone() })
+            },
+        }
+    }
+    if back > 0 {
+        plan.parts.push(CopyPart { id: "sessions", kind: "sessions", title: counted(back, "session", "sessions"), about: "${if back == 1 { "It is" } else { "They are" }} not here any more, or never ${if back == 1 { "was" } else { "were" }}" })
+        for file in back_files { plan.files.push(Incoming { part: file.part.clone(), path: file.path.clone(), bytes: file.bytes.clone() }) }
+    }
+    plan
+}
+
+priv fn owner_of(path: str) -> str { if path.starts_with("bots/") { path.split("/")[1].clone() } else { FIRST_BOT.clone() } }
+
+/// A copy from elsewhere cannot say that a bot never asks, and programs that it names are not there yet.
+priv fn calm_bot(bot: Bot, strange: bool) -> Bot { if strange { Bot { approvals: "", tools: [], places: [], folder: "", ..bot.clone() } } else { bot.clone() } }
+
+priv fn same_rule(rules: Vec<Rule>, rule: Rule) -> bool { rules.any({ one => one.text == rule.text && one.kind == rule.kind && one.folder == rule.folder }) }
+
+pub fn look_copy(home: Home, path: str) -> CopyLook needs { std.sys.Fs, std.sys.Clock } fails { Unread, std.sys.IoError } {
+    let copy = open_copy(path)?
+    let bots: Vec<str> = []
+    let sessions: u64 = 0
+    for file in copy.list.files { if file.path.contains("sessions/") { sessions += 1 }; let who = owner_of(file.path); if !bots.contains(who) { bots.push(who) } }
+    let plan = plan_copy(home, copy)?
+    CopyLook {
+        from: path.clone(), title: day_time(copy.list.made_ms, zone_ms()), parts: plan.parts.clone()
+        about: "${if copy.list.home == home_mark(home) && !copy.list.home.is_empty() { "From this computer" } else { "From another computer" }}, with ${counted(bots.len(), "bot", "bots")} and ${counted(sessions, "session", "sessions")}"
+    }
+}
+
+/// Such as "27 Dec 2026, 21:30".
+pub fn day_time(ms: i64, zone: i64) -> str {
+    let at = std.time.utc(std.time.Timestamp { ns: (ms + zone) * 1000000 })
+    "${at.date.day.to_u64()} ${std.time.month_short(at.date.month)} ${at.date.year}, ${pad_two(at.time.hour.to_u64())}:${pad_two(at.time.minute.to_u64())}"
+}
+
+pub fn bring_copy(home: Home, path: str, parts: Vec<str>) -> u64 needs { std.sys.Fs } fails { Unread, std.sys.IoError } {
+    take_in(home, plan_copy(home, open_copy(path)?)?.files, parts)?
+}
+
+// ---------- Letting files in, and out again
+
+/// Writes the files of these parts, and keeps what was there before for `undo_in`. Returns how many parts came in.
+priv fn take_in(home: Home, files: Vec<Incoming>, parts: Vec<str>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let undo = came_dir(home)
+    let _ = try std.sys.Fs.remove_tree(undo)
+    std.sys.Fs.make_dir_all(undo)?
+    let came: Vec<Came> = []
+    let done: Vec<str> = []
+    for file in files {
+        if !parts.contains(file.part) || !may_come(file.path) { continue }
+        let full = "${home.root}/${file.path}"
+        let had = std.sys.Fs.exists(full)?
+        if had { std.sys.Fs.write("$undo/${came.len()}", std.sys.Fs.read(full)?)? }
+        came.push(Came { path: file.path.clone(), had, hash: mark_of(file.bytes) })
+        // The list is there before the file, so that nothing comes in that cannot go again.
+        save_json("$undo/list.json", came)?
+        std.sys.Fs.make_dir_all(std.path.parent(full.replace("\\", "/")) ?? home.root)?
+        std.sys.Fs.write_atomic(full, file.bytes)?
+        if !done.contains(file.part) { done.push(file.part.clone()) }
+    }
+    done.len()
+}
+
+/// Whether the last thing that came in can go out again.
+pub fn can_undo_in(home: Home) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("${came_dir(home)}/list.json") ?? false }
+
+/// Takes out what came in the last time. A file that changed since then stays. Returns how many stayed.
+pub fn undo_in(home: Home) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let undo = came_dir(home)
+    let came = std.json.decode<Vec<Came>>(read_or_empty("$undo/list.json")?) ?? []
+    let stayed: u64 = 0
+    for i in 0..came.len() {
+        if !may_come(came[i].path) { continue }
+        let full = "${home.root}/${came[i].path}"
+        let now = std.sys.Fs.read(full) catch { _ => continue }
+        if mark_of(now) != came[i].hash { stayed += 1; continue }
+        if came[i].had { std.sys.Fs.write_atomic(full, std.sys.Fs.read("$undo/$i")?)? } else { std.sys.Fs.remove(full)? }
+    }
+    // An empty folder of a bot would be no bot, but it would be in the way of a new one with this name.
+    for one in came { if !one.had && one.path.starts_with("bots/") && one.path.ends_with("/bot.json") && !holds_file(home, one.path) { let _ = try std.sys.Fs.remove_tree("${home.root}/bots/${owner_of(one.path)}") } }
+    let _ = try std.sys.Fs.remove_tree(undo)
+    stayed
+}
+
+// ---------- By itself
+
+/// Gives the home its mark, and makes a copy before the files get a new format. Call it on every start, with any new text.
+pub fn mind_format(home: Home, fresh: str) needs { std.sys.Fs, std.sys.Clock, Vault } {
+    let text = read_or_empty(format_path(home)) ?? ""
+    let note = std.json.decode<FormatNote>(text) ?? FormatNote {}
+    if note.format >= FORMAT && !note.home.is_empty() { return }
+    let mark = if note.home.is_empty() { fresh.clone() } else { note.home.clone() }
+    // The mark comes first, so that the copy has it too.
+    let _ = try save_json(format_path(home), FormatNote { format: note.format, home: mark.clone() })
+    // A home that has nothing yet needs no copy.
+    if note.format < FORMAT && holds_file(home, "config.json") { let _ = try save_copy(home, home.copies_dir(), "update", all_keys(home)) }
+    let _ = try save_json(format_path(home), FormatNote { format: std.num.max(note.format, FORMAT), home: mark })
+}
+
+/// Whether the last copy that is not about an update is older than `most`.
+priv fn is_late_copy(rows: Vec<CopyRow>, most: i64) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1000000
+    !rows.any({ one => one.why != "update" && now - one.made_ms < most })
+}
+
+/// Makes the copy of the week if it is time, and throws the oldest of these away.
+pub fn mind_copies(home: Home, config: Config, keys: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !config.copy_weekly { return false }
+    let folder = copies_folder(config)
+    if !is_late_copy(list_copies(home, folder), WEEK_MS) { return false }
+    if (try save_copy(home, folder, "week", keys)) is .Err(_) { return false }
+    let own = [one.path.clone() for one in list_copies(home, folder) if one.why == "week"]
+    for i in OWN_COPIES..own.len() { let _ = try std.sys.Fs.remove(own[i]) }
+    true
+}
+
+// ---------- For the settings
+
+/// What a person wants to do. `what` is "" to only look, "save", "look" and "bring" for the copy at `text`, "look-in" and
+/// "move-in" for the assistant `text`, "undo", "folder" for a new place of the copies, or "weekly" with "on" or "off".
+@derive(std.Json, Eq)
+pub struct CopyAsk { pub what: str = "", pub text: str = "", pub parts: Vec<str> = [] }
+
+/// All that the page of the copies shows.
+@derive(std.Json, Eq)
+pub struct CopyState {
+    pub folder: str = "",
+    /// The folder goes along to the cloud of somebody, such as "OneDrive", or "".
+    pub cloud: str = "",
+    pub weekly: bool = false,
+    /// The copy of this week is missing, though the person wants one.
+    pub late: bool = false,
+    pub rows: Vec<CopyRow> = [],
+    pub movers: Vec<Mover> = [],
+    pub look: Option<CopyLook> = .None,
+    /// What was done, for the person.
+    pub said: str = "",
+    /// What came in the last time can go out again.
+    pub undo: bool = false,
+    /// One sentence without its full stop, or "".
+    pub problem: str = "",
+}
+
+/// Does one thing about the copies, or about moving in, and says how things are after that.
+pub fn tend_copies(home: Home, ask: CopyAsk) -> CopyState needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Vault } {
+    let config = Config.load(home) ?? Config {}
+    let state = CopyState {}
+    try {
+        match ask.what {
+            "save" => {
+                let path = save_copy(home, copies_folder(config), "", own_keys(home, config))?
+                state.said = "Saved ${size_words(std.sys.Fs.stat(path)?.len)} in ${path_name(copies_folder(config))}"
+            },
+            "look" => state.look = .Some(look_copy(home, known_copy(home, config, ask.text)?)?),
+            "bring" => {
+                let count = bring_copy(home, known_copy(home, config, ask.text)?, ask.parts)?
+                state.said = if count == 0 { "Nothing came back" } else if count == 1 { "It is back" } else { "$count things are back" }
+            },
+            "look-in" => state.look = .Some(look_in(home, mover_of(ask.text)?)?),
+            "move-in" => {
+                let moved = move_in(home, mover_of(ask.text)?, ask.parts)?
+                state.said = "${counted(moved.came, "thing", "things")} moved in${if moved.full > 0 { ", and ${counted(moved.full, "note", "notes")} found no room in the memory" } else { "" }}"
+            },
+            "undo" => {
+                let stayed = undo_in(home)?
+                state.said = if stayed == 0 { "All of it is out again" } else { "${counted(stayed, "file", "files")} changed since then, so ${if stayed == 1 { "it" } else { "they" }} stayed" }
+            },
+            "folder" => {
+                let folder = ask.text.replace("\\", "/").trim()
+                while folder.len() > 3 && folder.ends_with("/") { folder = folder[0..folder.len() - 1].clone() }
+                if !(std.sys.Fs.exists(folder) ?? false) { fail Unread { why: "There is no folder $folder" } }
+                config.copies = folder
+                config.save(home)?
+            },
+            "weekly" => {
+                config.copy_weekly = ask.text == "on"
+                config.save(home)?
+                // The first one now, so that the person sees that it works.
+                if mind_copies(home, config, own_keys(home, config)) { state.said = "The first one is made" }
+            },
+            _ => {},
+        }
+    } catch { std.sys.IoError { path, .. } => state.problem = "Could not use $path", Unread { why } => state.problem = why.clone() }
+    state.folder = copies_folder(config)
+    state.cloud = cloud_of(state.folder)
+    state.weekly = config.copy_weekly
+    state.rows = list_copies(home, state.folder)
+    state.late = state.weekly && is_late_copy(state.rows, WEEK_MS + 86400000)
+    state.undo = can_undo_in(home)
+    state.movers = list_movers()
+    state
+}
+
+/// A browser may only name a copy that it was shown.
+priv fn known_copy(home: Home, config: Config, path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Unread } {
+    if !list_copies(home, copies_folder(config)).any({ one => one.path == path }) { fail Unread { why: "This copy is not there any more" } }
+    path.clone()
+}
+
+priv fn mover_of(id: str) -> Mover needs { std.sys.Fs, std.sys.Env } fails { Unread } {
+    for one in list_movers() { if one.id == id { return Mover { ..one.clone() } } }
+    fail Unread { why: "Its files are not on this computer any more" }
+}
+
+/// Folders that a program sends to its cloud.
+priv fn cloud_of(folder: str) -> str {
+    let low = std.text.ascii_lower_str(folder)
+    for (part, name) in [("onedrive", "OneDrive"), ("dropbox", "Dropbox"), ("google drive", "Google Drive"), ("my drive", "Google Drive"), ("icloud", "iCloud"), ("nextcloud", "Nextcloud")] { if low.contains(part) { return name.clone() } }
+    ""
+}

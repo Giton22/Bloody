@@ -1,0 +1,266 @@
+/// Memory, skills and rules from other assistants on this computer. Bloody only reads their files, shows what is in them,
+/// and takes what the person picks. Rules arrive switched off, and nothing that arrives starts anything.
+namespace bloody
+
+/// An assistant that Bloody can read.
+@derive(std.Json, Eq)
+pub struct Mover { pub id: str, pub name: str, pub root: str }
+
+/// One thing out of it.
+priv struct Moving { part: CopyPart, text: str, rule: Rule = Rule { text: "" } }
+
+/// Files that are larger than that are no notes.
+priv const NOTES_LIMIT: u64 = 200000
+priv const NOTE_LIMIT: u64 = 400
+/// So many things a person can still look through.
+priv const MOVING_LIMIT: u64 = 400
+
+/// The assistants that are on this computer.
+pub fn list_movers() -> Vec<Mover> needs { std.sys.Fs, std.sys.Env } {
+    let person = (std.sys.Env.var_non_empty(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) ?? "").replace("\\", "/")
+    if person.is_empty() { return [] }
+    let found: Vec<Mover> = []
+    for (id, name, variable, folders) in [("claude", "Claude Code", "CLAUDE_CONFIG_DIR", ["$person/.claude", ""]), ("codex", "Codex", "CODEX_HOME", ["$person/.codex", ""]), ("hermes", "Hermes", "HERMES_HOME", ["$person/.hermes", "$person/AppData/Local/hermes"])] {
+        let places = [folders[0].clone(), folders[1].clone()]
+        if std.sys.Env.var_non_empty(variable) is .Some(own) { places = [own.replace("\\", "/"), ""] }
+        for root in places { if !root.is_empty() && (std.sys.Fs.exists(root) ?? false) { found.push(Mover { id: id.clone(), name: name.clone(), root: root.clone() }); break } }
+    }
+    found
+}
+
+priv fn small_text(path: str) -> str needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch { _ => return "" }
+    if stat.len > NOTES_LIMIT { return "" }
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+/// The single notes in a text that a person wrote for an assistant: its points, and its paragraphs in one piece.
+priv fn notes_in(text: str) -> Vec<str> {
+    let notes: Vec<str> = []
+    let now = ""
+    let (code, comment) = (false, false)
+    for raw in "${text.replace("\r", "")}\n\n".split("\n") {
+        let line = raw.trim()
+        if line.starts_with("```") || line.starts_with("~~~") { code = !code; continue }
+        if line.starts_with("<!--") { comment = !line.contains("-->"); continue }
+        if comment { comment = !line.contains("-->"); continue }
+        if code { continue }
+        let point = point_of(line)
+        let ends = line.is_empty() || line == "---" || line == "§" || line.starts_with("#") || line.starts_with("|") || line.starts_with("@") || !point.is_empty()
+        if ends && !now.is_empty() { notes.push(std.mem.take(mut now)) }
+        if !point.is_empty() { now = point } else if !ends { now = if now.is_empty() { line.clone() } else { "$now $line" } }
+    }
+    [one_line(plain_marks(note), NOTE_LIMIT) for note in notes if note.len() >= 8]
+}
+
+/// The words of a point in a list, or "".
+priv fn point_of(line: str) -> str {
+    for mark in ["- [ ] ", "- [x] ", "- ", "* ", "+ ", "• "] { if line.starts_with(mark) { return line[mark.len()..line.len()].trim() } }
+    let dot = line.find(". ") catch { NotFound { .. } => return "" }
+    if dot > 0 && dot < 4 && is_count(line[0..dot].clone()) { line[dot + 2..line.len()].trim() } else { "" }
+}
+
+/// Without the stars and ticks of Markdown, because a note is one plain line.
+priv fn plain_marks(text: str) -> str { text.replace("**", "").replace("`", "") }
+
+/// The folder of a project out of the name that Claude Code gave it, such as "C--Users-anna-garden", or "".
+priv fn project_name(folder: str) -> str {
+    let parts = folder.split("-")
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+}
+
+priv fn note_item(text: str, book: str, where_: str, on: bool) -> Moving {
+    Moving { part: CopyPart { id: "note-$book-${short_mark(text)}", kind: "note", title: text.clone(), about: where_.clone(), on }, text: text.clone() }
+}
+
+priv fn short_mark(text: str) -> str { std.enc.hex_32(std.hash.blake3(std.bytes.of_str(text)))[0..12].clone() }
+
+/// Skills are folders with a SKILL.md, up to three levels down.
+priv fn skills_below(root: str, deep: u64) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for entry in std.sys.Fs.list(root) ?? [] {
+        if entry.name.starts_with(".") || found.len() >= 200 { continue }
+        if entry.kind == .File { continue }
+        let folder = "$root/${entry.name}"
+        if std.sys.Fs.exists("$folder/SKILL.md") ?? false { found.push(folder) } else if deep > 1 { for one in skills_below(folder, deep - 1) { found.push(one.clone()) } }
+    }
+    found
+}
+
+priv fn skill_item(folder: str) -> Option<Moving> needs { std.sys.Fs } {
+    let text = small_text("$folder/SKILL.md").replace("\r", "")
+    let name = skill_name(if front_matter(text, "name").is_empty() { path_name(folder) } else { front_matter(text, "name") })
+    if name.len() > 64 { name = skill_name(name[0..64].clone()) }
+    let about = front_matter(text, "description")
+    if about.starts_with(">") || about.starts_with("|") { about = folded(text, "description") }
+    let body = if text.starts_with("---\n") { let end = text.find_from("\n---", 4) catch { NotFound { .. } => return .None }; let rest = text[end + 4..text.len()].clone(); let next = rest.find("\n") ?? rest.len(); rest[next..rest.len()].trim() } else { text.trim() }
+    if !valid_skill_name(name) || body.is_empty() { return .None }
+    // A bot gets the text of a skill. What lies beside it stays where it is, and the skill says where.
+    let beside = [one.name.clone() for one in std.sys.Fs.list(folder) ?? [] if one.name != "SKILL.md" && !one.name.starts_with(".")]
+    if !beside.is_empty() { body.push("\n\nThe files that belong to this skill are in $folder: ${one_line(std.text.join(beside, ", "), 300)}") }
+    if about.is_empty() { about = first_sentence(body) }
+    .Some(Moving { part: CopyPart { id: "skill-$name", kind: "skill", title: name.clone(), about: one_line(plain(about), 300) }, text: skill_file(name, about, body) })
+}
+
+/// A value that goes on in the lines below its name.
+priv fn folded(text: str, field: str) -> str {
+    let (out, inside_) = ("", false)
+    for line in text.lines() {
+        if line.starts_with("$field:") { inside_ = true; continue }
+        if !inside_ { continue }
+        if !line.starts_with(" ") { break }
+        out.push("${line.trim()} ")
+    }
+    out.trim()
+}
+
+/// "Bash(npm test:*)" and "WebFetch(domain:docs.rs)" out of the settings of Claude Code. The others mean nothing here.
+priv fn claude_rule(text: str, action: str) -> Option<Rule> {
+    if text.starts_with("Bash(") && text.ends_with(")") {
+        let words = text[5..text.len() - 1].trim()
+        for end in [":*", " *", "*"] { if words.ends_with(end) { words = words[0..words.len() - end.len()].trim(); break } }
+        if words.is_empty() || words.contains("*") || words.len() > 200 { return .None }
+        return .Some(Rule { text: squeeze(words), action: action.clone(), off: true })
+    }
+    if text.starts_with("WebFetch(domain:") && text.ends_with(")") {
+        let site = site_of(text[16..text.len() - 1].clone().replace("*.", ""))
+        if !site.is_empty() { return .Some(Rule { text: site.clone(), kind: "site", action: action.clone(), off: true }) }
+    }
+    .None
+}
+
+/// Lines such as `prefix_rule(pattern = ["git", "push"], decision = "prompt")` out of the rules of Codex.
+priv fn codex_rules(text: str) -> Vec<Rule> {
+    let found: Vec<Rule> = []
+    for piece in text.split("prefix_rule(") {
+        let open = piece.find("[") catch { NotFound { .. } => continue }
+        let close = piece.find("]") catch { NotFound { .. } => continue }
+        if close < open || !piece[0..open].contains("pattern") { continue }
+        let words = std.json.decode<Vec<str>>(piece[open..close + 1].clone()) catch { std.json.Bad { .. } => continue }
+        let rest = piece[close..piece.len()].clone()
+        let action = if rest.contains("\"forbidden\"") { "never" } else if rest.contains("\"prompt\"") { "ask" } else { "allow" }
+        if !words.is_empty() { found.push(Rule { text: squeeze(std.text.join(words, " ")), action, off: true }) }
+    }
+    found
+}
+
+priv fn rule_item(rule: Rule) -> Moving {
+    let does = match rule.action { "never" => "Never", "ask" => "Asks every time", _ => "Runs without a question" }
+    Moving { part: CopyPart { id: "rule-${rule.kind}-${rule.action}-${short_mark(rule.text)}", kind: "rule", title: rule.text.clone(), about: if rule.kind == "site" && rule.action == "allow" { "Opens without a question" } else { does } }, text: "", rule: rule.clone() }
+}
+
+/// All that one assistant has for Bloody.
+priv fn things_of(one: Mover) -> Vec<Moving> needs { std.sys.Fs } {
+    let list: Vec<Moving> = []
+    let root = one.root.clone()
+    match one.id {
+        "claude" => {
+            for note in notes_in(small_text("$root/CLAUDE.md")) { list.push(note_item(note, "user", "CLAUDE.md", true)) }
+            for project in std.sys.Fs.list("$root/projects") ?? [] {
+                for file in std.sys.Fs.list("$root/projects/${project.name}/memory") ?? [] {
+                    if !file.name.ends_with(".md") || file.name == "MEMORY.md" { continue }
+                    let text = small_text("$root/projects/${project.name}/memory/${file.name}")
+                    let kind = memory_kind(text)
+                    let body = if text.starts_with("---") { let end = text.find_from("\n---", 3) ?? 0; text[std.num.min(end + 4, text.len())..text.len()].clone() } else { text.clone() }
+                    let notes = notes_in(body)
+                    if notes.is_empty() { continue }
+                    // One file holds one fact. Its first piece says it, and the rest says why.
+                    list.push(note_item(notes[0], if kind == "user" || kind == "feedback" { "user" } else { "work" }, "Learned in ${project_name(project.name)}", kind == "user" || kind == "feedback"))
+                }
+            }
+            for folder in skills_below("$root/skills", 1) { if skill_item(folder) is .Some(skill) { list.push(copy_of(skill)) } }
+            let settings = std.json.Value.parse(small_text("$root/settings.json")) ?? .Null
+            let rights = settings.get("permissions") ?? .Null
+            for (name, action) in [("deny", "never"), ("ask", "ask"), ("allow", "allow")] {
+                let lines = rights.get(name) ?? .Null
+                for i in 0..200 { let line = lines.at(i) catch { _ => break }; if claude_rule(line.as_str() ?? "", action) is .Some(rule) { list.push(rule_item(rule)) } }
+            }
+        },
+        "codex" => {
+            for note in notes_in(small_text("$root/AGENTS.md")) { list.push(note_item(note, "user", "AGENTS.md", true)) }
+            for file in std.sys.Fs.list("$root/memories") ?? [] { if file.name == "MEMORY.md" || file.name == "memory_summary.md" { for note in notes_in(small_text("$root/memories/${file.name}")) { list.push(note_item(note, "work", "Memory", false)) } } }
+            for place in ["$root/skills", "${std.path.parent(root) ?? root}/.agents/skills"] { for folder in skills_below(place, 2) { if skill_item(folder) is .Some(skill) { list.push(copy_of(skill)) } } }
+            for file in std.sys.Fs.list("$root/rules") ?? [] { if file.name.ends_with(".rules") { for rule in codex_rules(small_text("$root/rules/${file.name}")) { list.push(rule_item(rule)) } } }
+        },
+        _ => {
+            for note in notes_in(small_text("$root/memories/USER.md")) { list.push(note_item(note, "user", "What it knows about you", true)) }
+            for note in notes_in(small_text("$root/memories/MEMORY.md")) { list.push(note_item(note, "work", "Memory", true)) }
+            for folder in skills_below("$root/skills", 3) { if skill_item(folder) is .Some(skill) { list.push(copy_of(skill)) } }
+        },
+    }
+    list
+}
+
+priv fn copy_of(one: Moving) -> Moving { Moving { part: CopyPart { ..one.part.clone() }, text: one.text.clone(), rule: Rule { ..one.rule.clone() } } }
+
+/// "user", "feedback", "project" or "reference", as Claude Code sorts what it learned.
+priv fn memory_kind(text: str) -> str {
+    for line in text.lines() { let one = line.trim(); if one.starts_with("type:") { return one[5..one.len()].trim() } }
+    ""
+}
+
+/// What is new to Bloody, and how much stays out because it is here already or may hold a key.
+priv struct Sorted { list: Vec<Moving>, same: u64, keys: u64 }
+
+priv fn sort_things(home: Home, one: Mover) -> Sorted needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Sorted { list: [], same: 0, keys: 0 }
+    let notes = [note.text.clone() for note in list_notes(home, .User)?]
+    for note in list_notes(home, .Work)? { notes.push(note.text.clone()) }
+    let rules = load_rules(home)?
+    let seen: Vec<str> = []
+    for thing in things_of(one) {
+        if seen.contains(thing.part.id) || out.list.len() >= MOVING_LIMIT { continue }
+        seen.push(thing.part.id.clone())
+        let next = copy_of(thing)
+        if !find_keys(if thing.part.kind == "rule" { thing.rule.text.clone() } else { thing.text.clone() }, []).is_empty() { out.keys += 1; continue }
+        match thing.part.kind {
+            "note" => if notes.contains(clean_note(thing.text)) { out.same += 1; continue },
+            "rule" => if rules.any({ rule => rule.text == thing.rule.text && rule.kind == thing.rule.kind && rule.action == thing.rule.action }) { out.same += 1; continue },
+            _ => {
+                let here = read_skill(home, thing.part.title)?
+                if here == thing.text { out.same += 1; continue }
+                // A skill of the person that has this name already stays, unless they say otherwise.
+                if !here.is_empty() { next.part.on = false; next.part.about = "Takes the place of yours with this name. ${next.part.about}" }
+            },
+        }
+        out.list.push(next)
+    }
+    out
+}
+
+pub fn look_in(home: Home, one: Mover) -> CopyLook needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sorted = sort_things(home, one)?
+    let left: Vec<str> = []
+    if sorted.same > 0 { left.push("${counted(sorted.same, "thing is", "things are")} here already") }
+    if sorted.keys > 0 { left.push("${counted(sorted.keys, "one looks", "look")} like it holds a key") }
+    CopyLook { from: one.id.clone(), title: one.name.clone(), about: one.root.clone(), parts: [thing.part.clone() for thing in sorted.list], left: std.text.join(left, ", and ") }
+}
+
+/// What came of it. `full` is how many notes found no room.
+@derive(std.Json, Eq)
+pub struct MovedIn { pub came: u64 = 0, pub full: u64 = 0 }
+
+pub fn move_in(home: Home, one: Mover, parts: Vec<str>) -> MovedIn needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let files: Vec<Incoming> = []
+    let (user, work) = (read_notebook(home, .User)?, read_notebook(home, .Work)?)
+    let rules = load_rules(home)?
+    let moved = MovedIn {}
+    let day = today()
+    let (users, works, ruled): (u64, u64, u64) = (0, 0, 0)
+    for thing in sort_things(home, one)?.list {
+        if !parts.contains(thing.part.id) { continue }
+        if thing.part.kind == "note" {
+            let mine = thing.part.id.starts_with("note-user-")
+            let (all, count) = more_notes(if mine { user.clone() } else { work.clone() }, note_line(thing.text, day))
+            if count == 0 { moved.full += 1; continue }
+            if mine { user = all; users += 1 } else { work = all; works += 1 }
+        } else if thing.part.kind == "rule" { rules.push(Rule { ..thing.rule.clone() }); ruled += 1 }
+        else { files.push(Incoming { part: "all", path: "skills/${thing.part.title}/SKILL.md", bytes: std.bytes.of_str(thing.text) }); moved.came += 1 }
+    }
+    if users > 0 { files.push(Incoming { part: "all", path: "memory/USER.md", bytes: std.bytes.of_str(user) }) }
+    if works > 0 { files.push(Incoming { part: "all", path: "memory/WORK.md", bytes: std.bytes.of_str(work) }) }
+    if ruled > 0 { files.push(Incoming { part: "all", path: "rules.json", bytes: std.bytes.of_str(std.json.encode(rules)) }) }
+    moved.came += users + works + ruled
+    let _ = take_in(home, files, ["all"])?
+    moved
+}

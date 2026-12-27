@@ -1,0 +1,128 @@
+namespace bloody
+
+priv const TALK_ID: str = "20261225-220000-0000"
+priv fn saved_line(text: str) -> str { std.json.encode(Entry { speaker: .User, at_ms: 1000, text: text.clone() }) }
+
+/// A home with two bots and one of everything.
+priv fn full_home(root: str) -> Home needs { std.sys.Fs, std.sys.Clock, Vault } fails { std.sys.IoError } {
+    let home = Home { root: root.clone() }
+    home.prepare()?
+    mind_format(home, "home-${root.len()}")
+    std.sys.write_text(home.config_path(), std.json.encode(Config { model: "one", port: 7000 }))?
+    std.sys.write_text(home.token_path(), "never")?
+    std.sys.write_text(home.keys_path(), "{\"openai\":\"never\"}")?
+    std.sys.write_text("$root/memory/USER.md", "- Likes tea (2026-12-01)\n- Lives in Graz\n")?
+    save_skill(home, "letters", "Writes letters", "Be short.")?
+    save_rules(home, [Rule { text: "git push", action: "allow" }])?
+    let _ = make_bot(home, Bot { name: "Patch", approvals: "auto" }, "Fix things.", 5) catch { _ => Bot {} }
+    let patch = home.of("patch")
+    std.sys.write_text("${patch.sessions_dir()}/$TALK_ID.jsonl", "${saved_line("Look at $root/bots/patch/files/a.txt")}\n")?
+    let jobs: Vec<Job> = [Job { id: "j1", text: "Look at the disk" }]
+    std.sys.write_text(patch.jobs_path(), std.json.encode(jobs))?
+    home
+}
+
+test "a copy has everything but keys, and says so if it is damaged" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Vault.File } {
+        let home = full_home("/h")?
+        // Put together here, so that no such text stands in this file.
+        let key = "sk-${"Ab3dE5fG7hJ9kL2mN4pQ6rS8tU"}"
+        std.sys.write_text("${home.sessions_dir()}/$TALK_ID.jsonl", "${saved_line("My key is $key")}\n${saved_line("Thanks")}\n")?
+        let path = save_copy(home, "/d/copies", "", [])?
+        assert path == "/d/copies/Bloody 1970-01-01 0000.zip" && list_copies(home, "/d/copies").len() == 1
+        let copy = open_copy(path)?
+        let names = [file.path.clone() for file in copy.list.files]
+        for name in ["config.json", "rules.json", "bots/patch/bot.json", "bots/patch/SOUL.md", "skills/letters/SKILL.md", "memory/USER.md", "bots/patch/sessions/$TALK_ID.jsonl"] { assert names.contains(name) }
+        assert !names.any({ name => name.contains("token") || name.contains("keys") })
+        let talk = std.text.from_utf8_lossy(copy.archive.bytes("sessions/$TALK_ID.jsonl", zip.Options.default())?)
+        assert !talk.contains(key) && talk.contains(LEFT_OUT) && talk.lines().len() == 2
+        assert look_copy(home, path)?.about == "From this computer, with 2 bots and 2 sessions"
+        let bytes = std.sys.Fs.read(path)?
+        bytes[bytes.len() / 2] = bytes[bytes.len() / 2] ^ 255
+        std.sys.Fs.write(path, bytes)?
+        assert (try open_copy(path)) is .Err(_)
+    } catch { Unread { why } => { assert why == "" }, _ => ? }
+}
+
+test "what is missing comes back, nothing else is lost, and one Undo takes it out" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Vault.File } {
+        let home = full_home("/h")?
+        let path = save_copy(home, "/d", "", [])?
+        // Nothing to bring back yet.
+        assert look_copy(home, path)?.parts.is_empty()
+        std.sys.Fs.remove_tree("/h/bots/patch")?
+        std.sys.Fs.remove_tree("/h/skills/letters")?
+        std.sys.write_text("/h/memory/USER.md", "- Lives in Linz\n")?
+        save_rules(home, [])?
+        Config { model: "two", port: 7100 }.save(home)?
+        let look = look_copy(home, path)?
+        assert [part.id.clone() for part in look.parts] == ["settings", "rules", "memory-memory/USER.md", "skill-letters", "bot-patch"] && look.parts[4].about == "Comes back with 1 session"
+        assert bring_copy(home, path, ["rules", "memory-memory/USER.md", "bot-patch", "settings"])? == 4
+        assert [note.text.clone() for note in list_notes(home, .User)?] == ["Lives in Linz", "Likes tea", "Lives in Graz"]
+        // Neither rules nor jobs count by themselves, and the way into Bloody stays as it is here.
+        assert load_rules(home)?[0].off && judge(load_rules(home)?, "git push", "/w") == .Open
+        assert !load_jobs(home.of("patch"))?[0].on && load_entries(home.of("patch"), TALK_ID)?.len() == 1 && read_skill(home, "letters")?.is_empty()
+        let config = Config.load(home) ?? Config {}
+        assert config.model == "one" && config.port == 7100
+        // What changed since then stays.
+        std.sys.write_text("/h/memory/USER.md", "- Something new\n")?
+        assert can_undo_in(home) && undo_in(home)? == 1 && !can_undo_in(home)
+        assert list_bots(home).len() == 1 && load_rules(home)?.is_empty() && (Config.load(home) ?? Config {}).model == "two" && read_notebook(home, .User)? == "- Something new\n"
+    } catch { Unread { why } => { assert why == "" }, _ => ? }
+}
+
+test "a copy from another computer is not believed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Vault.File } {
+        let path = save_copy(full_home("/other")?, "/d", "", [])?
+        let home = Home { root: "/h" }
+        home.prepare()?
+        mind_format(home, "here")
+        let look = look_copy(home, path)?
+        assert look.about.starts_with("From another computer") && bring_copy(home, path, [part.id.clone() for part in look.parts])? == look.parts.len()
+        // Its bot asks again, and its sessions find their files here.
+        assert (load_bot(home.of("patch")) ?? Bot {}).approvals.is_empty() && load_entries(home.of("patch"), TALK_ID)?[0].text == "Look at /h/bots/patch/files/a.txt"
+        assert [bad.clone() for bad in ["../x.txt", "keys.json", "gateway.token", "bots/../bot.json", "bots/bloody/bot.json", "sessions/../x.jsonl", "sessions/x.txt", "skills/a/run.exe", "files/a/b", "files/..", "files/a:b", "/etc/x", "C:/x", "files\\x"] if may_come(bad)] == []
+    } catch { Unread { why } => { assert why == "" }, _ => ? }
+}
+
+test "a copy is made before an update and every week, and the old ones go" {
+    provide { std.sys.MemFs, Vault.File, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/me")
+        std.sys.Env.Test.set("USERPROFILE", "/me")
+        let home = Home { root: "/h" }
+        provide { std.sys.Clock.Fixed } {
+            home.prepare()?
+            mind_format(home, "first")
+            // A new home has nothing to keep.
+            assert list_copies(home, "/none").is_empty() && home_mark(home) == "first"
+            std.sys.write_text(home.config_path(), "{}")?
+            std.sys.Fs.remove(format_path(home))?
+            mind_format(home, "second")
+            let made = list_copies(home, "/none")
+            assert made.len() == 1 && made[0].why == "update" && home_mark(home) == "second" && (look_copy(home, made[0].path) catch { Unread { .. } => CopyLook { from: "" }, _ => ? }).about.starts_with("From this computer")
+            mind_format(home, "third")
+            assert list_copies(home, "/none").len() == 1
+            assert !mind_copies(home, Config {}, []) && mind_copies(home, Config { copy_weekly: true, copies: "/w" }, []) && !mind_copies(home, Config { copy_weekly: true, copies: "/w" }, [])
+            assert copies_folder(Config {}) == "/me/Bloody copies"
+        }
+    }
+}
+
+test "the page does what it is asked to, and opens no other file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Vault.File, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/me")
+        std.sys.Env.Test.set("USERPROFILE", "/me")
+        let home = full_home("/h")?
+        assert tend_copies(home, CopyAsk {}) == CopyState { folder: "/me/Bloody copies" }
+        let saved = tend_copies(home, CopyAsk { what: "save" })
+        assert saved.rows.len() == 1 && saved.said.starts_with("Saved ") && saved.problem.is_empty()
+        assert tend_copies(home, CopyAsk { what: "look", text: saved.rows[0].path.clone() }).look.is_some()
+        assert tend_copies(home, CopyAsk { what: "look", text: "/h/config.json" }).problem == "This copy is not there any more"
+        assert tend_copies(home, CopyAsk { what: "folder", text: "/nowhere" }).problem == "There is no folder /nowhere"
+        std.sys.Fs.make_dir_all("/me/OneDrive/x")?
+        let moved = tend_copies(home, CopyAsk { what: "folder", text: "\\me\\OneDrive\\x\\" })
+        assert moved.folder == "/me/OneDrive/x" && moved.cloud == "OneDrive" && moved.rows.is_empty()
+        let weekly = tend_copies(home, CopyAsk { what: "weekly", text: "on" })
+        assert weekly.weekly && !weekly.late && weekly.rows.len() == 1 && weekly.said == "The first one is made"
+    }
+}

@@ -36,6 +36,8 @@ Bloody is young, and has been run on Windows 11 only.
 - **Exact lists.** Deleting and moving shows every file with its size first. Deleted files go to the Recycle Bin, and for many files you can try one before the rest.
 - **Undo.** Every file that a session changed, moved or deleted is listed, with a way back for one or for all. Go back to any earlier message and take the files along, or fork the session there and try it another way. Click a line of a change to say something about it. Deleted bots and sessions wait under Settings, Recently deleted, until you bring them back or delete them for good.
 - **Nothing gets lost.** What you were writing is still there after a restart, with its files. A message that waited for its turn waits on until you send it.
+- **Copies.** Settings, Copies puts everything into one file, now or every week, without passwords and keys. Look inside a copy and pick what comes back: it adds what is missing, jobs and rules arrive switched off, and one Undo takes it out again. Before an update changes how Bloody keeps its files, it makes a copy by itself.
+- **Move in.** On the same page Bloody shows what Claude Code, Codex or Hermes on this computer know: notes, skills and rules. You pick what comes along, nothing changes over there, and rules wait switched off.
 - **Together.** Write `@Scout` in a message, and Scout helps with it in the same session. You can stop one helper while the others go on, and continue with Scout alone where it left off.
 - **By itself.** Give a bot a job for every hour, every day, some weekdays or any other times, in the folder it is for. Its page says what the job did last, and the start page shows what happened while you were away. On Windows, Bloody can stay next to the clock when you close the window, so that jobs go on.
 - **Cheaper with time.** If a job only compares the same numbers, pages or files each time, its bot offers to do it without a model. Bloody then looks by itself, and wakes the bot only when something changed. You see what it opens and what it found there before you say yes, and you can go back at any time.
@@ -107,6 +109,7 @@ Everything is in `~/.bloody`, or in the folder that `BLOODY_HOME` names. Bots, n
 | `skills/NAME/SKILL.md` | Ways to do something, for all bots |
 | `files/`, `papers/` | Files that you sent along, and the text of documents and web pages that were read |
 | `trash/` | Deleted bots and sessions |
+| `copies/` | Copies from before an update. Your own go into `Documents/Bloody copies`, or where you say |
 
 ## Safety
 

@@ -1,0 +1,39 @@
+namespace bloody
+
+test "notes come out of a longer text one by one" {
+    let text = "# Rules\n\nAnswer short,\nand in German.\n\n- Use **pnpm**, not `npm`\n  and never yarn\n* Ask first\n1. Write tests\n\n```sh\nrm -rf /\n```\n<!-- not this -->\n| a | b |\n@other.md\n§\nLast one here\n"
+    assert notes_in(text) == ["Answer short, and in German.", "Use pnpm, not npm and never yarn", "Ask first", "Write tests", "Last one here"]
+}
+
+test "rules of others become rules here, and what has no meaning here stays out" {
+    assert claude_rule("Bash(npm run test:*)", "allow") == .Some(Rule { text: "npm run test", action: "allow", off: true }) && claude_rule("Bash(git push)", "never") == .Some(Rule { text: "git push", action: "never", off: true })
+    assert claude_rule("WebFetch(domain:docs.rs)", "allow") == .Some(Rule { text: "docs.rs", kind: "site", off: true })
+    for text in ["Read(~/x)", "Bash(*)", "Bash", "mcp__a__b", "Bash(a * b)"] { assert claude_rule(text, "allow") is .None }
+    let rules = codex_rules("# mine\nprefix_rule(pattern=[\"git\", \"push\"], decision=\"prompt\")\nprefix_rule(\n  pattern = [\"gh\", [\"a\", \"b\"]])\nprefix_rule(pattern = [\"rm\"], decision = \"forbidden\")\n")
+    assert [("${rule.text} ${rule.action}") for rule in rules] == ["git push ask", "rm never"]
+}
+
+test "memory and skills move in as picked, rules wait, and it can all go out again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/me")
+        std.sys.Env.Test.set("USERPROFILE", "/me")
+        let home = Home { root: "/h" }
+        home.prepare()?
+        assert list_movers().is_empty()
+        std.sys.Fs.make_dir_all("/me/.claude/projects/C--work-garden/memory")?
+        std.sys.Fs.make_dir_all("/me/.claude/skills/tidy-up/scripts")?
+        std.sys.write_text("/me/.claude/CLAUDE.md", "- Answers in German\n- Lives in Graz\n")?
+        std.sys.write_text("/me/.claude/projects/C--work-garden/memory/one.md", "---\nname: one\ntype: project\n---\n\nThe shed is painted in May.\n\n**Why:** weather\n")?
+        std.sys.write_text("/me/.claude/skills/tidy-up/SKILL.md", "---\nname: tidy-up\ndescription: >\n  Tidies a folder\n  by year\n---\n\nSort by year.\n")?
+        std.sys.write_text("/me/.claude/settings.json", "{\"permissions\":{\"allow\":[\"Bash(npm test:*)\"]}}")?
+        std.sys.write_text("/h/memory/USER.md", "- Lives in Graz (2026-01-01)\n")?
+        let mover = list_movers()[0].clone()
+        let look = look_in(home, mover)?
+        assert mover.name == "Claude Code" && [part.title.clone() for part in look.parts] == ["Answers in German", "The shed is painted in May.", "tidy-up", "npm test"] && look.left == "1 thing is here already"
+        assert look.parts[1].about == "Learned in garden" && !look.parts[1].on && look.parts[2].about == "Tidies a folder by year"
+        assert move_in(home, mover, [part.id.clone() for part in look.parts if part.on])? == MovedIn { came: 3 }
+        assert list_notes(home, .User)?.len() == 2 && list_notes(home, .Work)?.is_empty() && list_skills(home)?[0].description == "Tidies a folder by year" && read_skill(home, "tidy-up")?.contains("are in /me/.claude/skills/tidy-up: scripts")
+        assert load_rules(home)?[0].off && look_in(home, mover)?.left == "4 things are here already"
+        assert undo_in(home)? == 0 && list_skills(home)?.is_empty() && list_notes(home, .User)?.len() == 1 && load_rules(home)?.is_empty()
+    }
+}

@@ -43,6 +43,9 @@
 
 `core/firsts.blood` has the first useful things of the start page: what each one needs, the look at that place in plain lines (`first_look`), the message that begins it and the weekly job. Nothing is sent before the person presses the button, and a new one is an entry in `firsts` with its message.
 
+`core/copies.blood` puts everything into one file and brings it back. `may_come` lists the paths that a copy may have: add new files of a bot there and to `OWN_FILES` or `SHARED_FILES`, or they are lost with the computer. Whatever starts something or allows something comes back switched off, and nothing that came in may overwrite newer work without saying so in its row. If an older Bloody would misread what a new one writes, raise `FORMAT`, and `mind_format` makes a copy before the first start.
+`core/movein.blood` reads the files of other assistants and never writes there. Test it with folders of your own through `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `HERMES_HOME`, not with the ones of a person.
+
 `core/pause.blood` stops all bots with a file, `paused.json`, so that every process obeys the same pause. `send` and `start_jobs` refuse while it is there. A turn that it ended has the state "cut" with an error of its own, and nothing goes on by itself afterwards.
 
 `core/proof.blood` makes the lines below an answer when a turn closes, from the recorded steps and from looking at the files. The tool `check_work` only names what to look at. Every sentence of a checked line is written there, and the words of a bot only ever stand under “Not checked”. `check_again` adds a note to the session, and the last one counts.

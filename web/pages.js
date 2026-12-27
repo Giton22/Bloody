@@ -4,6 +4,7 @@ import { pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots
 import { inbox, inboxRow } from "/inbox.js";
 import { DAYS, HUB, TABS, askFolder, browserOf, chosen, countModels, folderDialog, callsOf, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { goTools, serverCards, sourceCard, toolsLine } from "/servers.js";
+import { copiesPage, moverLine } from "/copies.js";
 import { boxes, mailCard, mailLevel, mailRest } from "/mail.js";
 import { shownDialog } from "/shown.js";
 import { approvalsName, approvalsNote, chip, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
@@ -201,14 +202,22 @@ function quietHours() {
 }
 /** Like `site_of` in the core. */
 const siteName = (text) => { const site = text.trim().toLowerCase().replace(/^[a-z]+:\/\//, "").split(/[/?#:]/)[0].replace(/^\*\./, "").replace(/^www\./, ""); return site === "*" || /^[^\s@*.][^\s@*]*\.[^\s@*]*[^\s@*.]$/.test(site) ? site : ""; };
-const goodRule = (rule) => ({ allow: "Allow", ask: "Ask", never: "Never" })[rule.action];
+const goodRule = (rule) => rule.off ? "Off" : ({ allow: "Allow", ask: "Ask", never: "Never" })[rule.action];
+const WOULD = { allow: "would allow it", ask: "would ask", never: "would refuse it" };
+/** Rules that came from somewhere else wait switched off. A person can take or drop them all at once. */
+function resting(own) {
+  const all = S.settings.rules, off = own.filter(({ rule }) => rule.off).map(({ rule }) => rule);
+  if (off.length < 2) return undefined;
+  const put = (rules, said) => { saveRules(rules); tell(said, () => saveRules(all)); };
+  return h("div.rule.rest", { key: "rest" }, h("span.every", {}, `${off.length} are switched off`), small("Delete them", () => put(all.filter((rule) => !off.includes(rule)), "They are gone")), small("Switch them on", () => put(all.map((rule) => (off.includes(rule) ? { ...rule, off: false } : rule)), "They count now")));
+}
 function permissions() {
   const { rules } = S.settings, now = S.home.config.approvals;
   const listed = (kind, holder, name, none) => {
     const edit = S.edit?.kind === "rule" && (S.edit.of ?? "") === kind ? S.edit : undefined, own = rules.map((rule, index) => ({ rule, index })).filter(({ rule }) => (rule.kind ?? "") === kind);
     const put = () => { const text = kind ? siteName(edit.text) : edit.text.trim(); if (kind && !text && edit.text.trim()) complain("Write a site like docs.rs, or * for every site"); else if (hasRule(text, kind)) complain(`There is a rule for “${text}” already. Change that one.`); else if (text) saveRules([...rules, { text, kind, action: "allow", folder: "" }]); };
     return h("div.card", {}, edit ? h("div.edit-line", { key: "new" }, h("input.plain.mono", { value: edit.text, placeholder: holder, "aria-label": name, autocapitalize: "off", spellcheck: "false", ref: focused, oninput: (event) => { edit.text = event.target.value; }, onkeydown: enter(put) }), small("Add", put, true), iconButton("x", "Do not add it", () => { S.edit = undefined; render(); }, 14)) : !own.length && h("p.none", {}, none),
-      own.map(({ rule, index }) => h("div.rule", { key: `${index}-${rule.text}` }, rule.text === "*" && kind ? h("span.cut.every", {}, "Every site") : h("code.cut", { title: rule.text }, rule.text, kind && ["exa.ai", "openai.com", "anthropic.com"].includes(rule.text) && h("span.dim", {}, "  looks things up")), !kind && picker(rule.folder ? folderName(rule.folder) : "Every folder", (event) => openMenu(event, { kind: "rule-folder", index }), "quiet"), picker(goodRule(rule), (event) => openMenu(event, { kind: "rule-action", index }), "short"))));
+      own.map(({ rule, index }) => h("div.rule", { key: `${index}-${rule.text}`, class: rule.off ? "off" : "" }, rule.text === "*" && kind ? h("span.cut.every", {}, "Every site") : h("code.cut", { title: rule.text }, rule.text, kind && ["exa.ai", "openai.com", "anthropic.com"].includes(rule.text) && h("span.dim", {}, "  looks things up")), rule.off && h("span.would", {}, WOULD[rule.action]), !kind && picker(rule.folder ? folderName(rule.folder) : "Every folder", (event) => openMenu(event, { kind: "rule-folder", index }), "quiet"), picker(goodRule(rule), (event) => openMenu(event, { kind: "rule-action", index }), "short"))), resting(own));
   };
   const add = (of) => { S.edit = { kind: "rule", of, text: "" }; render(); };
   return [title("Permissions", "What bots may do without asking you first. A bot can have its own answer, on its page."),
@@ -221,10 +230,10 @@ function permissions() {
 
 function memory() {
   const user = notes("user", S.settings.user_notes, "Nothing yet. For example: Prefers short answers"), work = notes("work", S.settings.work_notes, "Nothing yet. For example: The app uses PostgreSQL 18");
-  return [title("Shared memory", "What every bot knows about you. Each bot also has its own memory, on its page."), label("About you", word("Add", "plus", () => user.open())), user.card, label("About your work", word("Add", "plus", () => work.open())), work.card, h("p.hint", {}, `Plain text in ${S.settings.home}/memory`)];
+  return [title("Shared memory", "What every bot knows about you. Each bot also has its own memory, on its page."), label("About you", word("Add", "plus", () => user.open())), user.card, label("About your work", word("Add", "plus", () => work.open())), work.card, moverLine(word, () => goSettings("copies")), h("p.hint", {}, `Plain text in ${S.settings.home}/memory`)];
 }
 const skills = () => [title("Skills", "Ways to do something that worked before. A bot reads one when a task fits, and saves new ones itself."),
-  h("div.card", {}, S.settings.skills.length ? S.settings.skills.map((skill) => h("div.setting", { key: skill.name }, h("div.about", {}, h("b", {}, skill.name), h("span", {}, skill.description)))) : h("p.none", {}, "None yet. Ask a bot to save how it did something")), h("p.hint", {}, `A folder with a SKILL.md in ${S.settings.home}/skills is a skill`)];
+  h("div.card", {}, S.settings.skills.length ? S.settings.skills.map((skill) => h("div.setting", { key: skill.name }, h("div.about", {}, h("b", {}, skill.name), h("span", {}, skill.description)))) : h("p.none", {}, "None yet. Ask a bot to save how it did something")), h("p.hint", {}, `A folder with a SKILL.md in ${S.settings.home}/skills is a skill`), moverLine(word, () => goSettings("copies"))];
 
 const FALLS = '<path d="M0 0V10H4V22a6 6 0 0 0 12 0V10H24V34a6 6 0 0 0 12 0V10H44V18a6 6 0 0 0 12 0V10H64V42a6 6 0 0 0 12 0V10H84V28a6 6 0 0 0 12 0V10H104V36a6 6 0 0 0 12 0V10H120V0Z"/>';
 const mini = (theme) => h("div.mini", { "data-theme": theme }, h("div.mini-side", {}, h("svg", { width: 12, height: 12, viewBox: "0 0 24 24", html: '<path d="M9 0h6v9.2a7.5 7.5 0 1 1-6 0z"/>' }), h("i"), h("i"), h("i")), h("div.mini-page", {}, h("svg", { viewBox: "0 0 120 50", preserveAspectRatio: "none", html: FALLS }), h("i")));
@@ -256,7 +265,7 @@ function connections() {
     there && [label("What each bot may do on GitHub"), h("div.card", {}, bots().map(({ bot }) => row(bot.name, HUB[bot.github || "look"][1], picker(HUB[bot.github || "look"][0], (event) => openMenu(event, { kind: "hub", id: bot.id })), "whole")))], serverCards()];
 }
 
-const PAGES = { models, permissions, connections, memory, skills, look, web, deleted };
+const PAGES = { models, permissions, connections, memory, skills, look, web, copies: () => copiesPage(title, label, row, word), deleted };
 function settings() {
   const { tab } = S.route, ready = S.settings && S.account, inner = ready && tab ? (PAGES[tab] ?? models)() : undefined;
   if (phone()) {
