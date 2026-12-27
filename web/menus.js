@@ -3,7 +3,7 @@ import { ago, face, focused, folderName, h, icon, small } from "/kit.js";
 import { S, act, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, phone, readAs, remind, render, sameChoice, saveBot, saveRules, search, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
 import { approvalsName, approvalsNote, name } from "/talk.js";
 
-export const TABS = [["models", "cpu", "Models"], ["permissions", "shield", "Permissions"], ["memory", "note", "Shared memory"], ["skills", "skill", "Skills"], ["look", "sun", "Look"], ["web", "globe", "Web access"]];
+export const TABS = [["models", "cpu", "Models"], ["permissions", "shield", "Permissions"], ["memory", "note", "Shared memory"], ["skills", "skill", "Skills"], ["look", "sun", "Look"], ["web", "globe", "Web access"], ["deleted", "bin", "Recently deleted"]];
 export const DAYS = [["daily", "Every day"], ["weekdays", "Weekdays"], ["hourly", "Every hour"], ["mon", "Mondays"], ["tue", "Tuesdays"], ["wed", "Wednesdays"], ["thu", "Thursdays"], ["fri", "Fridays"], ["sat", "Saturdays"], ["sun", "Sundays"]];
 
 
@@ -217,9 +217,12 @@ function paletteItems() {
   if (!query) return [...sessions.slice(0, 6), ...does.slice(0, 4)];
   const who = bots().map(({ bot: one }) => ({ found: `${one.name} ${one.job}`, group: "Bots", id: one.id, shape: one.shape, title: one.name, note: one.job, act: () => goBot(one.id) }));
   // One line for each session is enough to find it.
+  // A guess from scattered letters helps only if the word was not said anywhere.
+  const guess = S.palette.hits.length > 0;
   let said = query.length > 1 ? S.palette.hits.slice(0, 5).map((hit) => ({ group: "In your sessions", id: hit.session, icon: "search", title: `“${hit.text}”`, spans: hit.spans, note: `${info(hit.session)?.title ?? hit.title}, ${mate(hit.bot).bot.name}`, side: info(hit.session) && ago(info(hit.session).updated_ms), wide: true, act: () => goFound(hit, query) })) : [], count = 0;
   const list = [];
   for (const item of best(S.palette, query, [...sessions, ...who, ...does])) {
+    if (guess && item.fit.far > 4) continue;
     // What was said comes before what can be done, unless that is what was typed.
     if (item.group === "Do" && item.fit.far > 3 && !list.some((one) => one.group === "Do")) { list.push(...said); said = []; }
     if (item.group !== "Sessions" || count++ < 6) list.push(item);

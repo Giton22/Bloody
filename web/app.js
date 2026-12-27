@@ -39,7 +39,13 @@ globalThis.bloody = S;
 
 export const phone = () => S.wide < 720;
 /** Whether the changes fit next to the session. If not, they cover it. */
-export const roomy = () => !phone() && S.wide - (S.side ? 264 : 16) >= 808;
+/** Whether the sidebar has a place of its own. In a small window it lies over the page while it is open. */
+export const docked = () => S.wide >= 960 && S.side;
+export const showSide = () => { if (S.wide < 960) S.drawer = true; else { S.side = true; write("side", true); } render(); };
+export const hideSide = () => { if (S.wide < 960) S.drawer = false; else { S.side = false; write("side", false); } render(); };
+/** How wide the page next to the sidebar is. */
+export const pageWide = () => S.wide - (docked() ? 264 : 16);
+export const roomy = () => !phone() && pageWide() >= 808;
 
 let planned = false;
 export function render() {
@@ -164,14 +170,14 @@ export const fresh = () => go(`/${S.route.bot || "bloody"}`);
 const draftKey = (r = S.route) => `${r.bot}/${r.id}`;
 /** What was written and not sent, with its files and the folder that was chosen for it. */
 export function draftOf(key) { const kept = read("drafts", {})[key]; return typeof kept === "string" ? { text: kept, files: [], folder: "" } : kept; }
-function saveDraft(key, { text, files, folder, remarks = draftOf(key)?.remarks ?? [] }) {
+function saveDraft(key, { text, files, folder, remarks = draftOf(key)?.remarks ?? [], instead = draftOf(key)?.instead ?? "" }) {
   const drafts = read("drafts", {}), ready = plain(files.filter((file) => !file.loading));
-  if (text.trim() || ready.length || remarks.length) drafts[key] = { text, files: ready, folder, remarks }; else delete drafts[key];
+  if (text.trim() || ready.length || remarks.length || instead.trim()) drafts[key] = { text, files: ready, folder, remarks, instead }; else delete drafts[key];
   write("drafts", drafts);
 }
 /** While a message is being changed, what stood in the field before is the draft. */
-const keepDraft = (key = draftKey()) => saveDraft(key, { ...(S.redo ?? S), remarks: S.remark ? put(S.remarks, S.remark) : S.remarks });
-const nothing = { text: "", files: [], folder: "", remarks: [] };
+const keepDraft = (key = draftKey()) => saveDraft(key, { ...(S.redo ?? S), remarks: S.remark ? put(S.remarks, S.remark) : S.remarks, instead: S.instead });
+const nothing = { text: "", files: [], folder: "", remarks: [], instead: "" };
 export const hasDraft = (bot, id) => Boolean(draftOf(`${bot}/${id}`));
 
 function arrive() {
@@ -205,7 +211,7 @@ function arrive() {
       const typed = !was.id && next.id && S.sent?.id === next.id ? { text: S.text, files: S.files } : {};
       if (typed.text !== undefined) saveDraft(draftKey(was), nothing);
       const draft = draftOf(draftKey(next)) ?? nothing;
-      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: "", changes: undefined, showChanges: false, file: "", files: begun && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: draft.folder || pickFolder(next), remarks: draft.remarks ?? [], remark: undefined, terms: typed.text !== undefined ? S.terms : {}, redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
+      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: draft.instead ?? "", changes: undefined, showChanges: false, file: "", files: begun && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: draft.folder || pickFolder(next), remarks: draft.remarks ?? [], remark: undefined, terms: typed.text !== undefined ? S.terms : {}, redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
       soon = undefined;
       redos.delete(next.id);
       S.unfolded.clear();
@@ -327,10 +333,15 @@ export async function loadTalk(from) {
     if (old && next.from > old.from) { next.turns = [...old.turns.slice(0, next.from - old.from), ...next.turns]; next.from = old.from; }
     const known = S.talk?.id === id, asked = known ? S.talk.asks[0]?.id : undefined, ask = next.asks[0], field = document.activeElement;
     S.talk = next;
+    // Somebody answered on another device, or it was over by itself. What was being written stays.
+    if (S.instead.trim() && !(asked ? next.asks.some((one) => one.id === asked) : ask)) {
+      S.text = [S.text.trim(), S.instead.trim()].filter(Boolean).join("\n\n");
+      S.instead = "";
+      if (asked) tell("That question is no longer open. Your words are in the message field");
+    }
     if (words && S.find === find && find.text.trim() === words) placesFound(find, next.places);
     if (S.sent && next.turns.some((turn) => turn.at_ms >= S.sent.at_ms - 5000 && turn.text === S.sent.text)) S.sent = undefined;
     if (ask && ask.id !== asked) {
-      S.instead = "";
       navigator.vibrate?.(30);
       if (ask.question.diff.lines.length && roomy()) { S.openedChanges ||= !S.showChanges; S.showChanges = true; S.file = ""; }
       // Who writes a message right now goes on with it. Everybody else can answer in words at once.
@@ -838,6 +849,15 @@ export async function makeBot() {
 }
 /** What was written about a new bot is there again the next time. */
 export function closeDraft() { const d = S.draft; S.putBy = d && (d.name.trim() || d.soul.trim()) ? { ...d, problem: "", busy: false } : undefined; S.draft = undefined; render(); }
+/** Deleted bots and sessions, in the settings. */
+export async function bringGone(one) {
+  const done = await act("bring-gone", { path: one.id });
+  if (!done) return;
+  await Promise.all([loadHome(), loadSettings()]);
+  tell(`${one.title} is back`);
+  if (done.text) goSession(done.id, done.text); else goBot(done.id);
+}
+export async function dropGone(one) { S.sure = ""; if (await act("drop-gone", { path: one.id })) loadSettings(); }
 export async function copyBot(id) { S.menu = undefined; const made = await act("copy-bot", { bot: id }); if (made) { await loadHome(); goPage(made.id); tell(`Made ${mate(made.id).bot.name}`); } }
 export async function deleteBot(id) {
   S.menu = undefined;
@@ -1036,7 +1056,7 @@ function keys(event) {
   if (S.locked || event.isComposing) return;
   if (mod && key === "k") { event.preventDefault(); S.menu = undefined; S.palette = S.palette ? undefined : { text: "", at: 0, hits: [] }; render(); return; }
   if (mod && key === "g" && S.find) { event.preventDefault(); findNext(event.shiftKey ? -1 : 1); return; }
-  if (mod && key === "b" && !phone()) { event.preventDefault(); S.side = !S.side; write("side", S.side); render(); return; }
+  if (mod && key === "b" && !phone()) { event.preventDefault(); if (S.wide < 960 ? S.drawer : S.side) hideSide(); else showSide(); return; }
   if (event.altKey && key === "n") { event.preventDefault(); fresh(); return; }
   if (key === "escape") { if (back()) event.preventDefault(); return; }
   if (S.shown && !mod && !event.altKey && (key === "arrowleft" || key === "arrowright")) { event.preventDefault(); showNext(key === "arrowleft" ? -1 : 1); return; }

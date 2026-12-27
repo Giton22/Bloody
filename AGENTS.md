@@ -23,7 +23,7 @@
    `core/find.blood` finds things again. `search_everything` gives the best message of each session with its turn, `find_in` marks words in the turns and names each place, such as `turn-3/answer/2`, and `rank_groups` orders names for every list with a search field, so that the window and the browser agree. All of it goes through `fold`, but never use that to check a quote: `core/papers.blood` is strict on purpose.
    `core/shown.blood` has pictures for the person. An answer names one as `![What it is](path)`, and it shows below the words. A new picture that an answer only names shows too. One from the net is never loaded, only linked. In the window, `want_shots` asks a thread of its own for them. `may_show` lets a browser open the pictures of its session and nothing else.
 10. `offer_date` keeps an event or a reminder in `plans.json` until the person decides. A reminder is a job with the days "once" that goes on `into` its session.
-11. `core/inbox.blood` makes the list of what waits for the person. A turn leaves a file in `ended/` when it begins, which says that it was cut short, and its end takes the place of that. `see` removes the file when somebody looks, so every front end agrees on what is new. `Turn.once` gives one turn another model than the settings say. A failed turn that already changed files or ran commands is never sent again: `retry_turn` goes on from there, and `TurnView.happened` says what was done.
+11. `core/inbox.blood` makes the list of what waits for the person. A turn leaves a file in `ended/` when it begins, which says that it was cut short, and its end takes the place of that. `see` removes the file when somebody looks, so every front end agrees on what is new. `Turn.once` gives one turn another model than the settings say. A failed turn that already changed files or ran commands is never sent again: `retry_turn` goes on from there, and `TurnView.happened` says what was done. `look_at_end` is `see` for a session that is open: it leaves the file alone while a turn runs, or closing Bloody then would go unnoticed. `core/gone.blood` lists what lies in `trash/`; next to a session stands `ID.bot`, which says whose it was.
 
 `core/jobs.blood` has what bots do by themselves. `slot_of` names the last time a job was due, and `last` the one it ran for, so a missed job runs once and a day whose clock changes runs none twice. A job with the days "other" keeps a cron line in `every`, which the person reads in words and never has to write. Its turn carries `Turn.job`, and `job_began` and `job_ended` keep what came out of it.
 
@@ -53,6 +53,7 @@
 - `app.js` holds the state and talks to the gateway, `talk.js`, `inbox.js`, `shown.js`, `menus.js` and `pages.js` draw, and `kit.js` has the small parts. There is no build step.
 - The page asks for `/api/pulse` all the time. `touches` says that something changed, `began` that Bloody was started again.
 - Under 720 wide it is a phone: menus come from below, Enter makes a new line, and `hold` gives the back button something to close.
+- Under 960 the sidebar of the browser lies over the page and closes again (`docked`). Every page needs a button that shows it. Rules in `@container` stand after the rules they change, because both count the same.
 
 ## Look
 

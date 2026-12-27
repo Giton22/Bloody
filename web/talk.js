@@ -1,6 +1,6 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ago, agoWords, area, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
-import { S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, suggest, terms, takeOffer, openSource, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
+import { pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unqueue, sendWaiting, suggest, terms, takeOffer, openSource, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
 import { isShown, shot, shots } from "/shown.js";
@@ -108,7 +108,7 @@ export const helps = (bot) => S.running.filter((turn) => turn.bot === bot && (in
 const awayNews = () => matters().filter((one) => one.kind !== "held");
 function away(news, shown) {
   return h("div.again.away", { key: "away" }, h("div.over", {}, h("h2.grow", {}, "While you were away"), button({ class: "word", onclick: goWaiting }, news.length > shown ? `See all ${news.length}` : "See all")),
-    news.slice(0, shown).map((one) => { const { bot } = mate(one.bot), mood = { approval: "asks", failed: "stuck", cut: "idle" }[one.kind] ?? "done"; return button({ key: `${one.kind}-${one.session}`, class: "pick", onclick: () => goSession(one.owner, one.session) }, h("span.sign-of", {}, one.by_itself && one.kind === "done" ? icon("clock", 16) : face(bot.shape, 20, mood)), h("b.cut", {}, matterTitle(one)), h("span.what.cut", {}, one.kind === "approval" ? (one.ask.question.kind === "run" ? one.ask.question.detail : one.title) : one.text), one.kind === "approval" && h("i.dot"), h("small", {}, one.at_ms ? ago(one.at_ms) : "")); }));
+    news.slice(0, shown).map((one) => { const { bot } = mate(one.bot), mood = { approval: "asks", failed: "stuck", cut: "idle" }[one.kind] ?? "done"; return button({ key: `${one.kind}-${one.session}`, class: "pick", onclick: () => goSession(one.owner, one.session) }, h("span.sign-of", {}, one.by_itself && one.kind === "done" ? icon("clock", 16) : face(bot.shape, 20, mood)), h("b.cut", {}, matterTitle(one)), h("span.what.cut", {}, one.kind === "approval" ? (one.ask.question.kind === "run" ? one.ask.question.detail : one.title) : one.kind === "cut" ? one.title : one.text), one.kind === "approval" && h("i.dot"), h("small", {}, one.at_ms ? ago(one.at_ms) : "")); }));
 }
 
 function pickUp(row, most, told = []) {
@@ -122,12 +122,12 @@ function pickUp(row, most, told = []) {
 }
 
 export function start() {
-  const row = mate(S.route.bot), steps = row.days.reduce((a, b) => a + b, 0), wide = S.wide - (S.side ? 264 : 16), high = S.high - 16;
+  const row = mate(S.route.bot), steps = row.days.reduce((a, b) => a + b, 0), wide = pageWide(), high = S.high - 16;
   const deep = Math.min(Math.max(262 + (high - 804) * 0.55, 116), 380);
   const days = [...(steps ? row.days : quiet(28, 19)), 0], small = wide < 568;
   const news = awayNews(), all = high - deep - 104 - 82 - 122 - 70, shown = Math.min(news.length, 3, Math.max(Math.floor(all / 40), 0)), room = all - (shown && 54 + 40 * shown);
   return h("div.start", { key: `start-${row.bot.id}` }, drips(wide, deep, days, { shape: row.bot.shape, mood: "idle", size: 84, key: "drips" }),
-    !S.side && h("div.show-side", {}, iconButton("side", "Show the sidebar, Ctrl B", () => { S.side = true; render(); })),
+    !docked() && h("div.show-side", {}, iconButton("side", "Show the sidebar, Ctrl B", showSide)),
     h("div.column", { style: `padding-top: ${deep + 104}px` }, h("h1", { class: small ? "smaller" : "" }, "What needs doing?"), composer(true), shown > 0 && away(news, shown), room >= 40 && pickUp(row, Math.min(Math.floor(room / 40), 5), news.slice(0, shown).map((one) => one.session))));
 }
 
@@ -319,7 +319,7 @@ export const answers = ({ question: q }) => q.yes || (q.kind === "run" ? "Run it
 
 /** Every file that a question is about: what goes and how large it is, or what goes where. */
 export const itemList = (q) => [h("div.items", { class: q.items[0].to ? "moves" : "", key: "items", tabindex: q.items.length > 6 ? "0" : undefined, "aria-label": "The files" }, q.items.map((one) => h("div", { title: one.path }, icon(one.folder ? "folder" : "file", 14), h("span.was.cut", {}, one.label),
-  one.to ? [icon("arrow", 14), h("span.goes.cut", {}, one.to)] : [q.items.length > 1 && h("i.bar", {}, h("i", { style: `width:${Math.max(one.share, 1)}%` })), h("span.amount", {}, one.amount)]))),
+  one.to ? [icon("arrow", 14), h("span.becomes.cut", {}, one.to)] : [q.items.length > 1 && h("i.bar", {}, h("i", { style: `width:${Math.max(one.share, 1)}%` })), h("span.amount", {}, one.amount)]))),
   q.spared.length > 0 && h("p.spared", { key: "spared" }, `Stay as they are, because it is not sure: ${q.spared.join(" · ")}`)];
 
 function askCard(ask) {
@@ -331,9 +331,9 @@ function askCard(ask) {
   const instead = q.kind !== "key" && [asksAboutLines() && remarkChips(), h("form.instead", { onsubmit: (event) => { event.preventDefault(); if (saysInstead()) decide(ask.id, "no"); } }, h("input", { id: "instead", value: S.instead, placeholder: q.other || "Or say what to do instead", "aria-label": "Say what to do instead", autocomplete: "off", enterkeyhint: "send", oninput: (event) => { S.instead = event.target.value; render(); } }), saysInstead() ? button({ class: "small main", onclick: () => decide(ask.id, "no") }, "Tell it") : !narrow && h("kbd", {}, "Enter"))];
   return h("section.ask", { key: `ask-${ask.id}`, "aria-label": q.title }, !q.bot && h("i.thread"), h("div.asker", {}, face(who.shape, narrow ? 48 : 36, "asks")),
     h("h2", {}, h("span.grow", {}, q.bot ? `${who.name}: ${q.title}` : q.title), S.talk.asks.length > 1 && h("small", {}, `1 of ${S.talk.asks.length}`)), q.why && h("p", {}, q.why),
-    q.items.length ? itemList(q) : q.detail && !diff && h("pre", {}, q.detail), inside && diffView(q.diff),
+    h("div.about-it", {}, q.items.length ? itemList(q) : q.detail && !diff && h("pre", {}, q.detail), inside && diffView(q.diff),
     h("div.facts", {}, diff ? [h("span.add", {}, `+${q.diff.added}`), q.diff.removed > 0 && h("span.del", {}, `−${q.diff.removed}`), S.showChanges && !inside ? "Shown on the right" : button({ class: "word", onclick: () => { S.showChanges = true; S.file = ""; loadChanges(); render(); } }, inside ? "Show it larger" : "Show the change")]
-      : [q.sum && h("span.sum", {}, q.sum), q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), q.note && h("span", {}, icon("undo", 14), q.note), run && h("span", {}, icon("term", 14), `${q.shell}${q.timeout_s ? `, stops after ${span(q.timeout_s)}` : ""}`)], q.because && h("span.because", {}, icon("shield", 14), q.because)),
+      : [q.sum && h("span.sum", {}, q.sum), q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), q.note && h("span", {}, icon("undo", 14), q.note), run && h("span", {}, icon("term", 14), `${q.shell}${q.timeout_s ? `, stops after ${span(q.timeout_s)}` : ""}`)], q.because && h("span.because", {}, icon("shield", 14), q.because))),
     narrow ? [h("div.acts", {}, button({ class: "big", onclick: () => decide(ask.id, "no") }, no), button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes)), ways, always, instead]
       : [h("div.acts", {}, button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes, !saysInstead() && h("kbd", {}, "Ctrl Enter")), ways.filter((_, i) => q.ways[i].choice === "one"), button({ class: "big", onclick: () => decide(ask.id, "no") }, no, h("kbd", {}, "Esc")), h("span.grow"), ways.filter((_, i) => q.ways[i].choice !== "one"), always), instead]);
 }
@@ -379,7 +379,7 @@ function head() {
   const sum = (key) => files.reduce((all, file) => all + file[key], 0);
   const changes = files.length > 0 && !(S.showChanges && roomy()) && button({ class: "changed", onclick: () => { S.showChanges = true; S.openedChanges = false; loadChanges(); render(); } }, countOf(files), sum("added") > 0 && h("small.add", {}, `+${sum("added")}`), sum("removed") > 0 && h("small.del", {}, `−${sum("removed")}`));
   if (phone()) return h("header.head", {}, iconButton("menu", "Bots and sessions", () => { S.drawer = true; render(); }, 20), button({ class: "whose", onclick: () => goPage(bot.id) }, h("b.cut", {}, bot.name), h("span.cut", {}, title)), changes, iconButton("dots", "More", (event) => openMenu(event, { kind: "session", id: S.route.id, bot: bot.id }), 20));
-  return h("header.head", {}, !S.side && iconButton("side", "Show the sidebar, Ctrl B", () => { S.side = true; render(); }), button({ class: "bot", title: `Open ${bot.name}’s page`, onclick: () => goPage(bot.id) }, face(bot.shape, 24, mood), bot.name), h("span.title.cut", {}, title), h("span.grow"), changes);
+  return h("header.head", {}, !docked() && iconButton("side", "Show the sidebar, Ctrl B", showSide), button({ class: "bot", title: `Open ${bot.name}’s page`, onclick: () => goPage(bot.id) }, face(bot.shape, 24, mood), bot.name), h("span.title.cut", {}, title), h("span.grow"), changes);
 }
 
 const queue = () => (S.talk?.queue ?? []).map((one, i) => h("div.waiting", { key: `waits-${one.id}` }, h("span.cut.grow", {}, one.text), busy() && !one.held ? h("small", {}, i && !S.talk.queue[i - 1].held ? "Then" : "Next") : [h("small", {}, "Waiting"), button({ class: "word", onclick: () => sendWaiting(one.id) }, busy() ? "Send next" : "Send now")], iconButton("pen", "Edit this message", () => unqueue(one.id, true), 15), iconButton("x", "Do not send it", () => unqueue(one.id), 15)));
@@ -402,7 +402,7 @@ export function session() {
     h("div.main", {}, head(),
       h("div.log", { id: "log", key: "log", class: ask ? "asked" : "", tabindex: "-1", onscroll: (event) => scrolled(event.target) }, h("div.column", {},
         talk?.from > 0 && h("div.earlier", {}, small(`Show ${Math.min(talk.from, 30)} earlier messages`, earlier)), turns.map((turn, i) => turnView(turn, i === turns.length - 1)))),
-      findBar(), !S.atEnd && button({ key: "latest", class: "latest", onclick: () => { S.follow = true; render(); } }, busy() ? "Follow along" : "Latest", icon("down", 13)),
-      h("div.foot", { key: "foot" }, ask ? [askCard(ask), !phone() && [queue(), S.typing && composer()]] : [queue(), composer()])),
+      findBar(),
+      h("div.foot", { key: "foot" }, !S.atEnd && button({ key: "latest", class: "latest", onclick: () => { S.follow = true; render(); } }, busy() ? "Follow along" : "Latest", icon("down", 13)), ask ? [askCard(ask), !phone() && [queue(), S.typing && composer()]] : [queue(), composer()])),
     S.showChanges && talk && changesPanel());
 }

@@ -99,6 +99,18 @@ priv fn asks_change(s: State) -> bool { if s.question() is .Some(open) { !open.q
 pub fn look(mut s: State) needs { bloody.Board } {
     s.live = bloody.Board.view(s.session)
     s.running = bloody.Board.running()
+    // Somebody answered in a browser, or it was over by itself. What was being written stays.
+    if !s.instead.trim().is_empty() && s.instead_for != 0 && !s.live.asks.any({ ask => ask.id == s.instead_for }) {
+        free_words(mut s)
+        tell(mut s, "That question is no longer open. Your words are in the message field")
+    }
+}
+
+/// Words for a question that nobody asks any more become a message.
+priv fn free_words(mut s: State) {
+    let said = std.mem.take(mut s.instead)
+    s.instead_for = 0
+    if !said.trim().is_empty() { write_down(mut s, bloody.join_words(s.composer.text, said), s.files.clone()) }
 }
 
 /// Reads what the page of the open bot shows.
@@ -116,6 +128,7 @@ priv fn load_settings(mut s: State) needs { std.sys.Fs, std.sys.Env } {
     s.work_notes = bloody.list_notes(s.home, .Work) ?? []
     s.skills = bloody.list_skills(s.home) ?? []
     s.account.keys = bloody.key_state(s.home, s.config, s.account.choice) ?? bloody.KeyState {}
+    s.gone = bloody.list_gone(s.home)
 }
 
 /// Asks for the models of a provider, unless they are known.
@@ -174,7 +187,7 @@ pub fn composer_id(s: State) -> ui.Id {
 priv fn unsent_now(s: State) -> bloody.Unsent {
     let remarks = s.remarks.clone()
     if s.remark is .Some(open) { bloody.put_remark(mut remarks, open) }
-    bloody.Unsent { remarks, bot: s.bot.clone(), session: s.session.clone(), text: s.composer.text.clone(), files: s.files.clone(), folder: s.folder.clone(), redo: s.redo.clone() }
+    bloody.Unsent { remarks, instead: s.instead.clone(), bot: s.bot.clone(), session: s.session.clone(), text: s.composer.text.clone(), files: s.files.clone(), folder: s.folder.clone(), redo: s.redo.clone() }
 }
 
 pub fn keep_unsent(mut s: State) { let now = unsent_now(s); bloody.put_unsent(mut s.unsent, now) }
@@ -193,6 +206,8 @@ pub fn take_unsent(mut s: State) {
     s.remarks = kept.remarks.clone()
     s.remark = .None
     s.typing = false
+    s.instead = kept.instead.clone()
+    if s.question() is .Some(open) { s.instead_for = open.id } else { free_words(mut s) }
 }
 
 priv fn write_down(mut s: State, text: str, files: Vec<bloody.Attached>) {
@@ -447,6 +462,7 @@ priv fn decide(mut s: State, id: u64, choice: str) needs { std.sys.Fs, std.sys.C
     let done = bloody.decide(s.home, s.session, id, choice, instead) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
     if done {
         let said = std.mem.take(mut s.instead).trim()
+        s.instead_for = 0
         if takes { s.remarks = [] }
         // What was typed for another answer is not lost.
         if choice != "no" && !said.is_empty() { write_down(mut s, if s.composer.is_blank() { said } else { "${s.composer.text.trim()}\n\n$said" }, s.files.clone()) }
@@ -981,7 +997,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .ShowFolder => s.wants.push(.Show(s.folder.clone())),
 
         .Decide { id, choice } => decide(mut s, id, choice),
-        .Instead(text) => s.instead = text.clone(),
+        .Instead(text) => { s.instead = text.clone(); if s.question() is .Some(open) { s.instead_for = open.id } },
         .StopHelp(id) => { let _ = bloody.Board.stop_help(s.session, id); look(mut s) },
         .GoOnWith { id, bot } => go_on_with(mut s, id, bot, mut cmds),
         .Remark(one) => start_remark(mut s, one, mut cmds),
@@ -1141,6 +1157,17 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             } catch { e => { complain(mut s, e.explain()) } }
         },
 
+        .BringGone(one) => {
+            let (bot, session) = bloody.bring_gone(s.home, one.id) catch { e => { complain(mut s, e.explain()); return } }
+            load_mates(mut s)
+            go_talk(mut s, bot, session, mut cmds)
+            tell(mut s, "${one.title} is back")
+        },
+        .DropGone(id) => if sure == "gone-$id" {
+            let _ = try bloody.drop_gone(s.home, id)
+            s.gone = bloody.list_gone(s.home)
+        } else { s.sure = "gone-$id" },
+
         .AddNote(book) => start_note(mut s, NoteEdit { book }, mut cmds, ""),
         .EditNote { book, text } => start_note(mut s, NoteEdit { book, old: text.clone(), text: text.clone() }, mut cmds, ""),
         .NoteText(text) => if s.note is .Some(note) { s.note = .Some(NoteEdit { text, ..note.clone() }) },
@@ -1286,7 +1313,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
 priv fn changes_something(msg: Msg) -> bool {
     match msg {
         .Unqueue { .. } | .DropEdit | .Rewind { .. } | .Fork { .. } | .GoOnWith { .. } | .UndoFile { .. } | .UndoTurn { .. } | .UndoAll | .PickModel { .. } | .PickMode { .. } | .PickFolder { .. } | .ToggleSkill { .. } => true,
-        .SaveName | .DeleteSession { .. } | .Create | .Shape { .. } | .SaveSoul | .CopyBot { .. } | .DeleteBot { .. } => true,
+        .SaveName | .DeleteSession { .. } | .Create | .Shape { .. } | .SaveSoul | .CopyBot { .. } | .DeleteBot { .. } | .BringGone { .. } | .DropGone { .. } => true,
         .SaveNote | .Forget { .. } | .SaveJob | .DeleteJob { .. } | .ToggleJob { .. } | .Connect | .Disconnect => true,
         .SaveRule | .RuleAction { .. } | .RuleFolder { .. } | .DeleteRule { .. } | .Undo => true,
         .Notify | .Theme { .. } | .TextSize { .. } | .Steps { .. } | .Motion { .. } => true,

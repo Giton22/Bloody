@@ -1,6 +1,6 @@
 // The page with everything that waits for the person, from every bot.
 import { ago, button, count, face, folderName, h, icon, iconButton, small } from "/kit.js";
-import { S, answerMatter, bots, dropHeld, goSession, goSettings, mate, matters, modelName, phone, render, replyTo, retry, seeAll, seeMatter, sendHeld } from "/app.js";
+import { showSide, docked, S, answerMatter, bots, dropHeld, goSession, goSettings, mate, matters, modelName, phone, render, replyTo, retry, seeAll, seeMatter, sendHeld } from "/app.js";
 import { answers, diffView, itemList } from "/talk.js";
 
 const word = (text, act, title) => button({ class: "word", onclick: act, title }, text);
@@ -61,7 +61,7 @@ export function summary() {
 export function inbox() {
   const all = matters(), mine = all.filter((one) => one.kind !== "done"), over = all.filter((one) => one.kind === "done"), first = mine.find((one) => one.ask);
   return h("div.session", { key: "inbox" }, h("div.main", {},
-    h("header.head", {}, phone() ? iconButton("menu", "Bots and sessions", () => { S.drawer = true; render(); }, 20) : !S.side && iconButton("side", "Show the sidebar, Ctrl B", () => { S.side = true; render(); }), h("b", {}, "Waiting on you"), h("span.title.cut", {}, phone() ? "" : summary())),
+    h("header.head", {}, phone() ? iconButton("menu", "Bots and sessions", () => { S.drawer = true; render(); }, 20) : !docked() && iconButton("side", "Show the sidebar, Ctrl B", showSide), h("b", {}, "Waiting on you"), h("span.title.cut", {}, phone() ? "" : summary())),
     h("div.log", { tabindex: "-1" }, all.length ? h("div.column.inbox", {},
       mine.length > 0 && h("h2", {}, "Needs you"), mine.map((one) => KINDS[one.kind](one, one === first)),
       over.length > 0 && h("div.over", {}, h("h2.grow", {}, "Done while you were away"), over.length > 1 && word("Mark all seen", seeAll)), over.map(done))
@@ -71,5 +71,5 @@ export function inbox() {
 /** The way to the list: a row above the bots. */
 export function inboxRow(go) {
   const all = matters(), mine = all.filter((one) => one.kind !== "done").length, over = all.length - mine;
-  return button({ key: "waiting", class: `waits-row ${S.route.page === "waiting" ? "on" : ""} ${mine ? "hot" : ""}`, "aria-current": S.route.page === "waiting" ? "true" : undefined, onclick: go }, h("span.ring", {}, icon("check", 18)), h("span.about", {}, h("b.cut", {}, "Waiting on you"), h("span.cut", {}, over && !mine ? `${count(over, "session")} done` : "Every bot, one list")), mine > 0 && h("span.count", { "aria-label": `${mine} need you` }, String(mine)));
+  return button({ key: "waiting", class: `waits-row ${S.route.page === "waiting" ? "on" : ""} ${mine ? "hot" : ""}`, "aria-current": S.route.page === "waiting" ? "true" : undefined, onclick: go }, h("span.ring", {}, icon(mine ? "clock" : "check", 18)), h("span.about", {}, h("b.cut", {}, "Waiting on you"), h("span.cut", {}, over && !mine ? `${count(over, "session")} done` : "Every bot, one list")), mine > 0 && h("span.count", { "aria-label": `${mine} need you` }, String(mine)));
 }
