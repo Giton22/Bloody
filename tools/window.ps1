@@ -7,6 +7,7 @@
 # Places are in the pixels of a picture made with "look", which is 1280 wide by default. Actions:
 #   look NAME      saves TRIAL/NAME.png        shot NAME      the same with every pixel of the screen
 #   press X Y      right X Y      double X Y   hover X Y      drag X Y X2 Y2      wheel X Y LINES (minus is down)
+#   hold X Y       move X Y       letgo X Y    the parts of a long press      down KEY      up KEY      the same with a key
 #   type TEXT      key NAME, such as Enter, Escape, Tab, Down, ctrl+k, ctrl+Enter, shift+Left
 #   close          the close button, which may only hide the window      clock     a click on the icon next to the clock
 #   ask            opens the bar over other programs, and what follows happens in it. Its window underneath is Bloody's own.
@@ -79,6 +80,11 @@ if ($Verb -in 'start', 'empty', 'again') {
   $env:BLOODY_BROWSER_WINDOW = 'none'
   # What the window saves must not end up among the files of a person.
   $env:USERPROFILE = $Trial
+  # curl gets no further than this computer, so that nothing in a trial can fetch a real installer. TRIAL_WEB lets it out.
+  if (!$env:TRIAL_WEB) { $env:https_proxy = 'http://127.0.0.1:9'; $env:NO_PROXY = '127.0.0.1,localhost' }
+  # Another program of the person, such as Hex, is not there for a trial.
+  $env:APPDATA = Join-Path $Trial 'AppData/Roaming'
+  [void](New-Item -ItemType Directory -Force $env:APPDATA)
   # Edge does not start for a bot without this folder.
   [void](New-Item -ItemType Directory -Force (Join-Path $Trial 'AppData/Local'))
   foreach ($k in 'OPENCODE_API_KEY','OPENAI_API_KEY','ANTHROPIC_API_KEY','GEMINI_API_KEY') { Remove-Item "Env:$k" -ErrorAction Ignore }
@@ -130,6 +136,11 @@ foreach ($action in $Actions) {
     'wait' { Start-Sleep -m ([int]$rest) }
     'hover' { Mouse 0x200 0 @a; Start-Sleep -m 150 }
     'press' { Mouse 0x200 0 @a; Mouse 0x201 1 @a; Mouse 0x202 0 @a; Start-Sleep -m 150 }
+    'hold' { Mouse 0x200 0 @a; Mouse 0x201 1 @a }
+    'move' { Mouse 0x200 1 @a }
+    'letgo' { Mouse 0x202 0 @a; Start-Sleep -m 150 }
+    'down' { [W]::Held($h, [int[]]@(), 0x100, [IntPtr]$codes[$rest], [IntPtr]1); [void][W]::PostMessageW($h, 0x102, [IntPtr]$codes[$rest], 1); Start-Sleep -m 60 }
+    'up' { [W]::Held($h, [int[]]@(), 0x101, [IntPtr]$codes[$rest], [IntPtr]0xC0000001L); Start-Sleep -m 100 }
     'double' { Mouse 0x200 0 @a; Mouse 0x201 1 @a; Mouse 0x202 0 @a; Mouse 0x203 1 @a; Mouse 0x202 0 @a; Start-Sleep -m 150 }
     'right' { Mouse 0x200 0 @a; Mouse 0x204 2 @a; Mouse 0x205 0 @a; Start-Sleep -m 150 }
     'drag' { Mouse 0x200 0 $a[0] $a[1]; Mouse 0x201 1 $a[0] $a[1]; foreach ($i in 1..6) { Mouse 0x200 1 ([double]$a[0] + ([double]$a[2] - $a[0]) * $i / 6) ([double]$a[1] + ([double]$a[3] - $a[1]) * $i / 6) }; Mouse 0x202 0 $a[2] $a[3] }

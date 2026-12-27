@@ -1,0 +1,334 @@
+/// Hold to talk: the microphone in the message field, the worker that asks Hex, and the card for a computer without it.
+/// The words go into the field, and only the person sends them.
+namespace bloody.desktop
+
+/// One order for the worker, see `tend_voice` in the core. "install" and "quit" are for the download.
+pub struct VoiceAsk { pub number: u64, pub what: str }
+pub struct VoiceTold { pub number: u64, pub what: str, pub voice: bloody.Voice }
+
+pub enum Speak {
+    Hold, LetGo { inside: bool }, Out { on: bool }, Drop
+    /// A press that has no length, such as from a screen reader. It begins, and the next one ends.
+    Tap,
+    Told { told: VoiceTold }
+    // On the card.
+    Install, Quit, Close, Show, Page,
+}
+
+pub struct Talker {
+    /// "" or "begins", "hears" and "writes" for what the person sees.
+    pub on: str = "",
+    /// Which time it is, so that a late answer counts for nothing else.
+    pub number: u64 = 0,
+    /// When the button went down, and when Hex began to listen.
+    pub held_ms: i64 = 0,
+    pub since_ms: i64 = 0,
+    /// It began with a press that has no length.
+    pub tapped: bool = false,
+    /// The pointer left the button, and letting go would drop everything.
+    pub out: bool = false,
+    /// It ended before Hex listened, and whether that was only a click.
+    pub early: bool = false,
+    pub click: bool = false,
+    /// Where it began, so where the words go.
+    pub bot: str = "",
+    pub session: str = "",
+    /// Who gets the voice, if Hex sends it away.
+    pub away: str = "",
+    /// "", "missing", "loading", "installing", "setup", "ready", "unsigned" or "wrong".
+    pub card: str = "",
+    pub why: str = "",
+    pub got: u64 = 0,
+    pub all: u64 = 0,
+    pub look_ms: i64 = 0,
+    /// Hex was started once for this card.
+    pub woke: bool = false,
+}
+
+/// A shorter press was a click.
+priv const CLICK_MS: i64 = 350
+/// Nobody talks for longer on purpose.
+priv const LONGEST_MS: i64 = 300000
+
+pub fn Talker.listens(voice: Talker) -> bool { voice.on == "begins" || voice.on == "hears" }
+
+/// Asks Hex, one order after the other. Whatever was begun here ends here, also when the window closes.
+pub fn do_voice(home: bloody.Home, asks: std.sync.Channel<VoiceAsk>, told: std.sync.Channel<VoiceTold>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let mine = false
+    while true {
+        let ask = asks.recv() catch { std.sync.ChannelClosed { .. } => { if mine { let _ = bloody.tend_voice("cancel") }; return } }
+        let (number, what) = (ask.number, ask.what.clone())
+        if what == "quit" || ((what == "stop" || what == "cancel") && !mine) { continue }
+        let voice = if what == "install" {
+            bloody.get_hex(home) { so_far =>
+                let _ = told.try_send(VoiceTold { number, what: "install", voice: so_far.clone() })
+                !asks.is_closed() && !((asks.try_recv()) is .Ok(_))
+            }
+        } else { bloody.tend_voice(what) }
+        if what == "start" { mine = voice.state == "hears" } else if what == "stop" || what == "cancel" { mine = false }
+        if voice.state == "ready" || voice.state == "hears" { bloody.drop_hex_setup(home) }
+        let _ = told.try_send(VoiceTold { number, what, voice: move voice })
+    }
+}
+
+fn mic_id(s: State) -> ui.Id {
+    let talk = panel_id().child("talk")
+    let place = if s.session.is_empty() { talk.child("start").child("composer-place").child("field") } else { talk.child("main").child("foot") }
+    place.child("composer").child("tools").child("mic")
+}
+
+priv fn ask(mut s: State, what: str) { s.wants.push(.Voice(what.clone())) }
+
+/// Ends it without a word.
+pub fn drop_voice(mut s: State) {
+    if s.voice.listens() { ask(mut s, "cancel") }
+    // An answer that still comes has an older number.
+    s.voice.number += 1
+    s.voice.on = ""
+    s.voice.early = false
+}
+
+pub fn close_card(mut s: State) {
+    if s.voice.card == "loading" { ask(mut s, "quit"); s.voice.number += 1 }
+    s.voice.card = ""
+}
+
+/// Enter on the card is its main button.
+fn enter_card(s: State, mut cmds: ui.Cmds<Msg>) {
+    match s.voice.card {
+        "missing" => cmds.send(.Speak(if std.os.target() is .Windows { .Install } else { .Page })),
+        "wrong" => cmds.send(.Speak(.Install)),
+        "setup" => cmds.send(.Speak(.Show)),
+        "unsigned" => cmds.send(.Speak(.Page)),
+        "loading" => {},
+        _ => cmds.send(.Speak(.Close)),
+    }
+}
+
+/// What has to happen by itself. Returns true if something changed.
+pub fn mind_voice(mut s: State, scene: ui.Scene<Msg>) -> bool {
+    if s.voice.card == "installing" || s.voice.card == "setup" {
+        if s.now_ms > s.voice.look_ms { s.voice.look_ms = s.now_ms + 2500; ask(mut s, "look") }
+    }
+    if !s.voice.listens() { return false }
+    // Something else came up, and Hex must not go on listening behind it.
+    if s.voice.bot != s.bot || s.voice.session != s.session || s.page != .Talk || s.palette || s.menu is .Some(_) || s.gallery is .Some(_) || s.source is .Some(_) || s.skill is .Some(_) || s.draft is .Some(_) || s.rewind != 0 || scene.rect_of(mic_id(s)) is .None { drop_voice(mut s); return true }
+    if s.voice.on == "hears" && s.now_ms - s.voice.since_ms > LONGEST_MS { write_voice(mut s); return true }
+    false
+}
+
+priv fn write_voice(mut s: State) { s.voice.on = "writes"; s.voice.out = false; ask(mut s, "stop") }
+
+fn use_mic(mut s: State, what: Speak, mut cmds: ui.Cmds<Msg>) {
+    match what {
+        .Hold => {
+            if !s.voice.on.is_empty() { return }
+            s.voice = Talker { on: "begins", number: s.voice.number + 1, held_ms: s.now_ms, bot: s.bot.clone(), session: s.session.clone(), away: s.voice.away.clone() }
+            ask(mut s, "start")
+        },
+        // A key that is held presses the button too, so a tap ends only what a tap began.
+        .Tap => if s.voice.on.is_empty() { use_mic(mut s, .Hold, mut cmds); s.voice.tapped = true } else if s.voice.tapped { use_mic(mut s, .LetGo { inside: true }, mut cmds) },
+        .Out(on) => s.voice.out = on,
+        .LetGo { inside } => {
+            if !s.voice.listens() { return }
+            cmds.focus(composer_id(s))
+            if s.voice.on == "begins" && inside { end_early(mut s) }
+            else if !inside { drop_voice(mut s) }
+            else if s.now_ms - s.voice.held_ms < CLICK_MS { drop_voice(mut s); tell(mut s, "Hold the microphone while you speak") }
+            else { write_voice(mut s) }
+        },
+        // The window lost the pointer, maybe because Hex just came up in front of it.
+        .Drop => { if s.voice.on == "begins" { end_early(mut s) } else if s.voice.on == "hears" { drop_voice(mut s) } },
+        .Told(told) => heard(mut s, told, mut cmds),
+        .Install => { s.voice.number += 1; s.voice.card = "loading"; s.voice.got = 0; s.voice.all = 0; s.voice.woke = false; ask(mut s, "install") },
+        .Quit | .Close => { close_card(mut s); cmds.focus(composer_id(s)) },
+        .Show => ask(mut s, "show"),
+        .Page => s.wants.push(.Visit(bloody.HEX_PAGE)),
+    }
+}
+
+/// Ends it before Hex listens. What Hex says next decides what the person has to know.
+priv fn end_early(mut s: State) {
+    ask(mut s, "cancel")
+    s.voice.on = ""
+    s.voice.early = true
+    s.voice.click = s.now_ms - s.voice.held_ms < CLICK_MS
+}
+
+/// Takes what the worker says.
+priv fn heard(mut s: State, told: VoiceTold, mut cmds: ui.Cmds<Msg>) {
+    let voice = told.voice.clone()
+    if voice.state == "ready" || voice.state == "setup" {
+        if s.voice.away != voice.away { s.voice.away = voice.away.clone(); show_goes(mut s) }
+    }
+    if told.what == "look" || told.what == "wake" || told.what == "show" { if s.voice.card == "installing" || s.voice.card == "setup" { show_hex(mut s, voice) }; return }
+    if told.number != s.voice.number { return }
+    match told.what {
+        "install" => {
+            if s.voice.card != "loading" { return }
+            if voice.state == "checked" { s.voice.card = "installing"; s.voice.look_ms = s.now_ms + 2500; s.wants.push(.Setup(voice.text)); return }
+            s.voice.card = voice.state.clone()
+            s.voice.why = voice.why.clone()
+            s.voice.got = voice.got
+            s.voice.all = voice.all
+        },
+        "start" => {
+            let early = std.mem.take(mut s.voice.early)
+            if s.voice.on != "begins" && !early { return }
+            if voice.state == "hears" {
+                if early { tell(mut s, if s.voice.click { "Hold the microphone while you speak" } else { "Hex is awake now. Hold the microphone again" }); return }
+                s.voice.on = "hears"
+                s.voice.since_ms = s.now_ms
+                ask(mut s, "look")
+                return
+            }
+            s.voice.on = ""
+            if voice.state == "wrong" { complain(mut s, voice.why) }
+            else if voice.state == "asleep" { complain(mut s, "Hex does not start. Open it once yourself") }
+            else {
+                s.voice.card = voice.state.clone()
+                s.voice.look_ms = s.now_ms + 2500
+                // Enter belongs to the card now, not to the microphone.
+                cmds.focus(composer_id(s))
+            }
+        },
+        "stop" => {
+            if s.voice.on != "writes" { return }
+            s.voice.on = ""
+            if voice.state == "text" { write_said(mut s, voice.text); cmds.focus(composer_id(s)) }
+            else if voice.state == "silent" { tell(mut s, "Hex heard nothing") }
+            else { complain(mut s, if voice.why.is_empty() { "Hex did not answer" } else { voice.why.clone() }) }
+        },
+        _ => {},
+    }
+}
+
+/// How far Hex is, while the card waits for it.
+priv fn show_hex(mut s: State, voice: bloody.Voice) {
+    match voice.state {
+        "asleep" => if !s.voice.woke { s.voice.woke = true; ask(mut s, "wake") },
+        "setup" | "ready" => s.voice.card = voice.state.clone(),
+        _ => {},
+    }
+}
+
+/// Puts the words where the person began to speak, also if something else is open by now.
+priv fn write_said(mut s: State, text: str) {
+    if s.voice.bot == s.bot && s.voice.session == s.session { s.composer.say(text, s.now_ms); return }
+    let kept = bloody.find_unsent(s.unsent, s.voice.bot, s.voice.session) ?? bloody.Unsent { bot: s.voice.bot.clone(), session: s.voice.session.clone() }
+    let field = Area.with(kept.text)
+    field.say(text, s.now_ms)
+    kept.text = field.text.clone()
+    bloody.put_unsent(mut s.unsent, kept)
+    tell(mut s, "What you said waits where you began")
+}
+
+/// Puts spoken words at the caret, or in the place of what is chosen.
+pub fn Area.say(mut a: Area, text: str, now_ms: i64) {
+    let (from, to) = a.range()
+    let said = bloody.spoken_between(a.text[0..from].clone(), text, a.text[to..a.text.len()].clone())
+    a.insert(said, now_ms)
+}
+
+// ---------- What it looks like
+
+/// The microphone. It is always there and always quiet, also without Hex.
+fn draw_mic(mut v: ui.View<Msg>, s: State, t: Ink) {
+    let live = s.voice.listens() && !s.voice.out
+    let (on, out) = (s.voice.on.clone(), s.voice.out)
+    v.stack("mic", ui.Box { w: .Fixed(36.0), h: .Fixed(36.0) }) { mut v =>
+        v.button_box("button", "Hold to talk", .Fill, .Fill, v.style(ui.Style { font: font(0.0), ..press(t, if live { .Some(t.red) } else { .None }, if live { t.red } else { t.raise }, 18.0) }), .Speak(.Tap))
+        v.on_input { move event => mic_reply(on, out, event) }
+        center(mut v) { mut v => sign(mut v, "icon", .Mic, 17.0, if live { t.on_red } else { t.muted }) }
+    }
+}
+
+priv fn mic_reply(on: str, out: bool, event: ui.InputEvent) -> ui.Reply<Msg> {
+    let listens = on == "begins" || on == "hears"
+    // A hand is not that steady.
+    let inside = event.x > -10.0 && event.y > -10.0 && event.x < event.rect.w + 10.0 && event.y < event.rect.h + 10.0
+    match event.kind {
+        .Down { button, .. } => if button == .Left { .Send(.Speak(.Hold)) } else { .Pass },
+        .Move => if listens && out == inside { .Send(.Speak(.Out(!inside))) } else { .Pass },
+        .Up { .. } => .Send(.Speak(.LetGo { inside })),
+        .Cancel | .Blur => if listens { .Send(.Speak(.Drop)) } else { .Pass },
+        .Key { key, repeat } => if key == .Space || key == .Enter { if repeat || listens { .Take } else { .Send(.Speak(.Hold)) } } else { .Pass },
+        .KeyUp { key } => if (key == .Space || key == .Enter) && listens { .Send(.Speak(.LetGo { inside: true })) } else { .Pass },
+        _ => .Pass,
+    }
+}
+
+/// Stands in the place of the other controls while somebody speaks.
+fn draw_voice(mut v: ui.View<Msg>, s: State, t: Ink, room: f32) {
+    let voice = s.voice
+    let word = if voice.on == "writes" { "Writing it down" } else if voice.out { "Let go to cancel" } else if voice.on == "begins" { "One moment" } else { "Listening" }
+    v.row("voice", ui.Box { w: .Hug, h: .Fixed(36.0), gap: 10.0, align: .Center, pad: around(10.0, 0.0, 0.0, 0.0) }) { mut v =>
+        dot(mut v, "dot", 8.0, if voice.on == "hears" && !voice.out { t.red } else { t.muted })
+        v.text("word", word, v.style(words(14.0, MEDIUM, t.ink)))
+        if voice.on == "hears" && !voice.out {
+            let seconds = std.num.max((s.now_ms - voice.since_ms) / 1000, 0)
+            let clock = "${seconds / 60}:${if seconds % 60 < 10 { "0" } else { "" }}${seconds % 60}"
+            v.text("clock", clock, v.style(words(13.0, MONO, t.muted)))
+            if !voice.away.is_empty() {
+                let whole = "Hex sends what you say to ${voice.away}"
+                line(mut v, "away", if v.measure_text(whole, font(13.0)) <= room - 260.0 { whole } else { "Goes to ${voice.away}" }, words(13.0, REGULAR, t.muted), room - 260.0)
+            }
+        }
+        if voice.on != "writes" && !voice.out { v.row("esc", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v => keycap(mut v, "Esc", t); if room > 340.0 { v.text("text", "cancels", v.style(words(13.0, REGULAR, t.muted))) } } }
+    }
+}
+
+/// What is missing for voice, and how far it is.
+fn draw_hex(mut v: ui.View<Msg>, s: State, t: Ink) {
+    let voice = s.voice
+    if voice.card.is_empty() { return }
+    let page = v.vp()
+    let wide = std.num.min(440.0, page.w - 32.0)
+    let left = ((page.w - wide) / 2.0).round()
+    let windows = std.os.target() is .Windows
+    let (title, text) = match voice.card {
+        "missing" => ("Voice needs Hex", "It's a free app by Anomaly that turns speech into text on this computer."),
+        "loading" => ("Downloading Hex", ""),
+        "installing" => ("Go on in the installer", "It is open in a window of its own. This goes on by itself when Hex is there."),
+        "setup" => ("Finish the setup in Hex", "It asks for your microphone and downloads a speech model. Voice works here as soon as that is done."),
+        "ready" => ("Voice is ready", "Hold the microphone and speak. What you said goes into the message field, so you can read it before you send it."),
+        "unsigned" => ("Hex is not installed", "The download could not be verified, so I did not install it."),
+        _ => ("Hex is not installed", voice.why.clone()),
+    }
+    v.stack("hex", ui.Box { h: .Fill }) { mut v =>
+        // A click beside it must not end a download.
+        draw_veil(mut v, t, true, if voice.card == "loading" { .Stay } else { .Speak(.Close) })
+        v.stack("place", ui.Box { w: .Fixed(left + wide), h: .Hug, pad: around(left, std.num.min(120.0, page.h * 0.147), 0.0, 0.0) }) { mut v =>
+            draw_floor(mut v)
+            v.col("box", ui.Box { w: .Fixed(wide), gap: 12.0, style: v.style(ui.Style { blocks_input: true, ..float(t, 20.0, 24.0) }) }) { mut v =>
+                v.text("title", title, v.style(words(19.0, HEAD, t.ink)))
+                if !text.is_empty() { v.text_box("text", text, .Fill, .Hug, v.style(words(15.0, REGULAR, t.second))) }
+                if voice.card == "missing" && windows { v.text_box("small", "35 MB, then a speech model that Hex downloads itself", .Fill, .Hug, v.style(words(13.0, REGULAR, t.muted))) }
+                if voice.card == "loading" {
+                    let whole = wide - 48.0
+                    let part = if voice.all == 0 { 0.0 } else { std.num.min(voice.got.to_f32() / voice.all.to_f32(), 1.0) }
+                    v.col("bar", ui.Box { w: .Fixed(whole), h: .Fixed(6.0), style: v.style(ui.Style { bg: .Some(paint(t.raise)), radius: 3.0, clip_children: true }) }) { mut v =>
+                        v.rect("ink", ui.Box { w: .Fixed(std.num.max(whole * part, 6.0)), h: .Fixed(6.0), style: v.style(ui.Style { bg: .Some(paint(t.ink)), radius: 3.0 }) })
+                    }
+                    v.text("size", if voice.all == 0 { "Asking for it" } else if voice.got >= voice.all { "Checking who signed it" } else { "${voice.got / 1000000} of ${voice.all / 1000000} MB" }, v.style(words(13.0, MONO, t.muted)))
+                }
+                v.row("acts", ui.Box { gap: 8.0, align: .Center, pad: around(0.0, 6.0, 0.0, 0.0) }) { mut v =>
+                    if voice.card == "missing" && windows { plain_word(mut v, "page", "About Hex", t, .Speak(.Page)) }
+                    v.space()
+                    match voice.card {
+                        "missing" => {
+                            small_button(mut v, "no", "Not now", t, false, .Speak(.Close))
+                            if windows { small_button(mut v, "yes", "Install Hex", t, true, .Speak(.Install)) } else { small_button(mut v, "yes", "Get Hex", t, true, .Speak(.Page)) }
+                        },
+                        "loading" => small_button(mut v, "no", "Cancel", t, false, .Speak(.Quit)),
+                        "installing" => small_button(mut v, "no", "Close", t, false, .Speak(.Close)),
+                        "setup" => { small_button(mut v, "no", "Later", t, false, .Speak(.Close)); small_button(mut v, "yes", "Open Hex", t, true, .Speak(.Show)) },
+                        "ready" => small_button(mut v, "yes", "Done", t, true, .Speak(.Close)),
+                        "unsigned" => { small_button(mut v, "no", "Close", t, false, .Speak(.Close)); small_button(mut v, "yes", "Open its page", t, true, .Speak(.Page)) },
+                        _ => { small_button(mut v, "no", "Close", t, false, .Speak(.Close)); small_button(mut v, "yes", "Try again", t, true, .Speak(.Install)) },
+                    }
+                }
+            }
+        }
+    }
+}

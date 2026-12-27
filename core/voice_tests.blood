@@ -1,0 +1,82 @@
+namespace bloody
+
+/// Hex as these tests need it: what each order is answered with, as "words|code|answer". A second one with the same
+/// words counts from the second time on.
+priv layer FakeHex(answers: Vec<str>): Runner, Wire {
+    let past: std.sync.Mutex<Vec<Sent>> = std.sync.Mutex.new([])
+    fn sent() -> Vec<Sent> { past.with { s => s.clone() } }
+    fn rename(_who: str) {}
+    fn run(command: std.sys.Command, input: str) -> Ran fails { std.sys.IoError } {
+        let words = std.text.join([one.clone() for one in command.args if one != "--json"], " ")
+        let before = past.with { mut s => let n = [1u64 for one in s if std.text.join(one.command, " ") == words].len(); s.push(Sent { command: [words.clone()], input: input.clone() }); n }
+        let ran = Ran { code: .Some(1), stdout: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new() }
+        let seen: u64 = 0
+        for answer in answers {
+            let parts = answer.split("|")
+            if !words.contains(parts[0]) || seen > before { continue }
+            seen += 1
+            ran.code = .Some((std.num.parse_u64(parts[1]) ?? 1).to_u8())
+            ran.stdout = std.bytes.Bytes.new()
+            ran.stdout.push_str(parts[2])
+        }
+        ran
+    }
+}
+
+priv const HEX_READY: str = r#"status|0|{"version":6,"status":"status","permissions":{"ready":true,"transcription_model":true}}"#
+priv const HEX_AWAY: str = r#"status|0|{"version":6,"status":"status","permissions":{"ready":true,"transcription_model":true},"remote":{"backend":"console","model":"gemini-helium","use_for":{"dictation":true}}}"#
+priv const HEX_BEGUN: str = r#"dictation start|0|{"status":"done","message":"Recording","changed":true}"#
+
+priv fn with_hex(answers: Vec<str>, orders: Vec<str>) -> (Vec<Voice>, Vec<str>) {
+    provide { std.sys.MemFs, std.sys.Env.Test, FakeHex(answers.clone()) } {
+        std.sys.Env.Test.set("APPDATA", "C:/me/Roaming")
+        let _ = try { std.sys.Fs.make_dir_all("C:/me/Roaming/hex/bin")?; std.sys.write_text("C:/me/Roaming/hex/bin/hex.com", "x")? } catch { std.sys.IoError { .. } => {} }
+        ([ask_hex(order) for order in orders], [one.command[0].clone() for one in Wire.sent()])
+    }
+}
+
+test "what a person says to Hex comes back as text" {
+    let (said, _) = with_hex([HEX_BEGUN, r#"dictation stop --print|0|{"status":"transcript","text":" Book the table\nfor two. "}"#], ["start", "stop"])
+    assert said[0].state == "hears" && said[1] == Voice { state: "text", text: "Book the table\nfor two." }
+    let (none, _) = with_hex([r#"dictation stop --print|4|{"status":"error","code":"no-speech","message":"No speech"}"#], ["stop"])
+    assert none[0].state == "silent"
+}
+
+test "Hex that sleeps is woken, and what it does for somebody else is left alone" {
+    let (woken, sent) = with_hex([r#"dictation start|3|{"status":"error","code":"not-running","message":"x"}"#, HEX_BEGUN, "start|0|{}"], ["start"])
+    assert woken[0].state == "hears" && sent == ["dictation start", "start", "dictation start"]
+    let (both, _) = with_hex([r#"dictation start|0|{"status":"done","message":"Already recording","changed":false}"#], ["start"])
+    assert both[0].state == "wrong" && both[0].why.contains("already")
+    let (early, _) = with_hex([r#"dictation start|1|{"status":"error","code":"not-ready","message":"x"}"#, r#"status|0|{"permissions":{"ready":true,"transcription_model":false}}"#], ["start"])
+    assert early[0].state == "setup"
+    let (odd, _) = with_hex([r#"dictation start|1|{"status":"error","code":"failed","message":"The microphone\nis gone"}"#, HEX_READY], ["start"])
+    assert odd[0].why == "Hex says: The microphone is gone"
+    let (away, _) = with_hex([HEX_AWAY], ["look"])
+    assert away[0] == Voice { state: "ready", away: "gemini-helium" }
+}
+
+test "spoken words keep apart from the words around them" {
+    assert spoken_between("", " Hello there. ", "") == "Hello there."
+    assert spoken_between("Please", "call Anna", "now") == " call Anna "
+    assert spoken_between("Please ", "call Anna", ", then Tom") == "call Anna"
+    assert spoken_between("One\n", "two", "\nthree") == "two"
+}
+
+test "an installer may run only if its maker signed it" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let home = test_home()
+        for (answer, wanted) in [
+            ("Valid\r\nAnomaly Innovations, Inc https://anoma.ly/\r\n", "checked"), ("Valid\r\nSomebody Else\r\n", "unsigned"), ("NotSigned\r\n", "unsigned"), ("HashMismatch\r\nAnomaly Innovations, Inc\r\n", "unsigned")
+            ("", "unsigned"), ("Valid\r\nAnomaly Innovations, Inc of nowhere\r\n", "unsigned")
+        ] {
+            std.sys.Fs.make_dir_all(hex_folder(home))?
+            std.sys.write_text("${hex_folder(home)}/HexSetup.exe", "MZ")?
+            provide { FakeHex(["Get-AuthenticodeSignature|0|$answer"]) } {
+                assert check_setup(home, "${hex_folder(home)}/HexSetup.exe").state == wanted
+                // Whatever is not right does not stay.
+                assert std.sys.Fs.exists("${hex_folder(home)}/HexSetup.exe")? == (wanted == "checked")
+            }
+        }
+        assert length_in("HTTP/1.1 302 Found\r\nContent-Length: 12\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 35015840\r\n") == 35015840
+    }
+}
