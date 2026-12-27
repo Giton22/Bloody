@@ -6,7 +6,7 @@
 #   pwsh tools/window.ps1 stop TRIAL
 # Places are in the pixels of a picture made with "look", which is 1280 wide by default. Actions:
 #   look NAME      saves TRIAL/NAME.png        shot NAME      the same with every pixel of the screen
-#   press X Y      right X Y      double X Y   hover X Y      drag X Y X2 Y2      wheel X Y LINES (minus is down)
+#   press X Y      right X Y      double X Y   hover X Y      drag X Y X2 Y2      wheel X Y NOTCHES (minus is down, 0.1 is a touchpad)
 #   hold X Y       move X Y       letgo X Y    the parts of a long press      down KEY      up KEY      the same with a key
 #   type TEXT      key NAME, such as Enter, Escape, Tab, Down, ctrl+k, ctrl+Enter, shift+Left
 #   close          the close button, which may only hide the window      clock     a click on the icon next to the clock
@@ -145,7 +145,7 @@ foreach ($action in $Actions) {
     'right' { Mouse 0x200 0 @a; Mouse 0x204 2 @a; Mouse 0x205 0 @a; Start-Sleep -m 150 }
     'drag' { Mouse 0x200 0 $a[0] $a[1]; Mouse 0x201 1 $a[0] $a[1]; foreach ($i in 1..6) { Mouse 0x200 1 ([double]$a[0] + ([double]$a[2] - $a[0]) * $i / 6) ([double]$a[1] + ([double]$a[3] - $a[1]) * $i / 6) }; Mouse 0x202 0 $a[2] $a[3] }
     'wheel' { $r = New-Object W+R; [void][W]::GetWindowRect($h, [ref]$r); Mouse 0x200 0 $a[0] $a[1]; $x = [int]([double]$a[0] * $k) + $r.L; $y = [int]([double]$a[1] * $k) + $r.T
-      [void][W]::PostMessageW($h, 0x20A, [IntPtr]([long](([int]$a[2] * 120) -band 0xFFFF) -shl 16), [IntPtr]([long]($x -band 0xFFFF) -bor ([long]($y -band 0xFFFF) -shl 16))); Start-Sleep -m 300 }
+      [void][W]::PostMessageW($h, 0x20A, [IntPtr]([long](([int]([double]$a[2] * 120)) -band 0xFFFF) -shl 16), [IntPtr]([long]($x -band 0xFFFF) -bor ([long]($y -band 0xFFFF) -shl 16))); Start-Sleep -m 300 }
     'type' { $n = 0; foreach ($c in $rest.ToCharArray()) { [void][W]::PostMessageW($h, 0x102, [IntPtr][int]$c, 1); if (++$n % 40 -eq 0) { Start-Sleep -m 40 } }; Start-Sleep -m 200 }
     'drop' { [W]::Drop($h, (Resolve-Path $rest).Path); Start-Sleep -m 300 }
     'size' { [void][W]::SetWindowPos($h, 0, 0, 0, [int]([double]$a[0] * $k), [int]([double]$a[1] * $k), 0x16); Start-Sleep -m 400 }
