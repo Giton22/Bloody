@@ -1,0 +1,65 @@
+namespace bloody
+
+priv fn sheet_of(rows: Vec<Vec<str>>) -> Passage { Passage { shape: .Table, lines: [[Span { text: cell.clone() } for cell in row] for row in rows] } }
+
+test "a table becomes an Excel file with real numbers, and text stays text" {
+    let table = sheet_of([["Shop", "Amount", "Euros", "Phone", "Note"], ["Penny", "1,200.50", "41,90", "0036301234567", "=1+1"], ["Größe & <b>", "-3.10", "1.200,00", "4111111111111111", "12%"], ["", "7", "x", "12", "1.284"]])
+    let book = xlsx.read_workbook(table_book(table, "Costs: 2026/27 [draft]")?)?
+    assert book.sheet_names() == ["Costs 2026 27 draft"]
+    let sheet = book.sheets[0]
+    assert sheet.cell(0, 1) == .Text("Amount") && sheet.cell(1, 1) == .Number(1200.5) && sheet.cell(2, 1) == .Number(-3.1) && sheet.cell(3, 1).as_number() == .Some(7.0)
+    assert sheet.cell(1, 2) == .Number(41.9) && sheet.cell(2, 2).as_number() == .Some(1200.0) && sheet.cell(3, 2) == .Text("x")
+    // Numbers that only name something keep every digit, and no text runs.
+    assert sheet.cell(1, 3) == .Text("0036301234567") && sheet.cell(2, 3) == .Text("4111111111111111") && sheet.cell(3, 3) == .Integer(12)
+    assert sheet.cell(1, 4) == .Text("=1+1") && sheet.cell(2, 4) == .Text("12%") && sheet.cell(3, 4) == .Text("1.284") && sheet.cell(2, 0) == .Text("Größe & <b>") && sheet.cell(3, 0) == .Empty
+    assert decimal_mark(["1,284", "2"]) == "." && decimal_mark(["1.284"]) == "" && decimal_mark(["1.5", "1,5"]) == "" && decimal_mark(["1.284.000", "3"]) == "," && as_number("1.284.000", ",") == .Integer(1284000) && as_number("12,34", ".") == .Text("12,34")
+}
+
+test "a workbook is easy to read, and Excel takes all of it" {
+    let bytes = table_book(sheet_of([["What", "Costs"], ["A remark that is quite long", "41.90"], ["b", "3.00"]]), "")?
+    let archive = zip.Archive.from_bytes(bytes)?
+    let text = std.text.from_utf8(archive.bytes("xl/worksheets/sheet1.xml", zip.Options.default())?)?
+    assert text.contains("<pane ySplit=\"1\"") && text.contains("<col min=\"1\" max=\"1\" width=\"30\"") && text.contains("<c s=\"1\" r=\"A1\"") && text.contains("<c s=\"2\" r=\"B2\"") && text.contains("<c r=\"A2\"")
+    assert archive.find("xl/styles.xml") is .Some(_) && xlsx.read_workbook(bytes)?.sheet_names() == ["Sheet"]
+    assert (try table_book(sheet_of([]), "x")) is .Err(_) && (try table_book(sheet_of([["a"], [std.text.repeat("ä", 32768)]]), "x")) is .Err(_)
+    assert table_book(sheet_of([["a"], [std.text.repeat("ä", 32767)]]), "x")?.len() > 100
+    let long = "Everything that the workshop bought in December"
+    let first = sheet_name(long, [])
+    assert first.len() == 31 && sheet_name(long, [first.clone()]) == "Everything that the workshop 2" && sheet_name("'History'", []) == "History" && sheet_name("history", []) == "Sheet" && sheet_name("costs", ["Costs"]) == "costs 2"
+}
+
+test "a bot writes a new workbook, which can be undone, and never changes one that exists" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        let home = test_home()
+        let desk = Desk { home: home.clone(), base: home.clone(), workspace: "/work", mode: "ask", session: "20261227-100000-00000000", turn: 5 }
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/own.xlsx", "PK")?
+        let refused = at_place(desk, "write_spreadsheet", r#"{"path":"own.xlsx","sheets":[{"name":"a","rows":[["b"]]}]}"#)
+        assert refused.contains("is there already") && std.sys.Fs.read_text("/work/own.xlsx")? == "PK"
+        assert at_place(desk, "write_file", r#"{"path":"new.xlsx","content":"a","why":"w"}"#).contains("write_spreadsheet") && at_place(desk, "write_spreadsheet", r#"{"path":"new.csv","sheets":[{"name":"a","rows":[["b"]]}]}"#).contains(".xlsx")
+        let made = at_place(desk, "write_spreadsheet", r#"{"path":"in/costs.xlsx","sheets":[{"name":"Costs","rows":[["Shop","Amount","Paid"],["Penny",41.9,true],["=cmd()",1284,null]]},{"name":"Costs","rows":[["x"]]}],"why":"w"}"#)
+        assert made.contains("\"ok\":true") && made.contains("\"rows\":4") && Tally.last().title == "Create costs.xlsx?" && Tally.last().diff.added == 7 && Tally.last().diff.lines[1].text == "Shop    Amount  Paid" && Tally.last().diff.lines[2].text == "Penny     41.9  true"
+        let book = xlsx.read_workbook(std.sys.Fs.read("/work/in/costs.xlsx")?)?
+        assert book.sheet_names() == ["Costs", "Costs 2"] && book.sheets[0].cell(1, 1) == .Number(41.9) && book.sheets[0].cell(1, 2) == .Bool(true) && book.sheets[0].cell(2, 0) == .Text("=cmd()") && book.sheets[0].cell(2, 1) == .Integer(1284)
+        let rows = list_changes(home, desk.session, "/work")?
+        assert rows.len() == 1 && rows[0].state == "new" && rows[0].label == "in/costs.xlsx" && rows[0].about == "A new Excel file" && rows[0].diff.added == 7
+        // What it wrote in this session it may write again.
+        assert at_place(desk, "write_spreadsheet", r#"{"path":"in/costs.xlsx","sheets":[{"name":"Costs","rows":[["Shop"],["Lidl"]]}]}"#).contains("\"ok\":true") && Tally.last().title == "Write costs.xlsx again?"
+        let after = list_changes(home, desk.session, "/work")?
+        assert after.len() == 1 && after[0].label == "in/costs.xlsx"
+        assert undo_changes(home, desk.session, "")?.is_empty() && !std.sys.Fs.exists("/work/in")? && list_changes(home, desk.session, "/work")?.is_empty()
+    }
+}
+
+test "a workbook that the person went on with is not taken back" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        let home = test_home()
+        let desk = Desk { home: home.clone(), base: home.clone(), workspace: "/work", mode: "ask", session: "20261227-100000-00000000", turn: 5 }
+        std.sys.Fs.make_dir_all("/work")?
+        assert at_place(desk, "write_spreadsheet", r#"{"path":"costs.xlsx","sheets":[{"name":"Costs","rows":[["Shop"],["Penny"]]}]}"#).contains("\"ok\":true")
+        std.sys.write_text("/work/costs.xlsx", "now with my own work")?
+        assert at_place(desk, "write_spreadsheet", r#"{"path":"costs.xlsx","sheets":[{"name":"Costs","rows":[["Shop"]]}]}"#).contains("is there already")
+        assert list_changes(home, desk.session, "/work")?[0].about == "A new Excel file, and somebody changed it since"
+        assert undo_changes(home, desk.session, "")?.len() == 1 && std.sys.Fs.read_text("/work/costs.xlsx")? == "now with my own work"
+    }
+}

@@ -894,6 +894,12 @@ export function saveBlob(name, blob) {
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 10000);
 }
+export async function toBook(table) {
+  try {
+    const done = await call("/api/do/book", { bot: S.route.bot, table, text: S.talk?.title || "Table" });
+    saveBlob(done.id, new Blob([Uint8Array.from(atob(done.text), (one) => one.charCodeAt(0))], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }));
+  } catch (problem) { complain(problem.message); }
+}
 export async function toCalendar(plan) {
   try { const done = await call("/api/do/calendar", { bot: S.route.bot, plan }); saveAs(done.id, done.text, "text/calendar"); if (!phone()) tell("Open the file to add it"); } catch (problem) { complain(problem.message); }
 }

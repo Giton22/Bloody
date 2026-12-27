@@ -1,6 +1,6 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ago, agoWords, area, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
-import { go, settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
+import { toBook, go, settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
 import { askFirst, firsts, wantsFirst } from "/firsts.js";
@@ -181,8 +181,10 @@ const spans = (list) => list.map(({ text, kind, to }) => {
 });
 const codeBox = (name, text, lines) => h("div.code", {}, h("div.code-head", {}, h("span.grow.cut", {}, name || "Code"), iconButton("copy", "Copy the code", () => copyText(text), 14)), h("pre", {}, lines.map((line, i) => [i > 0 && "\n", spans(line)])));
 
-const cells = (table, by) => table.lines.map((row) => row.map((cell) => { const text = cell.text.replace(/[\n\t]/g, " "); return by === "," && /[",]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text; }).join(by)).join("\r\n");
-const tableActs = (table) => h("div.table-acts", {}, button({ class: "word", onclick: () => copyText(cells(table, "\t")) }, "Copy for Excel"), button({ class: "word", onclick: () => saveAs(`${S.talk?.title || "Table"}.csv`, `\uFEFF${cells(table, ",")}\r\n`, "text/csv") }, "Save as CSV"));
+/** A cell that a spreadsheet would run as a formula, with the sign in front that makes it text again. */
+const unready = (cell) => (/^\s*([=@]|[-+](?=.*[^\d .,%]))/.test(cell) ? `'${cell}` : cell);
+const cells = (table, by) => table.lines.map((row) => row.map((cell) => { const text = unready(cell.text.replace(/[\n\t]/g, " ")); return by === "," && /[",]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text; }).join(by)).join("\r\n");
+const tableActs = (table) => h("div.table-acts", {}, button({ class: "word", onclick: () => copyText(cells(table, "\t")) }, "Copy for Excel"), button({ class: "word", onclick: () => toBook(table) }, "Save as Excel"), button({ class: "word", onclick: () => saveAs(`${S.talk?.title || "Table"}.csv`, `\uFEFF${cells(table, ",")}\r\n`, "text/csv") }, "Save as CSV"));
 
 /** A mail that the person may send. */
 function letter(one, acts) {
@@ -210,7 +212,7 @@ export function passages(all, lead, acts) {
   });
 }
 
-const TOOL = { mail_search: "mail", mail_read: "mail", mail_save: "mail", mail_draft: "mail", write_calendar: "pen", open_page: "globe", use_page: "globe", hand_over: "globe", github_search: "branch", github_read: "branch", github_mine: "branch", github_write: "branch", run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_notes: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", look_at_pictures: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note", held: "shield", told: "up", check_work: "check" };
+const TOOL = { mail_search: "mail", mail_read: "mail", mail_save: "mail", mail_draft: "mail", write_calendar: "pen", write_spreadsheet: "pen", open_page: "globe", use_page: "globe", hand_over: "globe", github_search: "branch", github_read: "branch", github_mine: "branch", github_write: "branch", run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_notes: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", look_at_pictures: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note", held: "shield", told: "up", check_work: "check" };
 
 function did(one) {
   const no = one.state === "declined", more = no ? "" : one.output.trim(), there = !more && one.path && S.talk?.changed.some((file) => file.path === one.path), live = one.state === "live" || one.state === "asks", open = more && (live || S.unfolded.has(one.id)), folds = more && !live, bad = one.state === "failed";

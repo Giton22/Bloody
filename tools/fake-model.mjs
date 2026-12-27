@@ -22,6 +22,7 @@
 //   use: TOOL {"a":1}       calls any tool, such as one of a connected program
 //   look for a tool: WORDS  searches the tools, and calls the first one that it finds
 //   free up space ...       looks around, then wants to delete three folders
+//   book: FILE              writes an Excel file with two sheets, and answers with a table
 //   bill: FILE              makes an invoice from a table of hours, at the price that its skill bill-hours says
 //   show: FILE & FILE       shows pictures in its answer
 //   Look ...                says which pictures came along, and how large they are
@@ -177,12 +178,14 @@ const plan = (messages) => {
     if ((found = /^mail: (\S+) ?(.*)/s.exec(text))) return { calls: [call("mail_read", { mail: found[1], ...(found[2] ? { file: found[2] } : {}) })] };
     if ((found = /^mail> (\S+) (\S+)/.exec(text))) return { calls: [call("mail_save", { mail: found[1], to: found[2], why: "Then it lies with your other papers." })] };
     if ((found = /^mail! (\S+) (.+)/s.exec(text))) return { calls: [call("mail_draft", { ...(found[1].includes("/") ? { reply_to: found[1] } : { to: found[1], subject: "About Friday" }), text: found[2], why: "Your answer, ready to send." })] };
+    if ((found = /^book: (\S+)/.exec(text))) return { calls: [call("write_spreadsheet", { path: found[1], sheets: [{ name: "Receipts", rows: [["Day", "Shop", "Amount", "Phone"], ["2026-12-03", "Penny", 41.9, "0036 30 123 45 67"], ["2026-12-04", "Lidl, the one near the station", 1284, null], ["2026-12-05", "=1+1", 3, null]] }, { name: "Sum", rows: [["What", "Amount"], ["All of December", 1328.9]] }], why: "You asked for a workbook that you can go on working in." })] };
     if ((found = /^dates: (\S+)/.exec(text))) return { calls: [call("write_calendar", { path: found[1], events: [{ title: "Handover of the flat", day: "2027-01-14", at: "10:00", place: "Lindengasse 4" }, { title: "Swimming", day: "2027-01-12", at: "17:30", minutes: 90, every: "week", until: "2027-03-30" }, { title: "School holidays", day: "2027-02-01", days: 7 }], why: "Three dates from the letter." })] };
     if (/^what waits on github/i.test(text)) return { calls: [call("github_mine", {})] };
     if ((found = /^pages: (.+)/s.exec(text))) return { calls: [call("read_pages", { addresses: found[1].split(" & "), why: "These say it at first hand." })] };
     if ((found = /^offer (\S+)/.exec(text))) return { calls: [call("offer_skill", { name: found[1], description: "When a release is due.", body: "1. Read `CHANGELOG.md` and the commits since the last tag.\n2. Group them: **New**, **Better**, **Fixed**.\n3. Write one line for each, in plain words.\n4. Leave out what nobody can see.\n5. Show the text before you publish anything.\n6. Wait for a yes.\n7. Publish it." })] };
     if ((found = /^remember (.+)/s.exec(text))) return { calls: [call("remember", { book: "user", text: found[1] })] };
   }
+  if (/^book: /.test(text) && results.length) return { say: "The workbook is ready. December in short:\n\n| Shop | Visits | Amount | Remark |\n| --- | --- | --- | --- |\n| Penny | 4 | 1,241.90 | Mostly food |\n| Lidl | 2 | 84.10 | |\n| Größe & Co | 1 | -12.50 | =refund, 007 |\n" };
   const bill = /^bill: (\S+)/.exec(text);
   if (bill) {
     if (done === 0) return { calls: [call("read_skill", { name: "bill-hours" })] };

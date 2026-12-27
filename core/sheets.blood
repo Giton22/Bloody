@@ -1,0 +1,308 @@
+namespace bloody
+
+// New Excel files. Bloody only ever writes whole new ones: what a workbook holds besides its cells would be lost if it
+// was written anew.
+
+@derive(std.Json)
+priv struct BookInput { path: str, sheets: Vec<SheetInput> = [], why: str = "" }
+@derive(std.Json)
+priv struct SheetInput { name: str = "", rows: Vec<Vec<std.json.Value>> = [] }
+
+/// What Excel takes in one cell and in the name of a sheet, counted as it counts letters.
+priv const CELL_ROOM: u64 = 32767
+priv const NAME_ROOM: u64 = 31
+/// More than this is no work for a bot, and no computer should get stuck on it.
+priv const CELLS: u64 = 200000
+priv const BOOK_ROOM: u64 = 16000000
+/// Excel keeps no more digits. A longer number is one of a card or an account.
+priv const DIGITS: u64 = 15
+
+priv fn letters_in(text: str) -> u64 { let n: u64 = 0; for c in text.chars() { n += if c > 0xffff { 2 } else { 1 } }; n }
+
+/// A name that Excel takes for a sheet, and that none of `taken` is.
+priv fn sheet_name(wish: str, taken: Vec<str>) -> str {
+    let clean = one_line(plain(wish), 200).clone()
+    for sign in [":", "\\", "/", "?", "*", "[", "]"] { clean = clean.replace(sign, " ") }
+    let words = std.text.join([word.clone() for word in clean.split(" ") if !word.is_empty()], " ")
+    while words.starts_with("'") { words = words[1..words.len()].trim().clone() }
+    // Excel keeps this name for itself.
+    if words.is_empty() || std.text.ascii_lower_str(words) == "history" { words = "Sheet" }
+    for n in 1..=taken.len() + 1 {
+        let end = if n == 1 { "" } else { " $n" }
+        let name = words.clone()
+        while letters_in(name) + end.len() > NAME_ROOM { name = name[0..name.floor_char_boundary(name.len() - 1)].trim().clone() }
+        while name.ends_with("'") { name = name[0..name.len() - 1].trim().clone() }
+        name.push(end)
+        if !name.is_empty() && !taken.any({ other => fold(other) == fold(name) }) { return name }
+    }
+    "Sheet ${taken.len() + 1}"
+}
+
+/// Which mark stands before the decimals in the numbers of a column, or "" if they do not agree. An amount such as
+/// "1,284" is a thousand and more, and "1.284" can be both, so alone it says nothing.
+priv fn decimal_mark(cells: Vec<str>) -> str {
+    let mark = ""
+    let commas = false
+    for cell in cells {
+        let digits = digits_of(cell)
+        let (dots, comma) = (digits.split(".").len() - 1, digits.split(",").len() - 1)
+        if dots + comma == 0 { continue }
+        if comma > 0 { commas = true }
+        let last = if (digits.rfind(".") ?? 0) > (digits.rfind(",") ?? 0) { "." } else { "," }
+        let other = if last == "." { "," } else { "." }
+        let tail = digits.len() - (digits.rfind(last) ?? 0) - 1
+        let one = if dots > 0 && comma > 0 { last } else if dots + comma > 1 { other } else if tail != 3 { last } else { "" }
+        if one.is_empty() { continue }
+        if !mark.is_empty() && mark != one { return "" }
+        mark = one.clone()
+    }
+    if mark.is_empty() && commas { "." } else { mark }
+}
+
+/// The digits and marks of what may be a number, or "".
+priv fn digits_of(cell: str) -> str {
+    let text = cell.trim().replace("\u{2212}", "-")
+    let digits = if text.starts_with("-") { text[1..text.len()].clone() } else { text }
+    if digits.is_empty() || !(digits.byte(0) >= '0' && digits.byte(0) <= '9') { return "" }
+    for b in std.bytes.of_str(digits) { if !((b >= '0' && b <= '9') || b == '.' || b == ',') { return "" } }
+    digits
+}
+
+/// A cell as a number, only where it plainly is one. "007" and the number of an account stay as they are.
+priv fn as_number(cell: str, mark: str) -> xlsx.Cell {
+    let text: xlsx.Cell = .Text(cell.clone())
+    let digits = digits_of(cell)
+    if digits.is_empty() { return text }
+    let minus = !cell.trim().starts_with(digits)
+    let parts: Vec<str> = if mark.is_empty() { [digits.clone()] } else { digits.split(mark) }
+    if parts.len() > 2 || parts.any({ part => part.is_empty() }) { return text }
+    let groups = parts[0].split(if mark == "," { "." } else { "," })
+    if groups.len() > 1 && (mark.is_empty() || groups[0].is_empty() || groups[0].len() > 3 || groups.slice(1, groups.len()).any({ group => group.len() != 3 })) { return text }
+    let whole = std.text.join(groups, "")
+    let rest = if parts.len() == 2 { parts[1].clone() } else { "" }
+    if whole.contains(".") || whole.contains(",") || rest.contains(".") || rest.contains(",") { return text }
+    if (whole.len() > 1 && whole.starts_with("0")) || whole.len() + rest.len() > DIGITS { return text }
+    let sign = if minus { "-" } else { "" }
+    if rest.is_empty() { return if whole_of("$sign$whole") is .Some(n) { xlsx.Cell.Integer(n) } else { text } }
+    if (try std.num.parse_f64("$sign$whole.$rest")) is .Ok(n) { .Number(n) } else { text }
+}
+
+priv fn whole_of(text: str) -> Option<i64> { let n: Option<i64> = try std.num.parse_i64(text); n }
+
+priv fn as_cell(value: std.json.Value) -> xlsx.Cell {
+    match value {
+        .Null => .Empty,
+        .Bool(yes) => .Bool(yes),
+        .Str(text) => if text.is_empty() { .Empty } else { .Text(plain(text)) },
+        // A number that is longer than Excel can keep stays as it was written.
+        .Number(number) => {
+            let long = [1u64 for b in std.bytes.of_str(number.text) if b >= '0' && b <= '9'].len() > DIGITS
+            if !long { if whole_of(number.text) is .Some(n) { return .Integer(n) } }
+            if !long || number.text.contains(".") { if (try std.num.parse_f64(number.text)) is .Ok(n) { if std.f64.is_finite(n) { return .Number(n) } } }
+            .Text(number.text.clone())
+        },
+        _ => .Text(value.encode()),
+    }
+}
+
+/// The rows of a table in an answer as cells. The first one has the names of the columns.
+priv fn table_cells(table: Passage) -> Vec<Vec<xlsx.Cell>> {
+    let texts = [[plain(cell.text).trim().clone() for cell in row] for row in table.lines]
+    let wide: u64 = 0
+    for row in texts { wide = std.num.max(wide, row.len()) }
+    let marks = [decimal_mark([texts[r][c].clone() for r in 1..texts.len() if c < texts[r].len()]) for c in 0..wide]
+    [[if texts[r][c].is_empty() { xlsx.Cell.Empty } else if r == 0 { xlsx.Cell.Text(texts[r][c].clone()) } else { as_number(texts[r][c], marks[c]) } for c in 0..texts[r].len()] for r in 0..texts.len()]
+}
+
+/// A table of an answer as an Excel file.
+pub fn table_book(table: Passage, title: str) -> Vec<u8> fails { Unread } {
+    let rows = table_cells(table)
+    let sheet = xlsx.Sheet.new(sheet_name(title, []), move rows)
+    book_bytes([move sheet])?
+}
+
+/// The bytes of a workbook, or what is wrong with it in words for a person.
+priv fn book_bytes(move sheets: Vec<xlsx.Sheet>) -> Vec<u8> fails { Unread } {
+    let (cells, size): (u64, u64) = (0, 0)
+    for sheet in sheets { for row in sheet.rows { for cell in row {
+        cells += 1
+        if cell is .Text(text) {
+            size += text.len()
+            if text.len() > CELL_ROOM && letters_in(text) > CELL_ROOM { fail Unread { why: "A cell in Excel holds ${CELL_ROOM} letters, and one here is longer" } }
+        }
+    } } }
+    if cells == 0 { fail Unread { why: "There is nothing in it" } }
+    if cells > CELLS || size > BOOK_ROOM { fail Unread { why: "This is too much for one Excel file" } }
+    let looks = [look_of(sheet) for sheet in sheets]
+    let plain_book = xlsx.write_workbook(xlsx.Workbook.new(move sheets)) catch { wrong => fail Unread { why: "Excel would not open it: ${wrong.message()}" } }
+    dressed(plain_book, looks) catch { _ => plain_book }
+}
+
+// ---------- How a workbook looks
+
+/// How a sheet is shown: how wide each column is, whether it holds amounts with decimals, and whether the first row
+/// has the names of the columns.
+priv struct SheetLook { wide: Vec<u64> = [], amounts: Vec<bool> = [], head: bool = false }
+
+priv fn look_of(sheet: xlsx.Sheet) -> SheetLook {
+    let count = sheet.col_count()
+    let look = SheetLook { wide: [8u64 for _ in 0..count], amounts: [false for _ in 0..count], head: sheet.rows.len() > 1 && !sheet.rows[0].is_empty() && sheet.rows[0].all({ cell => cell is .Text(_) }) }
+    for c in 0..count {
+        let odd = false
+        for row in sheet.rows {
+            if c >= row.len() { continue }
+            let text = row[c].to_str()
+            if row[c] is .Number(n) { look.amounts[c] = true; if ((n * 100.0).round() / 100.0 - n).abs() > 0.0000001 { odd = true } }
+            for line in text.split("\n") { look.wide[c] = std.num.max(look.wide[c], letters_in(line)) }
+        }
+        if odd { look.amounts[c] = false }
+        // One long remark should not push all others off the screen.
+        look.wide[c] = std.num.min(look.wide[c], 60) + 3
+    }
+    look
+}
+
+priv const BOOK_STYLES: str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Calibri"/><family val="2"/></font><font><b/><sz val="11"/><name val="Calibri"/><family val="2"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="4" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"#
+
+/// The same workbook with columns as wide as their texts, amounts with two decimals, and names of columns that stay in
+/// sight. `xlsx` writes the cells and nothing about how they look.
+priv fn dressed(book: Vec<u8>, looks: Vec<SheetLook>) -> Vec<u8> fails { zip.Error, std.Malformed, Unread } {
+    let from = zip.Archive.from_bytes(book)?
+    let out = zip.Archive.new()
+    let options = zip.Options.default()
+    for entry in from.entries() {
+        let text = std.text.from_utf8(from.bytes(entry.path, options)?)?
+        for i in 0..looks.len() { if entry.path == "xl/worksheets/sheet${i + 1}.xml" { text = dressed_sheet(text, looks[i])? } }
+        if entry.path == "[Content_Types].xml" { text = put_before(text, "</Types>", "<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>")? }
+        if entry.path == "xl/_rels/workbook.xml.rels" { text = put_before(text, "</Relationships>", "<Relationship Id=\"rIdLook\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>")? }
+        out.put(entry.path, std.bytes.of_str(text), .Deflated)?
+    }
+    out.put("xl/styles.xml", std.bytes.of_str(BOOK_STYLES), .Deflated)?
+    out.to_bytes()
+}
+
+priv fn put_before(text: str, mark: str, words: str) -> str fails { Unread } {
+    let at = text.find(mark) catch { NotFound { .. } => fail Unread { why: "Not as expected" } }
+    "${text[0..at]}$words${text[at..text.len()]}"
+}
+
+priv fn dressed_sheet(text: str, look: SheetLook) -> str fails { Unread } {
+    let parts = text.split("<c r=\"")
+    let out = std.bytes.Bytes.with_capacity(text.len() + text.len() / 8)
+    let cols = std.text.join(["<col min=\"${c + 1}\" max=\"${c + 1}\" width=\"${look.wide[c]}\" customWidth=\"1\"/>" for c in 0..look.wide.len()], "")
+    let held = if look.head { "<sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/></sheetView></sheetViews>" } else { "" }
+    out.push_str(put_before(parts[0], "<sheetData>", "$held<cols>$cols</cols>")?)
+    for i in 1..parts.len() {
+        let part = parts[i]
+        // "AB12" and then the closing quote.
+        let col: u64 = 0
+        let at: u64 = 0
+        while at < part.len() && part.byte(at) >= 'A' && part.byte(at) <= 'Z' { col = col * 26 + (part.byte(at) - 'A').to_u64() + 1; at += 1 }
+        let first = part[at..part.len()].starts_with("1\"")
+        let number = !part[0..std.num.min(part.find(">") ?? part.len(), part.len())].contains(" t=")
+        out.push_str(if first && look.head { "<c s=\"1\" r=\"" } else if number && col > 0 && col <= look.amounts.len() && look.amounts[col - 1] { "<c s=\"2\" r=\"" } else { "<c r=\"" })
+        out.push_str(part)
+    }
+    out.to_str() catch { _ => fail Unread { why: "Not as expected" } }
+}
+
+// ---------- The tool
+
+priv const WRITE_BOOK: str = "write_spreadsheet"
+
+priv fn book_tool() -> genai.Tool {
+    genai.Tool {
+        name: WRITE_BOOK, description: "Write a new Excel file (.xlsx) with one or more sheets. Use it when the person wants Excel or a spreadsheet to go on working in. The first row of a sheet has the names of the columns. Give amounts as numbers without a currency, dates as 2027-01-14, and what is only made of digits but no amount, such as a phone number, as text. It takes no formulas, so write what comes out. Excel files that exist are never changed, only one that you wrote in this session can be written again.",
+        schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Ends with .xlsx\"},\"sheets\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":50,\"items\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Short\"},\"rows\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":[\"string\",\"number\",\"boolean\",\"null\"]}}}},\"required\":[\"name\",\"rows\"],\"additionalProperties\":false}},$WHY},\"required\":[\"path\",\"sheets\"],\"additionalProperties\":false}",
+    }
+}
+
+/// Where what a bot made lies while it is taken back.
+priv fn made_dir(home: Home) -> str { "${home.own()}/made" }
+
+/// Whether this session wrote the Excel file at `path`, and nobody has changed it since.
+priv fn wrote_book(desk: Desk, path: str) -> bool needs { std.sys.Fs } {
+    if desk.session.is_empty() { return false }
+    let mark = ""
+    for one in load_changes(desk.base, desk.session) ?? [] {
+        if fold_path(one.moved) == fold_path(path) { mark = one.after.clone() } else if fold_path(one.path) == fold_path(path) { mark = "" }
+    }
+    !mark.is_empty() && mark_of(std.sys.Fs.read(path) ?? []) == mark
+}
+
+/// What is in a workbook, as lines that a person reads before they say yes.
+priv fn rows_words(sheets: Vec<xlsx.Sheet>) -> str {
+    let lines: Vec<str> = []
+    for sheet in sheets {
+        if sheets.len() > 1 { if !lines.is_empty() { lines.push("") }; lines.push("${sheet.name}:") }
+        let wide = [0u64 for _ in 0..sheet.col_count()]
+        for row in sheet.rows { for c in 0..row.len() { wide[c] = std.num.max(wide[c], std.num.min(letters_in(row[c].to_str()), 32)) } }
+        for row in sheet.rows {
+            let line = ""
+            for c in 0..row.len() {
+                let cell = row[c].to_str().replace("\n", " ")
+                let room = std.text.repeat(" ", wide[c] - std.num.min(wide[c], letters_in(cell)))
+                // Numbers stand below each other like in Excel.
+                line.push(if row[c].as_number() is .Some(_) { "$room$cell  " } else { "$cell$room  " })
+            }
+            lines.push(line.trim_end().clone())
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn write_book(desk: Desk, input: BookInput) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, Front } fails { Refused } {
+    let path = desk.full(input.path)
+    let name = name_of(path)
+    if !std.text.ascii_lower_str(path).ends_with(".xlsx") { fail Refused { why: "The name of an Excel file ends with .xlsx." } }
+    let sheets: Vec<xlsx.Sheet> = []
+    let names: Vec<str> = []
+    for sheet in input.sheets {
+        names.push(sheet_name(sheet.name, names))
+        sheets.push(xlsx.Sheet.new(names[names.len() - 1], [[as_cell(cell) for cell in row] for row in sheet.rows]))
+    }
+    let bytes = book_bytes(sheets.clone()) catch { Unread { why } => fail Refused { why: "$why." } }
+    let leave = leave_to_change(desk, [path.clone()])?
+    let real = true_path(path)?
+    let again = std.sys.Fs.exists(path) ?? true
+    if again && !wrote_book(desk, path) { fail Refused { why: "$name is there already, and an Excel file that exists is never changed, because it can hold more than you see. Write a new one with another name." } }
+    let words = rows_words(sheets)
+    permit(desk, Question {
+        tool: WRITE_BOOK, kind: leave.kind.clone(), because: leave.because.clone(), title: if again { "Write $name again?" } else { "Create $name?" }, why: input.why.clone()
+        detail: path.clone(), path: path.clone(), diff: compare_file("$path.txt", "", words), strict: leave.strict, past: "Wrote $name"
+    })?
+    // The person may take a day to answer.
+    if true_path(path)? != real { fail Refused { why: "$path leads somewhere else than when the person was asked. Try again." } }
+    if (std.sys.Fs.exists(path) ?? true) && !(again && wrote_book(desk, path)) { fail Refused { why: "Somebody put another $name there in the meantime. Write yours with another name." } }
+    let base = "${made_dir(desk.base)}/${std.sys.Clock.wall().ns / 1000000}-${if desk.session.is_empty() { 0 } else { (load_changes(desk.base, desk.session) ?? []).len() }}"
+    try {
+        let old = "$base-old/$name"
+        if std.sys.Fs.exists(path)? {
+            std.sys.Fs.make_dir_all("$base-old")?
+            haul(path, old)?
+            note_move(desk.base, desk.session, Change { path: path.clone(), turn: desk.turn, moved: old.clone() })?
+        }
+        let first = Change { path: "$base/$name", turn: desk.turn, moved: path.clone(), after: mark_of(bytes), size: bytes.len(), words: clip(words, 100000) }
+        let folder = folder_of(path)
+        let to = folder.clone()
+        while !folder.is_empty() && !std.sys.Fs.exists(folder)? { first.made = folder.clone(); folder = folder_of(folder) }
+        std.sys.Fs.make_dir_all(to)?
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        if !desk.session.is_empty() { note_move(desk.base, desk.session, first)? }
+    } catch { std.sys.IoError { kind, path: at } => fail Refused { why: io_reason(kind, at) } }
+    let out = std.json.object()
+    out.push("ok", .Bool(true))
+    out.push("rows", count_value(sum_of([sheet.rows.len() for sheet in sheets])))
+    out.finish()
+}
+
+priv fn sum_of(list: Vec<u64>) -> u64 { let all: u64 = 0; for one in list { all += one }; all }
+
+/// Moves a file, also to another drive.
+priv fn haul(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.rename(from, to)) is .Ok(_) { return }
+    if std.sys.Fs.stat(from)?.kind != .File || std.sys.Fs.stat(from)?.len > BOOK_ROOM * 4 { std.sys.Fs.rename(from, to)?; return }
+    std.sys.Fs.write_atomic(to, std.sys.Fs.read(from)?.view_of())?
+    std.sys.Fs.remove(from)?
+}
