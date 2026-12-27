@@ -2,7 +2,7 @@
 namespace bloody.desktop
 
 @derive(Copy, Eq)
-priv enum Win { Main }
+priv enum Win { Main, Quick }
 
 /// 820 on Windows, where the bar that is taken away counts too.
 priv const TALL: f32 = 789.0
@@ -195,9 +195,17 @@ priv fn serve(mut s: State, mut sh: ui.Window, scene: ui.Scene<Msg>, window: u64
             .Shrink(file) => { let _ = chores.try_send(.Shrink { home: s.own(), file: file.clone() }) },
             .Keep { name, text, opens } => keep_download(mut s, name, text, opens),
             .Paste(spot) => {
-                if sh.clipboard_read() is .Some(text) { s.with_area(spot) { mut area => area.insert(text, now) } }
-                else if spot == .Composer { let _ = chores.try_send(.Picture(s.own().files_dir())) }
+                if sh.clipboard_read() is .Some(text) && !(spot == .Quick && bloody.is_long_clip(text)) { s.with_area(spot) { mut area => area.insert(text, now) } }
+                else if spot == .Composer { let _ = chores.try_send(.Picture { home: s.own(), quick: false }) }
+                else if spot == .Quick && !s.quick.clip_on { take_clip(mut s, chores) }
             },
+            .Quick => toggle_quick(mut s, window, sh),
+            .QuickClip => take_clip(mut s, chores),
+            .QuickShot => {
+                if !s.quick.shot.is_empty() { if s.quick.shot != "…" { s.quick.shot = "" } }
+                else if s.quick.behind != 0 && chores.try_send(.Window { home: s.home.of(s.quick.bot), window: s.quick.behind }) is .Ok(_) { s.quick.shot = "…"; s.quick.problem = "" }
+            },
+            .Raise => show_again(window, false),
             .Point { spot, x, y, clicks, extend } => {
                 let size = size_of(s, spot)
                 s.with_area(spot) { mut area => area.point(x, y, clicks, extend, (size * 1.5).round(), now) { text => sh.measure_text(text, size, REGULAR, "") } }
@@ -212,6 +220,16 @@ priv fn serve(mut s: State, mut sh: ui.Window, scene: ui.Scene<Msg>, window: u64
     true
 }
 
+/// Takes along what lies on the clipboard, or leaves it out again.
+priv fn take_clip(mut s: State, chores: std.sync.Channel<Chore>) {
+    if s.quick.clip.is_empty() { return }
+    s.quick.clip_on = !s.quick.clip_on
+    s.quick.problem = ""
+    if s.quick.clip == "text" { return }
+    s.quick.clip_files = []
+    if s.quick.clip_on { let _ = chores.try_send(.Picture { home: s.home.of(s.quick.bot), quick: true }) }
+}
+
 /// Writes a file where a browser would put it.
 priv fn keep_download(mut s: State, name: str, text: str, opens: bool) needs { WinFrame, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let folder = "${std.sys.Env.var(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) ?? s.home.root}/Downloads".replace("\\", "/")
@@ -220,14 +238,14 @@ priv fn keep_download(mut s: State, name: str, text: str, opens: bool) needs { W
     tell(mut s, "Saved ${folder_name(path)} in Downloads")
 }
 
-priv fn size_of(s: State, spot: Spot) -> f32 { for (one, _, size) in area_ids(s) { if one == spot { return size } }; 16.0 }
+priv fn size_of(s: State, spot: Spot) -> f32 { if spot == .Quick { return 17.0 }; for (one, _, size) in area_ids(s) { if one == spot { return size } }; 16.0 }
 
-priv const ROWS: [(Spot, u64); 5] = [(.Composer, 9), (.Soul, 18), (.Draft, 6), (.Errand, 6), (.Skill, 12)]
+priv const ROWS: [(Spot, u64); 6] = [(.Composer, 9), (.Soul, 18), (.Draft, 6), (.Errand, 6), (.Skill, 12), (.Quick, 6)]
 
 /// Tells the fields how wide they are and keeps their carets in view. Returns true if something changed.
-priv fn settle(mut s: State, mut sh: ui.Window, scene: ui.Scene<Msg>) -> bool needs { ui.WindowHost } {
+priv fn settle(mut s: State, mut sh: ui.Window, scene: ui.Scene<Msg>, ids: Vec<(Spot, ui.Id, f32)>) -> bool needs { ui.WindowHost } {
     let changed = false
-    for (spot, id, size) in area_ids(s) {
+    for (spot, id, size) in ids {
         let .Some(rect) = scene.rect_of(id) else { continue }
         let area = s.area(spot)
         let top = area.top
@@ -263,13 +281,19 @@ priv fn run_window(move first: State, assets: str, queue: std.sync.Channel<blood
     let clear: Vec<ui.Rect> = []
     let moves = true
     let stays = false
+    let keys = "off"
+    let raise = false
+    let dressed = false
     want_all_models(mut state, queue, looks)
     while runner.next(mut state,
-        { _, mut shell =>
+        { s, mut shell =>
             shell.window_with(Win.Main, "Bloody", ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: 1280.0, h: TALL }, min: .Some(LEAST) }, capacity: 4096 })
+            if s.quick.open || s.quick.bar != 0 {
+                shell.window_with(Win.Quick, "Ask Bloody", ui.app.WindowSpec { kind: .FloatingPanel { size: ui.app.Size { w: QUICK_WIDE, h: s.quick.high }, focus: .Activating, visible: s.quick.open && s.quick.placed }, capacity: 1024 })
+            }
             shell.every("live", std.time.millis(120), .Tick)
         },
-        { _, s, mut v => draw(s, mut v) },
+        { id, s, mut v => if id == Win.Quick { if s.quick.open { draw_quick(s, mut v) } } else { draw(s, mut v) } },
         { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds, queue, looks) })
     {
         turns += 1
@@ -292,12 +316,15 @@ priv fn run_window(move first: State, assets: str, queue: std.sync.Channel<blood
             if front { hush(window); see_open(mut state); state.night = is_night() }
         }
         if state.config.theme == "system" { let night = is_night(); if night != state.night { state.night = night; changed = true } }
+        if was_asked(window) { state.wants.push(.Quick); changed = true }
         if was_called(window) { state.called = true; changed = true }
         let dropped = take_dropped(window)
         if !dropped.is_empty() { attach(mut state, dropped); state.page = .Talk; changed = true }
         if done.try_recv() is .Ok(result) {
             match result {
                 .Files(paths) => attach(mut state, paths),
+                .Clip(paths) => if state.quick.clip_on { state.quick.clip_files = paths.clone(); if paths.is_empty() { state.quick.clip_on = false; state.quick.problem = "Nothing there that can go along" } },
+                .Shot { path, problem } => if state.quick.shot == "…" { state.quick.shot = path.clone(); state.quick.problem = problem.clone() },
                 .Folder { path, whose } => pick_folder(mut state, path, whose),
                 .Checked(files) => checked(mut state, files),
                 .Smaller { was, file, problem } => {
@@ -319,17 +346,50 @@ priv fn run_window(move first: State, assets: str, queue: std.sync.Channel<blood
             bloody.start_jobs(queue, state.home, state.folder)
             if state.now_ms > next_sweep { next_sweep = state.now_ms + 300000; bloody.sweep(state.home, state.now_ms) }
         }
+        // The bar appears once it stands in its place, takes the keyboard, and goes when it loses it.
+        if state.quick.open {
+            if !state.quick.placed {
+                state.quick.bar = place_quick(window, state.quick.behind, state.ink().line)
+                state.quick.placed = state.quick.bar != 0 && runner.is_open(Win.Quick)
+                raise = state.quick.placed
+                changed = true
+            } else if raise {
+                raise = false
+                raise_quick(state.quick.bar)
+                let _ = runner.send(mut state, Win.Quick, .QuickFocus, { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds, queue, looks) })
+            } else {
+                let ahead = front_window()
+                if ahead == state.quick.bar { state.quick.had = true } else if ahead != 0 && state.quick.had { hide_quick(mut state); changed = true }
+            }
+        }
+        if runner.find_slot(Win.Quick) is .Some(ix) { if state.quick.open {
+            if runner.take_slot(ix) is .Some(slot) {
+                if !dressed { dressed = true; dress(mut slot.sh, assets) }
+                if settle(mut state, mut slot.sh, slot.session.scene, [(Spot.Quick, quick_id(), 17.0)]) { changed = true }
+                let high = quick_high(state, slot.sh)
+                if high != state.quick.high { state.quick.high = high; changed = true }
+                if changed { slot.session.invalidate() }
+                runner.restore_slot(ix, move slot)
+            }
+        } }
         if runner.find_slot(Win.Main) is .Some(ix) {
             if runner.take_slot(ix) is .Some(slot) {
                 if turns == 1 {
                     dress(mut slot.sh, assets)
                     slot.session.invalidate()
                 }
+                if keys != state.config.capture {
+                    keys = state.config.capture.clone()
+                    let _ = slot.sh.unregister_hotkey(QUICK_KEYS)
+                    // 0x20 is the space bar.
+                    state.quick.taken = keys != "off" && !slot.sh.register_hotkey(QUICK_KEYS, 0x20, ui.Mods { opt: true, cmd: keys == "ctrl-alt-space" })
+                    changed = true
+                }
                 slot.session.scene.prefer(if state.config.motion && moves { .Full } else { .Reduced })
                 if serve(mut state, mut slot.sh, slot.session.scene, window, chores) { changed = true }
                 if want_shots(mut state, glances) { changed = true }
                 if take_shots(mut state, mut slot.sh, seen) { changed = true }
-                if settle(mut state, mut slot.sh, slot.session.scene) { changed = true }
+                if settle(mut state, mut slot.sh, slot.session.scene, area_ids(state)) { changed = true }
                 if take_right(window) is .Some((x, y)) { if menu_under(mut state, slot.session.scene, x, y) { changed = true } }
                 if state.menu is .Some(_) && state.menu_box is .None {
                     state.menu_box = slot.session.scene.rect_of(state.menu_at)
@@ -355,6 +415,8 @@ priv fn run_window(move first: State, assets: str, queue: std.sync.Channel<blood
             }
         }
         if changed { runner.wake_now() }
+        // The bar alone does not keep Bloody open.
+        if turns > 1 && !runner.is_open(Win.Main) { break }
         if turns == 1 && !runner.is_open(Win.Main) { return 2 }
     }
     hush(window)
@@ -365,7 +427,7 @@ priv fn run_window(move first: State, assets: str, queue: std.sync.Channel<blood
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, bloody.Board.Memory, ui.WindowHost, WinFrame, bloody.gateway.Porch.Memory } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloody.Board.Memory, ui.WindowHost, WinFrame, WinPicture, bloody.gateway.Porch.Memory } {
         // The workers read the environment too, so it has to be a copy that cannot change.
         provide { std.sys.Env.Snapshot } { run() }
     }
@@ -374,7 +436,7 @@ pub fn main() -> u8 {
 priv fn run() -> u8
     needs {
         std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks
-        bloody.Board, ui.WindowHost, WinFrame, bloody.gateway.Porch
+        bloody.Board, ui.WindowHost, WinFrame, WinPicture, bloody.gateway.Porch
     }
 {
     let start = prepare() catch {

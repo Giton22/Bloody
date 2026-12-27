@@ -518,7 +518,9 @@ priv fn edit(mut s: State, spot: Spot, event: AreaEvent, mut cmds: ui.Cmds<Msg>)
         if spot == .Composer && s.composer.text.is_empty() && s.can_undo() && ui.edit_key(key, mods) is .Undo { cmds.send(.Undo); return }
     }
     let now = s.now_ms
+    if spot == .Quick && event is .Key { key, .. } { if (key == .Up || key == .Down) && move_quick(mut s, key == .Down) { return } }
     let need = match spot {
+        .Quick => s.quick.area.take(event, now),
         .Composer => s.composer.take(event, now),
         .Soul => if s.soul is .Some(open) { let area = open.clone(); let need = area.take(event, now); s.soul = .Some(move area); need } else { Need.Nothing },
         .Draft => if s.draft is .Some(open) { let draft = open.clone(); let need = draft.soul.take(event, now); s.draft = .Some(move draft); need } else { Need.Nothing },
@@ -542,11 +544,13 @@ priv fn edit(mut s: State, spot: Spot, event: AreaEvent, mut cmds: ui.Cmds<Msg>)
         },
     }
     if spot == .Composer { follow_mention(mut s) }
+    if spot == .Quick && !(event is .Focus) && !(event is .Blur) { follow_quick(mut s) }
 }
 
 pub fn State.area(s: State, spot: Spot) -> Area {
     match spot {
         .Composer => s.composer.clone(),
+        .Quick => s.quick.area.clone(),
         .Soul => s.soul.clone() ?? Area {},
         .Draft => if s.draft is .Some(draft) { draft.soul.clone() } else { Area {} },
         .Errand => if s.job is .Some(job) { job.text.clone() } else { Area {} },
@@ -557,6 +561,7 @@ pub fn State.area(s: State, spot: Spot) -> Area {
 pub fn State.with_area(mut s: State, spot: Spot, change: |mut Area| -> ()) {
     match spot {
         .Composer => change(mut s.composer),
+        .Quick => change(mut s.quick.area),
         .Soul => if s.soul is .Some(open) { let area = open.clone(); change(mut area); s.soul = .Some(move area) },
         .Draft => if s.draft is .Some(open) { let draft = open.clone(); change(mut draft.soul); s.draft = .Some(move draft) },
         .Errand => if s.job is .Some(open) { let job = open.clone(); change(mut job.text); s.job = .Some(move job) },
@@ -693,7 +698,8 @@ priv fn read_news(mut s: State) -> bool needs { std.sys.Fs, bloody.Board } {
         if item.kind == "named" { named = true; continue }
         let looks = s.focused && s.page == .Talk && item.session == s.session
         if looks { see_open(mut s); continue }
-        if s.config.notify && !s.focused { s.alerts.push(item.clone()) }
+        // Who asked from another program waits for the answer there.
+        if (s.config.notify || s.asked.contains(item.session)) && !s.focused { s.alerts.push(item.clone()) }
     }
     named
 }
@@ -718,6 +724,7 @@ priv fn read_again(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock,
 
 priv fn tick(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bloody.Board } {
     s.now_ms = std.sys.Clock.wall().ns / 1000000
+    rest_quick(mut s)
     if s.toast is .Some(toast) { if s.now_ms > toast.until_ms { s.toast = .None } }
     take_catalogs(mut s)
     if s.account.trying && !s.catalog(s.account.choice).loading {
@@ -775,6 +782,21 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
     // A new name counts once the person does something else.
     if !s.renames.is_empty() { match msg { .Renamed { .. } | .SaveName | .Back | .Enter | .Yes => {}, _ => save_name(mut s) } }
     match msg.clone() {
+        .Quick => s.wants.push(.Quick),
+        .QuickSend => send_quick(mut s, queue),
+        .QuickBack => leave_quick(mut s),
+        .QuickBot(id) => { pick_quick(mut s, id); cmds.focus(quick_id()) },
+        .QuickClip => { s.wants.push(.QuickClip); cmds.focus(quick_id()) },
+        .QuickShot => { s.wants.push(.QuickShot); cmds.focus(quick_id()) },
+        .QuickFocus => cmds.focus(quick_id()),
+        .QuickOpen => {
+            let (bot, id) = (s.quick.bot.clone(), s.quick.sent.clone())
+            hide_quick(mut s)
+            s.wants.push(.Raise)
+            load_mates(mut s)
+            go_talk(mut s, bot, id, mut cmds)
+        },
+        .Capture(at) => change_config(mut s) { mut config => config.capture = ["alt-space", "ctrl-alt-space", "off"][at].clone() },
         .GoBot(id) => if id == s.bot && s.page == .Talk && s.session.is_empty() { cmds.focus(composer_id(s)) } else { go_talk(mut s, id, "", mut cmds) },
         .GoSession { bot, id } => go_talk(mut s, bot, id, mut cmds),
         .GoFound { bot, id, turn, text } => {

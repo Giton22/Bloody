@@ -24,6 +24,7 @@ Bloody is young, and has been run on Windows 11 only.
 - **Nothing gets lost.** What you were writing is still there after a restart, with its files. A message that waited for its turn waits on until you send it.
 - **Together.** Write `@Scout` in a message, and Scout helps with it in the same session.
 - **By itself.** Give a bot a job for every hour, every day, some weekdays or any other times, in the folder it is for. Its page says what the job did last, and the start page shows what happened while you were away. On Windows, Bloody can stay next to the clock when you close the window, so that jobs go on.
+- **From any program.** On Windows, Alt Space opens a small bar over whatever you work in. `@` picks a bot, Ctrl V takes the clipboard along and Ctrl S a picture of the window underneath. The answer comes as a notification. Settings has other keys, and “Off”.
 - **Everywhere.** The window, a browser, a phone and the terminal show the same bots and sessions.
 
 ## Build

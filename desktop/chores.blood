@@ -2,9 +2,9 @@
 /// looking into documents.
 namespace bloody.desktop
 
-pub enum Chore { Files { window: u64 }, Folder { window: u64, whose: Works }, Picture { home: str }, Address { rest: str }, Check { home: bloody.Home, files: Vec<bloody.Attached> }, Shrink { home: bloody.Home, file: bloody.Attached } }
+pub enum Chore { Files { window: u64 }, Folder { window: u64, whose: Works }, Picture { home: bloody.Home, quick: bool }, Window { home: bloody.Home, window: u64 }, Address { rest: str }, Check { home: bloody.Home, files: Vec<bloody.Attached> }, Shrink { home: bloody.Home, file: bloody.Attached } }
 
-pub enum Done { Files { paths: Vec<str> }, Folder { path: str, whose: Works }, Address { there: str }, Checked { files: Vec<bloody.Attached> }, Smaller { was: str, file: bloody.Attached, problem: str }, Nothing }
+pub enum Done { Files { paths: Vec<str> }, Clip { paths: Vec<str> }, Shot { path: str, problem: str }, Folder { path: str, whose: Works }, Address { there: str }, Checked { files: Vec<bloody.Attached> }, Smaller { was: str, file: bloody.Attached, problem: str }, Nothing }
 
 /// Runs a script in Windows PowerShell, which needs one thread for a dialog. Returns the lines that it wrote.
 priv fn ask_windows(script: str) -> Vec<str> needs { std.sys.Process } {
@@ -56,12 +56,24 @@ elseif ([System.Windows.Forms.Clipboard]::ContainsImage()) {
 }
 "#
 
-priv fn run_chore(chore: Chore) -> Done needs { std.sys.Process, std.sys.Fs } {
+/// The bar has no room to ask, so a picture that is too large for a model goes as a smaller copy.
+priv fn small_enough(home: bloody.Home, path: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let file = bloody.check_file(home, bloody.Attached { path: path.clone(), name: folder_name(path), picture: bloody.picture_type(path) })
+    if file.state != "large" { return path.clone() }
+    let small = bloody.smaller_copy(home, file) catch { _ => return path.clone() }
+    small.path.clone()
+}
+
+priv fn run_chore(chore: Chore) -> Done needs { WinPicture, std.sys.Process, std.sys.Fs } {
     if chore is .Check { home, files } { return .Checked([bloody.check_file(home, file) for file in files]) }
     if chore is .Shrink { home, file } {
         let problem = ""
         let next = bloody.smaller_copy(home, file) catch { bloody.Unread { why } => { problem = "$why."; file.clone() } }
         return .Smaller { was: file.path.clone(), file: next, problem }
+    }
+    if chore is .Window { home, window } {
+        let (w, h, pixels) = picture_window(window)
+        return match try bloody.keep_shot(home, w, h, move pixels) { .Ok(path) => .Shot { path, problem: "" }, .Err(bad) => .Shot { path: "", problem: bad.why.clone() } }
     }
     if chore is .Address(rest) { let there = bloody.gateway.network_address(); return .Address(if there.is_empty() { "" } else { "http://$there:$rest" }) }
     if !(std.os.target() is .Windows) { return .Nothing }
@@ -71,13 +83,16 @@ priv fn run_chore(chore: Chore) -> Done needs { std.sys.Process, std.sys.Fs } {
             let lines = ask_windows("${owner(window)}$PICK_FOLDER")
             if lines.is_empty() { .Nothing } else { .Folder { path: lines[lines.len() - 1].clone(), whose } }
         },
-        .Address(_) | .Check { .. } | .Shrink { .. } => .Nothing,
-        .Picture(home) => .Files(ask_windows("$$folder = '${home.replace("'", "''")}'\n$PASTE")),
+        .Address(_) | .Check { .. } | .Shrink { .. } | .Window { .. } => .Nothing,
+        .Picture { home, quick } => {
+            let paths = ask_windows("$$folder = '${home.files_dir().replace("'", "''")}'\n$PASTE")
+            if quick { .Clip([small_enough(home, path) for path in paths]) } else { .Files(paths) }
+        },
     }
 }
 
 /// Does one thing after the other until the channel closes. Start one.
-pub fn do_chores(chores: std.sync.Channel<Chore>, done: std.sync.Channel<Done>) needs { std.sys.Process, std.sys.Fs } {
+pub fn do_chores(chores: std.sync.Channel<Chore>, done: std.sync.Channel<Done>) needs { WinPicture, std.sys.Process, std.sys.Fs } {
     loop {
         let chore = chores.recv() catch { std.sync.ChannelClosed { .. } => return }
         let _ = done.try_send(run_chore(chore))

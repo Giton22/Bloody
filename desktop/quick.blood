@@ -1,0 +1,226 @@
+/// The bar that opens over any program: ask a bot, and what lies on the clipboard or a picture of the
+/// window underneath goes along. The answer comes as a notification.
+namespace bloody.desktop
+
+/// The number of the keys that open it.
+pub const QUICK_KEYS: u32 = 1
+pub const QUICK_WIDE: f32 = 640.0
+priv const ROWS_SEEN: u64 = 6
+/// How long the bar still says that the message is on its way.
+priv const SAYS_SENT: i64 = 2200
+
+pub struct Quick {
+    pub open: bool = false,
+    /// The window stands where it belongs, and can be shown.
+    pub placed: bool = false,
+    pub bar: u64 = 0,
+    /// It had the keyboard, so losing it closes the bar.
+    pub had: bool = false,
+    pub bot: str = "",
+    /// What is written stays until it is sent.
+    pub area: Area = Area {},
+    pub cursor: u64 = 0,
+    /// The window underneath.
+    pub behind: u64 = 0,
+    pub title: str = "",
+    /// A picture of it: "" none, "…" on its way, or the file.
+    pub shot: str = "",
+    /// "text", "picture", "files" or "" for what lies on the clipboard.
+    pub clip: str = "",
+    pub text: str = "",
+    pub clip_on: bool = false,
+    pub clip_files: Vec<str> = [],
+    pub problem: str = "",
+    /// The session that was just started from here.
+    pub sent: str = "",
+    pub sent_ms: i64 = 0,
+    pub high: f32 = 132.0,
+    /// The keys belong to another program.
+    pub taken: bool = false,
+}
+
+pub fn quick_id() -> ui.Id { ui.key("root").child("quick").child("write").child("area") }
+
+/// Opens the bar, or closes it again.
+pub fn toggle_quick(mut s: State, window: u64, sh: ui.Window) needs { ui.WindowHost, WinFrame } {
+    if !s.has_model() { show_again(window, false); return }
+    if s.quick.open && s.quick.sent.is_empty() { hide_quick(mut s); return }
+    let q = Quick { open: true, bar: s.quick.bar, bot: s.quick.bot.clone(), area: s.quick.area.clone(), high: s.quick.high, taken: s.quick.taken }
+    if q.area.text.is_empty() || !s.mates.any({ mate => mate.bot.id == q.bot }) { q.bot = s.bot.clone() }
+    let (behind, title) = behind(window)
+    q.behind = behind
+    q.title = move title
+    if sh.clipboard_read() is .Some(text) { if !text.trim().is_empty() { q.clip = "text"; q.text = text.clone() } }
+    if q.clip.is_empty() { q.clip = clip_kind() }
+    s.quick = move q
+}
+
+pub fn hide_quick(mut s: State) { s.quick.open = false; s.quick.placed = false; s.quick.had = false }
+
+/// The bots for what is typed after an "@".
+priv fn quick_bots(s: State) -> Vec<bloody.Bot> {
+    let .Some((_, typed)) = s.quick.area.mention() else { return [] }
+    let words = std.text.ascii_lower_str(typed)
+    let found = [mate.bot.clone() for mate in s.mates if std.text.ascii_lower_str(mate.bot.name).starts_with(words)]
+    if found.len() > 6 { [found[i].clone() for i in 0..6u64] } else { found }
+}
+
+/// After each key: a whole name after "@" picks that bot.
+pub fn follow_quick(mut s: State) {
+    s.quick.problem = ""
+    let area = s.quick.area.clone()
+    if bloody.called_bot(area.text, [mate.bot.clone() for mate in s.mates], false) is .Some((id, rest)) {
+        s.quick.bot = id
+        let left = area.text.len() - area.caret
+        let next = Area { wide: area.wide, focused: area.focused, touched_ms: s.now_ms, ..Area.with(rest) }
+        next.caret = rest.len() - std.num.min(left, rest.len())
+        next.anchor = next.caret
+        s.quick.area = move next
+    }
+    let bots = quick_bots(s).len()
+    if s.quick.cursor >= bots { s.quick.cursor = 0 }
+}
+
+pub fn move_quick(mut s: State, down: bool) -> bool {
+    let bots = quick_bots(s).len()
+    if bots == 0 { return false }
+    s.quick.cursor = (s.quick.cursor + (if down { 1 } else { bots - 1 })) % bots
+    true
+}
+
+pub fn pick_quick(mut s: State, id: str) {
+    let area = s.quick.area.clone()
+    if area.mention() is .Some((at, _)) {
+        area.anchor = at
+        area.insert("", s.now_ms)
+        s.quick.area = move area
+    }
+    s.quick.bot = id.clone()
+    s.quick.cursor = 0
+}
+
+/// Escape: first the list, then the bar.
+pub fn leave_quick(mut s: State) {
+    if !quick_bots(s).is_empty() && s.quick.area.text.trim() != "@" { let area = s.quick.area.clone(); area.insert(" ", s.now_ms); s.quick.area = move area; return }
+    hide_quick(mut s)
+}
+
+/// Enter: the bot in the list, or off it goes.
+pub fn send_quick(mut s: State, queue: std.sync.Channel<bloody.Turn>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
+    if !s.quick.sent.is_empty() { hide_quick(mut s); return }
+    let bots = quick_bots(s)
+    if !bots.is_empty() { pick_quick(mut s, bots[std.num.min(s.quick.cursor, bots.len() - 1)].id); return }
+    let text = s.quick.area.text.trim()
+    if s.quick.shot == "…" { s.quick.problem = "The screenshot is not ready yet"; return }
+    let bot = s.mate(s.quick.bot).bot
+    let own = s.home.of(bot.id)
+    let files: Vec<bloody.Attached> = []
+    if s.quick.clip_on && s.quick.clip == "text" { files.push(bloody.keep_clip(own, s.quick.text) catch { _ => { s.quick.problem = "The clipboard could not be saved"; return } }) }
+    let paths = s.quick.clip_files.clone()
+    if !s.quick.shot.is_empty() { paths.push(s.quick.shot.clone()) }
+    for path in paths { files.push(bloody.Attached { path: path.clone(), name: folder_name(path), picture: bloody.picture_type(path) }) }
+    if text.is_empty() {
+        if files.is_empty() { return }
+        text = if files.len() == 1 { "Look at this" } else { "Look at these" }
+    }
+    let session = bloody.new_session_id()
+    let problem = bloody.send(queue, s.home, bloody.Turn { bot: bot.id.clone(), session: session.clone(), text, files, workspace: quick_folder(s) })
+    if !problem.is_empty() { s.quick.problem = move problem; return }
+    s.asked.push(session.clone())
+    s.quick.sent = move session
+    s.quick.sent_ms = s.now_ms
+    s.quick.area = Area { wide: s.quick.area.wide, focused: s.quick.area.focused }
+    s.quick.cursor = 0
+}
+
+/// Closes the bar some time after the message went off.
+pub fn rest_quick(mut s: State) { if s.quick.open && !s.quick.sent.is_empty() && s.now_ms > s.quick.sent_ms + SAYS_SENT { hide_quick(mut s) } }
+
+priv fn quick_folder(s: State) -> str {
+    let own = s.mate(s.quick.bot).bot.folder
+    if !own.is_empty() { own.clone() } else if !s.folders.is_empty() { s.folders[0].clone() } else { s.folder.clone() }
+}
+
+/// The height of the bar for what is in it.
+pub fn quick_high(s: State, sh: ui.Window) -> f32 needs { ui.WindowHost } {
+    if !s.quick.sent.is_empty() { return 72.0 }
+    let lines = break_lines(s.quick.area.text, if s.quick.area.wide > 0.0 { s.quick.area.wide } else { QUICK_WIDE - 36.0 }) { text => sh.measure_text(text, 17.0, REGULAR, "") }
+    let bots = quick_bots(s).len()
+    106.0 + std.num.clamp(lines.len(), 1, ROWS_SEEN).to_f32() * 26.0 + (if bots > 0 { 10.0 + bots.to_f32() * 38.0 } else { 0.0 })
+}
+
+pub fn draw_quick(s: State, mut v: ui.View<Msg>) {
+    let t = s.ink()
+    let q = s.quick
+    let bot = s.mate(q.bot).bot
+    let inner = QUICK_WIDE - 36.0
+    v.key(.Enter, ui.Mods {}, .QuickSend)
+    v.key(.Escape, ui.Mods {}, .QuickBack)
+    if q.behind != 0 { v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .QuickShot) }
+    v.stack("root", ui.Box { w: .Fixed(QUICK_WIDE), h: .Fixed(v.vp().h), style: v.style(ui.Style { bg: .Some(paint(t.card)) }) }) { mut v =>
+    v.col("quick", ui.Box { w: .Fixed(QUICK_WIDE), h: .Hug, pad: around(18.0, 14.0, 18.0, 14.0) }) { mut v =>
+        if !q.sent.is_empty() { draw_quick_sent(mut v, s, bot, t, inner); return }
+        v.row("who", ui.Box { h: .Fixed(24.0), gap: 9.0, align: .Center }) { mut v =>
+            face(mut v, "face", t, 20.0, bot.shape, .Idle)
+            v.text("name", bot.name, v.style(words(13.0, MEDIUM, t.second)))
+            line(mut v, "folder", folder_name(quick_folder(s)), words(13.0, REGULAR, t.muted), 260.0)
+            v.space()
+            let keys = bloody.capture_keys(s.config.capture)
+            if !keys.is_empty() && !q.taken { keycap(mut v, keys, t) }
+        }
+        gap(mut v, "gap-1", 10.0)
+        v.col("write", ui.Box {}) { mut v => draw_area(mut v, "area", q.area, .Quick, "Ask ${bot.name}, or @ for another bot", t, 17.0, inner, 1, ROWS_SEEN, s.now_ms) }
+        let bots = quick_bots(s)
+        if !bots.is_empty() {
+            gap(mut v, "gap-bots", 10.0)
+            for i in 0..bots.len() {
+                let one = bots[i]
+                v.row_at("bot", i, ui.Box { h: .Fixed(38.0), gap: 11.0, align: .Center, style: v.style(press(t, if i == q.cursor { .Some(t.raise) } else { .None }, t.raise, 9.0, 10.0)) }) { mut v =>
+                    v.on_click(.QuickBot(one.id.clone()))
+                    face(mut v, "face", t, 20.0, one.shape, .Idle)
+                    v.text("name", one.name, v.style(words(14.5, MEDIUM, t.ink)))
+                    line(mut v, "job", one.job, words(13.0, REGULAR, t.muted), inner - 60.0 - v.measure_text(one.name, font(14.5, MEDIUM)))
+                }
+            }
+        }
+        gap(mut v, "gap-2", 14.0)
+        v.row("along", ui.Box { h: .Fixed(30.0), gap: 8.0, align: .Center }) { mut v =>
+            if !q.clip.is_empty() {
+                let about = match q.clip { "text" => bloody.clip_size(q.text), "files" => "files", _ => "picture" }
+                quick_chip(mut v, "clip", .Copy, "Clipboard", about, "Ctrl V", q.clip_on, t, 130.0, .QuickClip)
+            }
+            if q.behind != 0 { quick_chip(mut v, "shot", .Image, "Screenshot", q.title, "Ctrl S", !q.shot.is_empty(), t, 150.0, .QuickShot) }
+            v.space()
+            if !q.problem.is_empty() { line(mut v, "problem", q.problem, words(13.0, REGULAR, t.del), 240.0) }
+            else { v.text("hint", "Enter sends", v.style(words(13.0, REGULAR, t.muted))) }
+        }
+    }
+    }
+}
+
+/// Something that can go along. It is lit once it does.
+priv fn quick_chip(mut v: ui.View<Msg>, key: str, which: Sign, name: str, about: str, keys: str, on: bool, t: Ink, room: f32, move msg: Msg) {
+    let look = press(t, if on { .Some(t.raise) } else { .None }, t.raise, 8.0, 10.0)
+    look.border_w = 1.0
+    look.border = .Some(paint(if on { t.second } else { t.line }))
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(30.0), gap: 7.0, align: .Center, style: v.style(look) }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if on { ui.SELECTED } else { 0 }, if on { "Leave out: $name, $about" } else { "Take along: $name, $about. $keys" })
+        sign(mut v, "icon", if on { .Check } else { which }, 13.0, if on { t.ink } else { t.second })
+        v.text("name", name, v.style(words(13.0, MEDIUM, if on { t.ink } else { t.second })))
+        line(mut v, "about", about, words(13.0, REGULAR, t.muted), room)
+    }
+}
+
+priv fn draw_quick_sent(mut v: ui.View<Msg>, s: State, bot: bloody.Bot, t: Ink, wide: f32) {
+    v.row("sent", ui.Box { h: .Fixed(44.0), gap: 14.0, align: .Center }) { mut v =>
+        face(mut v, "face", t, 30.0, bot.shape, .Live)
+        v.col("words", ui.Box { w: .Fixed(wide - 180.0), gap: 1.0 }) { mut v =>
+            v.text("is-on-it", "${bot.name} is on it", v.style(words(15.0, SEMIBOLD, t.ink)))
+            v.text("later", "You get a notification with the answer", v.style(words(13.5, REGULAR, t.muted)))
+        }
+        v.space()
+        small_button(mut v, "open", "Open", t, false, .QuickOpen)
+    }
+    let _ = s
+}

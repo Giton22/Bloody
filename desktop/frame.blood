@@ -27,6 +27,10 @@ priv struct Notice {
     text: [u16; 256], version: u32, title: [u16; 64], look: u32, guid: [u8; 16], big_icon: u64
 }
 
+/// BITMAPINFOHEADER
+@repr(C) @derive(Copy)
+priv struct PictureHead { size: u32, w: i32, h: i32, planes: u16, bits: u16, packing: u32, bytes: u32, x: i32, y: i32, used: u32, needed: u32 }
+
 pub extern service WinFrame {
     @target(os = "windows")
     @c_symbol("bloody_frame_proc")
@@ -106,9 +110,47 @@ pub extern service WinFrame {
     @target(os = "windows")
     priv fn end_drop(drop: u64) = "DragFinish";
     @target(os = "windows")
+    priv fn words_of(window: u64, @ptr mut text: [u16], size: i32) -> i32 = "GetWindowTextW";
+    @target(os = "windows")
+    priv fn whole(window: u64, @ptr mut rect: [i32]) -> i32 = "GetWindowRect";
+    @target(os = "windows")
+    priv fn screen_of(window: u64, other: u32) -> u64 = "MonitorFromWindow";
+    @target(os = "windows")
+    priv fn about_screen(screen: u64, @ptr mut about: [i32]) -> i32 = "GetMonitorInfoW";
+    @target(os = "windows")
+    priv fn dress(window: u64, what: u32, @ptr value: [i32], size: u32) -> i32 = "DwmSetWindowAttribute";
+    @target(os = "windows")
+    priv fn on_clipboard(kind: u32) -> i32 = "IsClipboardFormatAvailable";
+    @target(os = "windows")
     priv fn read(@ptr mut to: [i32], from: u64, size: u64) = "RtlMoveMemory";
     @target(os = "windows")
     priv fn write(to: u64, @ptr from: [i32], size: u64) = "RtlMoveMemory";
+}
+
+/// Pictures of windows. These functions may be called from any thread, as each call has a canvas of its own.
+pub shareable extern service WinPicture {
+    @target(os = "windows")
+    priv fn whole(window: u64, @ptr mut rect: [i32]) -> i32 = "GetWindowRect";
+    @target(os = "windows")
+    priv fn dressed(window: u64, what: u32, @ptr mut value: [i32], size: u32) -> i32 = "DwmGetWindowAttribute";
+    @target(os = "windows")
+    priv fn print(window: u64, canvas: u64, flags: u32) -> i32 = "PrintWindow";
+    @target(os = "windows")
+    priv fn screen_canvas(window: u64) -> u64 = "GetDC";
+    @target(os = "windows")
+    priv fn give_back(window: u64, canvas: u64) -> i32 = "ReleaseDC";
+    @target(os = "windows")
+    priv fn new_canvas(like: u64) -> u64 = "CreateCompatibleDC";
+    @target(os = "windows")
+    priv fn new_picture(like: u64, w: i32, h: i32) -> u64 = "CreateCompatibleBitmap";
+    @target(os = "windows")
+    priv fn choose(canvas: u64, thing: u64) -> u64 = "SelectObject";
+    @target(os = "windows")
+    priv fn pixels(canvas: u64, picture: u64, from: u32, count: u32, @ptr mut to: [u8], mut head: PictureHead, colours: u32) -> i32 = "GetDIBits";
+    @target(os = "windows")
+    priv fn drop_thing(thing: u64) -> i32 = "DeleteObject";
+    @target(os = "windows")
+    priv fn drop_canvas(canvas: u64) -> i32 = "DeleteDC";
 }
 
 /// What stands at a point of a bar `wide`, in points and as `WM_NCHITTEST` answers it.
@@ -180,7 +222,7 @@ priv const HIDE: u32 = 0x97
 priv const SHOW: u32 = 0x47
 
 /// Shows the window again. `about` says that it is because of what the notification told.
-priv fn show_again(window: u64, about: bool) needs { WinFrame } {
+pub fn show_again(window: u64, about: bool) needs { WinFrame } {
     if std.os.target() is .Windows {
         if about { let _ = WinFrame.put(window, wide_text("BloodyNotice")[..], 1) }
         if WinFrame.get(window, wide_text("BloodyHidden")[..]) != 0 {
@@ -235,6 +277,8 @@ pub fn frame_proc(window: u64, message: u32, w: u64, l: i64, id: u64, data: u64)
         let _ = WinFrame.unsubclass(window, WinFrame.hook(), id)
         return WinFrame.pass_on(window, message, w, l)
     }
+    // WM_HOTKEY: whatever is in front right now is what the person asks about.
+    if message == 0x312 { let _ = WinFrame.put(window, wide_text("BloodyBehind")[..], WinFrame.front()) }
     // WM_RBUTTONUP, which the toolkit does not know. The main loop finds out what lies there.
     if message == 0x205 {
         let _ = WinFrame.put(window, wide_text("BloodyRight")[..], (l.to_u64() & 0xffffffff) | 0x100000000)
@@ -292,12 +336,14 @@ pub fn frame_proc(window: u64, message: u32, w: u64, l: i64, id: u64, data: u64)
             let _ = WinFrame.cursor(mut at[..])
             let menu = WinFrame.new_menu()
             let _ = WinFrame.add_line(menu, 0, 1, wide_text("Open Bloody")[..])
+            let _ = WinFrame.add_line(menu, 0, 3, wide_text("Ask something")[..])
             let _ = WinFrame.add_line(menu, 0, 2, wide_text("Quit")[..])
             // Without this, a click somewhere else would not close the menu.
             let _ = WinFrame.to_front(window)
             let chosen = WinFrame.ask_menu(menu, 0x182, at[0], at[1], 0, window, 0)
             let _ = WinFrame.drop_menu(menu)
             if chosen == 1 { show_again(window, false) }
+            if chosen == 3 { let _ = WinFrame.put(window, wide_text("BloodyBehind")[..], 0); let _ = WinFrame.put(window, wide_text("BloodyAsk")[..], 1) }
             if chosen == 2 {
                 let _ = WinFrame.put(window, wide_text("BloodyStay")[..], 0)
                 let _ = WinFrame.post(window, 0x10, 0, 0)
@@ -331,12 +377,20 @@ pub fn frame_proc(window: u64, message: u32, w: u64, l: i64, id: u64, data: u64)
     WinFrame.pass_on(window, message, w, l)
 }
 
+/// A window of this thread that is not `other`, or 0.
+priv fn own_window(other: u64) -> u64 needs { WinFrame } {
+    if std.os.target() is .Windows {
+        let class = wide_text("BloodUiWindowClass")
+        let window = WinFrame.find(0, 0, class[..], 0)
+        while window != 0 && (window == other || WinFrame.thread_of(window, 0) != WinFrame.this_thread()) { window = WinFrame.find(0, window, class[..], 0) }
+        window
+    } else { 0 }
+}
+
 /// Takes the title bar away from this thread's window and returns the window, or 0 if the bar stays.
 pub fn take_bar() -> u64 needs { WinFrame } {
     if std.os.target() is .Windows {
-        let class = std.utf16.utf8_to_utf16("BloodUiWindowClass\0")
-        let window = WinFrame.find(0, 0, class[..], 0)
-        while window != 0 && WinFrame.thread_of(window, 0) != WinFrame.this_thread() { window = WinFrame.find(0, window, class[..], 0) }
+        let window = own_window(0)
         if window == 0 || WinFrame.subclass(window, WinFrame.hook(), HOOK_ID, 0) == 0 { return 0 }
         WinFrame.take_drops(window, 1)
         // Measures the window again, without moving or raising it.
@@ -397,6 +451,89 @@ pub fn set_icon(window: u64, file: str) needs { WinFrame } {
             }
         }
     }
+}
+
+/// The window that was in front when the keys for the bar were pressed, and its title.
+pub fn behind(main: u64) -> (u64, str) needs { WinFrame } {
+    if std.os.target() is .Windows {
+        let window = WinFrame.get(main, wide_text("BloodyBehind")[..])
+        if window == 0 { return (0, "") }
+        let title: [u16; 256] = [0; 256]
+        let long = WinFrame.words_of(window, mut title[..], 256)
+        // The desktop has no words, and nobody asks about it.
+        if long <= 0 { return (0, "") }
+        return (window, std.utf16.utf16_to_utf8_lossy(title[0..long.to_u64()]))
+    }
+    (0, "")
+}
+
+/// Puts the bar into the upper part of the screen that the person looks at, with round corners and a thin edge.
+/// Returns it, or 0 while it is not there yet.
+pub fn place_quick(main: u64, near: u64, edge: u32) -> u64 needs { WinFrame } {
+    if std.os.target() is .Windows {
+        let bar = own_window(main)
+        if bar == 0 { return 0 }
+        let _ = WinFrame.dress(bar, 33, [2i32][..], 4)
+        let _ = WinFrame.dress(bar, 34, [(((edge & 0xff) << 16) | (edge & 0xff00) | (edge >> 16)).to_i32()][..], 4)
+        let about: [i32; 10] = [0; 10]
+        about[0] = 40
+        let box: [i32; 4] = [0; 4]
+        // Twice, since another screen can make the window larger.
+        for _ in 0..2 {
+            if WinFrame.about_screen(WinFrame.screen_of(if near != 0 { near } else { main }, 1), mut about[..]) == 0 || WinFrame.whole(bar, mut box[..]) == 0 { return bar }
+            let (left, top, right, low) = (about[5], about[6], about[7], about[8])
+            // tools/window.ps1 keeps it off the screen.
+            if WinFrame.get(main, wide_text("BloodyAway")[..]) != 0 { left = -6000; right = -6000 }
+            let _ = WinFrame.place(bar, 0xffffffffffffffff, left + (right - left - box[2] + box[0]) / 2, top + (low - top) / 5, 0, 0, 0x11)
+        }
+        bar
+    } else { 0 }
+}
+
+/// Gives the bar the keyboard.
+pub fn raise_quick(bar: u64) needs { WinFrame } { if std.os.target() is .Windows { let _ = WinFrame.to_front(bar) } }
+
+/// Which window has the keyboard, or 0 in between.
+pub fn front_window() -> u64 needs { WinFrame } { if std.os.target() is .Windows { WinFrame.front() } else { 0 } }
+
+/// What the clipboard holds apart from text: "picture", "files" or "".
+pub fn clip_kind() -> str needs { WinFrame } {
+    if std.os.target() is .Windows { if WinFrame.on_clipboard(15) != 0 { "files" } else if WinFrame.on_clipboard(8) != 0 { "picture" } else { "" } } else { "" }
+}
+
+/// A picture of a window as it is, whatever lies over it: how wide and high, and its pixels from the top as
+/// blue, green, red and a byte that means nothing.
+pub fn picture_window(window: u64) -> (u64, u64, Vec<u8>) needs { WinPicture } {
+    if std.os.target() is .Windows {
+        let whole: [i32; 4] = [0; 4]
+        if window == 0 || WinPicture.whole(window, mut whole[..]) == 0 { return (0, 0, []) }
+        let (w, h) = (whole[2] - whole[0], whole[3] - whole[1])
+        if w <= 0 || h <= 0 || w > 16000 || h > 16000 { return (0, 0, []) }
+        let screen = WinPicture.screen_canvas(0)
+        let canvas = WinPicture.new_canvas(screen)
+        let picture = WinPicture.new_picture(screen, w, h)
+        let was = WinPicture.choose(canvas, picture)
+        // PW_RENDERFULLCONTENT, or windows that draw with the graphics card stay black.
+        let drawn = WinPicture.print(window, canvas, 2)
+        let _ = WinPicture.choose(canvas, was)
+        let all: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+        for _ in 0..w.to_u64() * h.to_u64() * 4 { all.push(0) }
+        let head = PictureHead { size: 40, w, h: -h, planes: 1, bits: 32, packing: 0, bytes: 0, x: 0, y: 0, used: 0, needed: 0 }
+        let lines = if drawn != 0 { WinPicture.pixels(canvas, picture, 0, h.to_u32(), mut all.items.slice_mut(0, all.len()), mut head, 0) } else { 0 }
+        let _ = WinPicture.drop_thing(picture)
+        let _ = WinPicture.drop_canvas(canvas)
+        let _ = WinPicture.give_back(0, screen)
+        if lines != h { return (0, 0, []) }
+        // Windows has an edge around it that nobody sees.
+        let seen: [i32; 4] = [0; 4]
+        if WinPicture.dressed(window, 9, mut seen[..], 16) != 0 { return (w.to_u64(), h.to_u64(), all) }
+        let (left, top) = (std.num.clamp(seen[0] - whole[0], 0, w), std.num.clamp(seen[1] - whole[1], 0, h))
+        let (right, low) = (std.num.clamp(seen[2] - whole[0], left, w), std.num.clamp(seen[3] - whole[1], top, h))
+        let cut: Vec<u8> = Vec.with_capacity((right - left).to_u64() * (low - top).to_u64() * 4)
+        for y in top.to_u64()..low.to_u64() { for i in (y * w.to_u64() + left.to_u64()) * 4..(y * w.to_u64() + right.to_u64()) * 4 { cut.push(all[i]) } }
+        return ((right - left).to_u64(), (low - top).to_u64(), cut)
+    }
+    (0, 0, [])
 }
 
 pub fn in_front(window: u64) -> bool needs { WinFrame } { if std.os.target() is .Windows { window == 0 || WinFrame.front() == window } else { true } }
@@ -462,6 +599,15 @@ pub fn was_called(window: u64) -> bool needs { WinFrame } {
     if std.os.target() is .Windows {
         if window == 0 || WinFrame.get(window, wide_text("BloodyNotice")[..]) == 0 { return false }
         let _ = WinFrame.put(window, wide_text("BloodyNotice")[..], 0)
+        true
+    } else { false }
+}
+
+/// True once after "Ask something" in the menu next to the clock.
+pub fn was_asked(window: u64) -> bool needs { WinFrame } {
+    if std.os.target() is .Windows {
+        if window == 0 || WinFrame.get(window, wide_text("BloodyAsk")[..]) == 0 { return false }
+        let _ = WinFrame.put(window, wide_text("BloodyAsk")[..], 0)
         true
     } else { false }
 }

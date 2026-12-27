@@ -44,6 +44,7 @@
 - `items.blood` says what the menus and the search offer. The keyboard and the pointer use the same list.
 - `frame.blood` holds the Windows calls. Bloody draws its own title bar, and what takes clicks at the top has to be told to `keep_clear`. Other systems keep their bar.
 - With `Config.tray`, `WM_CLOSE` hides the window and Bloody goes on next to the clock. A second start finds the first by `sign_window` and shows it with `wake_other`.
+- `quick.blood` is the bar over other programs, a second window with its own scene. The loop in `main.blood` makes it hidden, puts it on the right screen, shows it and only then gives it the keyboard. It says how high it is with `quick_high`, since a window cannot grow with what is in it.
 - `bloody-desktop` has no terminal, so printed text is lost. Show a start-up error with `report`.
 - `porch.blood` runs the gateway inside the window while Web access is on. After a change in the window call `touch`, so that browsers hear of it.
 

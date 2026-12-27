@@ -9,6 +9,8 @@
 #   press X Y      right X Y      double X Y   hover X Y      drag X Y X2 Y2      wheel X Y LINES (minus is down)
 #   type TEXT      key NAME, such as Enter, Escape, Tab, Down, ctrl+k, ctrl+Enter, shift+Left
 #   close          the close button, which may only hide the window      clock     a click on the icon next to the clock
+#   ask            opens the bar over other programs, and what follows happens in it. Its window underneath is Bloody's own.
+#   main           goes back to the window
 #   seen           says whether the window is there
 #   size W H       wait MILLISECONDS           drop PATH      drops a file on the window
 param([Parameter(Mandatory)][string]$Verb, [Parameter(Mandatory)][string]$Trial, [Parameter(ValueFromRemainingArguments)][string[]]$Actions)
@@ -26,6 +28,9 @@ public static class W {
  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int hh, uint f);
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool SetPropW(IntPtr h, string name, IntPtr v);
+ [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr p, IntPtr a, string c, IntPtr t);
+ public static IntPtr Other(IntPtr h) { var x=IntPtr.Zero; uint own=GetWindowThreadProcessId(h,IntPtr.Zero);
+  while ((x=FindWindowExW(IntPtr.Zero,x,"BloodUiWindowClass",IntPtr.Zero))!=IntPtr.Zero) if (x!=h && GetWindowThreadProcessId(x,IntPtr.Zero)==own) return x; return x; }
  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool on);
  [DllImport("user32.dll")] public static extern bool SetKeyboardState(byte[] s);
  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, IntPtr p);
@@ -109,6 +114,13 @@ foreach ($action in $Actions) {
     'shot' { Save-Picture "$Trial/$rest.png" 1 }
     'close' { [void][W]::PostMessageW($h, 0x10, 0, 0); Start-Sleep -m 700; $app.Refresh() }
     'clock' { [void][W]::PostMessageW($h, 0x8042, 1, 0x202); Start-Sleep -m 700 }
+    'ask' {
+      # Only the keys count from outside, so this sends what they would, and says that the bar has to stay off the screen.
+      [void][W]::SetPropW([IntPtr]$run.window, 'BloodyAway', 1); [void][W]::SendMessageW([IntPtr]$run.window, 0x312, [IntPtr]1, [IntPtr]0x200001)
+      [void][W]::SetPropW([IntPtr]$run.window, 'BloodyBehind', [IntPtr]$run.window)
+      foreach ($i in 1..40) { Start-Sleep -m 50; $h = [W]::Other([IntPtr]$run.window); if ($h -ne 0 -and [W]::IsWindowVisible($h)) { break } }
+      if ($h -eq 0) { $h = [IntPtr]$run.window; 'no bar' } else { $r = New-Object W+R; [void][W]::GetWindowRect($h, [ref]$r); "the bar is at $($r.L) $($r.T), $($r.Rr - $r.L)x$($r.B - $r.T)" }; Start-Sleep -m 400 }
+    'main' { $h = [IntPtr]$run.window }
     'seen' { if ([W]::IsWindowVisible($h)) { 'the window is there' } else { 'the window is hidden' } }
     'wait' { Start-Sleep -m ([int]$rest) }
     'hover' { Mouse 0x200 0 @a; Start-Sleep -m 150 }
