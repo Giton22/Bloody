@@ -74,6 +74,9 @@ priv struct Grant {
     bot: str,
 }
 
+/// What a person said about one key and one provider, for the rest of a session. `turn` is when that turn began.
+priv struct KeyRuling { mark: str, to: str, yes: bool, turn: i64 }
+
 /// How many sessions may have a turn at once. Most of them wait for a person then.
 pub const OPEN_TURNS: u64 = 12
 /// How many of them may work at once, and how many helpers besides.
@@ -84,6 +87,7 @@ priv struct Slot {
     view: LiveView = LiveView {},
     answers: Map<u64, Verdict> = Map.new(),
     grants: Vec<Grant> = [],
+    keys: Vec<KeyRuling> = [],
     stop: bool = false,
 }
 
@@ -131,6 +135,9 @@ pub shareable service Board {
     /// Allows more than one thing: "command", "commands" or "changes". It counts for the bot and the folder of the question.
     fn grant(session: str, kind: str, question: Question)
     fn granted(session: str, question: Question) -> bool
+    /// Like the ones of `Front`.
+    fn key_ruling(session: str, mark: str, to: str, fresh: bool) -> Option<bool>
+    fn rule_key(session: str, mark: str, to: str, yes: bool)
     /// Keeps a message for after the turn. False if there is no turn.
     fn queue(session: str, message: Waiting) -> bool
     /// Takes a waiting message back.
@@ -192,7 +199,7 @@ pub layer Board.Memory: Board {
         state.with { mut s =>
             let slot = s.slots.get(session) ?? Slot {}
             if slot.view.busy || s.closing { false } else {
-                s.slots.insert(session.clone(), Slot { bot: bot.clone(), view: LiveView { busy: true, began_ms: now_ms, queue: slot.view.queue.clone() }, grants: slot.grants.clone() })
+                s.slots.insert(session.clone(), Slot { bot: bot.clone(), view: LiveView { busy: true, began_ms: now_ms, queue: slot.view.queue.clone() }, grants: slot.grants.clone(), keys: slot.keys.clone() })
                 true
             }
         }
@@ -299,6 +306,23 @@ pub layer Board.Memory: Board {
                     _ => false,
                 }
             })
+        }
+    }
+    fn key_ruling(session: str, mark: str, to: str, fresh: bool) -> Option<bool> {
+        state.with { s =>
+            let said: Option<bool> = .None
+            if s.slots.get_view(session) is .Some(slot) {
+                for ruling in slot.keys { if ruling.mark == mark && ruling.to == to && (ruling.yes || !fresh || ruling.turn == slot.view.began_ms) { said = .Some(ruling.yes) } }
+            }
+            said
+        }
+    }
+    fn rule_key(session: str, mark: str, to: str, yes: bool) {
+        state.with { mut s =>
+            let slot = s.slots.get(session) ?? Slot {}
+            slot.keys = [ruling.clone() for ruling in slot.keys if ruling.mark != mark || ruling.to != to]
+            slot.keys.push(KeyRuling { mark: mark.clone(), to: to.clone(), yes, turn: slot.view.began_ms })
+            s.slots.insert(session.clone(), move slot)
         }
     }
     fn queue(session: str, message: Waiting) -> bool {
@@ -455,7 +479,9 @@ pub layer BoardFront(bot: str, session: str): Front needs { Board, std.sys.Clock
         // The person may take an hour. Somebody else can work in the meantime.
         let helper = !question.bot.is_empty()
         Board.rise(helper)
+        let since = std.sys.Clock.wall().ns / 1000000000
         loop {
+            if question.wait_s > 0 && std.sys.Clock.wall().ns / 1000000000 - since > question.wait_s.to_i64() { let _ = Board.answer(session, id, Verdict { allow: false }) }
             if Board.answered(session, id) is .Some(verdict) {
                 Board.sit_down(helper)
                 Board.resume(session, question.bot, question.step, std.sys.Clock.wall().ns / 1000000)
@@ -468,6 +494,8 @@ pub layer BoardFront(bot: str, session: str): Front needs { Board, std.sys.Clock
     fn on_step(branch: str, step: Step) { Board.add_step(session, branch, step, std.sys.Clock.wall().ns / 1000000) }
     fn on_tokens(input: u64, output: u64) { Board.add_tokens(session, input, output) }
     fn cancelled() -> bool { Board.stopping(session) }
+    fn key_ruling(mark: str, to: str, fresh: bool) -> Option<bool> { Board.key_ruling(session, mark, to, fresh) }
+    fn rule_key(mark: str, to: str, yes: bool) { Board.rule_key(session, mark, to, yes) }
 }
 
 /// Answers the question `id` the way a person chose: "once", "no", one of `Question.ways`, or for longer: "command", "like",

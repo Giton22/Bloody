@@ -1,0 +1,105 @@
+namespace bloody
+
+// None of these is real. They are put together here, so that nobody who looks for keys in this folder finds one.
+priv fn odd(n: u64) -> str { let out = ""; for i in 0..n { let at = i * 7 % 36; out.push("a1B2c3D4e5F6g7H8i9J0kLmNoPqRsTuVwXyZ"[at..at + 1]) }; out }
+priv fn pem() -> str { "-----BEGIN RSA ${"PRIVATE"} KEY-----\nMIIabc\ndefg==\n-----END RSA ${"PRIVATE"} KEY-----" }
+
+test "common keys are found and only a piece of them is shown" {
+    let router = "sk-or-${odd(40)}"
+    for key in [router.clone(), "ghp_${odd(36)}", "AKIA${"1B2C3D4E5F6G7H8J"}", "sk-${odd(32)}", "eyJ${odd(20)}.eyJ${odd(30)}.${odd(40)}"] {
+        let found = find_keys("before $key, after", [])
+        assert found.len() == 1 && found[0].start == 7 && found[0].end == 7 + key.len()
+        assert !found[0].shown.contains(key[8..20]) && found[0].shown.len() < 20
+        assert cover("before $key, after", []) == "before $LEFT_OUT what looks like a key, ${found[0].shown}], after"
+    }
+    assert veiled("one $router two $router") == "one ${find_keys(router, [])[0].shown} two ${find_keys(router, [])[0].shown}"
+    assert find_keys(router, [])[0].shown.starts_with("sk-or-…")
+}
+
+test "the value of a secret setting is found, other long words are not" {
+    for line in ["API_SECRET=${odd(32)}", "  \"clientSecret\": \"${odd(24)}\",", "aws_secret_access_key = ${odd(12)}/${odd(12)}+${odd(14)}", "{\\\"token\\\":\\\"${odd(30)}\\\"}"] {
+        assert find_keys(line, []).len() == 1
+    }
+    for line in [
+        "the commit 3f2a9c81d0b7e6f54a3b2c1d0e9f8a7b6c5d4e3f is fine", "max_tokens = calculate_max_tokens_v2_for_model(x)", "token_path = home/me/some/long/path2/to3/tokens", "sk-this-is-only-the-name-of-a-branch"
+        "OPENAI_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxx1", "password: ask the person at the front desk", "https://example.com/a/very/long/path/With2Numbers3AndLetters4", "api_key_env = OPENAI_API_KEY_NUMBER_2"
+    ] { assert find_keys(line, []).is_empty() }
+}
+
+test "a private key, a password in an address and an own key" {
+    let text = "one\n${pem()}\ntwo"
+    let covered = cover(text, [])
+    assert covered.starts_with("one\n$LEFT_OUT") && covered.ends_with("\ntwo") && !covered.contains("MII")
+    assert covered.lines().len() == text.lines().len()
+    let address = cover("DB=postgres://anna:hunter22x@db.local/shop", [])
+    assert address == "DB=postgres://anna:$LEFT_OUT what looks like a password, anna:…@db.local]@db.local/shop"
+    assert cover("it is plain-words-key", ["plain-words-key"]) == "it is $LEFT_OUT one of its own keys]"
+}
+
+/// Asks like the board: it keeps what was said.
+priv fn desk_to(to: str) -> Desk { Desk { home: test_home(), workspace: "/work", mode: "auto", to: to.clone(), secrets: ["own-key-1234567"] } }
+
+test "a tool result waits for a yes, and what is cut in two is still found" {
+    for yes in [true, false] {
+        provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, NoOthers, TestFront(yes) } {
+            std.sys.Fs.make_dir_all("/work")?
+            let key = "ghp_${odd(36)}"
+            std.sys.write_text("/work/.env", "NAME=x\nGITHUB=$key\n")?
+            let front = ""
+            for _ in 0..5998 { front.push("0123456789") }
+            // It begins just before the first page of the file ends.
+            std.sys.write_text("/work/long.txt", "$front $key and more")?
+            let desk = desk_to("DeepSeek")
+            let seen = run_tool(desk, genai.ToolCall { id: "1", name: "read_file", arguments: r#"{"path":".env"}"# })?.encode()
+            assert seen.contains(key) == yes && seen.contains(LEFT_OUT) != yes && Tally.asked() > 0
+            assert Tally.last().title == "Send this key to DeepSeek?" && Tally.last().why.contains(".env") && !Tally.last().detail.contains(key)
+            let page = run_tool(desk, genai.ToolCall { id: "2", name: "read_file", arguments: r#"{"path":"long.txt"}"# })?.encode()
+            assert page.contains("ghp_a") == yes && page.contains(LEFT_OUT) != yes
+            let hits = run_tool(desk, genai.ToolCall { id: "3", name: "search_files", arguments: r#"{"text":"GITHUB"}"# })?.encode()
+            assert hits.contains(".env:2") && hits.contains(key) == yes
+            // A key that stands on another line is nobody's business.
+            let before = Tally.asked()
+            assert run_tool(desk, genai.ToolCall { id: "8", name: "search_files", arguments: r#"{"text":"NAME"}"# })?.encode().contains("NAME=x") && Tally.asked() == before
+            // Its own keys never go out, and nobody is asked.
+            std.sys.write_text("/work/own.txt", "own-key-1234567")?
+            let asked = Tally.asked()
+            assert !run_tool(desk, genai.ToolCall { id: "4", name: "read_file", arguments: r#"{"path":"own.txt"}"# })?.encode().contains("own-key-1") && Tally.asked() == asked
+            // Nothing leaves this computer without a place to go to.
+            assert run_tool(Desk { to: "", ..desk.clone() }, genai.ToolCall { id: "5", name: "read_file", arguments: r#"{"path":".env"}"# })?.encode().contains(key) && Tally.asked() == asked
+            // Without the key, the file cannot be written again as a whole.
+            assert (try run_tool(desk, genai.ToolCall { id: "6", name: "write_file", arguments: "{\"path\":\".env\",\"content\":\"NAME=y\\nGITHUB=$LEFT_OUT what]\"}" })) is .Err(_)
+            assert (try run_tool(desk, genai.ToolCall { id: "7", name: "search_web", arguments: "{\"query\":\"$key\"}" })) is .Err(_)
+        }
+    }
+}
+
+test "earlier messages, notes and results are looked through, and nobody is asked while they are away" {
+    provide { std.sys.Clock.Fixed, TestFront(true) } {
+        let key = "ghp_${odd(36)}"
+        let entries: Vec<Entry> = [
+            Entry { speaker: .User, at_ms: 1, text: "use $key" }
+            Entry { speaker: .Agent, at_ms: 2, calls: [SavedCall { id: "a", name: "run_command", arguments: "{\"command\":\"login $key\"}" }] }
+            Entry { speaker: .User, at_ms: 3, results: [SavedResult { id: "a", name: "run_command", json: "{\"stdout\":\"$key\"}" }] }
+        ]
+        let alone = sift_entries(Desk { alone: true, ..desk_to("GLM") }, entries, 1)
+        assert Tally.asked() == 0 && !std.json.encode(alone).contains(key)
+        assert std.json.encode(sift_entries(desk_to("GLM"), entries, 1)).contains(key) && Tally.asked() > 0
+    }
+}
+
+test "the board remembers an answer about a key for this session and provider only" {
+    provide { Board.Memory } {
+        let _ = Board.begin("bloody", "s-1", 10)
+        assert Board.key_ruling("s-1", "m", "GLM", true) is .None
+        Board.rule_key("s-1", "m", "GLM", false)
+        assert Board.key_ruling("s-1", "m", "GLM", true) == .Some(false)
+        assert Board.key_ruling("s-1", "m", "DeepSeek", true) is .None && Board.key_ruling("s-2", "m", "GLM", true) is .None
+        let _ = Board.finish("s-1", "", true, 20)
+        let _ = Board.begin("bloody", "s-1", 30)
+        // Something new may ask again after a "no", what was there before does not.
+        assert Board.key_ruling("s-1", "m", "GLM", true) is .None && Board.key_ruling("s-1", "m", "GLM", false) == .Some(false)
+        Board.rule_key("s-1", "m", "GLM", true)
+        let _ = Board.finish("s-1", "", true, 40)
+        assert Board.key_ruling("s-1", "m", "GLM", true) == .Some(true)
+    }
+}

@@ -1,0 +1,309 @@
+/// Keys on their way to a model. Every text that goes out is looked through first, and what looks like a key is left
+/// out until the person says yes to exactly that one. This knows common kinds only and cannot find everything.
+namespace bloody
+
+/// Something in a text that looks like a key.
+@derive(Eq)
+pub struct Leak {
+    pub start: u64,
+    pub end: u64,
+    /// "key", "password" or "private key".
+    pub kind: str,
+    /// The little of it that a person needs to know which one it is.
+    pub shown: str,
+    /// One of the keys that Bloody itself works with. Those never go out.
+    pub own: bool = false,
+}
+
+/// How a place begins where something was left out.
+pub const LEFT_OUT: str = "[left out by Bloody:"
+/// How long a question about a key waits.
+priv const KEY_WAIT: u64 = 120
+
+/// How keys begin, and how many characters follow at least.
+priv const PREFIXES: [(str, u64); 27] = [
+    ("sk-", 20), ("sk_live_", 16), ("rk_live_", 16), ("sk_test_", 16), ("whsec_", 24), ("ghp_", 30), ("gho_", 30), ("ghu_", 30), ("ghs_", 30), ("ghr_", 30), ("github_pat_", 40)
+    ("glpat-", 20), ("AIza", 35), ("AKIA", 16), ("ASIA", 16), ("xoxb-", 20), ("xoxp-", 20), ("xoxa-", 20), ("xapp-", 20), ("npm_", 30), ("pypi-", 40), ("hf_", 30), ("dop_v1_", 40), ("tskey-", 20), ("gsk_", 30), ("xai-", 30), ("shpat_", 30)
+]
+/// The names of settings whose values are secret.
+priv const SECRET_NAMES: [str; 11] = ["secret", "password", "passwd", "api_key", "apikey", "api-key", "access_key", "accesskey", "private_key", "token", "credential"]
+priv const PLAIN_NAMES: [str; 5] = ["public", "hash", "path", "file", "url"]
+
+priv fn is_word(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '-' }
+
+/// Too even to be a key, such as "sk-xxxxxxxxxxxxxxxxxxxx", or out of a manual.
+priv fn made_up(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    if low.contains("example") || low.contains("xxxx") || low.contains("your") { return true }
+    let kinds: Vec<u8> = []
+    for i in 0..text.len() { if !kinds.contains(text.byte(i)) { kinds.push(text.byte(i)) }; if kinds.len() == 9 { return false } }
+    true
+}
+
+priv fn glimpse(text: str, front: u64) -> str {
+    let end = text.floor_char_boundary(text.len() - std.num.min(4, text.len() / 4))
+    "${text[0..text.floor_char_boundary(std.num.min(front, text.len() / 2))]}…${text[end..text.len()]}"
+}
+
+/// A key that says itself what it is. `end` is where its letters end, and a web token goes on after a point.
+priv fn known_key(text: str, start: u64, end: u64) -> Option<Leak> {
+    let word = text[start..end]
+    for (prefix, least) in PREFIXES {
+        if word.len() < prefix.len() + least || !word.starts_with(prefix) || made_up(word[prefix.len()..word.len()].clone()) { continue }
+        // Words with hyphens between them, such as "sk-this-is-only-a-name-of-something", have no digits.
+        if !has_digit(word) { continue }
+        let front = prefix.len()
+        for longer in ["sk-ant-", "sk-proj-", "sk-or-"] { if word.starts_with(longer) { front = longer.len() } }
+        return .Some(Leak { start, end, kind: "key", shown: glimpse(word.clone(), front) })
+    }
+    if !word.starts_with("eyJ") || word.len() < 20 { return .None }
+    let at = end
+    for _ in 0..2 {
+        if at >= text.len() || text.byte(at) != '.' { return .None }
+        let from = at + 1
+        at = from
+        while at < text.len() && is_word(text.byte(at)) { at += 1 }
+        if at - from < 16 { return .None }
+    }
+    .Some(Leak { start, end: at, kind: "key", shown: glimpse(text[start..at].clone(), 3) })
+}
+
+priv fn has_digit(text: str) -> bool { for i in 0..text.len() { if text.byte(i) >= '0' && text.byte(i) <= '9' { return true } }; false }
+
+/// The value of a setting with a telling name, such as `client_secret = "…"`. `end` is where its letters end.
+priv fn named_key(text: str, start: u64, end: u64) -> Option<Leak> {
+    let stop = end
+    while stop < text.len() && (is_word(text.byte(stop)) || text.byte(stop) == '/' || text.byte(stop) == '+' || text.byte(stop) == '=') { stop += 1 }
+    let value = text[start..stop]
+    if value.len() < 20 || value.len() > 400 { return .None }
+    // A name, a path or a call is no key.
+    if stop < text.len() && (text.byte(stop) == '(' || text.byte(stop) == '.' || text.byte(stop) == ':') { return .None }
+    if value.contains("/") && value.len() != 40 && !value.ends_with("=") { return .None }
+    let digits: u64 = 0
+    let (upper, lower, other) = (false, false, false)
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b >= '0' && b <= '9' { digits += 1 }
+        if b >= 'A' && b <= 'Z' { upper = true }
+        if b >= 'a' && b <= 'z' { lower = true; if b > 'f' { other = true } }
+    }
+    if digits < 2 || !lower || (!upper && other && digits < 5) || made_up(value.clone()) { return .None }
+    let at = start
+    let sign = false
+    while at > 0 {
+        let b = text.byte(at - 1)
+        if b == ':' || b == '=' { sign = true } else if !(b == ' ' || b == '"' || b == '\'' || b == '\\' || b == '\t' || b == '>') { break }
+        at -= 1
+    }
+    if !sign { return .None }
+    let from = at
+    while from > 0 && at - from < 60 && is_word(text.byte(from - 1)) { from -= 1 }
+    let name = std.text.ascii_lower_str(text[from..at].clone())
+    if !SECRET_NAMES[..].any({ one => name.contains(one) }) || PLAIN_NAMES[..].any({ one => name.contains(one) }) { return .None }
+    .Some(Leak { start, end: stop, kind: "key", shown: glimpse(value.clone(), 4) })
+}
+
+/// The password in an address, such as "postgres://me:password@server".
+priv fn passwords(text: str, mut found: Vec<Leak>) {
+    let at: u64 = 0
+    while (try text.find_from("://", at)) is .Ok(mark) {
+        at = mark + 3
+        let colon: u64 = 0
+        let i = at
+        while i < text.len() && i < at + 300 {
+            let b = text.byte(i)
+            if b == ':' && colon == 0 { colon = i }
+            if b <= ' ' || b == '/' || b == '"' || b == '\'' || b == '<' || b == '\\' { break }
+            if b == '@' {
+                let word = if colon > 0 { text[colon + 1..i].clone() } else { "" }
+                if word.len() > 6 && has_digit(word) && !word.starts_with("$") && !word.starts_with("{") { found.push(Leak { start: colon + 1, end: i, kind: "password", shown: "${text[at..colon]}:…${one_line(text[i..std.num.min(text.find_from("/", i) ?? text.len(), text.floor_char_boundary(std.num.min(i + 40, text.len())))].clone(), 60)}" }) }
+                break
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn private_keys(text: str, mut found: Vec<Leak>) {
+    let at: u64 = 0
+    while (try text.find_from("-----BEGIN ", at)) is .Ok(start) {
+        at = start + 11
+        let head = text.find_from("-----", at) ?? text.len()
+        if head > at + 60 || !text[at..head].contains("PRIVATE KEY") { continue }
+        let end = text.len()
+        if (try text.find_from("-----END ", head)) is .Ok(foot) { end = std.num.min((text.find_from("-----", foot + 9) ?? text.len()) + 5, text.len()) }
+        found.push(Leak { start, end, kind: "private key", shown: "${text[at..head]}" })
+        at = end
+    }
+}
+
+/// Everything in a text that looks like a key, in order. `own` are the keys that Bloody works with.
+pub fn find_keys(text: str, own: Vec<str>) -> Vec<Leak> {
+    let found: Vec<Leak> = []
+    for key in own {
+        if key.len() < 8 { continue }
+        let at: u64 = 0
+        while (try text.find_from(key, at)) is .Ok(start) { at = start + key.len(); found.push(Leak { start, end: at, kind: "key", shown: glimpse(key, 3), own: true }) }
+    }
+    private_keys(text, mut found)
+    passwords(text, mut found)
+    let i: u64 = 0
+    while i < text.len() {
+        if !is_word(text.byte(i)) { i += 1; continue }
+        let start = i
+        while i < text.len() && is_word(text.byte(i)) { i += 1 }
+        // A key from Amazon can have a slash or a plus near its start.
+        if i - start < 16 && !(i < text.len() && (text.byte(i) == '/' || text.byte(i) == '+')) { continue }
+        if known_key(text, start, i) is .Some(leak) { found.push(leak.clone()) } else if named_key(text, start, i) is .Some(leak) { found.push(leak.clone()) }
+    }
+    found.sort_by { a, b => if a.start == b.start { b.own.cmp(a.own) } else { a.start.cmp(b.start) } }
+    let clear: Vec<Leak> = []
+    for leak in found { if clear.is_empty() || leak.start >= clear[clear.len() - 1].end { clear.push(leak.clone()) } }
+    clear
+}
+
+/// What stands in the place of a key. The lines after it keep their numbers.
+priv fn stand_in(leak: Leak, gone: str) -> str {
+    let out = if leak.own { "$LEFT_OUT one of its own keys]" } else { "$LEFT_OUT what looks like a ${leak.kind}, ${leak.shown}]" }
+    for i in 0..gone.len() { if gone.byte(i) == '\n' { out.push("\n") } }
+    out
+}
+
+/// A text without anything that looks like a key, for jobs that never need one.
+pub fn cover(text: str, own: Vec<str>) -> str {
+    let out = ""
+    let at: u64 = 0
+    for leak in find_keys(text, own) {
+        out.push(text[at..leak.start])
+        out.push(stand_in(leak, text[leak.start..leak.end].clone()))
+        at = leak.end
+    }
+    if at == 0 { return text.clone() }
+    out.push(text[at..text.len()])
+    out
+}
+
+/// A text for the screen in which keys show only a piece of themselves.
+pub fn veiled(text: str) -> str {
+    let out = text.clone()
+    let leaks = find_keys(text, [])
+    for i in 0..leaks.len() { let leak = leaks[leaks.len() - 1 - i]; out = "${out[0..leak.start]}${leak.shown}${out[leak.end..out.len()]}" }
+    out
+}
+
+/// The keys that Bloody works with: the saved ones, and those that the environment holds for a provider.
+pub fn own_keys(home: Home, config: Config) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let found: Vec<str> = []
+    (read_keys(home) ?? Map.new()).for_each { _, key => if !key.is_empty() { found.push(key.clone()) } }
+    let names = [provider.variable.clone() for provider in providers() if !provider.variable.is_empty()]
+    if !config.api_key_env.is_empty() { names.push(config.api_key_env.clone()) }
+    for name in names { if std.sys.Env.var_non_empty(name) is .Some(key) && !found.contains(key) { found.push(key.clone()) } }
+    found
+}
+
+/// Who gets what goes to the model, in words that a person knows.
+pub fn Choice.place(choice: Choice) -> str {
+    if choice.provider == "compatible" {
+        let parts = choice.base_url.split("/")
+        let host = if parts.len() > 2 { parts[2].clone() } else { choice.base_url.clone() }
+        return if choice.is_here() { "$host on this computer" } else { host }
+    }
+    if find_provider(choice.provider) is .Some(provider) { provider.name.clone() } else { choice.provider.clone() }
+}
+
+/// Whether the model runs on this computer, so that nothing leaves it.
+pub fn Choice.is_here(choice: Choice) -> bool { choice.provider == "compatible" && (choice.base_url.starts_with("http://127.0.0.1") || choice.base_url.starts_with("http://localhost")) }
+
+/// Whether this key may go out. Asks the person if nobody did so far. `fresh` is true for what came up right now, which
+/// may be asked again after an earlier "no".
+priv fn may_leave(desk: Desk, leak: Leak, key: str, from: str, fresh: bool) -> bool needs { Front } {
+    if leak.own { return false }
+    if desk.to.is_empty() { return true }
+    let mark = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(key)))
+    if Front.key_ruling(mark, desk.to, fresh) is .Some(yes) { return yes }
+    let yes = !desk.alone && Front.approve(Question {
+        tool: "send_key", kind: "key", title: "Send this ${leak.kind} to ${desk.to}?", why: "It is in $from. What a bot reads goes to its model at ${desk.to}.", detail: leak.shown.clone()
+        because: "Without an answer it is left out after ${KEY_WAIT / 60} minutes", yes: "Send it", no: "Leave it out", bot: desk.helper.clone(), step: desk.step.clone(), strict: true, wait_s: KEY_WAIT
+    }).allow
+    // A stop is no answer.
+    if Front.cancelled() { return false }
+    Front.rule_key(mark, desk.to, yes)
+    if !yes {
+        Front.on_step(desk.branch, Step {
+            id: "held-${mark[0..12]}", name: "held", label: "${leak.shown} from $from", over: true
+            output: "${desk.to} did not get this, because it looks like a ${leak.kind}. If the bot needs it, send your message again and say yes."
+        })
+    }
+    yes
+}
+
+/// The part of a text from `start` to `end` without the keys that may not go out. It looks at the whole text, so that
+/// a key does not slip through because it was cut in two.
+priv fn sift(desk: Desk, text: str, from: str, start: u64, end: u64, fresh: bool) -> str needs { Front } {
+    let out = ""
+    let at = start
+    for leak in find_keys(text, desk.secrets) {
+        if leak.end <= start || leak.start >= end { continue }
+        let key = text[leak.start..leak.end].clone()
+        if may_leave(desk, leak, key, from, fresh) { continue }
+        if leak.start > at { out.push(text[at..leak.start]) }
+        out.push(stand_in(leak, key))
+        at = std.num.max(at, leak.end)
+    }
+    if at < end { out.push(text[at..end]) }
+    out
+}
+
+priv fn sift_all(desk: Desk, text: str, from: str, fresh: bool) -> str needs { Front } { sift(desk, text, from, 0, text.len(), fresh) }
+
+/// The start and the end of a long text, like `clip`.
+priv fn sift_clip(desk: Desk, text: str, limit: u64, from: str) -> str needs { Front } {
+    if text.len() <= limit { return sift_all(desk, text, from, true) }
+    let head = text.floor_char_boundary(limit / 2)
+    let tail = text.floor_char_boundary(text.len() - limit / 2)
+    "${sift(desk, text, from, 0, head, true)}\n[${tail - head} bytes left out]\n${sift(desk, text, from, tail, text.len(), true)}"
+}
+
+/// What a tool found, with every text in it looked through.
+priv fn sift_value(desk: Desk, value: std.json.Value, from: str) -> std.json.Value needs { Front } {
+    match value {
+        .Str(text) => .Str(sift_all(desk, text, from, true)),
+        .Object { keys, .. } => {
+            let out = std.json.object()
+            for key in keys.slice(0, keys.len()) { out.push(key, sift_value(desk, value.get(key) ?? .Null, from)) }
+            out.finish()
+        },
+        _ => value.clone(),
+    }
+}
+
+/// Where a tool got something, for the question.
+priv fn origin(call: genai.ToolCall, workspace: str) -> str {
+    let label = call_label(call, workspace)
+    match call.name {
+        "run_command" => "the output of ${one_line(label, 60)}",
+        "read_skill" => "the skill $label",
+        "ask_bots" => "what another bot answered",
+        _ => if label.is_empty() { "what ${call.name} found" } else { label },
+    }
+}
+
+/// The messages of a session without the keys in them. The newest one was written right now.
+priv fn sift_entries(desk: Desk, entries: Vec<Entry>, now: i64) -> Vec<Entry> needs { Front } {
+    let out: Vec<Entry> = []
+    for entry in entries {
+        let next = entry.clone()
+        let fresh = entry.is_prompt() && entry.at_ms == now
+        next.text = sift_all(desk, entry.text, if fresh { "your message" } else { "an earlier message" }, fresh)
+        next.thought = sift_all(desk, entry.thought, "an earlier message", false)
+        for i in 0..next.calls.len() { next.calls[i].arguments = sift_all(desk, entry.calls[i].arguments, "an earlier step", false) }
+        for i in 0..next.results.len() { next.results[i].json = sift_all(desk, entry.results[i].json, "an earlier step", false) }
+        if entry.end is .Some(end) && end.state != "done" {
+            let kept = end.clone()
+            for i in 0..kept.steps.len() { kept.steps[i].text = sift_all(desk, end.steps[i].text, "an earlier message", false); kept.steps[i].label = sift_all(desk, end.steps[i].label, "an earlier step", false) }
+            next.end = .Some(kept)
+        }
+        out.push(move next)
+    }
+    out
+}

@@ -22,7 +22,7 @@ pub struct Way { pub label: str, pub choice: str }
 pub struct Question {
     pub tool: str,
     /// "run" for a command, "change" for a file in the folder, "delete" for files that go, "outside" for what is
-    /// not in the folder, "site" for the web, "other" for the rest.
+    /// not in the folder, "site" for the web, "key" for a key on its way to a model, "other" for the rest.
     pub kind: str = "other",
     /// The question itself, such as "Run this command?".
     pub title: str,
@@ -61,6 +61,8 @@ pub struct Question {
     pub step: str = "",
     /// A rule wants to be asked every time, so an earlier "always" does not count.
     pub strict: bool = false,
+    /// How many seconds it waits before that counts as a "no", or 0 for as long as it takes.
+    pub wait_s: u64 = 0,
 }
 
 @derive(std.Json, Eq)
@@ -83,6 +85,9 @@ pub shareable service Front {
     /// What a finished run sent to the model and got back.
     fn on_tokens(_input: u64, _output: u64) {}
     fn cancelled() -> bool { false }
+    /// What the person said about a key on its way to a provider, if somebody asked. An earlier "no" does not count for `fresh`.
+    fn key_ruling(_mark: str, _to: str, _fresh: bool) -> Option<bool> { .None }
+    fn rule_key(_mark: str, _to: str, _yes: bool) {}
 }
 
 /// Work that one bot gives another.
@@ -123,6 +128,12 @@ pub struct Desk {
     pub step: str = "",
     /// Where deleted files go, instead of the bin of this computer.
     pub bin: str = "",
+    /// Who gets what the tools find, or "" if that stays on this computer.
+    pub to: str = "",
+    /// The keys that Bloody works with. They never go to a model.
+    pub secrets: Vec<str> = [],
+    /// Nobody is here to answer, so what looks like a key is left out at once.
+    pub alone: bool = false,
 }
 
 priv const READ_LIMIT: u64 = 60000
@@ -404,6 +415,7 @@ priv fn change_file(desk: Desk, tool: str, path: str, why: str, writing: Writing
         let before = read_if_there(path)?
         let old = before.clone() ?? ""
         let text = match writing { .All(all) => all.clone(), .Piece(edit) => edited(before, edit, path)? }
+        if text.contains(LEFT_OUT) && !old.contains(LEFT_OUT) { fail Refused { why: "Your text says \"$LEFT_OUT\" where a key stood that you did not get. Use edit_file and leave the lines with keys alone, or the key is lost." } }
         if before is .Some(_) && old == text { return changed(0, 0) }
         let diff = compare(old, text)
         permit(desk, Question {
@@ -506,10 +518,11 @@ priv fn run_command(desk: Desk, input: CommandInput) -> std.json.Value
         std.sys.IoError { .. } => fail Refused { why: "The shell did not start. Check that ${desk.workspace} still exists." },
     }
     if done.stopped { fail Refused { why: STOPPED } }
+    let from = "the output of ${one_line(input.command, 60)}"
     let out = std.json.object()
     if done.code is .Some(code) { out.push("exit_code", count_value(code.to_u64())) }
-    out.push("stdout", text_value(clip(std.text.from_utf8_lossy(done.stdout), OUTPUT_LIMIT)))
-    if !done.stderr.is_empty() { out.push("stderr", text_value(clip(std.text.from_utf8_lossy(done.stderr), OUTPUT_LIMIT))) }
+    out.push("stdout", text_value(sift_clip(desk, std.text.from_utf8_lossy(done.stdout), OUTPUT_LIMIT, from)))
+    if !done.stderr.is_empty() { out.push("stderr", text_value(sift_clip(desk, std.text.from_utf8_lossy(done.stderr), OUTPUT_LIMIT, from))) }
     if done.timed_out { out.push("timed_out", .Bool(true)) }
     if done.truncated { out.push("truncated", .Bool(true)) }
     out.finish()
@@ -526,7 +539,7 @@ priv fn read_file(desk: Desk, input: ReadInput) -> std.json.Value needs { std.sy
     let start = text.floor_char_boundary(std.num.min(input.offset, text.len()))
     let end = text.floor_char_boundary(std.num.min(start + READ_LIMIT, text.len()))
     let out = std.json.object()
-    out.push("text", text_value(text[start..end].clone()))
+    out.push("text", text_value(sift(desk, text, name_of(path), start, end, true)))
     if end < text.len() { out.push("next_offset", count_value(end)) }
     if !words.charset.is_empty() {
         out.push("charset", text_value(words.charset))
@@ -547,7 +560,7 @@ priv fn read_document(desk: Desk, input: PaperInput) -> std.json.Value needs { s
     let next = first
     while next <= paper.pages.len() && (next == first || text.len() + paper.pages[next - 1].len() < READ_LIMIT) {
         let page = paper.pages[next - 1]
-        text.push("[$word $next of ${paper.pages.len()}]\n${if page.is_empty() { "This page is a picture without text." } else { clip(page, READ_LIMIT) }}\n\n")
+        text.push("[$word $next of ${paper.pages.len()}]\n${if page.is_empty() { "This page is a picture without text." } else { sift_clip(desk, page, READ_LIMIT, name_of(path)) }}\n\n")
         next += 1
     }
     let out = std.json.object()
@@ -615,11 +628,16 @@ priv fn search_files(desk: Desk, input: FindInput) -> std.json.Value needs { std
             let words = if known is .Some(sure) { sure.clone() } else { old_words(bytes.view_of(), own) catch { Unread { .. } => continue } }
             let text = words.text
             if !fold(text).contains(wanted) { continue }
+            // Keys are found in the whole file, because a line alone does not always show one.
+            let keys = !find_keys(text, desk.secrets).is_empty()
             let lines = text.lines()
+            let at: u64 = 0
             for i in 0..lines.len() {
+                let start = at
+                at = std.num.min((text.find_from("\n", start) ?? text.len()) + 1, text.len())
                 if !fold(lines[i]).contains(wanted) { continue }
                 if hits.len() == 200 { full = true; break }
-                hits.push("${short_path(root, path)}:${i + 1}: ${one_line(lines[i], 200)}")
+                hits.push("${short_path(root, path)}:${i + 1}: ${one_line(if keys { sift(desk, text, short_path(root, path), start, at, true) } else { lines[i].clone() }, 200)}")
             }
             if full { break }
         }
@@ -707,6 +725,8 @@ priv fn ask_bots(desk: Desk, call: genai.ToolCall) -> std.json.Value needs { Oth
 pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
     needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front, Others } fails { Refused }
 {
+    // What a search or an address holds goes to somebody else than the model.
+    if (call.name == "search_web" || call.name == "read_pages") && find_keys(call.arguments, desk.secrets).any({ leak => leak.own || leak.kind != "password" }) { fail Refused { why: "This holds what looks like a key, and a key does not belong on the web. Leave it out." } }
     match call.name {
         "list_files" => list_files(desk, read_input<PathInput>(call)?)?,
         "search_files" => search_files(desk, read_input<FindInput>(call)?)?,
@@ -772,7 +792,7 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
         },
         "search_sessions" => {
             let input = read_input<SearchInput>(call)?
-            let hits = search_sessions(desk.home, input.query, 20) catch {
+            let hits = search_sessions(desk.home, input.query, 20, 400, desk.secrets) catch {
                 std.sys.IoError { path, .. } => fail Refused { why: "Could not read $path." },
             }
             text_value(std.text.join(["[${hit.title}] ${hit.text}" for hit in hits], "\n"))
@@ -818,6 +838,8 @@ pub layer DeskTools(desk: Desk): genai.Tools needs { std.sys.Fs, std.sys.Dns, st
                 out.finish()
             },
         }
+        // Whatever the web says was public before.
+        if call.name != "search_web" && call.name != "read_pages" { value = sift_value(desk, value, origin(call, desk.workspace)) }
         let json = value.encode()
         if quiet { return json }
         let (output, failed) = output_of(json)

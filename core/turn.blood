@@ -168,6 +168,9 @@ priv fn agent_options(home: Home, config: Config, session: str, system: str, oth
     genai.AgentOptions { options, max_steps: config.max_steps, recover_invalid_tools: true }
 }
 
+/// Who gets the conversation, or "" for a model on this computer.
+priv fn leaves_for(config: Config) -> str { let choice = config.choice(); if choice.is_here() { "" } else { choice.place() } }
+
 /// Saves the message, runs the agent until it answers, then saves what it did.
 priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> Answer
     needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Front, Others, genai.Observer, genai.StreamTransport }
@@ -180,7 +183,14 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
     append_entries(home, turn.session, [asked.clone()])?
     let compatible = model.provider is .Compatible { .. }
     let whole = make_room(home, config, model, turn.session)?
-    let entries = unfolded(whole, config.history_chars)
+    let given: Vec<str> = []
+    for entry in whole { for file in entry.files { given.push(file.path.clone()) } }
+    let desk = Desk {
+        home: home.clone(), workspace: turn.workspace.clone(), mode: config.approvals.clone(), given
+        session: turn.session.clone(), base: home.clone(), turn: asked.at_ms
+        to: leaves_for(config), secrets: own_keys(home, config), alone: turn.by_itself
+    }
+    let entries = sift_entries(desk, unfolded(whole, config.history_chars), asked.at_ms)
     let history = to_messages(entries, compatible)
     add_pictures(home, entries, mut history)
     if turn.by_itself {
@@ -190,13 +200,8 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
     }
     let bot = load_bot(home) ?? Bot { name: "Bloody" }
     let others = [other.clone() for other in list_bots(home) if other.id != bot.id]
-    let system = system_prompt(home, bot, turn.workspace, local_now(), others)?
-    let given: Vec<str> = []
-    for entry in whole { for file in entry.files { given.push(file.path.clone()) } }
-    let desk = Desk {
-        home: home.clone(), workspace: turn.workspace.clone(), mode: config.approvals.clone(), given
-        session: turn.session.clone(), base: home.clone(), turn: asked.at_ms
-    }
+    let system = sift_all(desk, system_prompt(home, bot, turn.workspace, local_now(), others)?, "your notes and instructions", false)
+    if Front.cancelled() { fail .Cancelled }
     let run = provide { DeskTools(desk), Watch } { genai.stream_agent(model, history, agent_options(home, config, turn.session, system, true))? }
     Front.on_tokens(run.input_tokens, run.output_tokens)
     check_run(run)?
@@ -261,9 +266,10 @@ priv fn help_once(home: Home, desk: Desk, id: str, errand: Errand) -> str
         let inner = Desk {
             home: own, workspace: desk.workspace.clone(), mode: stricter(desk.mode, config.approvals), given: desk.given.clone()
             session: desk.session.clone(), base: desk.base.clone(), turn: desk.turn, branch: id.clone(), helper: bot.id.clone()
+            to: leaves_for(config), secrets: own_keys(own, config), alone: desk.alone
         }
-        let ask: Vec<genai.Message> = [genai.Message { role: .User, text: errand.task.clone() }]
-        let options = agent_options(home, config, desk.session, system, false)
+        let ask: Vec<genai.Message> = [genai.Message { role: .User, text: sift_all(inner, errand.task, "the task for ${bot.name}", true) }]
+        let options = agent_options(home, config, desk.session, sift_all(inner, system, "your notes and instructions", false), false)
         let run = provide { Relay(id.clone()), NoOthers } { provide { genai.StreamCurl, DeskTools(inner), Watch } { genai.stream_agent(model, ask, options)? } }
         Front.on_tokens(run.input_tokens, run.output_tokens)
         check_run(run)?
@@ -293,7 +299,8 @@ priv fn small_config(config: Config) -> Option<Config> {
 /// Asks a small model for the name of a session. "" if it does not work out.
 pub fn think_title(home: Home, asked: str, answered: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let .Some(config) = small_config(Config.load(home) ?? Config {}) else { return "" }
-    let prompt = "Name this conversation in 2 to 6 plain words, like the subject of a mail. Answer with the name only, without quotes or a period, in the language of the person.\n\nPerson: ${one_line(asked, 1500)}\n\nAnswer: ${one_line(answered, 1500)}"
+    let own = own_keys(home, config)
+    let prompt = "Name this conversation in 2 to 6 plain words, like the subject of a mail. Answer with the name only, without quotes or a period, in the language of the person.\n\nPerson: ${one_line(cover(asked, own), 1500)}\n\nAnswer: ${one_line(cover(answered, own), 1500)}"
     let said = try {
         let model = config.model(home)?
         provide { genai.Curl } { genai.chat(model, [genai.Message { role: .User, text: prompt }], genai.Options { max_tokens: 2000, headers: provider_headers(config.provider, "titles") })?.text }

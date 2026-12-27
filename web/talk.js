@@ -195,7 +195,7 @@ export function passages(all, lead, acts) {
   });
 }
 
-const TOOL = { run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note" };
+const TOOL = { run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note", held: "shield" };
 
 function did(one) {
   const no = one.state === "declined", more = no ? "" : one.output.trim(), there = !more && one.path && S.talk?.changed.some((file) => file.path === one.path), open = more && S.unfolded.has(one.id), live = one.state === "live" || one.state === "asks", bad = one.state === "failed";
@@ -322,7 +322,7 @@ function askCard(ask) {
   // To try one is a step on the way, and the others are for those who look for them.
   const ways = q.ways.map((way) => button({ key: way.choice, class: way.choice === "one" ? "big" : "always", onclick: () => decide(ask.id, way.choice) }, way.label));
   const always = offers && button({ class: "always", onclick: (event) => openMenu(event, { kind: "always", ask }) }, "Always allow", icon("down", 13));
-  const instead = h("form.instead", { onsubmit: (event) => { event.preventDefault(); if (S.instead.trim()) decide(ask.id, "no"); } }, h("input", { id: "instead", value: S.instead, placeholder: q.other || "Or say what to do instead", "aria-label": "Say what to do instead", autocomplete: "off", enterkeyhint: "send", oninput: (event) => { S.instead = event.target.value; render(); } }), S.instead.trim() ? button({ class: "small main", onclick: () => decide(ask.id, "no") }, "Tell it") : !narrow && h("kbd", {}, "Enter"));
+  const instead = q.kind !== "key" && h("form.instead", { onsubmit: (event) => { event.preventDefault(); if (S.instead.trim()) decide(ask.id, "no"); } }, h("input", { id: "instead", value: S.instead, placeholder: q.other || "Or say what to do instead", "aria-label": "Say what to do instead", autocomplete: "off", enterkeyhint: "send", oninput: (event) => { S.instead = event.target.value; render(); } }), S.instead.trim() ? button({ class: "small main", onclick: () => decide(ask.id, "no") }, "Tell it") : !narrow && h("kbd", {}, "Enter"));
   return h("section.ask", { key: `ask-${ask.id}`, "aria-label": q.title }, !q.bot && h("i.thread"), h("div.asker", {}, face(who.shape, narrow ? 48 : 36, "asks")),
     h("h2", {}, h("span.grow", {}, q.bot ? `${who.name}: ${q.title}` : q.title), S.talk.asks.length > 1 && h("small", {}, `1 of ${S.talk.asks.length}`)), q.why && h("p", {}, q.why),
     q.items.length ? itemList(q) : q.detail && !diff && h("pre", {}, q.detail), inside && diffView(q.diff),
