@@ -22,6 +22,7 @@
 //   use: TOOL {"a":1}       calls any tool, such as one of a connected program
 //   look for a tool: WORDS  searches the tools, and calls the first one that it finds
 //   free up space ...       looks around, then wants to delete three folders
+//   bill: FILE              makes an invoice from a table of hours, at the price that its skill bill-hours says
 //   show: FILE & FILE       shows pictures in its answer
 //   Look ...                says which pictures came along, and how large they are
 //   where: FILE & FILE      asks for the time and the place of photos
@@ -181,6 +182,15 @@ const plan = (messages) => {
     if ((found = /^pages: (.+)/s.exec(text))) return { calls: [call("read_pages", { addresses: found[1].split(" & "), why: "These say it at first hand." })] };
     if ((found = /^offer (\S+)/.exec(text))) return { calls: [call("offer_skill", { name: found[1], description: "When a release is due.", body: "1. Read `CHANGELOG.md` and the commits since the last tag.\n2. Group them: **New**, **Better**, **Fixed**.\n3. Write one line for each, in plain words.\n4. Leave out what nobody can see.\n5. Show the text before you publish anything.\n6. Wait for a yes.\n7. Publish it." })] };
     if ((found = /^remember (.+)/s.exec(text))) return { calls: [call("remember", { book: "user", text: found[1] })] };
+  }
+  const bill = /^bill: (\S+)/.exec(text);
+  if (bill) {
+    if (done === 0) return { calls: [call("read_skill", { name: "bill-hours" })] };
+    if (done === 1) return { calls: [call("read_file", { path: bill[1] })] };
+    const price = Number(/(\d+) euros/.exec(results[0])?.[1] ?? 50), rows = (JSON.parse(results[1]).text ?? "").trim().split("\n").slice(1).map((line) => line.split(","));
+    if (done === 2) return { calls: [call("write_file", { path: bill[1].replace(/[^/]*$/, "invoice.csv"), content: ["Work,Hours,Amount", ...rows.map(([what, hours]) => `${what},${hours},${hours * price}`)].join("\n") + "\n", why: "The invoice, one line for each kind of work." })] };
+    if (done === 3 && /mail/.test(text)) return { calls: [call("mail_draft", { to: "anna@example.com", subject: "Invoice for November", text: "Hello Anna,\n\nhere is the invoice for November.", why: "Ready to send with the invoice." })] };
+    return { say: `The invoice is in \`invoice.csv\`, at ${price} euros an hour.` };
   }
   if (/^look for a tool: /.test(text) && done === 1) { const [first] = JSON.parse(results[0]).tools ?? []; return first ? { calls: [call(first.name, {})] } : { say: "There is no such tool." }; }
   if (/^(read|mail): /.test(text) && results.length) return { say: results.map((one) => { try { const { text, link_to_a_page } = JSON.parse(one); return `${link_to_a_page ?? ""} begins with: ${text.slice(0, 200).replace(/\s+/g, " ")}`; } catch { return one.slice(0, 300); } }).join("\n\n") };

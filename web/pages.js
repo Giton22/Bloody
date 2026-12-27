@@ -5,6 +5,7 @@ import { inbox, inboxRow } from "/inbox.js";
 import { DAYS, HUB, TABS, askFolder, browserOf, chosen, countModels, folderDialog, callsOf, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { goTools, serverCards, sourceCard, toolsLine } from "/servers.js";
 import { copiesPage, moverLine } from "/copies.js";
+import { skillPage } from "/trials.js";
 import { boxes, mailCard, mailLevel, mailRest } from "/mail.js";
 import { shownDialog } from "/shown.js";
 import { approvalsName, approvalsNote, chip, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
@@ -232,8 +233,8 @@ function memory() {
   const user = notes("user", S.settings.user_notes, "Nothing yet. For example: Prefers short answers"), work = notes("work", S.settings.work_notes, "Nothing yet. For example: The app uses PostgreSQL 18");
   return [title("Shared memory", "What every bot knows about you. Each bot also has its own memory, on its page."), label("About you", word("Add", "plus", () => user.open())), user.card, label("About your work", word("Add", "plus", () => work.open())), work.card, moverLine(word, () => goSettings("copies")), h("p.hint", {}, `Plain text in ${S.settings.home}/memory`)];
 }
-const skills = () => [title("Skills", "Ways to do something that worked before. A bot reads one when a task fits, and saves new ones itself."),
-  h("div.card", {}, S.settings.skills.length ? S.settings.skills.map((skill) => h("div.setting", { key: skill.name }, h("div.about", {}, h("b", {}, skill.name), h("span", {}, skill.description)))) : h("p.none", {}, "None yet. Ask a bot to save how it did something")), h("p.hint", {}, `A folder with a SKILL.md in ${S.settings.home}/skills is a skill`), moverLine(word, () => goSettings("copies"))];
+const skills = () => S.route.part ? skillPage(title, label, word, !phone()) : [title("Skills", "Ways to do something that worked before. A bot reads one when a task fits, and saves new ones itself."),
+  h("div.card", {}, S.settings.skills.length ? S.settings.skills.map((skill) => button({ class: "setting open", key: skill.name, onclick: () => go(`/settings/skills/${skill.name}`) }, h("span.about", {}, h("b", {}, skill.name), h("span", {}, skill.description), phone() && skill.tried && h("span", { class: "tried-line" }, skill.tried)), !phone() && skill.tried && h("small", {}, skill.tried), icon("right", 15))) : h("p.none", {}, "None yet. Ask a bot to save how it did something")), h("p.hint", {}, `A folder with a SKILL.md in ${S.settings.home}/skills is a skill`), moverLine(word, () => goSettings("copies"))];
 
 const FALLS = '<path d="M0 0V10H4V22a6 6 0 0 0 12 0V10H24V34a6 6 0 0 0 12 0V10H44V18a6 6 0 0 0 12 0V10H64V42a6 6 0 0 0 12 0V10H84V28a6 6 0 0 0 12 0V10H104V36a6 6 0 0 0 12 0V10H120V0Z"/>';
 const mini = (theme) => h("div.mini", { "data-theme": theme }, h("div.mini-side", {}, h("svg", { width: 12, height: 12, viewBox: "0 0 24 24", html: '<path d="M9 0h6v9.2a7.5 7.5 0 1 1-6 0z"/>' }), h("i"), h("i"), h("i")), h("div.mini-page", {}, h("svg", { viewBox: "0 0 120 50", preserveAspectRatio: "none", html: FALLS }), h("i")));
@@ -269,10 +270,11 @@ const PAGES = { models, permissions, connections, memory, skills, look, web, cop
 function settings() {
   const { tab } = S.route, ready = S.settings && S.account, inner = ready && tab ? (PAGES[tab] ?? models)() : undefined;
   if (phone()) {
+    if (tab === "skills" && S.route.part) return subPage(S.route.part, undefined, h("div.settings-inner", { key: S.route.part }, inner));
     if (tab) return subPage(TABS.find(([id]) => id === tab)?.[2] ?? "Settings", undefined, h("div.settings-inner", { key: tab }, inner));
     return h("div.sub", { key: "settings" }, h("header.head", {}, iconButton("left", "Back", () => go("/"), 20), h("b", {}, "Settings")), h("div.scroll", {}, h("div.card", {}, TABS.map(([id, sign, text]) => button({ class: "choice", onclick: () => goSettings(id) }, icon(sign, 18), h("b.grow", {}, text), icon("right", 15))))));
   }
-  return h("div.settings", { key: "settings" }, h("nav", { "aria-label": "Settings" }, h("h1", {}, !docked() && iconButton("side", "Show the sidebar, Ctrl B", showSide), "Settings"), TABS.map(([id, sign, text]) => button({ class: id === tab ? "on" : "", "aria-current": id === tab ? "page" : undefined, onclick: () => goSettings(id) }, icon(sign, 16), text))), h("div.scroll", { key: tab }, h("div.settings-inner", {}, inner)));
+  return h("div.settings", { key: "settings" }, h("nav", { "aria-label": "Settings" }, h("h1", {}, !docked() && iconButton("side", "Show the sidebar, Ctrl B", showSide), "Settings"), TABS.map(([id, sign, text]) => button({ class: id === tab ? "on" : "", "aria-current": id === tab ? "page" : undefined, onclick: () => goSettings(id) }, icon(sign, 16), text))), h("div.scroll", { key: `${tab}/${S.route.part ?? ""}` }, h("div.settings-inner", {}, inner)));
 }
 
 // ---------- The first start, and a page without its key
@@ -326,7 +328,7 @@ function skillDialog() {
   if (d.fold) return foldDialog(d);
   const shut = () => { S.skill = undefined; render(); }, put = () => takeOffer(d.offer, d), type = (name) => (event) => { d[name] = event.target.value; d.problem = ""; render(); };
   return h("div.over-all.top", { key: "skill" }, h("div.veil.dim", { onclick: shut }), h("div.dialog.skill", { role: "dialog", "aria-label": "Edit the skill" }, h("h2", {}, "Edit the skill"),
-    h("label", {}, "Name", field({ value: d.name, autocapitalize: "off", ref: focused, oninput: type("name"), onkeydown: enter(put) })), h("label", {}, "When to use it", field({ value: d.description, oninput: type("description"), onkeydown: enter(put) })), h("label", {}, "What to do", area({ class: "field", value: d.body, oninput: type("body") })),
+    !d.saved && h("label", {}, "Name", field({ value: d.name, autocapitalize: "off", ref: focused, oninput: type("name"), onkeydown: enter(put) })), h("label", {}, "When to use it", field({ value: d.description, ref: d.saved ? focused : undefined, oninput: type("description"), onkeydown: enter(put) })), h("label", {}, "What to do", area({ class: "field", value: d.body, oninput: type("body") })),
     d.problem && h("p.bad", {}, d.problem), h("div.acts", {}, h("span.grow"), small("Cancel", shut), small("Save skill", put, true))));
 }
 

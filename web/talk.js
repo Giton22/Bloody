@@ -1,6 +1,6 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ago, agoWords, area, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
-import { settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
+import { go, settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
 import { askFirst, firsts, wantsFirst } from "/firsts.js";
@@ -261,7 +261,7 @@ function undoOf(turn) {
 }
 
 function ending(turn, last) {
-  const free = last && !busy();
+  const tries = S.talk?.trial, free = last && !busy() && !tries;
   if (turn.state === "failed") {
     const key = /key/i.test(turn.error), did = turn.happened, model = small("Use another model", (event) => openMenu(event, { kind: "model", whose: "bot" }));
     return h("div.trouble", {}, icon("x", 18, { heavy: true }), h("div", {}, h("b", {}, "This did not work"), h("p", {}, turn.error ? `${turn.error} Your message is still here.` : "Nobody said why. Your message is still here."),
@@ -270,7 +270,7 @@ function ending(turn, last) {
   }
   if (turn.state === "stopped" || turn.state === "cut") return h("div.stopped", {}, h("p", {}, turn.state === "cut" ? turn.error || "Cut short, because Bloody closed" : turn.error || "Stopped by you"), turn.happened && h("p.so-far", {}, turn.happened), free && turn.unclear.map(unclear), free && !turn.ask && h("div.acts", {}, small("Go on", () => send("Go on.", []), !turn.unclear.length), undoOf(turn)));
   return [turn.error && h("p.quiet", {}, turn.error), turn.unfinished && free && h("div.acts.go-on", {}, small("Go on", () => send("Go on.", []), true), !phone() && h("kbd", {}, "Ctrl Enter")), !turn.answer_text && !turn.error && h("p.quiet", {}, "Done, without a word"),
-    h("div.after", {}, iconButton("copy", "Copy the answer", () => copyText(turn.answer_text), 15), free && iconButton("retry", "Try again", again, 15), free && iconButton("pen", "Edit your message", () => edit(turn), 15), last && !turn.plans.some((one) => one.plan.kind === "reminder") && iconButton("clock", "Follow this up", (event) => openMenu(event, { kind: "later", turn: turn.at_ms }), 15), h("small.cut", {}, `${turn.model ? `${modelName(configOf(openBot()), turn.model)}, ` : ""}${turn.spent ? `${turn.spent}, ` : ""}${agoWords(turn.ended_ms)}`))];
+    h("div.after", {}, iconButton("copy", "Copy the answer", () => copyText(turn.answer_text), 15), free && iconButton("retry", "Try again", again, 15), free && iconButton("pen", "Edit your message", () => edit(turn), 15), last && !tries && !turn.plans.some((one) => one.plan.kind === "reminder") && iconButton("clock", "Follow this up", (event) => openMenu(event, { kind: "later", turn: turn.at_ms }), 15), h("small.cut", {}, `${turn.model ? `${modelName(configOf(openBot()), turn.model)}, ` : ""}${turn.spent ? `${turn.spent}, ` : ""}${agoWords(turn.ended_ms)}`))];
 }
 
 /** What a turn saved to a notebook. */
@@ -481,7 +481,7 @@ function head() {
   const sum = (key) => files.reduce((all, file) => all + file[key], 0);
   const changes = files.length > 0 && !(S.showChanges && roomy()) && button({ class: "changed", onclick: () => { S.showChanges = true; S.openedChanges = false; loadChanges(); render(); } }, countOf(files), sum("added") > 0 && h("small.add", {}, `+${sum("added")}`), sum("removed") > 0 && h("small.del", {}, `−${sum("removed")}`));
   const page = turn?.page?.whose && !(pageShows() && roomy()) && !(phone() && changes) && button({ class: "changed", title: "Show the page in its browser", onclick: openPage }, icon("globe", 14), !phone() && h("span.cut", {}, turn.page.site || "Its browser"));
-  if (phone()) return h("header.head", {}, iconButton("menu", "Bots and sessions", () => { S.drawer = true; render(); }, 20), button({ class: "whose", onclick: () => goPage(bot.id) }, h("b.cut", {}, bot.name), h("span.cut", {}, title)), page, changes, iconButton("dots", "More", (event) => openMenu(event, { kind: "session", id: S.route.id, bot: bot.id }), 20));
+  if (phone()) return h("header.head", {}, iconButton("menu", "Bots and sessions", () => { S.drawer = true; render(); }, 20), button({ class: "whose", onclick: () => goPage(bot.id) }, h("b.cut", {}, bot.name), h("span.cut", {}, title)), page, changes, !turn?.trial && iconButton("dots", "More", (event) => openMenu(event, { kind: "session", id: S.route.id, bot: bot.id }), 20));
   return h("header.head", {}, !docked() && iconButton("side", "Show the sidebar, Ctrl B", showSide), button({ class: "bot", title: `Open ${bot.name}’s page`, onclick: () => goPage(bot.id) }, face(bot.shape, 24, mood), bot.name), h("span.title.cut", {}, title), h("span.grow"), page, changes);
 }
 
@@ -498,6 +498,9 @@ function findBar() {
     iconButton("up", "Previous, Shift Enter", () => findNext(-1), 15, few ? "off" : ""), iconButton("down", "Next, Enter", () => findNext(1), 15, few ? "off" : ""), iconButton("x", "Close, Esc", stopFind, 14));
 }
 
+/** A trial is nothing to go on with, so there is no field to write in. */
+const trialBar = (talk) => h("div.trial-bar", { key: "trial" }, icon("skill", 16), h("p.grow", {}, h("b", {}, busy() ? "This is a trial" : "This was a trial"), !phone() && " It works on copies, and sends nothing"), busy() && small("Stop", stop), small("Back to the skill", () => go(`/settings/skills/${talk.trial}`), !busy()));
+
 export function session() {
   const talk = S.talk, turns = [...(talk?.turns ?? [])], ask = talk?.asks[0], goal = goalOf(S.route.id), writes = S.edit?.kind === "goal" && S.edit.id === S.route.id;
   if (S.sent && S.sent.id === S.route.id) turns.push({ id: `turn-${(talk?.from ?? 0) + turns.length}`, text: S.sent.text, files: S.sent.files, at_ms: S.sent.at_ms, work: [], answer: [], state: "live", took: "", error: "" });
@@ -506,6 +509,6 @@ export function session() {
       h("div.log", { id: "log", key: "log", class: ask ? "asked" : "", tabindex: "-1", onscroll: (event) => scrolled(event.target) }, h("div.column", {},
         talk?.from > 0 && h("div.earlier", {}, small(`Show ${Math.min(talk.from, 30)} earlier messages`, earlier)), turns.map((turn, i) => turnView(turn, i === turns.length - 1)), talk && !busy() && (writes ? goalForm() : goal && goal.goal.state !== "offered" && goalCard(goal, turns.at(-1)?.ended_ms ?? 0)))),
       findBar(),
-      h("div.foot", { key: "foot" }, !S.atEnd && button({ key: "latest", class: "latest", onclick: () => { S.follow = true; render(); } }, busy() ? "Follow along" : "Latest", icon("down", 13)), ask ? [askCard(ask), !phone() && [queue(), S.typing && composer()]] : [queue(), composer()])),
+      h("div.foot", { key: "foot" }, !S.atEnd && button({ key: "latest", class: "latest", onclick: () => { S.follow = true; render(); } }, busy() ? "Follow along" : "Latest", icon("down", 13)), ask ? [askCard(ask), !phone() && [queue(), S.typing && !talk.trial && composer()]] : talk?.trial ? trialBar(talk) : [queue(), composer()])),
     talk && (S.showChanges ? changesPanel() : pageShows() && talk.page.whose && pagePanel()));
 }

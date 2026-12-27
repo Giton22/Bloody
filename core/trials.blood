@@ -1,0 +1,512 @@
+/// Tells whether a skill still works. A skill can keep a sample: what a person once asked for, a copy of the files that it
+/// was about, what came from outside, and what has to come out. A trial does the same work again in a folder of its own.
+/// The bot can use nothing outside of that folder there. What it would send, press or save is only noted.
+namespace bloody
+
+/// What a tool brought from outside when the sample was made. A trial gets the same.
+@derive(std.Json, Eq)
+pub struct Echo { pub tool: str, pub arguments: str, pub json: str }
+
+/// One time that a sample was tried.
+@derive(std.Json, Eq)
+pub struct TrialRun {
+    pub session: str = "",
+    pub at_ms: i64 = 0,
+    pub model: str = "",
+    /// The skill as it was then.
+    pub mark: str = "",
+    /// "busy", "right", "wrong", "new" if nobody said yet what has to come out, "failed" or "stopped".
+    pub state: str = "busy",
+    pub error: str = "",
+    pub proofs: Vec<Proof> = [],
+    /// The files that it made or changed, below the folder of the trial.
+    pub made: Vec<str> = [],
+    /// The tools that would have done something outside.
+    pub acts: Vec<str> = [],
+}
+
+/// The sample of a skill.
+@derive(std.Json, Eq)
+pub struct Sample {
+    pub bot: str = "",
+    /// The message. `FOLDER` stands for the folder of the trial.
+    pub ask: str = "",
+    /// The session that it comes from.
+    pub title: str = "",
+    pub made_ms: i64 = 0,
+    /// Files below the folder, and those of them that go along with the message.
+    pub files: Vec<str> = [],
+    pub sent: Vec<str> = [],
+    /// How many files were too many or too large.
+    pub left: u64 = 0,
+    pub echoes: Vec<Echo> = [],
+    /// What has to come out. The paths begin at the folder.
+    pub checks: Vec<Check> = [],
+    pub acts: Vec<str> = [],
+    /// Somebody said that this is what has to come out.
+    pub known: bool = false,
+    pub run: Option<TrialRun> = .None,
+}
+
+/// A piece of work that a sample can be made from.
+@derive(std.Json, Eq)
+pub struct Example { pub bot: str, pub session: str, pub turn: i64, pub title: str, pub at_ms: i64 }
+
+/// What a front end asks for: "" to look, "sample" to make one from a piece of work,
+/// "first" for the same if there is none, "try", "keep" if what came out is right,
+/// "drop" to take the sample away or "back" to undo that.
+@derive(std.Json, Eq)
+pub struct TrialAsk { pub what: str = "", pub skill: str = "", pub bot: str = "", pub session: str = "", pub turn: i64 = 0 }
+
+/// A skill with its sample, as a person sees it.
+@derive(std.Json, Eq)
+pub struct TrialView {
+    pub skill: str = "",
+    pub description: str = "",
+    pub body: Vec<Passage> = [],
+    pub text: str = "",
+    /// "none" without a sample, "ready" if it was never tried, or the state of the last run.
+    pub state: str = "none",
+    /// The same in a few words.
+    pub line: str = "",
+    /// What changed since the last run, or "".
+    pub stale: str = "",
+    pub ask: str = "",
+    pub title: str = "",
+    pub bot: str = "",
+    pub files: Vec<str> = [],
+    pub left: u64 = 0,
+    pub session: str = "",
+    /// A question of the trial is open.
+    pub asks: bool = false,
+    pub at_ms: i64 = 0,
+    pub model: str = "",
+    pub proofs: Vec<Proof> = [],
+    /// What it can be made from.
+    pub examples: Vec<Example> = [],
+    pub problem: str = "",
+}
+
+/// Stands for the folder of a trial in its message.
+priv const FOLDER: str = "{folder}"
+priv const SAMPLE_FILES: u64 = 60
+priv const SAMPLE_FILE: u64 = 8000000
+priv const SAMPLE_BYTES: u64 = 40000000
+priv const ECHO: u64 = 200000
+
+fn trial_path(home: Home, skill: str) -> str { "${home.skills_dir()}/$skill/trial.json" }
+fn sample_dir(home: Home, skill: str) -> str { "${home.skills_dir()}/$skill/sample" }
+pub fn trials_dir(home: Home) -> str { "${home.root.replace("\\", "/")}/trials" }
+
+pub fn load_trial(home: Home, skill: str) -> Option<Sample> needs { std.sys.Fs } {
+    if !valid_skill_name(skill) { return .None }
+    (try std.json.decode<Sample>(read_or_empty(trial_path(home, skill)) ?? "")).ok()
+}
+
+/// The skill that a session tries, or "".
+pub fn trial_of(entries: Vec<Entry>) -> str { for entry in entries { if entry.is_prompt() { return entry.trial.clone() } }; "" }
+
+/// "look" for a tool that brings something from outside, "act" for one that does something there, or "" for all others.
+priv fn outside_kind(desk: Desk, name: str) -> str {
+    if is_server_tool(name) { return if desk.linked.any({ one => one.name == name && one.tool.reads }) { "look" } else { "act" } }
+    match name {
+        "mail_draft" | "github_write" | "use_page" | "hand_over" => "act",
+        "search_web" | "read_pages" => "web",
+        _ => if is_mail_tool(name) || is_hub_tool(name) || is_browser_tool(name) { "look" } else { "" },
+    }
+}
+
+/// In a trial nothing goes out, and what comes in is what came in before. `.None` for a tool that works as always.
+fn pretend(desk: Desk, call: genai.ToolCall) -> Option<std.json.Value> needs { std.sys.Fs } fails { Refused } {
+    if desk.trial.is_empty() { return .None }
+    let kind = outside_kind(desk, call.name)
+    if one_of(SAVING[..], call.name) || call.name == "add_job" || kind == "act" {
+        let out = std.json.object()
+        out.push("ok", .Bool(true))
+        out.push("trial", text_value("act"))
+        out.push("text", text_value("This is a trial, so nothing happened. Go on as if it had worked."))
+        return .Some(out.finish())
+    }
+    if kind.is_empty() { return .None }
+    let trial = load_trial(desk.home, name_of(desk.trial)) ?? Sample {}
+    let found: Option<Echo> = .None
+    for echo in trial.echoes {
+        if echo.tool != call.name { continue }
+        if echo.arguments == call.arguments { found = .Some(echo.clone()); break }
+        if found is .None { found = .Some(echo.clone()) }
+    }
+    let .Some(echo) = found else {
+        // Pages are the same for everybody. They go through the same questions as always.
+        if kind == "web" { return .None }
+        fail Refused { why: "This is a trial, and its sample has nothing for this. Do without it, and say in your answer what is missing." }
+    }
+    let value = std.json.Value.parse(echo.json) catch { std.json.Bad { .. } => return .None }
+    let .Object { keys, .. } = value else { return .Some(value) }
+    let out = std.json.object()
+    for key in keys.slice(0, keys.len()) { out.push(key, value.get(key) ?? .Null) }
+    out.push("trial", text_value("echo"))
+    .Some(out.finish())
+}
+
+/// What a bot has to know about a trial.
+fn trial_words(skill: str) -> str {
+    if skill.is_empty() { return "" }
+    "\n\nThis is a trial of your skill $skill, with copies of files in the workspace. Read it with read_skill and do exactly what it says. You can use nothing outside of the workspace, and what you would send or save elsewhere is only noted. Nobody is there to answer questions, so decide yourself."
+}
+
+/// Every path that a call names, in full.
+priv fn paths_in(call: SavedCall, workspace: str) -> Vec<str> {
+    let input = std.json.Value.parse(call.arguments) catch { std.json.Bad { .. } => return [] }
+    let named: Vec<str> = []
+    match call.name {
+        "read_file" | "read_document" | "edit_file" | "write_file" => named.push((input.get("path") ?? .Null).as_str() ?? ""),
+        "look_at_pictures" | "photo_details" | "delete_files" => { let list = input.get("paths") ?? .Null; let i: u64 = 0; while (try list.at(i)) is .Ok(one) { named.push(one.as_str() ?? ""); i += 1 } },
+        "move_files" => { let list = input.get("moves") ?? .Null; let i: u64 = 0; while (try list.at(i)) is .Ok(one) { named.push((one.get("from") ?? .Null).as_str() ?? ""); i += 1 } },
+        _ => {},
+    }
+    let desk = Desk { home: Home { root: "" }, workspace: workspace.clone() }
+    [desk.full(path) for path in named if !path.trim().is_empty()]
+}
+
+/// Where a file of the sample lies below the folder of a trial.
+priv fn sample_name(workspace: str, path: str, taken: Vec<(str, str)>) -> str {
+    let name = if inside(workspace, path) { short_path(workspace, path) } else { name_of(path) }
+    let next = name.clone()
+    let n: u64 = 2
+    while taken.any({ one => fold_path(one.1) == fold_path(next) }) { next = "$n-$name"; n += 1 }
+    next
+}
+
+/// Makes the sample of a skill from one turn: its message, the files as they were before it, what came from outside, and what
+/// came out.
+pub fn make_sample(home: Home, skill: str, bot: str, session: str, turn: i64) -> Sample needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Unread, std.sys.IoError } {
+    let own = home.of(bot)
+    let entries = load_entries(own, session)?
+    let begin: Option<u64> = .None
+    for i in 0..entries.len() { if entries[i].is_prompt() && entries[i].at_ms == turn { begin = .Some(i) } }
+    let .Some(first) = begin else { fail Unread { why: "This piece of work is gone" } }
+    let asked = entries[first].clone()
+    let calls: Vec<SavedCall> = []
+    let results: Map<str, str> = Map.new()
+    let end: Option<TurnEnd> = .None
+    for i in first + 1..entries.len() {
+        if entries[i].is_prompt() { break }
+        for call in entries[i].calls { calls.push(call.clone()) }
+        for result in entries[i].results { results.insert(result.id.clone(), result.json.clone()) }
+        if entries[i].end is .Some(over) { end = .Some(over.clone()) }
+    }
+    let .Some(over) = end else { fail Unread { why: "It is not done yet" } }
+    let workspace = asked.folder.clone()
+    let changes = [change.clone() for change in load_changes(own, session)? if change.turn == turn]
+    // What it was about, each path once.
+    let paths: Vec<str> = [file.path.clone() for file in asked.files]
+    for call in calls { for path in paths_in(call, workspace) { paths.push(path.clone()) } }
+    for change in changes { paths.push(change.path.clone()) }
+    // A list or a command can have looked at everything that lies there.
+    if calls.any({ call => call.name == "list_files" || call.name == "run_command" || call.name == "search_notes" }) {
+        for entry in std.sys.Fs.list(workspace) ?? [] { if entry.kind == .File && !entry.hidden && !entry.name.starts_with(".") { paths.push(std.path.join(workspace, entry.name)) } }
+    }
+    let target = sample_dir(home, skill)
+    let fresh = "$target.new"
+    let _ = try std.sys.Fs.remove_tree(fresh)
+    std.sys.Fs.make_dir_all(fresh)?
+    let taken: Vec<(str, str)> = []
+    let trial = Sample { bot: own.bot_id(), title: describe(session, entries).title, made_ms: std.sys.Clock.wall().ns / 1000000 }
+    let bytes: u64 = 0
+    for path in paths {
+        if taken.any({ one => fold_path(one.0) == fold_path(path) }) || is_sealed(path) || is_touchy(path) || is_private_key(path) || inside(home.root, path) && !inside(own.files_dir(), path) { continue }
+        // The first change of the turn knows how it was before.
+        let before: Option<Change> = .None
+        for change in changes { if before is .None && fold_path(change.path) == fold_path(path) { before = .Some(change.clone()) } }
+        let data: Vec<u8> = []
+        let text: Option<(str, str)> = .None
+        let from = path.clone()
+        if before is .Some(change) {
+            if !change.existed { continue }
+            if !change.moved.is_empty() { from = change.moved.clone() } else { text = .Some((change.before.clone(), change.charset.clone())) }
+        }
+        if text is .None {
+            let stat = std.sys.Fs.stat(from) catch { std.sys.IoError { .. } => continue }
+            if stat.kind != .File { continue }
+            if stat.len > SAMPLE_FILE || bytes + stat.len > SAMPLE_BYTES || taken.len() >= SAMPLE_FILES { trial.left += 1; continue }
+            data = std.sys.Fs.read(from) catch { std.sys.IoError { .. } => continue }
+        }
+        let name = sample_name(workspace, path, taken)
+        bytes += data.len()
+        std.sys.Fs.make_dir_all(std.path.parent("$fresh/$name") ?? fresh)?
+        if text is .Some((words, charset)) { write_words("$fresh/$name", words, charset) catch { Unread { .. } => continue, _ => ? } } else { std.sys.Fs.write("$fresh/$name", data)? }
+        taken.push((path.clone(), name.clone()))
+        trial.files.push(name.clone())
+        if asked.files.any({ file => fold_path(file.path) == fold_path(path) }) { trial.sent.push(name) }
+    }
+    trial.ask = asked.text.replace(workspace, FOLDER).replace(workspace.replace("/", "\\"), FOLDER)
+    let desk = Desk { home: own, workspace: workspace.clone() }
+    for call in calls {
+        let kind = outside_kind(desk, call.name)
+        let json = results.lookup(call.id) ?? ""
+        if kind.is_empty() || json.is_empty() || output_of(json).1 { continue }
+        if kind == "act" { if !trial.acts.contains(call.name) { trial.acts.push(call.name.clone()) } }
+        else if json.len() < ECHO { trial.echoes.push(Echo { tool: call.name.clone(), arguments: call.arguments.clone(), json: json.clone() }) }
+    }
+    // What was right then has to be right again.
+    for proof in over.proofs { if proof.state == "right" && proof.check is .Some(check) && inside(workspace, check.path) { add_check(mut trial.checks, Check { path: short_path(workspace, check.path), ..check.clone() }) } }
+    for change in changes {
+        if !change.moved.is_empty() || !inside(workspace, change.path) || !(std.sys.Fs.exists(change.path) ?? false) { continue }
+        for check in checks_for(home, change.path) { add_check(mut trial.checks, Check { path: short_path(workspace, change.path), ..check.clone() }) }
+    }
+    trial.known = !trial.checks.is_empty() || !trial.acts.is_empty()
+    let _ = try std.sys.Fs.remove_tree(target)
+    std.sys.Fs.rename(fresh, target)?
+    save_json(trial_path(home, skill), trial)?
+    trial
+}
+
+priv fn add_check(mut checks: Vec<Check>, check: Check) { if checks.len() < PROOFS_SHOWN && !checks.any({ one => one == check || (one.path == check.path && one.kind == check.kind && one.text == check.text && one.column == check.column) }) { checks.push(check.clone()) } }
+
+/// What can be said about a file that has to come out the same: it opens, and a table has as many rows and the same sums.
+priv fn checks_for(home: Home, path: str) -> Vec<Check> needs { std.sys.Fs, std.sys.Process } {
+    let list: Vec<Check> = [Check { kind: "opens", path: path.clone() }]
+    let kind = paper_kind(path)
+    if kind != "Table" && kind != "Spreadsheet" { return list }
+    let paper = any_paper(home, path) catch { Unread { .. } => return list }
+    let rows = table_of(paper)
+    if rows.len() < 2 { return list }
+    list.push(Check { kind: "rows", path: path.clone(), count: .Some(rows.len() - 1) })
+    for at in 0..rows[0].len() {
+        if list.len() == 4 { break }
+        let sum: i64 = 0
+        let all = true
+        for i in 1..rows.len() {
+            if at >= rows[i].len() || is_total(rows[i][0]) { all = false; break }
+            if parse_amount(rows[i][at]) is .Some(amount) { sum += amount } else { all = false; break }
+        }
+        if all && !rows[0][at].is_empty() { list.push(Check { kind: "sum", path: path.clone(), column: rows[0][at].clone(), amount: amount_words(sum) }) }
+    }
+    list
+}
+
+/// Keeps the work that a new skill came from as its sample, if there is none yet. Returns whether it did.
+pub fn sample_offer(home: Home, offer: SkillOffer) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if offer.turn == 0 || load_trial(home, offer.name) is .Some(_) { return false }
+    let made: Option<Sample> = try make_sample(home, offer.name, home.bot_id(), offer.session, offer.turn)
+    made is .Some(_)
+}
+
+/// Work that a sample can be made from: the bot read the skill for it or offered it afterwards. The newest comes first.
+pub fn find_examples(home: Home, skill: str) -> Vec<Example> needs { std.sys.Fs } {
+    let found: Vec<Example> = []
+    for bot in list_bots(home) {
+        let own = home.of(bot.id)
+        let looked: u64 = 0
+        for info in list_sessions(own) ?? [] {
+            if looked == 60 { break }
+            looked += 1
+            let raw = read_or_empty("${own.sessions_dir()}/${info.id}.jsonl") ?? ""
+            // Most sessions have nothing of it, and are not worth more than one look.
+            if !raw.contains("_skill") || !raw.contains(skill) { continue }
+            let turn: i64 = 0
+            let last: Option<Example> = .None
+            for entry in load_entries(own, info.id) ?? [] {
+                if entry.is_prompt() { turn = entry.at_ms }
+                if entry.calls.any({ call => (call.name == "read_skill" || call.name == "offer_skill" || call.name == "save_skill") && skill_name((((std.json.Value.parse(call.arguments) ?? .Null).get("name") ?? .Null).as_str() ?? "")) == skill }) { last = .Some(Example { bot: bot.id.clone(), session: info.id.clone(), turn, title: info.title.clone(), at_ms: turn }) }
+            }
+            if last is .Some(one) { found.push(one.clone()) }
+        }
+    }
+    found.sort_by { a, b => b.at_ms.cmp(a.at_ms) }
+    [found[i].clone() for i in 0..std.num.min(found.len(), 5)]
+}
+
+/// Lists the files below a folder that are not the same as in the sample.
+priv fn new_files(folder: str, sample: str, within: str, deep: u64, mut found: Vec<str>) needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list("$folder/$within") ?? [] {
+        let name = if within.is_empty() { entry.name.clone() } else { "$within/${entry.name}" }
+        if entry.name.starts_with(".") || one_of(SKIPPED[..], entry.name) || found.len() >= SAMPLE_FILES { continue }
+        if entry.kind == .Dir { if deep > 0 { new_files(folder, sample, name, deep - 1, mut found) }; continue }
+        let now = std.sys.Fs.read("$folder/$name") catch { std.sys.IoError { .. } => continue }
+        let old = std.sys.Fs.read("$sample/$name") catch { std.sys.IoError { .. } => { found.push(name); continue } }
+        if now != old { found.push(name) }
+    }
+}
+
+/// How an act outside reads below a trial.
+priv fn act_words(name: str, done: bool) -> str {
+    let what = match name { "mail_draft" => "a draft in your mail", "github_write" => "something on GitHub", "use_page" | "hand_over" => "a step in its browser", _ => "something in ${server_title(name)}" }
+    let verb = match name { "mail_draft" => "saved", "github_write" => "written", _ => "done" }
+    if done { "It would have $verb $what" } else { "It did not come to the point where it does $what".replace("does a draft", "saves a draft") }
+}
+
+/// Looks at what came out of a trial, once its turn is over.
+fn settle_trial(home: Home, skill: str, session: str, state: str, error: str, model: str, steps: Vec<Step>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(old) = load_trial(home, skill) else { return }
+    let trial = old.clone()
+    let .Some(before) = trial.run else { return }
+    if before.session != session { return }
+    let own = home.of(trial.bot)
+    let work = "${trials_dir(home)}/$skill"
+    let run = TrialRun { at_ms: std.sys.Clock.wall().ns / 1000000, model: model.clone(), error: error.clone(), made: [], acts: [], proofs: [], ..before.clone() }
+    let all: Vec<Step> = []
+    all_steps(steps, mut all)
+    let desk = Desk { home: own, workspace: work.clone(), linked: linked_for(own, load_bot(own) ?? Bot {}) }
+    for step in all { if step.trial == "act" && outside_kind(desk, step.name) == "act" && !run.acts.contains(step.name) { run.acts.push(step.name.clone()) } }
+    new_files(work, sample_dir(home, skill), "", 4, mut run.made)
+    run.made.sort()
+    if state != "done" { run.state = if state == "failed" { "failed" } else { "stopped" } }
+    else if trial.known {
+        for check in trial.checks { let one = look_into(home, Check { path: "$work/${check.path}", ..check.clone() }); run.proofs.push(Proof { path: if one.path.is_empty() { "$work/${check.path}" } else { one.path.clone() }, ..one.clone() }) }
+        for name in trial.acts { let did = run.acts.contains(name); run.proofs.push(Proof { state: if did { "right" } else { "wrong" }, text: act_words(name, did) }) }
+        run.proofs = in_order(once_each(run.proofs))
+        run.state = if run.proofs.any({ one => one.state == "wrong" }) { "wrong" } else { "right" }
+    } else {
+        for name in run.made { if run.proofs.len() < PROOFS_SHOWN { let one = look_into(home, Check { kind: "opens", path: "$work/$name" }); run.proofs.push(Proof { path: "$work/$name", ..one.clone() }) } }
+        for name in run.acts { run.proofs.push(Proof { state: "right", text: act_words(name, true) }) }
+        run.state = "new"
+    }
+    trial.run = .Some(run)
+    let _ = try save_json(trial_path(home, skill), trial)
+}
+
+/// “opens and has 3 rows” says already that it has 3 rows.
+priv fn once_each(proofs: Vec<Proof>) -> Vec<Proof> {
+    let longer = [one.text.replace(" opens and has ", " has ") for one in proofs if one.text.contains(" opens and has ")]
+    [one.clone() for one in proofs if one.state != "right" || one.text.contains(" opens and has ") || !longer.contains(one.text)]
+}
+
+/// What came out is right, so it has to come out like this from now on.
+priv fn keep_run(home: Home, skill: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Unread } {
+    let trial = load_trial(home, skill) ?? Sample {}
+    let .Some(was) = trial.run else { fail Unread { why: "Try it first" } }
+    if was.state != "new" && was.state != "wrong" { fail Unread { why: "Try it first" } }
+    let work = "${trials_dir(home)}/$skill"
+    let checks: Vec<Check> = []
+    for name in was.made { for check in checks_for(home, "$work/$name") { add_check(mut checks, Check { path: name.clone(), ..check.clone() }) } }
+    let run = was.clone()
+    run.state = "right"
+    run.proofs = once_each([look_into(home, Check { path: "$work/${check.path}", ..check.clone() }) for check in checks])
+    for name in run.acts { run.proofs.push(Proof { state: "right", text: act_words(name, true) }) }
+    let next = Sample { checks, acts: run.acts.clone(), known: true, run: .Some(run), ..trial.clone() }
+    save_json(trial_path(home, skill), next)?
+}
+
+/// Copies the sample into a folder of its own and gives the work to the bot.
+priv fn start_trial(queue: std.sync.Channel<Turn>, home: Home, skill: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Board } fails { std.sys.IoError, Unread } {
+    let .Some(old) = load_trial(home, skill) else { fail Unread { why: "This skill has no sample" } }
+    let trial = old.clone()
+    let own = home.of(trial.bot)
+    if load_bot(own) is .None { fail Unread { why: "The bot that did this is gone. Make a new sample" } }
+    if trial.run is .Some(run) {
+        if Board.view(run.session).busy { return }
+        // Only the newest trial of a skill is worth keeping.
+        if has_session(own, run.session) { let _ = try std.sys.Fs.remove("${own.sessions_dir()}/${run.session}.jsonl"); let _ = try std.sys.Fs.remove("${own.changes_dir()}/${run.session}.json") }
+    }
+    let work = "${trials_dir(home)}/$skill"
+    let _ = try std.sys.Fs.remove_tree(work)
+    std.sys.Fs.make_dir_all(work)?
+    for name in trial.files {
+        std.sys.Fs.make_dir_all(std.path.parent("$work/$name") ?? work)?
+        std.sys.Fs.write("$work/$name", std.sys.Fs.read("${sample_dir(home, skill)}/$name")?)?
+    }
+    let session = new_session_id()
+    let files = [Attached { path: "$work/$name", name: name_of(name), picture: picture_type(name) } for name in trial.sent]
+    trial.run = .Some(TrialRun { session: session.clone(), at_ms: std.sys.Clock.wall().ns / 1000000, mark: skill_mark(home, skill) })
+    save_json(trial_path(home, skill), trial)?
+    let wrong = send(queue, home, Turn { bot: trial.bot.clone(), session, text: trial.ask.replace(FOLDER, work), files, workspace: work, trial: skill.clone() })
+    if !wrong.is_empty() { save_json(trial_path(home, skill), old)?; fail Unread { why: if wrong.ends_with(".") { wrong[0..wrong.len() - 1].clone() } else { wrong } } }
+}
+
+priv fn skill_mark(home: Home, skill: str) -> str needs { std.sys.Fs } { mark_of(std.bytes.of_str(read_skill(home, skill) ?? ""))[0..16].clone() }
+
+/// The state of a sample: its name, the same in words, and what changed since.
+priv fn trial_state(home: Home, skill: str, trial: Option<Sample>) -> (str, str, str) needs { std.sys.Fs, Board } {
+    let .Some(one) = trial else { return ("none", "", "") }
+    let .Some(run) = one.run else { return ("ready", "Not tried yet", "") }
+    // Bloody closed in the middle of it if nobody works on it any more.
+    let state = if run.state == "busy" && !Board.view(run.session).busy { "stopped" } else { run.state.clone() }
+    let wrong = [proof.text.clone() for proof in run.proofs if proof.state == "wrong"].len()
+    let line = match state {
+        "busy" => "Trying it now",
+        "right" => if run.proofs.is_empty() { "It ran to the end" } else { "Still works" },
+        "wrong" => "${count_of(wrong, "thing", "things")} came out differently",
+        "new" => "It ran. Is this right?",
+        "failed" => "It did not get to the end",
+        _ => "Stopped before it was done",
+    }
+    if state != "right" && state != "wrong" { return (state, line, "") }
+    let mark = skill_mark(home, skill)
+    let model = (bot_config(home.of(one.bot)) ?? Config {}).model
+    let stale = if run.mark != mark { "The skill changed since then" } else if model != run.model && !model.is_empty() { "Not tried with the model that ${(load_bot(home.of(one.bot)) ?? Bot { name: "the bot" }).name} has now" } else { "" }
+    (state.clone(), if state == "right" && !stale.is_empty() { "It worked the last time" } else { line }, stale)
+}
+
+/// One line about the sample of a skill for a list, and whether something is wrong with it.
+pub fn trial_line(home: Home, skill: str) -> (str, str) needs { std.sys.Fs, Board } {
+    let (state, line, stale) = trial_state(home, skill, load_trial(home, skill))
+    (state, if stale.is_empty() { line } else { "Try it again" })
+}
+
+fn view_trial(home: Home, skill: str) -> TrialView needs { std.sys.Fs, Board } {
+    let text = read_skill(home, skill) ?? ""
+    if text.is_empty() { return TrialView { skill: skill.clone(), problem: "This skill is gone" } }
+    let trial = load_trial(home, skill)
+    let (state, line, stale) = trial_state(home, skill, trial)
+    let view = TrialView { skill: skill.clone(), description: front_matter(text, "description"), text: skill_body(text), body: passages(skill_body(text)), state, line, stale }
+    if trial is .Some(one) {
+        view.ask = one.ask.replace(FOLDER, "the folder").trim()
+        view.title = one.title.clone()
+        view.bot = one.bot.clone()
+        view.files = one.files.clone()
+        view.left = one.left
+        if one.run is .Some(run) {
+            view.session = run.session.clone()
+            view.asks = !Board.view(run.session).asks.is_empty()
+            view.at_ms = run.at_ms
+            view.model = run.model.clone()
+            view.proofs = run.proofs.clone()
+            view.problem = ""
+            if view.state == "failed" { view.stale = run.error.clone() }
+        }
+    }
+    view
+}
+
+/// What a skill says, without the block at its top.
+fn skill_body(text: str) -> str {
+    if !text.starts_with("---") { return text.trim() }
+    let end = text.find_from("\n---", 3) catch { NotFound { .. } => return text.trim() }
+    let line = text.find_from("\n", end + 4) catch { NotFound { .. } => return "" }
+    text[line + 1..text.len()].clone().trim()
+}
+
+/// Does what a person wants with the sample of a skill, and says how it is then.
+pub fn tend_trial(queue: std.sync.Channel<Turn>, home: Home, ask: TrialAsk) -> TrialView needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, Board } {
+    if !valid_skill_name(ask.skill) { return TrialView { problem: "This skill is gone" } }
+    let (path, sample) = (trial_path(home, ask.skill), sample_dir(home, ask.skill))
+    let wrong = try {
+        match ask.what {
+            "sample" => { let _ = make_sample(home, ask.skill, ask.bot, ask.session, ask.turn)? },
+            // For a skill that is new: only if there is no sample yet.
+            "first" => { let _ = sample_offer(home.of(ask.bot), SkillOffer { session: ask.session.clone(), turn: ask.turn, name: ask.skill.clone() }) },
+            "try" => start_trial(queue, home, ask.skill)?,
+            "keep" => keep_run(home, ask.skill)?,
+            "drop" => {
+                let _ = try std.sys.Fs.remove_tree("$sample.old")
+                if std.sys.Fs.exists(sample)? { std.sys.Fs.rename(sample, "$sample.old")? }
+                std.sys.Fs.rename(path, "$path.old")?
+            },
+            "back" => {
+                if std.sys.Fs.exists("$sample.old")? { std.sys.Fs.rename("$sample.old", sample)? }
+                std.sys.Fs.rename("$path.old", path)?
+            },
+            _ => {},
+        }
+        ""
+    } catch {
+        Unread { why } => why,
+        std.sys.IoError { path: at, .. } => "Could not use $at",
+    }
+    if !ask.what.is_empty() { Board.touch() }
+    let view = view_trial(home, ask.skill)
+    if view.problem.is_empty() { view.problem = wrong }
+    if view.state == "none" { view.examples = find_examples(home, ask.skill) }
+    view
+}

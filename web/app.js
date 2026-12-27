@@ -5,6 +5,7 @@ import { putBack } from "/firsts.js";
 import { step as showNext } from "/shown.js";
 import { checkMail } from "/mail.js";
 import { openCopies } from "/copies.js";
+import { openSkill, tendTrial } from "/trials.js";
 import { lookAround } from "/servers.js";
 
 const read = (name, or) => { try { return JSON.parse(localStorage.getItem(`bloody.${name}`)) ?? or; } catch { return or; } };
@@ -191,7 +192,7 @@ function arrive() {
   const parts = location.hash.slice(1).split("/").filter(Boolean), was = S.route;
   if (was.bot && begun && (was.page === "talk" || was.page === "home")) keepDraft();
   let next = { page: "home", bot: was.bot || read("bot", "bloody"), id: "" };
-  if (parts[0] === "settings") next = { ...next, page: "settings", tab: parts[1] ?? (phone() ? "" : "models") };
+  if (parts[0] === "settings") next = { ...next, page: "settings", tab: parts[1] ?? (phone() ? "" : "models"), part: parts[1] === "skills" ? parts[2] ?? "" : "" };
   else if (parts[0] === "waiting") next = { ...next, page: "waiting" };
   else if (parts[0]) {
     next.bot = parts[0];
@@ -227,7 +228,7 @@ function arrive() {
     if (next.id) { see(next.id); loadTalk(); }
   }
   if (next.page === "bot") loadBot();
-  if (next.page === "settings") { loadSettings(); if (next.tab === "copies") openCopies(); if (next.tab === "connections") { S.hub = { token: "" }; tendHub("check"); S.mail = undefined; if (S.home?.mail.length) checkMail(); lookAround(); } }
+  if (next.page === "settings") { loadSettings(); if (next.tab === "copies") openCopies(); if (next.tab === "skills" && next.part) openSkill(next.part); if (next.tab === "connections") { S.hub = { token: "" }; tendHub("check"); S.mail = undefined; if (S.home?.mail.length) checkMail(); lookAround(); } }
   if (S.home && !bots().some((row) => row.bot.id === next.bot)) { go("/bloody", true); return; }
   render();
   // Only after the drawing is there a field to type in.
@@ -414,6 +415,8 @@ function offerBack() {
 /** The open session was deleted on another device. What was being written stays. */
 function gone(bot, id, { text, files, folder } = S.redo && !S.redo.waited ? S.redo : S) {
   if (S.route.id !== id) return;
+  // Another trial of the same skill took its place.
+  if (S.talk?.trial) { go(`/settings/skills/${S.talk.trial}`, true); return; }
   S.redo = undefined;
   Object.assign(S, { text: "", files: [] });
   const there = draftOf(`${bot}/`) ?? nothing;
@@ -426,6 +429,7 @@ export async function loadChanges() { const { bot, id } = S.route; try { const n
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 let since = 0;
+const strange = new Set();
 async function pulse() {
   if (S.locked || !S.token) return;
   const next = await call(`/api/pulse/${S.news}`);
@@ -435,7 +439,8 @@ async function pulse() {
   S.began = next.began; S.touches = next.touches;
   const first = !since;
   since = Date.now();
-  let stale = next.running.length !== S.running.length || next.running.some((turn) => !info(turn.session));
+  // The trial of a skill is in no list, so once is enough.
+  let stale = next.running.length !== S.running.length || next.running.some((turn) => !info(turn.session) && !strange.has(turn.session) && strange.add(turn.session));
   // A question that came or went changes the list of what waits.
   if (next.running.map((turn) => turn.session + turn.asks).join() !== S.running.map((turn) => turn.session + turn.asks).join()) stale = true;
   if (!same(next.running, S.running)) { S.running = next.running; render(); }
@@ -457,7 +462,7 @@ async function pulse() {
 async function sync() {
   await loadHome();
   if (S.route.page === "bot") await loadBot();
-  if (S.route.page === "settings") await loadSettings();
+  if (S.route.page === "settings") { await loadSettings(); if (S.route.tab === "skills" && S.route.part) await tendTrial(); }
   if (S.route.id) await loadTalk(S.talk?.from);
 }
 function refresh() { loadHome().catch(() => {}); if (S.route.id) loadTalk(); }
@@ -1024,8 +1029,10 @@ export async function forget(book, note, bot = S.route.bot) {
 export async function takeOffer(offer, { name, description, body } = offer) {
   try {
     const done = await call("/api/do/take-offer", { bot: S.route.bot, old: offer.name, skill: { ...offer, name, description, body } });
+    const { saved } = S.skill ?? {};
     S.skill = undefined;
-    tell(`Saved the skill ${done.id}`);
+    if (saved) { tell("Skill saved"); render(); tendTrial(); return; }
+    tell(`Saved the skill ${done.id}${done.now ? ", with a sample to try it again" : ""}`);
     loadTalk(S.talk?.from);
   } catch (problem) { if (S.skill) { S.skill.problem = problem.message; render(); } else complain(problem.message); }
 }

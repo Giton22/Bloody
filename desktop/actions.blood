@@ -50,9 +50,12 @@ priv const SHOWN: u64 = 30
 
 /// Reads the open session again.
 pub fn load_session(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
-    if s.session.is_empty() { s.turns = []; s.cheap = .None; s.before = 0; s.changes = []; s.show_changes = false; return }
+    if s.session.is_empty() { s.tries = ""; s.turns = []; s.cheap = .None; s.before = 0; s.changes = []; s.show_changes = false; return }
     let file = bloody.session_stamp(s.own(), s.session)
     let entries = bloody.load_entries(s.own(), s.session) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not read $path."); return } }
+    s.tries = bloody.trial_of(entries)
+    // Its files have short names below its own folder.
+    if !s.tries.is_empty() { s.folder = "${bloody.trials_dir(s.home)}/${s.tries}" }
     if s.sent is .Some(entry) {
         // The worker writes the message itself. Until then it is only here.
         let there = false
@@ -174,6 +177,7 @@ priv fn load_settings(mut s: State) needs { std.sys.Fs, std.sys.Env, bloody.Boar
     s.work_notes = bloody.list_notes(s.home, .Work) ?? []
     s.skills = bloody.list_skills(s.home) ?? []
     s.account.keys = bloody.key_state(s.home, s.config, s.account.choice) ?? bloody.KeyState {}
+    s.shelf.lines = [(skill.name.clone(), bloody.trial_line(s.home, skill.name).1) for skill in s.skills]
     s.gone = bloody.list_gone(s.home)
     s.movers = [one.name.clone() for one in bloody.list_movers()]
 }
@@ -765,6 +769,7 @@ priv fn take_back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.
         .Said { bot, session, turn, step } => speak(mut s, bot, session, turn, step, ""),
         .Place { bot, place } => set_place(mut s, bot, place),
         .CameIn => tend_copies(mut s, "undo", ""),
+        .Sample(skill) => s.wants.push(.Trial(bloody.TrialAsk { what: "back", skill })),
         .Rules(was) => write_rules(mut s, was),
         .Program(id) => change_reach(mut s, .On(id), ""),
         .Tools { server, bot, was } => undo_tools(mut s, server, bot, was),
@@ -776,6 +781,9 @@ priv fn take_offer(mut s: State, offer: bloody.SkillOffer, was: str) needs { std
     let saved = bloody.take_offer(s.own(), offer, was) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
     s.skill = .None
     s.skills = bloody.list_skills(s.home) ?? []
+    // One that was here already, from its own page.
+    if saved.session.is_empty() { tend_skill(mut s, ""); tell(mut s, "Skill saved"); return }
+    s.wants.push(.Trial(bloody.TrialAsk { what: "first", skill: saved.name.clone(), bot: s.bot.clone(), session: saved.session.clone(), turn: saved.turn }))
     load_session(mut s)
     tell(mut s, "Saved the skill ${saved.name}")
 }
@@ -853,7 +861,7 @@ priv fn read_news(mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock, blood
 priv fn read_again(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bloody.Board, bloody.Vault } {
     if !s.session.is_empty() && s.sent is .None && !s.live.busy {
         load_mates(mut s)
-        if !s.session.is_empty() && s.info(s.session) is .None {
+        if !s.session.is_empty() && s.info(s.session) is .None && s.tries.is_empty() {
             let gone = s.session.clone()
             s.session = ""
             s.redo = .None
@@ -863,7 +871,7 @@ priv fn read_again(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock,
     }
     if (try bloody.Config.load(s.home)) is .Ok(config) { s.config = config.clone() }
     if s.page == .Bot { load_bot_page(mut s) }
-    if s.page == .Settings { load_settings(mut s) }
+    if s.page == .Settings { load_settings(mut s); if s.tab == .Skills { tend_skill(mut s, "") } }
     if !s.session.is_empty() && s.sent is .None { load_session(mut s) }
 }
 
@@ -977,6 +985,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             close_forms(mut s)
             s.page = .Settings
             s.tab = tab
+            s.shelf.name = ""
             s.quiet_typed = .None
             if s.account.choice.provider.is_empty() { show_provider(mut s, bloody.current_choice(s.home), queue, looks) }
             load_settings(mut s)
@@ -1560,7 +1569,16 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         },
         .WebWide => change_config(mut s) { mut config => config.web_wide = !config.web_wide },
         .OpenSkills => s.wants.push(.Show(s.home.skills_dir())),
-        .OpenSkill { name } => s.wants.push(.Show("${s.home.skills_dir()}/$name")),
+        .ShowSkill { name } => s.wants.push(.Show("${s.home.skills_dir()}/$name")),
+        .OpenSkill { name } => if s.page == .Settings && s.tab == .Skills { open_skill(mut s, name) } else { cmds.send(.GoSettings(.Skills)); cmds.send(.OpenSkill(name)) },
+        .Trial { what } => tend_skill(mut s, what),
+        .TakeSample { one } => tend_skill(mut s, "sample", .Some(one)),
+        .StopTrial { session } => { bloody.Board.stop(session); look(mut s) },
+        .EditSkill => if s.shelf.view is .Some(view) {
+            let offer = bloody.SkillOffer { name: view.skill.clone(), description: view.description.clone(), body: view.text.clone() }
+            s.skill = .Some(SkillEdit { name: offer.name.clone(), description: offer.description.clone(), body: Area.with(offer.body), offer })
+            cmds.focus(ui.key("root").child("skill").child("place").child("box").child("when"))
+        },
         .Undo => take_back(mut s, mut cmds),
         .CloseToast => s.toast = .None,
     }
