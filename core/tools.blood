@@ -94,6 +94,8 @@ pub shareable service Front {
     fn on_text(_branch: str, _delta: str) {}
     /// A step that begins, or the same step once it is over.
     fn on_step(_branch: str, _step: Step) {}
+    /// The end of what the command of a step wrote until now.
+    fn on_output(_branch: str, _step: str, _text: str) {}
     /// A call to a model begins, and what it used once it is over.
     fn on_call() {}
     fn on_usage(_choice: Choice, _model: str, _input: u64, _output: u64) {}
@@ -518,8 +520,9 @@ priv fn count_value(n: u64) -> std.json.Value { .Number(std.json.Number { text: 
 /// What came of a command.
 priv struct Ran { code: Option<u8> = .None, stdout: std.bytes.Bytes, stderr: std.bytes.Bytes, timed_out: bool = false, truncated: bool = false, stopped: bool = false }
 
-/// Runs a command, and ends it with everything that it started as soon as the person stops the turn.
-priv fn run_watched(branch: str, command: std.sys.Command, seconds: u64, limit: u64, input: str = "") -> Ran needs { std.sys.Process, std.sys.Clock, Front } fails { std.sys.IoError } {
+/// Runs a command, and ends it with everything that it started as soon as the person stops the turn. With a `step`, the
+/// person sees what it writes while it runs.
+priv fn run_watched(branch: str, command: std.sys.Command, seconds: u64, limit: u64, input: str = "", step: str = "", secrets: Vec<str> = []) -> Ran needs { std.sys.Process, std.sys.Clock, Front } fails { std.sys.IoError } {
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: if input.is_empty() { .Null } else { .Pipe }, ..std.sys.SpawnOptions.piped() })?
     // One that ends without reading says itself why.
     if !input.is_empty() { let _ = try child.write_all(std.bytes.of_str(input)); child.close_stdin() }
@@ -527,6 +530,7 @@ priv fn run_watched(branch: str, command: std.sys.Command, seconds: u64, limit: 
     let start = std.sys.Clock.wall().ns
     let open = true
     let ended = false
+    let tail = Ending {}
     while open {
         // Reading also keeps the other pipe from filling up.
         let quiet = false
@@ -539,7 +543,17 @@ priv fn run_watched(branch: str, command: std.sys.Command, seconds: u64, limit: 
             if ended { open = false }
             ended = end.is_some()
         }
-        if ran.stdout.len() > limit { ran.truncated = true }
+        if !step.is_empty() {
+            let from = ran.stderr.len()
+            let _ = try child.read_stderr_within(mut ran.stderr, 1000000)
+            hear_output(mut tail, ran.stdout.view_of()[ran.stdout.len() - got..ran.stdout.len()])
+            // What comes from two sides at once stays on lines of its own.
+            if ran.stderr.len() > from { hear_output(mut tail, std.bytes.of_str("\n").view_of()) }
+            hear_output(mut tail, ran.stderr.view_of()[from..ran.stderr.len()])
+            let now = std.sys.Clock.wall().ns
+            if tail.fresh && now - tail.told_ns > 250000000 { tail.fresh = false; tail.told_ns = now; Front.on_output(branch, step, cover(output_end(tail), secrets)) }
+        }
+        if ran.stdout.len() > limit || ran.stderr.len() > limit { ran.truncated = true }
         if Front.cancelled(branch) { ran.stopped = true }
         if std.sys.Clock.wall().ns - start > seconds.to_i64() * 1000000000 { ran.timed_out = true }
         if ran.truncated || ran.stopped || ran.timed_out { open = false }
@@ -561,7 +575,7 @@ priv fn run_command(desk: Desk, input: CommandInput) -> std.json.Value
 {
     let timeout = std.num.clamp(input.timeout_seconds, 1, 600)
     permit(desk, Question { tool: "run_command", kind: "run", title: "Run this command?", why: input.why.clone(), detail: input.command.clone(), shell: SHELL.clone(), timeout_s: timeout })?
-    let done = run_watched(desk.branch, shell(input.command, desk.workspace), timeout, 4000000) catch {
+    let done = run_watched(desk.branch, shell(input.command, desk.workspace), timeout, 4000000, "", desk.step, desk.secrets) catch {
         std.sys.IoError { .. } => fail Refused { why: "The shell did not start. Check that ${desk.workspace} still exists." },
     }
     if done.stopped { fail Refused { why: STOPPED } }
