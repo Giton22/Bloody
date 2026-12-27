@@ -9,7 +9,7 @@ import { boxes, mailCard, mailLevel, mailRest } from "/mail.js";
 import { shownDialog } from "/shown.js";
 import { approvalsName, approvalsNote, chip, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
 
-const search = () => { S.drawer = false; S.palette = { text: "", at: 0, hits: [] }; render(); };
+const search = () => { S.drawer = false; S.palette = { text: "", at: 0, hits: [], notes: [] }; render(); };
 const enter = (act) => (event) => { if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); act(); } };
 const field = (props) => h("input.field", { autocomplete: "off", spellcheck: "false", ...props });
 

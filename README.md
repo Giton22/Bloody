@@ -33,6 +33,7 @@ Bloody is young, and has been run on Windows 11 only.
 - **Where it goes.** The model menu says who gets the conversation, the titles and the web searches, and what goes along. There you can leave out memory for a session, or begin one that keeps nothing: it is gone when you leave it.
 - **Long sessions.** When a session gets too long for the model, the older messages are folded into a summary, which you can read and correct. You still see everything.
 - **Search.** Ctrl K finds sessions, bots, commands and what was said, and opens a session at the exact message. Accents do not matter, so "muller" finds "Müller", and "ns" is enough for "New session".
+- **Your notes.** Give a bot the folder with your notes, letters and PDFs as a place, and it finds the passage that answers a question, with a link to where it stands. Ctrl K finds in them too. The search itself runs on your computer, without a model and without a network.
 - **Exact lists.** Deleting and moving shows every file with its size first. Deleted files go to the Recycle Bin, and for many files you can try one before the rest.
 - **Undo.** Every file that a session changed, moved or deleted is listed, with a way back for one or for all. Go back to any earlier message and take the files along, or fork the session there and try it another way. Click a line of a change to say something about it. Deleted bots and sessions wait under Settings, Recently deleted, until you bring them back or delete them for good.
 - **Nothing gets lost.** What you were writing is still there after a restart, with its files. A message that waited for its turn waits on until you send it.
@@ -90,7 +91,7 @@ bloody help
 | --- | --- |
 | Enter, Shift Enter | Send, or begin a new line |
 | Ctrl Enter, Esc | Say yes or no to a question. Esc also stops the work |
-| Ctrl K | Search sessions, bots and commands |
+| Ctrl K | Search sessions, notes, bots and commands |
 | Ctrl F, Enter, Shift Enter | Find words in the open session, the next and the previous place. In a browser this is in the menu of the session |
 | Ctrl N, Ctrl B | New session, or hide the sidebar. In a browser a new session is Alt N |
 | `@` | Name another bot |

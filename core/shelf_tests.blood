@@ -1,0 +1,76 @@
+namespace bloody
+
+priv fn noted() -> Desk needs { std.sys.Fs } fails { std.sys.IoError, BotError } {
+    let home = test_home()
+    fill([
+        ("/notes/flat.md", "# Our flat\n\nThe landlord is Frau Müller.\n\n## Notice\n\nEither side can end the lease with a notice of three months.\n\n## Heating\n\nThe boiler is checked every October.\n")
+        ("/notes/garden/trees.txt", "The apple tree by the gate bears late.\n\nThe pear tree bears early.")
+        ("/notes/miete.md", "Kündigungsfrist: drei Monate. Die Rechnungen liegen im blauen Ordner.")
+        ("/notes/code.blood", "fn notice() {} // apple")
+        ("/notes/.env", "notice=hunter")
+        ("/notes/table.csv", "What,Price\nApple press,120\n")
+        ("/work/todo.txt", "Ask about the notice.")
+        ("/else/far.md", "An apple far away.")
+    ])?
+    save_bot(home, Bot { name: "Quill" })?
+    add_place(home, FIRST_BOT, "/notes")?
+    Desk { home, workspace: "/work" }
+}
+
+test "notes are found by their words, in any order and form" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        let desk = noted()?
+        let seen = at_place(desk, "search_notes", r#"{"query":"months of notice for the landlord"}"#)
+        let at = seen.find("[/notes/flat.md · Notice]") ?? 9999
+        assert at < (seen.find("todo.txt") ?? 9999) && seen.contains("three months") && seen.contains("5 files in /work, /notes") && seen.contains("1 file that may hold passwords")
+        assert !seen.contains("hunter") && !seen.contains("fn notice") && Tally.asked() == 0
+        // Accents, endings and the kind of file make no difference.
+        assert at_place(desk, "search_notes", r#"{"query":"muller"}"#).contains("Frau Müller")
+        assert at_place(desk, "search_notes", r#"{"query":"kundigungsfristen rechnung"}"#).contains("blauen Ordner")
+        assert at_place(desk, "search_notes", r#"{"query":"apples"}"#).contains("Apple press")
+        // Signs that mean something to a search engine are only signs here.
+        assert at_place(desk, "search_notes", r#"{"query":"-apple +pear \"x~9 *"}"#).contains("pear tree")
+        assert at_place(desk, "search_notes", r#"{"query":"?!"}"#).contains("Say what to look for") && at_place(desk, "search_notes", r#"{"query":"zebra"}"#).contains("trees.txt\\n") && at_place(desk, "search_notes", r#"{"query":"zebra"}"#).contains("\"passages\":0")
+    }
+}
+
+test "another folder needs a yes, and a found note opens where it stands" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        let desk = noted()?
+        assert at_place(desk, "search_notes", r#"{"query":"apple","path":"/else"}"#).contains("far away") && Tally.asked() == 1
+        assert !at_place(desk, "search_notes", r#"{"query":"apple","path":"/notes/garden"}"#).contains("far away") && Tally.asked() == 1
+        let id = paper_id("/notes/garden/trees.txt")
+        let .Some(source) = open_source(desk.home, "$id#1#bears late") else { assert false; return }
+        assert source.found && !source.old && source.name == "trees.txt"
+        std.sys.write_text("/notes/garden/trees.txt", "Cut down.")?
+        assert (open_source(desk.home, "$id#1#bears late") ?? source.clone()).old
+        assert at_place(desk, "search_notes", r#"{"query":"cut down"}"#).contains("Cut down.") && (open_source(desk.home, "$id#1#Cut down") ?? source.clone()).found
+    }
+}
+
+test "a person finds the notes in the places of the bots" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let home = noted()?.home
+        let shelf = stock_shelf(home)
+        assert shelf.files == 4 && shelf.late == 0 && shelf.fresh(home)
+        let hits = shelf.hits("months lease", 5)
+        assert hits.len() == 1 && hits[0].part == "Notice" && hits[0].bot == FIRST_BOT && hits[0].spans.any({ span => span.kind == "mark" && span.text == "lease" })
+        let .Some(source) = open_note(home, hits[0].path, hits[0].to, "") else { assert false; return }
+        assert source.name == "flat.md" && source.passages.any({ passage => passage.spans.any({ span => span.kind == "mark" }) })
+        // Half a word is enough, and every word has to be there.
+        assert shelf.hits("landl", 5).len() == 1 && shelf.hits("landlord zebra", 5).is_empty() && shelf.hits(" ", 5).is_empty()
+        drop_place(home, FIRST_BOT, "/notes")?
+        assert !shelf.fresh(home) && stock_shelf(home).hits("landlord", 5).is_empty()
+        // What lies somewhere else is not opened this way.
+        for path in ["/else/far.md", "/home/bloody/USER.md", "/notes/.env"] { assert open_note(home, path, "${paper_id(path)}#1#", "") is .None }
+    }
+}
+
+test "a long page becomes passages with their headings" {
+    let long = std.text.join(["word$i" for i in 0..900u64], " ")
+    let cards = cards_of("# One\n\nShort.\n\n## **Two**\n\n$long\n")
+    assert cards[0].0 == "One" && cards[0].1 == "Short." && cards.len() > 6 && cards[3].0 == "Two" && !cards.any({ card => card.1.len() > 1400 })
+    assert std.text.join([cards[i].1.clone() for i in 1..cards.len()], " ").replace("\n", "") == long
+    assert cards_of("# Only this")[0].1 == "Only this" && cards_of("").is_empty()
+    assert roots("Müller’s Plan–B, 見積書") .trim() == "muller s plan b   見  積  書"
+}

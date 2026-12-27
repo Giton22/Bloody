@@ -154,7 +154,7 @@ export function phoneHome() {
           h("span.about", {}, h("b.cut", {}, one.bot.name), h("span.cut", {}, turn ? turn.asks || `Works on ${info(turn.session)?.title ?? "it"}` : now ? now.what : one.bot.job || "Nothing to do yet")), h("small", { class: mood === "asks" ? "asks" : "" }, turn?.asks ? "Asks" : turn ? lasts(turn.began_ms) : now?.note));
       }),
       !wantsFirst() && button({ class: "who new", onclick: newBot }, h("span.ring", {}, icon("plus", 18)), h("span.about", {}, h("b", {}, "New bot")))),
-    h("div.foot", {}, composer()), h("div.corner", {}, iconButton("search", "Search", () => { S.palette = { text: "", at: 0, hits: [] }; render(); }, 20), iconButton("gear", "Settings", () => goSettings(), 20)));
+    h("div.foot", {}, composer()), h("div.corner", {}, iconButton("search", "Search", () => { S.palette = { text: "", at: 0, hits: [], notes: [] }; render(); }, 20), iconButton("gear", "Settings", () => goSettings(), 20)));
 }
 
 /** One bot on a phone: its sessions, and the field for a new one. */
@@ -210,7 +210,7 @@ export function passages(all, lead, acts) {
   });
 }
 
-const TOOL = { mail_search: "mail", mail_read: "mail", mail_save: "mail", mail_draft: "mail", write_calendar: "pen", open_page: "globe", use_page: "globe", hand_over: "globe", github_search: "branch", github_read: "branch", github_mine: "branch", github_write: "branch", run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", look_at_pictures: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note", held: "shield", told: "up", check_work: "check" };
+const TOOL = { mail_search: "mail", mail_read: "mail", mail_save: "mail", mail_draft: "mail", write_calendar: "pen", open_page: "globe", use_page: "globe", hand_over: "globe", github_search: "branch", github_read: "branch", github_mine: "branch", github_write: "branch", run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_notes: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", look_at_pictures: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note", held: "shield", told: "up", check_work: "check" };
 
 function did(one) {
   const no = one.state === "declined", more = no ? "" : one.output.trim(), there = !more && one.path && S.talk?.changed.some((file) => file.path === one.path), live = one.state === "live" || one.state === "asks", open = more && (live || S.unfolded.has(one.id)), folds = more && !live, bad = one.state === "failed";

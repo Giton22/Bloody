@@ -1,0 +1,350 @@
+/// Finds passages in the notes and documents of a person. Everything happens on this computer, without a model and
+/// without a network. The more a passage says about the words of a search, the higher it stands.
+namespace bloody
+
+/// A passage that fits.
+@derive(std.Json, Eq)
+pub struct NoteHit {
+    /// Whose place it is in.
+    pub bot: str = "",
+    pub path: str,
+    pub name: str,
+    /// Such as "Page 3", or the heading above it.
+    pub part: str = "",
+    pub text: str,
+    pub spans: Vec<Span> = [],
+    /// Opens it, see `open_note`.
+    pub to: str,
+    pub charset: str = "",
+}
+
+/// One passage on the shelf.
+priv struct Card { bot: str, path: str, id: str, page: u64, paged: bool, head: str, text: str, charset: str }
+
+/// Notes and documents, cut into passages and ready to be searched.
+pub struct Shelf {
+    priv cards: Vec<Card> = []
+    priv index: bm25.Index
+    priv seen: Set<str> = Set.new()
+    pub files: u64 = 0
+    /// The first files, for whoever finds nothing.
+    priv names: Vec<str> = []
+    /// Documents that nobody had the time to read yet.
+    pub late: u64 = 0
+    /// Files that cannot be read.
+    pub broken: Vec<str> = []
+    /// Files that may hold passwords.
+    pub sealed: u64 = 0
+    /// There is more than one shelf can hold.
+    pub full: bool = false
+    priv size: u64 = 0
+    priv made: u64 = 0
+    /// The places that it was made from.
+    priv from: str = ""
+}
+
+/// How much text one shelf holds.
+priv const SHELF_LIMIT: u64 = 24000000
+priv const NOTE_FILE_LIMIT: u64 = 2000000
+/// How long a passage is, about.
+priv const CARD: u64 = 900
+/// How many passages one file may put into an answer.
+priv const FROM_ONE: u64 = 3
+
+pub fn Shelf.new() -> Shelf {
+    // Words are cut in `roots`, because people write notes in many languages.
+    Shelf { index: bm25.Index.with_config(bm25.Config { lowercase: false, stem: false, strip_stopwords: false }) }
+}
+
+/// Whether it is a text that a person wrote for reading, and not code.
+priv fn is_note(path: str) -> bool {
+    match std.text.ascii_lower_str(std.path.extension(path.replace("\\", "/")) ?? "") { "md" | "markdown" | "txt" | "text" | "org" | "rst" | "adoc" | "tex" => true, _ => false }
+}
+
+/// The files below a folder.
+priv struct Below { paths: Vec<str> = [], sealed: u64 = 0, full: bool = false }
+
+/// Lists every file below `root` that a bot may read. `real` is the same folder with its links followed, and `open` says
+/// that the person allowed all of it, although it is no place.
+priv fn files_below(ground: Ground, root: str, real: str, open: bool) -> Below needs { std.sys.Fs } {
+    let below = Below {}
+    let left: Vec<str> = [root.clone()]
+    // A link can lead back to a folder above it.
+    let seen: Set<str> = Set.new()
+    loop {
+        let folder = left.pop() catch { NotFound { .. } => break }
+        // Every folder is looked up again, because it can be a link that leads out of here.
+        let there = true_path(folder) catch { Refused { .. } => continue }
+        let allowed = match reach_at(ground, there) { .Never(_) => false, .Outside => open && inside(real, there), _ => true }
+        if !allowed || !seen.insert(fold_path(there)) { continue }
+        for entry in std.sys.Fs.list(folder) ?? [] {
+            let path = std.path.join(folder, entry.name)
+            if entry.kind == .Dir {
+                if !one_of(SKIPPED[..], entry.name) { left.push(move path) }
+                continue
+            }
+            if entry.kind != .File { continue }
+            if below.paths.len() >= 20000 { below.full = true; return below }
+            if is_sealed(path) || is_touchy(path) { below.sealed += 1; continue }
+            below.paths.push(move path)
+        }
+    }
+    below
+}
+
+/// Puts files on the shelf for `bot`, whose home keeps the text of documents. Those that take long are read until `until`,
+/// in nanoseconds of the clock that only goes on, and the others next time.
+priv fn fill_shelf(mut shelf: Shelf, home: Home, bot: str, below: Below, until: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    shelf.sealed += below.sealed
+    if below.full { shelf.full = true }
+    let own = ""
+    for path in below.paths {
+        let note = is_note(path)
+        if !note && paper_kind(path).is_empty() { continue }
+        if !shelf.seen.insert(fold_path(path)) { continue }
+        if shelf.size >= SHELF_LIMIT { shelf.full = true; return }
+        let paper = if note {
+            if own.is_empty() { own = own_charset() }
+            read_written(path, own) catch { Unread { .. } => { shelf.broken.push(path.clone()); continue } }
+        } else {
+            let known: Option<Paper> = .None
+            if kept_paper(home, paper_id(path)) is .Some(old) { if old.stamp == (stamp_of(path) ?? "") { known = .Some(old.clone()) } }
+            if known is .Some(old) { old.clone() } else {
+                if std.sys.Clock.now() >= until { shelf.late += 1; continue }
+                read_paper(home, path, "") catch { Unread { .. } => { shelf.broken.push(path.clone()); continue } }
+            }
+        }
+        shelf.files += 1
+        if shelf.names.len() < 60 { shelf.names.push(path.clone()) }
+        for i in 0..paper.pages.len() {
+            for (head, text) in cards_of(paper.pages[i]) {
+                shelf.size += text.len()
+                let _ = shelf.index.add_doc(.Int(shelf.cards.len().to_i64()), roots("${title_of(path)}\n$head\n$text"))
+                shelf.cards.push(Card { bot: bot.clone(), path: path.clone(), id: paper.id.clone(), page: i + 1, paged: paper.paged, head: head.clone(), text: text.clone(), charset: paper.charset.clone() })
+            }
+        }
+    }
+}
+
+/// A note, cut into parts like a document without pages.
+priv fn read_written(path: str, own: str) -> Paper needs { std.sys.Fs } fails { Unread } {
+    let stat = std.sys.Fs.stat(path) catch { _ => fail Unread { why: "It is gone" } }
+    if stat.len > NOTE_FILE_LIMIT { fail Unread { why: "Too large" } }
+    let bytes = std.sys.Fs.read(path) catch { _ => fail Unread { why: "Cannot be opened" } }
+    let words = if sure_words(bytes.view_of())? is .Some(sure) { sure.clone() } else { old_words(bytes.view_of(), own)? }
+    Paper { id: paper_id(path), path: path.replace("\\", "/"), kind: "Note", stamp: "${stat.len}-${stat.modified.ns}", pages: parts_of(plain(words.text)), charset: words.charset.clone() }
+}
+
+/// The passages of a page, each with the heading above it.
+priv fn cards_of(page: str) -> Vec<(str, str)> {
+    let cards: Vec<(str, str)> = []
+    let head = ""
+    let text = ""
+    for whole in page.split("\n") {
+        let title = whole.starts_with("#") && whole.len() < 200
+        if !text.trim().is_empty() && (title || (whole.trim().is_empty() && text.len() > CARD / 2) || text.len() + whole.len() > CARD * 3 / 2) { cards.push((head.clone(), text.trim())); text = "" }
+        if title { head = without_marks_of(whole); continue }
+        let line = whole.clone()
+        // Some documents have a whole page in one line.
+        while line.len() > CARD * 3 / 2 {
+            let end = line.floor_char_boundary(CARD)
+            let cut = line[0..end].clone().rfind(" ") ?? end
+            if cut == 0 { cut = end }
+            cards.push((head.clone(), line[0..cut].clone().trim()))
+            line = line[cut..line.len()].clone()
+        }
+        text.push(line)
+        text.push("\n")
+    }
+    if !text.trim().is_empty() { cards.push((head.clone(), text.trim())) }
+    // A heading with nothing below it is a note, too.
+    if cards.is_empty() && !head.is_empty() { cards.push(("", head)) }
+    cards
+}
+
+/// A heading as a person sees it.
+priv fn without_marks_of(line: str) -> str { let all = passages(line); if all.is_empty() { "" } else { all[0].text.clone() } }
+
+/// The words of a text without accents and with small letters, and with nothing else than words in it. Signs that are
+/// written without spaces between them stand alone, as in Chinese.
+priv fn roots(text: str) -> str {
+    let low = fold(text)
+    let plain_text = std.text.is_ascii(low)
+    let out = std.bytes.Bytes.with_capacity(low.len() + 16)
+    if plain_text {
+        for i in 0..low.len() { let b = low.byte(i); out.push_byte(if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { b } else { ' ' }) }
+        return out.to_str() ?? ""
+    }
+    let i: u64 = 0
+    while i < low.len() {
+        let next = i + 1
+        while next < low.len() && !low.is_char_boundary(next) { next += 1 }
+        let c = std.text.decode_char(low, i).c
+        if c < 128 { let b = low.byte(i); out.push_byte(if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { b } else { ' ' }) }
+        else if c < 0xC0 || (c >= 0x2000 && c < 0x2C00) || (c >= 0x3000 && c < 0x3040) || (c >= 0xFF00 && c < 0xFF10) { out.push_byte(' ') }
+        else if c >= 0x3040 && c < 0xA000 { out.push_byte(' '); out.push_str(low[i..next].clone()); out.push_byte(' ') }
+        else { out.push_str(low[i..next].clone()) }
+        i = next
+    }
+    out.to_str() ?? ""
+}
+
+/// What to look for: each word as it is, and as the beginning of longer ones. The end of a word that only says how many or
+/// whose is left off, in the languages that most people here write in.
+priv fn searched(query: str) -> str {
+    let out: Vec<str> = []
+    for word in roots(query).split(" ") {
+        if word.is_empty() || out.contains(word) { continue }
+        out.push(word.clone())
+        if word.len() < 4 { continue }
+        let stem = word.clone()
+        for end in ["es", "en", "er", "ok", "ek", "ak", "s", "n", "k", "e", "t"] {
+            if word.len() >= end.len() + 4 && word.ends_with(end) { stem = word[0..word.len() - end.len()].clone(); break }
+        }
+        out.push("$stem*")
+    }
+    std.text.join(out, " ")
+}
+
+/// The passages that fit best, and only a few from the same file. With `all` they have every word.
+priv fn Shelf.best(shelf: Shelf, query: str, limit: u64, all: bool) -> Vec<Card> {
+    let best: Vec<Card> = []
+    let wanted = Wanted.of(query)
+    let count: Map<str, u64> = Map.new()
+    for hit in shelf.index.search(searched(query), bm25.SearchOptions { top_k: if all { 400 } else { limit * 8 } }) {
+        let card = shelf.cards[hit.doc_idx.to_u64()]
+        if all && wanted.rate("${title_of(card.path)} ${card.head} ${card.text}") < wanted.words.len() { continue }
+        let have = count.lookup(card.path) ?? 0
+        if have >= FROM_ONE { continue }
+        count.insert(card.path.clone(), have + 1)
+        best.push(card.clone())
+        if best.len() == limit { break }
+    }
+    best
+}
+
+priv fn Card.part(card: Card) -> str { if card.paged { "Page ${card.page}" } else { card.head.clone() } }
+
+/// Keeps the text of a note that was found, so that a link to it opens like one to a document.
+priv fn keep_written(home: Home, path: str, own: str) needs { std.sys.Fs } {
+    if !is_note(path) { return }
+    let note = read_written(path, own) catch { Unread { .. } => return }
+    if kept_paper(home, note.id) is .Some(old) { if old.stamp == note.stamp { return } }
+    try { keep_paper(home, note)? } catch { std.sys.IoError { .. } => {} }
+}
+
+@derive(std.Json)
+priv struct NotesInput { query: str, path: str = "" }
+
+/// How long a bot waits for documents that were never read before.
+priv const READ_FOR: u64 = 25000000000
+
+/// The best passages from the folder of the session and the places of the bot, or from one folder.
+priv fn search_notes(desk: Desk, input: NotesInput) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front } fails { Refused } {
+    if roots(input.query).trim().is_empty() { fail Refused { why: "Say what to look for." } }
+    let shelf = Shelf.new()
+    let home = if desk.base.root.is_empty() { desk.home.clone() } else { desk.base.clone() }
+    let until = std.sys.Clock.now() + READ_FOR
+    let ground = ground_of(desk)
+    let looked: Vec<str> = []
+    if input.path.trim().is_empty() {
+        // The session comes first, and a place inside of it is not looked through twice.
+        let folders: Vec<str> = [ground.work.clone()]
+        for place in ground.places { folders.push(place.folder.clone()) }
+        for folder in folders { looked.push(folder.clone()); fill_shelf(mut shelf, home, "", files_below(ground, folder, folder, false), until) }
+    } else {
+        tried_folder(desk, input.path)
+        let root = desk.full(input.path)
+        let real = permit_read(desk, "search_notes", root)?
+        looked.push(root.clone())
+        fill_shelf(mut shelf, home, "", files_below(ground, root, real, reach_at(ground, real) is .Outside), until)
+    }
+    let out = std.json.object()
+    let found: Vec<str> = []
+    for card in shelf.best(input.query, 8, false) {
+        keep_written(home, card.path, card.charset)
+        let name = title_of(card.path)
+        let part = card.part()
+        found.push("[${short_path(desk.workspace, card.path)}${if part.is_empty() { "" } else { " · $part" }}]\n${sift_clip(desk, card.text, 2000, name_of(card.path))}\nLink to it: [$name${if card.paged { " · p. ${card.page}" } else { "" }}](source:${card.id}#${card.page} \"$HERE\")")
+    }
+    out.push("passages", count_value(found.len()))
+    out.push("text", text_value(std.text.join(found, "\n\n")))
+    // The search goes by words, so a name in another language finds nothing. The names of the files often tell where to look.
+    if found.len() < 3 && !shelf.names.is_empty() { out.push("files_there", text_value("${std.text.join([short_path(desk.workspace, path) for path in shelf.names], "\n")}\nIf what you need is not in the passages, try words in the language of these, or read one.")) }
+    out.push("searched", text_value("${count_of(shelf.files, "file", "files")} in ${std.text.join(looked, ", ")}"))
+    if shelf.late > 0 { out.push("not_read_yet", text_value("${count_of(shelf.late, "document", "documents")}. Search once more to go on with them.")) }
+    if !shelf.broken.is_empty() { out.push("cannot_be_read", text_value(std.text.join([name_of(shelf.broken[i]) for i in 0..std.num.min(shelf.broken.len(), 10)], ", "))) }
+    if shelf.sealed > 0 { out.push("left_out", text_value("${count_of(shelf.sealed, "file", "files")} that may hold passwords")) }
+    if shelf.full { out.push("truncated", .Bool(true)) }
+    out.finish()
+}
+
+/// How long a person waits for documents that were never read before. The next search goes on with them.
+priv const PEEK_FOR: u64 = 3000000000
+/// How old a shelf may be when a person searches again.
+priv const SHELF_KEPT: u64 = 60000000000
+
+/// The places of every bot, as one shelf for the person.
+pub fn stock_shelf(home: Home) -> Shelf needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let shelf = Shelf.new()
+    let until = std.sys.Clock.now() + PEEK_FOR
+    for bot in list_bots(home) {
+        let own = home.of(bot.id)
+        // The folder of a session is not looked through here, because nobody chose it for this.
+        let ground = Ground { work: "", ..ground_of(Desk { home: own.clone(), workspace: "." }) }
+        for place in ground.places { fill_shelf(mut shelf, own, bot.id, files_below(ground, place.folder, place.folder, true), until) }
+    }
+    shelf.made = std.sys.Clock.now()
+    shelf.from = all_places(home)
+    shelf
+}
+
+priv fn all_places(home: Home) -> str needs { std.sys.Fs } { std.text.join(["${bot.id} ${std.text.join([place.folder.clone() for place in bot.places], "\t")}" for bot in list_bots(home)], "\n") }
+
+/// Whether it still says what lies in the places of the bots.
+pub fn Shelf.fresh(shelf: Shelf, home: Home) -> bool needs { std.sys.Fs, std.sys.Clock } { shelf.from == all_places(home) && shelf.late == 0 && std.sys.Clock.now() < shelf.made + SHELF_KEPT }
+
+/// The passages that have every word, for a person.
+pub fn Shelf.hits(shelf: Shelf, query: str, limit: u64) -> Vec<NoteHit> {
+    let wanted = Wanted.of(query)
+    if wanted.words.is_empty() { return [] }
+    let hits: Vec<NoteHit> = []
+    for card in shelf.best(query, limit, true) {
+        let seen = seen_words(card.text)
+        let places = wanted.places(seen)
+        let piece = around(seen, if places.is_empty() { 0 } else { places[0].0 }, 90)
+        let own = wanted.places(card.text)
+        hits.push(NoteHit {
+            bot: card.bot.clone(), path: card.path.clone(), name: name_of(card.path), part: card.part(), text: piece.clone(), spans: mark_places([Span { text: piece.clone() }], wanted.places(piece), "")
+            charset: card.charset.clone(), to: "${card.id}#${card.page}#${if own.is_empty() { card.head.clone() } else { from_here(card.text, own[0].0, own[0].1) }}"
+        })
+    }
+    hits
+}
+
+/// The found word and a few behind it, so that the right place is marked. It ends before anything that is not shown as it
+/// is written.
+priv fn from_here(text: str, start: u64, end: u64) -> str {
+    let stop = end
+    while stop < text.len() && stop < start + 60 {
+        match text.byte(stop) { '\n' | '*' | '_' | '`' | '[' | ']' | '|' | '\\' | '<' | '#' => break, _ => {} }
+        stop += 1
+        while stop < text.len() && !text.is_char_boundary(stop) { stop += 1 }
+    }
+    let last = text[start..stop].clone()
+    if stop < text.len() && last.len() > end - start { let cut = last.rfind(" ") ?? last.len(); if cut >= end - start { last = last[0..cut].clone() } }
+    last.trim()
+}
+
+/// Opens what a person found. An old note is read with the letters of `charset`. A note is kept only then, and only if it lies in a place of this bot.
+pub fn open_note(home: Home, path: str, to: str, charset: str) -> Option<Source> needs { std.sys.Fs } {
+    if is_note(path) {
+        let real = true_path(path) catch { Refused { .. } => return .None }
+        let ground = Ground { work: "", ..ground_of(Desk { home: home.clone(), workspace: "." }) }
+        if !(reach_at(ground, real) is .Look || reach_at(ground, real) is .Change) || is_touchy(real) { return .None }
+        keep_written(home, path, charset)
+    }
+    let .Some(source) = open_source(home, to) else { return .None }
+    // Nobody quoted anything here.
+    .Some(Source { words: "", found: true, ..source.clone() })
+}

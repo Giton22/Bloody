@@ -834,8 +834,9 @@ export async function readAs(file, charset) {
 export const readings = async (file) => (await call("/api/do/readings", { bot: S.route.bot, files: plain([file]) })).readings;
 
 /** Opens the place in a document that an answer points to. */
-export async function openSource(to) {
-  try { S.source = (await call("/api/do/source", { bot: S.route.bot, text: to })).source; if (!S.source) complain("This document is no longer kept"); render(); } catch (problem) { complain(problem.message); }
+export async function openSource(to, note) {
+  const bot = note?.bot ?? S.route.bot;
+  try { S.source = (await call("/api/do/source", { bot, text: to, path: note?.path ?? "" })).source; if (S.source) S.source.bot = bot; if (!S.source) complain("This document is no longer kept"); render(); } catch (problem) { complain(problem.message); }
 }
 /** Opens a file that a line below an answer names. */
 export async function openProof(path) {
@@ -851,7 +852,7 @@ export async function checkAgain(turn) {
 export async function turnPage(by) {
   const at = S.source, page = at ? at.page + by : 0;
   if (page < 1 || page > at.count) return;
-  try { const next = (await call("/api/do/source", { bot: S.route.bot, text: `${at.id}#${page}` })).source; if (S.source === at && next) { S.source = next; render(); } } catch (problem) { complain(problem.message); }
+  try { const next = (await call("/api/do/source", { bot: at.bot ?? S.route.bot, text: `${at.id}#${page}` })).source; if (S.source === at && next) { next.bot = at.bot; S.source = next; render(); } } catch (problem) { complain(problem.message); }
 }
 /** Whether the page has its place right now. */
 export const pageShows = () => S.showPage === "asked" || (S.showPage === "aside" && roomy());
@@ -1129,7 +1130,8 @@ let asked = 0;
 export function search(text) {
   const p = S.palette;
   p.text = text; p.at = 0;
-  if (text.trim().length < 2) p.hits = [];
+  p.seeks = text.trim().length > 1;
+  if (!p.seeks) p.hits = p.notes = [];
   render();
   clearTimeout(asked);
   asked = setTimeout(async () => {
@@ -1137,8 +1139,9 @@ export function search(text) {
     if (query.length < 2 || S.palette !== p) return;
     try {
       await call("/api/do/search", { text: query });
-      for (let i = 0; i < 40 && S.palette === p && p.text.trim() === query; i++) { const found = await call("/api/found"); if (!found.loading && found.query === query) { p.hits = found.hits; render(); return; } await new Promise((done) => setTimeout(done, 120)); }
+      for (let i = 0; i < 90 && S.palette === p && p.text.trim() === query; i++) { const found = await call("/api/found"); if (!found.loading && found.query === query) { p.hits = found.hits; if (!found.reading) { p.notes = found.notes; p.seeks = false; } render(); if (!found.reading) return; } await new Promise((done) => setTimeout(done, 120)); }
     } catch { /* the rest of the list is still there */ }
+    if (S.palette === p && p.text.trim() === query && p.seeks) { p.seeks = false; render(); }
   }, 160);
 }
 
@@ -1216,7 +1219,7 @@ export function scrolled(log) {
 function keys(event) {
   const mod = event.ctrlKey || event.metaKey, key = event.key.toLowerCase();
   if (S.locked || event.isComposing) return;
-  if (mod && key === "k") { event.preventDefault(); S.menu = undefined; S.palette = S.palette ? undefined : { text: "", at: 0, hits: [] }; render(); return; }
+  if (mod && key === "k") { event.preventDefault(); S.menu = undefined; S.palette = S.palette ? undefined : { text: "", at: 0, hits: [], notes: [] }; render(); return; }
   if (mod && key === "g" && S.find) { event.preventDefault(); findNext(event.shiftKey ? -1 : 1); return; }
   if (mod && key === "b" && !phone()) { event.preventDefault(); if (S.wide < 960 ? S.drawer : S.side) hideSide(); else showSide(); return; }
   if (event.altKey && key === "n") { event.preventDefault(); fresh(); return; }

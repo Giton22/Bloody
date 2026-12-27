@@ -256,6 +256,10 @@ pub fn tool_list(others: bool, hub: Hub = Hub {}, linked: Vec<Linked> = [], brow
             schema: r#"{"type":"object","properties":{"text":{"type":"string","minLength":2},"path":{"type":"string","description":"Use . for the workspace"}},"required":["text"],"additionalProperties":false}"#,
         },
         genai.Tool {
+            name: "search_notes", description: "Find the passages in the notes and documents of the person that fit a question best: PDF, Word, tables, slides, books, mails and texts, but no code. Without a path it looks in the workspace and in every other place you have. Use it first when something may stand in what the person keeps. It goes by words and knows no meanings, so give several words that could stand there, also in the language of the notes. Each passage comes with a link that the person can check.",
+            schema: r#"{"type":"object","properties":{"query":{"type":"string","minLength":2,"maxLength":400,"description":"Words that could stand there, such as: rent notice period Kündigungsfrist Miete"},"path":{"type":"string","description":"Only to look in one folder"}},"required":["query"],"additionalProperties":false}"#,
+        },
+        genai.Tool {
             name: "read_file", description: "Read a text file. For a long file, pass the offset from the previous result to continue.",
             schema: r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"charset":{"type":"string","description":"Only for an old file whose letters came out wrong or that the person named one for, such as windows-1250, windows-1251 or shift_jis"}},"required":["path"],"additionalProperties":false}"#,
         },
@@ -671,7 +675,7 @@ priv fn show_paper(desk: Desk, paper: Paper, path: str, page: u64) -> std.json.V
     if !paper.charset.is_empty() { out.push("charset", text_value(paper.charset)) }
     if next <= paper.pages.len() { out.push("next_page", count_value(next)) }
     let name = title_of(path)
-    out.push("link_to_a_page", text_value("[$name${if paper.paged { " · p. $first" } else { "" }}](source:${paper.id}#$first \"a few exact words from there\")"))
+    out.push("link_to_a_page", text_value("[$name${if paper.paged { " · p. $first" } else { "" }}](source:${paper.id}#$first \"$HERE\")"))
     out.finish()
 }
 
@@ -742,58 +746,39 @@ priv fn search_files(desk: Desk, input: FindInput) -> std.json.Value needs { std
     let wanted = fold(input.text)
     if wanted.trim().is_empty() { fail Refused { why: "Say which text to find." } }
     let hits: Vec<str> = []
-    let left: Vec<str> = [root.clone()]
-    // A link can lead back to a folder above it.
-    let seen: Set<str> = Set.new()
-    let files: u64 = 0
-    // Files that may hold keys. They are left out, and the bot knows how many.
-    let sealed: u64 = 0
     let full = false
     // Looked up once, and only if there is an old file.
     let own = ""
-    while !full {
-        let folder = left.pop() catch { NotFound { .. } => break }
-        // Every folder is looked up again, because it can be a link that leads out of here.
-        let there = true_path(folder) catch { Refused { .. } => continue }
-        let allowed = match reach_at(ground, there) { .Never(_) => false, .Outside => open && inside(real, there), _ => true }
-        if !allowed || !seen.insert(fold_path(there)) { continue }
-        for entry in std.sys.Fs.list(folder) ?? [] {
-            let path = std.path.join(folder, entry.name)
-            if entry.kind == .Dir {
-                if !one_of(SKIPPED[..], entry.name) { left.push(move path) }
-                continue
-            }
-            if entry.kind != .File || files >= 20000 { continue }
-            files += 1
-            let stat = std.sys.Fs.stat(path) catch { _ => continue }
-            if stat.len > 1000000 { continue }
-            if is_sealed(path) || is_touchy(path) { sealed += 1; continue }
-            // What is not text is passed over in silence.
-            let bytes = std.sys.Fs.read(path) catch { _ => continue }
-            let known = sure_words(bytes.view_of()) catch { Unread { .. } => continue }
-            if known is .None && own.is_empty() { own = own_charset() }
-            let words = if known is .Some(sure) { sure.clone() } else { old_words(bytes.view_of(), own) catch { Unread { .. } => continue } }
-            let text = words.text
-            if !fold(text).contains(wanted) { continue }
-            // Keys are found in the whole file, because a line alone does not always show one.
-            let keys = !find_keys(text, desk.secrets).is_empty()
-            let lines = text.lines()
-            let at: u64 = 0
-            for i in 0..lines.len() {
-                let start = at
-                at = std.num.min((text.find_from("\n", start) ?? text.len()) + 1, text.len())
-                if !fold(lines[i]).contains(wanted) { continue }
-                if hits.len() == 200 { full = true; break }
-                hits.push("${short_path(root, path)}:${i + 1}: ${one_line(if keys { sift(desk, text, short_path(root, path), start, at, true) } else { lines[i].clone() }, 200)}")
-            }
-            if full { break }
+    // Files that may hold keys are left out, and the bot knows how many.
+    let below = files_below(ground, root, real, open)
+    for path in below.paths {
+        if full { break }
+        let stat = std.sys.Fs.stat(path) catch { _ => continue }
+        if stat.len > 1000000 { continue }
+        // What is not text is passed over in silence.
+        let bytes = std.sys.Fs.read(path) catch { _ => continue }
+        let known = sure_words(bytes.view_of()) catch { Unread { .. } => continue }
+        if known is .None && own.is_empty() { own = own_charset() }
+        let words = if known is .Some(sure) { sure.clone() } else { old_words(bytes.view_of(), own) catch { Unread { .. } => continue } }
+        let text = words.text
+        if !fold(text).contains(wanted) { continue }
+        // Keys are found in the whole file, because a line alone does not always show one.
+        let keys = !find_keys(text, desk.secrets).is_empty()
+        let lines = text.lines()
+        let at: u64 = 0
+        for i in 0..lines.len() {
+            let start = at
+            at = std.num.min((text.find_from("\n", start) ?? text.len()) + 1, text.len())
+            if !fold(lines[i]).contains(wanted) { continue }
+            if hits.len() == 200 { full = true; break }
+            hits.push("${short_path(root, path)}:${i + 1}: ${one_line(if keys { sift(desk, text, short_path(root, path), start, at, true) } else { lines[i].clone() }, 200)}")
         }
     }
     let out = std.json.object()
     out.push("matches", count_value(hits.len()))
     out.push("text", text_value(std.text.join(hits, "\n")))
-    if full || files >= 20000 { out.push("truncated", .Bool(true)) }
-    if sealed > 0 { out.push("left_out", text_value("${count_words(sealed)} ${if sealed == 1 { "file" } else { "files" }} that may hold passwords")) }
+    if full || below.full { out.push("truncated", .Bool(true)) }
+    if below.sealed > 0 { out.push("left_out", text_value("${count_words(below.sealed)} ${if below.sealed == 1 { "file" } else { "files" }} that may hold passwords")) }
     let others = [place.folder.clone() for place in ground.places if !inside(real, place.folder) && !inside(place.folder, real)]
     if !others.is_empty() { out.push("not_searched", text_value(std.text.join(others, "\n"))) }
     out.finish()
@@ -893,6 +878,7 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
         "mail_search" | "mail_read" | "mail_save" | "mail_draft" => mail_step(desk, call)?,
         "list_files" => list_files(desk, read_input<ListInput>(call)?)?,
         "search_files" => search_files(desk, read_input<FindInput>(call)?)?,
+        "search_notes" => search_notes(desk, read_input<NotesInput>(call)?)?,
         "read_file" => read_file(desk, read_input<ReadInput>(call)?)?,
         "read_document" => read_document(desk, read_input<PaperInput>(call)?)?,
         "look_at_pictures" => look_at_pictures(desk, read_input<SeeInput>(call)?)?,
@@ -986,7 +972,7 @@ pub fn call_label(call: genai.ToolCall, workspace: str) -> str {
     for key in ["command", "path", "name", "title", "query", "text"] {
         let .Some(value) = input.get_view(key) else { continue }
         // Where a search looked says less than what it looked for.
-        if key == "path" && call.name == "search_files" { continue }
+        if key == "path" && (call.name == "search_files" || call.name == "search_notes") { continue }
         let text = plain(value.as_str() ?? "")
         if key == "path" && is_full(text) { text = short_path(workspace, text) }
         if key == "path" && (text == "." || text == "./" || text.is_empty()) { let parts = workspace.replace("\\", "/").split("/"); text = parts[parts.len() - 1].clone() }
