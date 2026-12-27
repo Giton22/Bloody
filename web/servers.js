@@ -113,6 +113,29 @@ function running(server) {
       bot && (mine ? button({ class: "word", onclick: () => choose(server, [], "") }, "Like every bot") : !off && button({ class: "word", onclick: () => choose(server, [], "off") }, `Not for ${bot.name}`))));
 }
 
+/** The other things that bots look at: folders, the search and the sites that the person named. */
+export async function lookAround(choice = "", about) {
+  S.checks = about ? `${about.kind} ${about.id}` : "";
+  if (about) render();
+  try { S.sources = (await call("/api/do/sources", { choice, about })).sources; } catch { S.sources ??= []; }
+  S.checks = "";
+  render();
+}
+const SIGNS = { web: "search", site: "globe", folder: "folder" };
+/** How many of them stand there before somebody asks for the rest. */
+const NEAR = 6;
+export function sourceCard() {
+  const all = S.sources ?? [], open = page().whole.has("sources") || all.length <= NEAR + 1;
+  if (!all.length) return undefined;
+  return h("section.card.reach.sources", { key: "sources", "aria-label": "What your bots look at" }, (open ? all : all.slice(0, NEAR)).map((one) => {
+    const busy = S.checks === `${one.kind} ${one.id}`;
+    return h("div.setting.place", { key: `${one.kind} ${one.id}` }, icon(SIGNS[one.kind], 18), h("div.about", { title: one.address || one.id }, h("b.cut", {}, one.name), h("span", { class: one.bad ? "plain" : "" }, one.note)),
+      one.bad && one.kind !== "folder" && button({ class: "word", onclick: () => lookAround("forget", one) }, "Leave out"),
+      one.bad && one.address && h("a.small", { href: one.address, target: "_blank", rel: "noopener noreferrer" }, "Open it"),
+      one.bad && button({ class: "small", disabled: Boolean(S.checks), onclick: () => lookAround("look", one) }, busy ? "Looking" : "Try again"));
+  }), !open && h("div.more-tools", {}, button({ class: "word", onclick: () => { page().whole.add("sources"); render(); } }, `Show all ${all.length}`)));
+}
+
 export function serverCards() {
   const at = page(), all = servers(), on = all.some((one) => one.on), bot = at.whose && mate(at.whose).bot;
   return [h("div.group-label.whose", {}, h("h2", {}, "Programs with more tools"), on && button({ class: "picker", "aria-label": "Whose choices", onclick: (event) => openMenu(event, { kind: "whose" }) }, h("span.cut", {}, bot ? `For ${bot.name}` : "For every bot"), icon("down", 13))),

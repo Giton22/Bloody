@@ -58,11 +58,24 @@ priv fn use_github(desk: Desk, call: genai.ToolCall) -> std.json.Value needs { s
 }
 
 /// Sends one request. A login that is no good any more is noted, so that the person can see it.
-priv fn call_hub(desk: Desk, call: HubCall) -> HubReply needs { std.sys.Fs, Runner } fails { Refused } {
+priv fn call_hub(desk: Desk, call: HubCall) -> HubReply needs { std.sys.Fs, std.sys.Clock, Front, Runner } fails { Refused } {
     let base = if desk.base.root.is_empty() { desk.home.clone() } else { desk.base.clone() }
-    let reply = send_hub(base, desk.hub, call) catch { HubTrouble { why, out } => { if out { note_trouble(base, why) }; fail Refused { why: if why == STOPPED { why } else if out { "$why. The person can sign in again under Settings, Connections." } else { "$why." } } } }
-    if reply.status == 401 { note_trouble(base, NO_LOGIN) }
+    let reply = send_hub(base, desk.hub, call) catch { HubTrouble { why, out } => { if out { note_trouble(base, why) }; if why != STOPPED { tried(desk, "github", "github", "GitHub", why) }; fail Refused { why: if why == STOPPED { why } else if out { "$why. The person can sign in again under Settings, Connections." } else { "$why." } } } }
+    if reply.status == 401 { note_trouble(base, NO_LOGIN) } else { note_worked(base) }
+    // Not finding something is an answer too. Being kept out is not.
+    let kept_out = reply.status == 401 || reply.status == 429 || reply.status >= 500 || (reply.status == 403 && reply_trouble(reply, std.sys.Clock.wall().ns / 1000000).why.contains("until"))
+    tried(desk, "github", "github", "GitHub", if kept_out { reply_trouble(reply, std.sys.Clock.wall().ns / 1000000).why } else { "" })
     reply
+}
+
+/// Keeps the time, so that the page of the connections says when it last worked.
+priv fn note_worked(home: Home) needs { std.sys.Fs, std.sys.Clock } {
+    let link = load_connections(home).github
+    let now = std.sys.Clock.wall().ns / 1000000
+    if link.way.is_empty() || (link.problem.is_empty() && now - link.checked_ms < 60000) { return }
+    link.problem = ""
+    link.checked_ms = now
+    let _ = try keep_link(home, link)
 }
 
 priv fn note_trouble(home: Home, why: str) needs { std.sys.Fs } {
@@ -73,13 +86,13 @@ priv fn note_trouble(home: Home, why: str) needs { std.sys.Fs } {
 }
 
 /// The answer to a request that has to work.
-priv fn get_hub(desk: Desk, path: str, accept: str = "application/vnd.github+json") -> HubReply needs { std.sys.Fs, std.sys.Clock, Runner } fails { Refused } {
+priv fn get_hub(desk: Desk, path: str, accept: str = "application/vnd.github+json") -> HubReply needs { std.sys.Fs, std.sys.Clock, Runner, Front } fails { Refused } {
     let reply = call_hub(desk, HubCall { path: path.clone(), accept: accept.clone() })?
     if reply.status < 200 || reply.status > 299 { let trouble = reply_trouble(reply, std.sys.Clock.wall().ns / 1000000); fail Refused { why: "${trouble.why}." } }
     reply
 }
 
-priv fn get_value(desk: Desk, path: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, Runner } fails { Refused } {
+priv fn get_value(desk: Desk, path: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, Runner, Front } fails { Refused } {
     let reply = get_hub(desk, path)?
     std.json.Value.parse(reply.body) catch { std.json.Bad { .. } => fail Refused { why: "GitHub sent something that cannot be read." } }
 }
@@ -123,7 +136,7 @@ priv fn hub_result(text: str, hidden: bool, next: u64) -> std.json.Value needs {
 // ---------- Search
 
 /// Whether one of these repositories is not public. One question answers it for all of them.
-priv fn any_private(desk: Desk, repos: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Clock, Runner } fails { Refused } {
+priv fn any_private(desk: Desk, repos: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Clock, Runner, Front } fails { Refused } {
     let names: Vec<str> = []
     for repo in repos { if !names.contains(repo) && (try repo_of(repo)) is .Ok(_) { names.push(repo.clone()) } }
     if names.is_empty() { return false }
@@ -196,7 +209,7 @@ priv fn read_github(desk: Desk, input: HubRead) -> std.json.Value needs { std.sy
 /// Something on GitHub as text. `hidden` if not everybody can see it.
 priv struct HubPage { address: str, title: str, text: str, hidden: bool = false }
 
-priv fn read_person(desk: Desk, name: str) -> HubPage needs { std.sys.Fs, std.sys.Clock, Runner } fails { Refused } {
+priv fn read_person(desk: Desk, name: str) -> HubPage needs { std.sys.Fs, std.sys.Clock, Runner, Front } fails { Refused } {
     let one = get_value(desk, "/users/${escaped(name)}")?
     let text = ""
     for (key, words) in [("name", "Name"), ("bio", "About"), ("company", "Company"), ("location", "Place"), ("blog", "Page")] { let said = word_at(one, key); if !said.is_empty() { text.push("$words: $said\n") } }
@@ -205,7 +218,7 @@ priv fn read_person(desk: Desk, name: str) -> HubPage needs { std.sys.Fs, std.sy
     HubPage { address: word_at(one, "html_url"), title: "@$name", text }
 }
 
-priv fn read_repo(desk: Desk, repo: str) -> HubPage needs { std.sys.Fs, std.sys.Clock, Runner } fails { Refused } {
+priv fn read_repo(desk: Desk, repo: str) -> HubPage needs { std.sys.Fs, std.sys.Clock, Runner, Front } fails { Refused } {
     let one = get_value(desk, "/repos/$repo")?
     let hidden = is_true(one, "private")
     let text = "${word_at(one, "description")}\n${if hidden { "private" } else { "public" }}${if is_true(one, "archived") { ", archived" } else { "" }}, ${word_at(one, "language")}, ${count_words(count_at(one, "stargazers_count"))} stars, ${count_at(one, "open_issues_count")} open issues and pull requests, branch ${word_at(one, "default_branch")}, changed ${date_at(one, "pushed_at")}\n"
@@ -218,9 +231,9 @@ priv fn read_repo(desk: Desk, repo: str) -> HubPage needs { std.sys.Fs, std.sys.
     HubPage { address: word_at(one, "html_url"), title: word_at(one, "full_name"), text, hidden }
 }
 
-priv fn repo_hidden(desk: Desk, repo: str) -> bool needs { std.sys.Fs, std.sys.Clock, Runner } fails { Refused } { is_true(get_value(desk, "/repos/$repo")?, "private") }
+priv fn repo_hidden(desk: Desk, repo: str) -> bool needs { std.sys.Fs, std.sys.Clock, Runner, Front } fails { Refused } { is_true(get_value(desk, "/repos/$repo")?, "private") }
 
-priv fn read_releases(desk: Desk, repo: str, tag: str) -> HubPage needs { std.sys.Fs, std.sys.Clock, Runner } fails { Refused } {
+priv fn read_releases(desk: Desk, repo: str, tag: str) -> HubPage needs { std.sys.Fs, std.sys.Clock, Runner, Front } fails { Refused } {
     let hidden = repo_hidden(desk, repo)?
     let list: Vec<std.json.Value> = []
     if tag.is_empty() { list = all_of(get_value(desk, "/repos/$repo/releases?per_page=10")?, 10) } else { list.push(get_value(desk, "/repos/$repo/releases/tags/${escaped(tag)}")?) }
@@ -236,13 +249,13 @@ priv fn files_text(list: std.json.Value) -> str {
     text
 }
 
-priv fn read_commit(desk: Desk, repo: str, sha: str) -> HubPage needs { std.sys.Fs, std.sys.Clock, Runner } fails { Refused } {
+priv fn read_commit(desk: Desk, repo: str, sha: str) -> HubPage needs { std.sys.Fs, std.sys.Clock, Runner, Front } fails { Refused } {
     let hidden = repo_hidden(desk, repo)?
     let one = get_value(desk, "/repos/$repo/commits/${escaped(sha)}")?
     HubPage { address: word_at(one, "html_url"), title: "$repo ${one_line(word_at(one, "commit.message"), 100)}", text: "By ${word_at(one, "commit.author.name")}, ${date_at(one, "commit.author.date")}\n\n${word_at(one, "commit.message")}\n\n${files_text(deep(one, "files"))}", hidden }
 }
 
-priv fn read_hub_file(desk: Desk, repo: str, branch: str, path: str) -> HubPage needs { std.sys.Fs, std.sys.Clock, Runner } fails { Refused } {
+priv fn read_hub_file(desk: Desk, repo: str, branch: str, path: str) -> HubPage needs { std.sys.Fs, std.sys.Clock, Runner, Front } fails { Refused } {
     let whole = get_value(desk, "/repos/$repo")?
     let from = if branch.is_empty() { word_at(whole, "default_branch") } else { branch.clone() }
     let reply = get_hub(desk, "/repos/$repo/contents/${url_path(path)}?ref=${escaped(from)}", "application/vnd.github.raw+json")?
@@ -257,7 +270,7 @@ priv fn read_hub_file(desk: Desk, repo: str, branch: str, path: str) -> HubPage 
     HubPage { address: "https://github.com/$repo/blob/${url_path(from)}/${url_path(path)}", title, text: reply.body.clone(), hidden }
 }
 
-priv fn read_thread(desk: Desk, repo: str, number: u64, view: str) -> HubPage needs { std.sys.Fs, std.sys.Clock, Runner } fails { Refused } {
+priv fn read_thread(desk: Desk, repo: str, number: u64, view: str) -> HubPage needs { std.sys.Fs, std.sys.Clock, Runner, Front } fails { Refused } {
     let hidden = repo_hidden(desk, repo)?
     let one = get_value(desk, "/repos/$repo/issues/$number")?
     let pull = !(deep(one, "pull_request") is .Null)
@@ -339,7 +352,7 @@ priv fn write_github(desk: Desk, input: HubWrite) -> std.json.Value needs { std.
     if input.action == "label" && input.label.trim().is_empty() { fail Refused { why: "Name the label." } }
     if text.len() > 60000 { fail Refused { why: "GitHub takes no text this long." } }
     let base = if desk.base.root.is_empty() { desk.home.clone() } else { desk.base.clone() }
-    let who = hub_account(base, desk.hub) catch { HubTrouble { why, out } => { if out { note_trouble(base, why) }; fail Refused { why: "$why." } } }
+    let who = hub_account(base, desk.hub) catch { HubTrouble { why, out } => { if out { note_trouble(base, why) }; if why != STOPPED { tried(desk, "github", "github", "GitHub", why) }; fail Refused { why: "$why." } } }
     let whole = get_value(desk, "/repos/$repo")?
     let name = word_at(whole, "full_name")
     if is_true(whole, "archived") { fail Refused { why: "$name is archived, so nobody can write there." } }

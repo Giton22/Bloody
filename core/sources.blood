@@ -1,0 +1,159 @@
+/// What the bots can reach, and when they last really could. A tool that looks somewhere outside of its session says with
+/// `tried` how that went. So the end of a turn can name what nobody could check, whatever the model says about it.
+namespace bloody
+
+/// A place that a bot looked at, or wanted to.
+@derive(std.Json, Eq)
+pub struct Attempt {
+    /// "web" for the search, "site", "github", "server" or "folder".
+    pub kind: str,
+    /// The name of the site, the id of a server or the path of a folder.
+    pub id: str,
+    pub name: str,
+    /// The page that somebody wanted to read.
+    pub address: str = "",
+    /// When it last worked, or 0.
+    pub ok_ms: i64 = 0,
+    pub tried_ms: i64 = 0,
+    /// Why it did not work the last time, or "".
+    pub problem: str = "",
+}
+
+/// A line for the page of the connections.
+@derive(std.Json, Eq)
+pub struct SourceView { pub kind: str, pub id: str, pub name: str, pub note: str, pub bad: bool = false, pub address: str = "" }
+
+priv const SOURCES_KEPT: u64 = 80
+priv const SOURCES_SHOWN_MS: i64 = 2592000000
+
+priv fn sources_path(home: Home) -> str { "${home.root}/sources.json" }
+
+fn load_sources(home: Home) -> Vec<Attempt> needs { std.sys.Fs } { std.json.decode<Vec<Attempt>>(read_or_empty(sources_path(home)) ?? "") ?? [] }
+
+priv fn Attempt.is(one: Attempt, kind: str, id: str) -> bool { one.kind == kind && one.id == id }
+
+/// Puts the newest word about a source in place of the one before.
+fn with_source(all: Vec<Attempt>, one: Attempt) -> Vec<Attempt> {
+    let next = one.clone()
+    for old in all { if old.is(one.kind, one.id) { if next.ok_ms == 0 { next.ok_ms = old.ok_ms }; if next.address.is_empty() { next.address = old.address.clone() } } }
+    let rest: Vec<Attempt> = [move next]
+    for old in all { if !old.is(one.kind, one.id) && rest.len() < SOURCES_KEPT { rest.push(old.clone()) } }
+    rest
+}
+
+/// Losing a line only costs a line on a page, so nothing waits for it and nothing fails with it.
+fn keep_source(home: Home, one: Attempt) needs { std.sys.Fs } {
+    let all = load_sources(home)
+    // A bot that reads a hundred files in a folder says so once.
+    if all.any({ old => old.is(one.kind, one.id) && old.problem == one.problem && one.tried_ms - old.tried_ms < 60000 }) { return }
+    let _ = try save_json(sources_path(home), with_source(all, one))
+}
+
+/// Says that a bot looked at a source. `problem` is why it could not, as a sentence without its end, or "".
+fn tried(desk: Desk, kind: str, id: str, name: str, problem: str, address: str = "") needs { std.sys.Fs, std.sys.Clock, Front } {
+    let now = std.sys.Clock.wall().ns / 1000000
+    let one = Attempt { kind: kind.clone(), id: id.clone(), name: name.clone(), address: address.clone(), ok_ms: if problem.is_empty() { now } else { 0 }, tried_ms: now, problem: problem.clone() }
+    Front.tried(one)
+    // Nobody finds out later where a session went that keeps nothing.
+    if !desk.terms.brief { keep_source(desk.home, one) }
+}
+
+/// The same for a site. One that the person never named, and has no rule for, is only one of many that a search found.
+fn tried_site(desk: Desk, site: str, problem: str, address: str) needs { std.sys.Fs, std.sys.Clock, Front } {
+    let rules = load_rules(desk.home) ?? []
+    if desk.named.contains(site) || rules.any({ rule => rule.kind == "site" && rule.text != "*" && covers(rule.text, site) }) { tried(desk, "site", site, site, problem, address) }
+}
+
+/// The same for a folder that the person gave the bot. It may be on a drive that is not there.
+fn tried_folder(desk: Desk, path: str) needs { std.sys.Fs, std.sys.Clock, Front } {
+    for place in (load_bot(desk.home) ?? Bot {}).places {
+        if inside(place.folder, desk.full(path)) { tried(desk, "folder", place.folder, name_of(place.folder), if is_folder(place.folder) { "" } else { AWAY }); return }
+    }
+}
+
+priv const AWAY: str = "It is not there right now"
+priv const SIGN_IN: str = "It wants you to sign in"
+
+/// Whether an address looks like the door of a site, and not like the page behind it.
+fn is_door(address: str) -> bool {
+    let path = std.text.ascii_lower_str(address.split("?")[0])
+    for word in ["/login", "/log-in", "/signin", "/sign-in", "/sign_in", "/sso", "/saml", "/oauth", "/auth/", "//login.", "//accounts.", "//signin.", "//sso.", "//auth."] { if path.contains(word) { return true } }
+    false
+}
+
+/// What a person reads about a site that did not give its page, or `.None` if that says nothing about the site.
+fn site_trouble(site: str, host: str, why: str) -> Option<str> {
+    if why == STOPPED { return .None }
+    if why.contains(" leads to ") { return if is_door(why[(why.find(" leads to ") ?? 0)..why.len()].clone()) { .Some(SIGN_IN) } else { .None } }
+    let text = why.replace("$host ", "It ").replace("$site ", "It ")
+    while text.ends_with(".") { text = text[0..text.len() - 1].clone() }
+    .Some(text)
+}
+
+/// "GitHub", "GitHub and school.example" or "GitHub, school.example and 2 more".
+fn source_names(list: Vec<Attempt>) -> str {
+    let n = list.len()
+    if n == 0 { return "" }
+    if n == 1 { return list[0].name.clone() }
+    if n == 2 { return "${list[0].name} and ${list[1].name}" }
+    if n == 3 { "${list[0].name}, ${list[1].name} and ${list[2].name}" } else { "${list[0].name}, ${list[1].name} and ${n - 2} more" }
+}
+
+/// The end of a turn for the list of what waits. What could not be checked comes first, because "nothing new" is worth
+/// nothing without it.
+fn with_missed(said: str, missed: Vec<Attempt>) -> str { if missed.is_empty() { said.clone() } else { "Could not check ${source_names(missed)}. $said".trim_end() } }
+
+/// What is known about a source, in one line.
+fn source_note(one: Attempt, now_ms: i64, zone_ms: i64) -> str {
+    let when = ago_words(now_ms, one.ok_ms, zone_ms)
+    if one.problem.is_empty() { if one.ok_ms == 0 { "Not looked at yet" } else { "Checked $when" } }
+    else if one.ok_ms == 0 { one.problem.clone() }
+    else if when.starts_with("on ") { "Not checked since ${whole_day(when[3..when.len()].clone())}. ${one.problem}" }
+    else { "${one.problem}. It last worked $when" }
+}
+
+/// "Tue" is enough next to a time, but not in a sentence.
+priv fn whole_day(day: str) -> str {
+    for name in ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] { if name.starts_with(day) { return name.clone() } }
+    day.clone()
+}
+
+/// The sources without GitHub and the connected programs, which have a card of their own. What does not work comes first.
+pub fn source_views(home: Home) -> Vec<SourceView> needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1000000
+    let zone = zone_ms()
+    let known = load_sources(home)
+    let list: Vec<Attempt> = []
+    let changes: Vec<str> = []
+    for bot in list_bots(home) {
+        for place in bot.places {
+            if place.change { changes.push(fold_path(place.folder)) }
+            if list.any({ one => fold_path(one.id) == fold_path(place.folder) }) { continue }
+            let one = Attempt { kind: "folder", id: place.folder.clone(), name: name_of(place.folder) }
+            for old in known { if old.is("folder", place.folder) { one.ok_ms = old.ok_ms; one.tried_ms = old.tried_ms } }
+            // Looking costs nothing here, so this is how it is right now.
+            if !is_folder(place.folder) { one.problem = AWAY }
+            list.push(one)
+        }
+    }
+    for one in known { if (one.kind == "web" || one.kind == "site") && now - one.tried_ms < SOURCES_SHOWN_MS { list.push(one.clone()) } }
+    let views: Vec<SourceView> = []
+    for bad in [true, false] { for one in list { if one.problem.is_empty() != bad { views.push(SourceView { kind: one.kind.clone(), id: one.id.clone(), name: one.name.clone(), note: "${source_note(one, now, zone)}${if one.kind == "folder" && !bad && !changes.contains(fold_path(one.id)) { " · read only" } else { "" }}", bad, address: one.address.clone() }) } } }
+    views
+}
+
+/// Does what a person wants with a source: "look" tries it again, "forget" takes it off the page.
+pub fn tend_source(home: Home, what: str, kind: str, id: str) needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock } {
+    let all = load_sources(home)
+    if what == "forget" { let _ = try save_json(sources_path(home), [one.clone() for one in all if !one.is(kind, id)]); return }
+    let desk = Desk { home: home.clone(), workspace: home.root.clone(), named: id.clone() }
+    provide { NoFront } {
+        for one in all {
+            if !one.is(kind, id) { continue }
+            // The last word about it goes away first, or a second look within a minute would not count.
+            let _ = try save_json(sources_path(home), [Attempt { tried_ms: if old.is(kind, id) { old.tried_ms - 60000 } else { old.tried_ms }, ..old.clone() } for old in all])
+            if kind == "site" { let _ = try page_at(desk, if one.address.is_empty() { "https://$id/" } else { one.address }, [id.clone()], false) }
+            if kind == "web" { let _ = try ask_search(desk, SEARCH_PING) }
+        }
+    }
+}

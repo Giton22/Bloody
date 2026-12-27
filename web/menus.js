@@ -227,6 +227,7 @@ function paletteItems() {
     S.route.id && S.talk?.changed.length && { icon: "file", title: "See this session’s changes", act: () => { S.showChanges = true; loadChanges(); } },
     mode !== "auto" && { icon: "shield", title: `Never ask in ${bot.name}’s sessions`, act: () => setMode("bot", "auto") }, mode !== "ask" && { icon: "shield", title: `Ask first in ${bot.name}’s sessions`, act: () => setMode("bot", "ask") },
     { icon: "sun", title: dark ? "Use the light look" : "Use the dark look", act: () => setting("theme", dark ? "light" : "dark") },
+    { icon: "link", title: "What your bots can reach", act: () => goSettings("connections") },
     ...TABS.map(([tab, sign, title]) => ({ icon: sign, title: `Settings, ${title.toLowerCase()}`, act: () => goSettings(tab) })),
   ];
   const does = todo.filter(Boolean).map((item) => ({ found: item.title, group: "Do", ...item }));

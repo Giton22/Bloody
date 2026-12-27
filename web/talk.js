@@ -301,6 +301,10 @@ function offered({ offer, preview, replaces }) {
 /** The pages that the answer points to, with the numbers that stand in it. */
 const sites = (list) => list.length > 0 && h("div.sites", { key: "sites", role: "group", "aria-label": "Where this comes from" }, list.map((one) => h(one.address ? "a" : "span", { key: one.n, title: one.address, ...(one.address && { href: one.address, target: "_blank", rel: "noopener noreferrer" }) }, h("i", {}, one.n), h("b", {}, one.title), one.site && h("small", {}, one.site))));
 
+/** What the bot could not look at. Bloody noted it itself, so it stands here even if the answer says nothing about it. */
+const missed = (list) => list.length > 0 && h("section.proof", { key: "missed", "aria-label": "Not checked" }, h("h3", {}, "Not checked"), list.map((one) => h("div.proof-row", { key: `${one.kind} ${one.id}` }, icon("dots", 15), h("p", {}, h("b", {}, one.name), h("span", {}, one.problem)),
+  one.kind === "site" && one.address ? h("a.word", { href: one.address, target: "_blank", rel: "noopener noreferrer" }, "Open it") : button({ class: "word", onclick: () => goSettings("connections") }, "Connections"))));
+
 /** Where the bot begins to read, and what it knows about the rest. */
 function foldRow(fold) {
   const open = () => { S.skill = { fold, session: S.route.id, text: fold.text ?? "", was: fold.text ?? "" }; render(); }, good = fold.covers === fold.turns;
@@ -320,7 +324,7 @@ function turnView(turn, last) {
       done && turn.took && steps !== "full" && button({ class: "took", "aria-expanded": String(shows), onclick: () => unfold(key) }, turn.took, icon(shows ? "down" : "right", 13)),
       shows && turn.work.length > 0 && h("div.steps", {}, pieces(work)),
       live && !moves && h("div.thinks", {}, turn.work.length ? "Thinks" : `Thinks, ${lasts(S.talk?.began_ms || turn.at_ms)}`),
-      h("div.said", {}, passages(turn.answer, true, done)), done && sites(turn.sites), done && shots(turn.pictures, turn.ended_ms), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.plans.map(planned), done && ending(turn, last)));
+      h("div.said", {}, passages(turn.answer, true, done)), done && sites(turn.sites), done && shots(turn.pictures, turn.ended_ms), done && missed(turn.missed), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.plans.map(planned), done && ending(turn, last)));
 }
 
 // ---------- A question that waits for the person

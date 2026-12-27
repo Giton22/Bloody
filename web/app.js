@@ -2,6 +2,7 @@
 import { draw, folderName } from "/kit.js";
 import { page } from "/pages.js";
 import { step as showNext } from "/shown.js";
+import { lookAround } from "/servers.js";
 
 const read = (name, or) => { try { return JSON.parse(localStorage.getItem(`bloody.${name}`)) ?? or; } catch { return or; } };
 const write = (name, value) => { try { localStorage.setItem(`bloody.${name}`, JSON.stringify(value)); } catch { /* a private window may refuse */ } };
@@ -220,7 +221,7 @@ function arrive() {
     if (next.id) { see(next.id); loadTalk(); }
   }
   if (next.page === "bot") loadBot();
-  if (next.page === "settings") { loadSettings(); if (next.tab === "connections") { S.hub = { token: "" }; tendHub("check"); } }
+  if (next.page === "settings") { loadSettings(); if (next.tab === "connections") { S.hub = { token: "" }; tendHub("check"); lookAround(); } }
   if (S.home && !bots().some((row) => row.bot.id === next.bot)) { go("/bloody", true); return; }
   render();
   // Only after the drawing is there a field to type in.

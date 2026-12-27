@@ -94,6 +94,8 @@ priv struct Slot {
     /// The branches of helpers that the person stopped.
     cut: Vec<str> = [],
     meter: Meter = Meter {},
+    /// What the turn looked at outside.
+    tried: Vec<Attempt> = [],
     /// Messages on their way into the turn that runs, and the ones that it has.
     telling: Vec<Waiting> = [],
     told: Vec<Waiting> = [],
@@ -172,6 +174,9 @@ pub shareable service Board {
     /// `cost` is tokens times price.
     fn add_tokens(session: str, input: u64, output: u64, cost: u64)
     fn add_wait(session: str, ms: u64)
+    /// What the turn looked at outside, each source once, with how it went the last time.
+    fn add_source(session: str, one: Attempt)
+    fn sources(session: str) -> Vec<Attempt>
     fn spent(session: str, now_ms: i64) -> Spent
     /// Like the ones of `Front`.
     fn hold_limit(session: str, take: bool) -> bool
@@ -313,6 +318,7 @@ pub layer Board.Memory: Board {
             slot.stop = false
             slot.cut = []
             slot.meter = Meter {}
+            slot.tried = []
             s.slots.insert(session.clone(), move slot)
             next
         }
@@ -342,6 +348,8 @@ pub layer Board.Memory: Board {
     fn add_tokens(session: str, input: u64, output: u64, cost: u64) {
         state.with { mut s => change_slot(mut s, session) { mut slot => { slot.view.input_tokens += input; slot.view.output_tokens += output; slot.meter.cost += cost } } }
     }
+    fn add_source(session: str, one: Attempt) { state.with { mut s => change_slot(mut s, session) { mut slot => slot.tried = with_source(slot.tried, one) } } }
+    fn sources(session: str) -> Vec<Attempt> { state.with { s => if s.slots.get_view(session) is .Some(slot) { slot.tried.clone() } else { [] } } }
     fn add_wait(session: str, ms: u64) { state.with { mut s => change_slot(mut s, session) { mut slot => slot.meter.waited_ms += ms } } }
     fn spent(session: str, now_ms: i64) -> Spent {
         state.with { s =>
@@ -721,6 +729,7 @@ pub layer BoardFront(bot: str, session: str): Front needs { Board, std.sys.Clock
     fn cancelled(branch: str) -> bool { Board.stopping(session) || (!branch.is_empty() && Board.help_stopped(session, branch)) }
     fn key_ruling(mark: str, to: str, fresh: bool) -> Option<bool> { Board.key_ruling(session, mark, to, fresh) }
     fn rule_key(mark: str, to: str, yes: bool) { Board.rule_key(session, mark, to, yes) }
+    fn tried(one: Attempt) { Board.add_source(session, one) }
     fn reach(ask: ServerCall, branch: str) -> ServerReply {
         Board.reach(ask)
         loop {
@@ -777,6 +786,9 @@ pub fn decide(home: Home, session: str, id: u64, choice: str, instead: str) -> b
     done
 }
 
+/// What the turn could not look at, though it wanted to.
+priv fn missed_in(session: str) -> Vec<Attempt> needs { Board } { [one.clone() for one in Board.sources(session) if !one.problem.is_empty()] }
+
 /// Says how a turn ended, and keeps its steps.
 priv fn close_turn(home: Home, session: str, state: str, error: str, unfinished: bool, config: Config) -> Vec<Step> needs { std.sys.Fs, std.sys.Clock, Board } {
     let now = std.sys.Clock.wall().ns / 1000000
@@ -785,7 +797,7 @@ priv fn close_turn(home: Home, session: str, state: str, error: str, unfinished:
     end_steps(mut steps, now)
     let end = TurnEnd {
         state: state.clone(), error: error.clone(), model: config.model.clone(), unfinished, input_tokens: live.input_tokens, output_tokens: live.output_tokens
-        cost: Board.spent(session, now).cost, steps: steps.clone(), ms: std.num.max(now - live.began_ms, 0).to_u64()
+        cost: Board.spent(session, now).cost, steps: steps.clone(), missed: missed_in(session), ms: std.num.max(now - live.began_ms, 0).to_u64()
     }
     // The turn is over, so there is nobody left to tell about a second problem.
     let _ = try append_entries(home, session, [Entry { speaker: .Note, at_ms: now, end: .Some(move end) }])
@@ -845,11 +857,13 @@ pub fn run_claimed(home: Home, first: Turn)
         let paused = state == "stopped" && paused_since(home) != 0
         let cut = paused || (state == "stopped" && Board.closing())
         if paused { error = BY_PAUSE } else if state == "stopped" && !cut { error = Board.ended_why(turn.session) }
+        let missed = missed_in(turn.session)
         let steps = close_turn(own, turn.session, if cut { "cut" } else { state }, error, unfinished, used)
         let said = answer_of(steps)
-        let quiet = turn.by_itself && std.text.ascii_lower_str(said.trim()).starts_with("nothing to report")
+        let quiet = turn.by_itself && std.text.ascii_lower_str(said.trim()).starts_with("nothing to report") && missed.is_empty()
         if state != "done" || paused_since(home) != 0 { Board.hold_back(turn.session) }
         let end = ending_of(own.bot_id(), turn.session, std.sys.Clock.wall().ns / 1000000, state, error, unfinished, said, turn.by_itself)
+        if end.kind == "done" { end.text = with_missed(end.text, missed) }
         // Closing Bloody stops it too, and then the job says that it was cut short.
         if !cut || paused { let _ = try job_ended(own, turn.session, if paused { "cut" } else if quiet { "quiet" } else if state == "stopped" { state } else { end.kind }, end.text) }
         if cut { keep_ended(home, Ended { bot: own.bot_id(), session: turn.session.clone(), at_ms: std.sys.Clock.wall().ns / 1000000, kind: "cut", text: if paused { "You paused all bots in the middle of it." } else { CLOSED } }) } else if state == "stopped" || quiet { let _ = see(home, turn.session) } else { keep_ended(home, end) }
@@ -860,7 +874,7 @@ pub fn run_claimed(home: Home, first: Turn)
         }
         if state == "failed" { Board.tell(own.bot_id(), turn.session, "failed", error) }
         if state == "done" {
-            if !quiet { Board.tell(own.bot_id(), turn.session, "done", first_words(said)) }
+            if !quiet { Board.tell(own.bot_id(), turn.session, "done", with_missed(first_words(said), missed)) }
             name_session(own, turn, said)
         }
         return

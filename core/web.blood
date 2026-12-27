@@ -167,9 +167,7 @@ priv fn search_web(desk: Desk, input: WebInput) -> std.json.Value needs { std.sy
         because: "$SEARCH_NAME looks it up and gets these words, nothing else", ways: [Way { label: "Always let bots search", choice: "site" }]
     })?
     let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"web_search_exa\",\"arguments\":{\"query\":${text_value(query).encode()},\"objective\":${text_value(if goal.is_empty() { query } else { goal }).encode()},\"numResults\":6}}}"
-    let got = fetch(desk.branch, SEARCH_ADDRESS, [SEARCH_SITE.clone()], body)?
-    if got.status == 429 { fail Refused { why: "$SEARCH_NAME allows no more free searches for now. Read pages that you know the address of, or tell the person." } }
-    if got.status != 200 { fail Refused { why: "The search did not work ($SEARCH_NAME said ${got.status})." } }
+    let got = ask_search(desk, body)?
     let hits = read_hits(std.text.from_utf8_lossy(got.body))
     if hits.is_empty() { fail Refused { why: "Nothing was found. Try other words." } }
     let home = if desk.base.root.is_empty() { desk.home.clone() } else { desk.base.clone() }
@@ -184,6 +182,22 @@ priv fn search_web(desk: Desk, input: WebInput) -> std.json.Value needs { std.sy
     out.push("text", text_value(text.trim()))
     out.push("note", text_value("These are pieces of the pages. Read a page with read_pages before you rely on it. $LINK_HABIT"))
     out.finish()
+}
+
+/// Asks for the tools of the search, to see whether it answers. That uses up no search.
+priv const SEARCH_PING: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}"
+
+/// Sends something to the search, and notes whether that worked.
+priv fn ask_search(desk: Desk, body: str) -> Fetched needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front } fails { Refused } {
+    let got = fetch(desk.branch, SEARCH_ADDRESS, [SEARCH_SITE.clone()], body) catch { Refused { why } => {
+        if site_trouble(SEARCH_SITE, "mcp.exa.ai", why) is .Some(text) { tried(desk, "web", SEARCH_SITE, "Web search", text) }
+        fail Refused { why }
+    } }
+    let why = if got.status == 200 { "" } else if got.status == 429 { "$SEARCH_NAME allows no more free searches for now" } else { "The search did not work ($SEARCH_NAME said ${got.status})" }
+    tried(desk, "web", SEARCH_SITE, "Web search", why)
+    if got.status == 429 { fail Refused { why: "$why. Read pages that you know the address of, or tell the person." } }
+    if !why.is_empty() { fail Refused { why: "$why." } }
+    got
 }
 
 priv const LINK_HABIT: str = "Put the link to cite, which begins with source:, right behind each fact that you take from it, with a few exact words from there between the quotes. The person sees it as a small number."
@@ -264,7 +278,15 @@ priv fn read_pages(desk: Desk, input: PagesInput) -> std.json.Value needs { std.
 priv fn page_at(desk: Desk, address: str, sites: Vec<str>, kept: bool) -> Paper needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front } fails { Refused } {
     let id = page_id(address)
     if kept { if kept_paper(desk.home, id) is .Some(old) { if old.stamp == "page" { return old.clone() } } }
-    let got = fetch(desk.branch, address, sites, "")?
+    let site = site_of(address)
+    let got = fetch(desk.branch, address, sites, "") catch { Refused { why } => {
+        if site_trouble(site, (parse_address(address)?).host, why) is .Some(text) { tried_site(desk, site, text, address) }
+        fail Refused { why }
+    } }
+    let door = got.status == 401 || (is_door(got.address) && !is_door(address))
+    let trouble = if door { SIGN_IN } else if got.status == 403 { "It does not let Bloody read this page" } else if got.status == 429 { "It lets Bloody read no more for now" } else if got.status >= 400 && got.status != 404 && got.status != 410 { "It has a problem of its own (${got.status})" } else { "" }
+    tried_site(desk, site, trouble, address)
+    if door { fail Refused { why: "The site shows this page only to somebody who signed in. Tell the person that you could not look, or use another source." } }
     if got.status == 404 || got.status == 410 { fail Refused { why: "There is no such page." } }
     if got.status == 401 || got.status == 403 || got.status == 429 { fail Refused { why: "The site does not let Bloody read this page (${got.status}). Use another source." } }
     if got.status >= 400 { fail Refused { why: "The site has a problem (${got.status})." } }
@@ -280,7 +302,7 @@ priv fn page_at(desk: Desk, address: str, sites: Vec<str>, kept: bool) -> Paper 
         page.pages = parts_of(plain(if html { without_menus(page_text(main_part(words), got.address)) } else { words }))
     } else { fail Refused { why: "This is no page with text (${one_line(got.kind.split(";")[0], 60)})." } }
     if page.title.is_empty() { page.title = site_of(address) }
-    if !page.pages.any({ part => !part.is_empty() }) { fail Refused { why: "There is no text on this page. It may only work in a browser." } }
+    if !page.pages.any({ part => !part.is_empty() }) { tried_site(desk, site, "This page only works in a browser", address); fail Refused { why: "There is no text on this page. It may only work in a browser." } }
     let _ = try keep_paper(desk.home, page)
     page
 }
