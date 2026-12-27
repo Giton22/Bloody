@@ -19,7 +19,11 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 Add-Type @'
 using System; using System.Runtime.InteropServices;
+[ComImport, Guid("56FDF342-FD6D-11d0-958A-006097C9A090"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface ITaskbar { void Start(); void Add(IntPtr h); void Delete(IntPtr h); }
 public static class W {
+ // Without a button in the taskbar nobody takes the window of a trial for their own.
+ public static void OffTaskbar(IntPtr h) { var t = (ITaskbar)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("56FDF344-FD6D-11d0-958A-006097C9A090"))); t.Start(); t.Delete(h); }
  [StructLayout(LayoutKind.Sequential)] public struct R { public int L,T,Rr,B; }
  [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
  [DllImport("user32.dll")] public static extern IntPtr SendMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
@@ -92,6 +96,7 @@ if ($Verb -in 'start', 'empty', 'again') {
   foreach ($i in 1..100) { Start-Sleep -m 50; $p.Refresh(); if ($p.MainWindowHandle -ne 0 -or $p.HasExited) { break } }
   if ($p.MainWindowHandle -eq 0) { $model.Kill(); "no window, exit code $($p.ExitCode)"; Get-Content "$Trial/window.err"; exit 1 }
   [void][W]::SetWindowPos($p.MainWindowHandle, 0, -6000, 100, 0, 0, 0x15)
+  Start-Sleep -m 300; [W]::OffTaskbar($p.MainWindowHandle)
   @{ window = [long]$p.MainWindowHandle; app = $p.Id; model = $model.Id; port = $port } | ConvertTo-Json | Set-Content $note
   Start-Sleep -m 900
   "started, model at http://127.0.0.1:$port/v1"
