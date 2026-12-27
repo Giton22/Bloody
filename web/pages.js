@@ -12,6 +12,14 @@ const field = (props) => h("input.field", { autocomplete: "off", spellcheck: "fa
 
 // ---------- The sidebar
 
+/** Brings the open bot into view when another one opens. Only this list scrolls. */
+function showOpen(list) {
+  const key = `${S.route.bot} ${bots().length} ${list.clientHeight}`, row = list.querySelector(".on");
+  if (list.shown === key || !row || !list.clientHeight) return;
+  list.shown = key;
+  const above = row.getBoundingClientRect().top - list.getBoundingClientRect().top, below = above + row.offsetHeight - list.clientHeight;
+  if (above < 0) list.scrollTop += above; else if (below > 0) list.scrollTop += below;
+}
 function botRow(row) {
   const { bot, sessions } = row, on = bot.id === S.route.bot && S.route.page !== "settings" && S.route.page !== "waiting", mood = moodOf(row), turn = S.running.find((one) => one.bot === bot.id), more = (event) => openMenu(event, { kind: "bot", id: bot.id });
   return h("div.row.bot-row", { key: bot.id, class: on ? "on" : "", oncontextmenu: more }, button({ class: "open", "aria-current": on ? "true" : undefined, onclick: () => goBot(bot.id) }, face(bot.shape, 30, mood), h("span.about", {}, h("b.cut", {}, bot.name), bot.job && h("span.cut", {}, bot.job)), h("small", { class: mood === "asks" ? "asks" : "" }, mood === "asks" ? "Asks" : turn ? lasts(turn.began_ms) : sessions[0] && ago(sessions[0].updated_ms))),
@@ -31,7 +39,7 @@ function sidebar() {
     h("div.side-head", {}, phone() ? button({ class: "name", onclick: () => go("/") }, "Bloody") : h("span.name", {}, "Bloody"), h("span.grow"), iconButton("search", "Search, Ctrl K", search), phone() ? iconButton("x", "Close", () => { S.drawer = false; render(); }) : iconButton("side", "Hide the sidebar, Ctrl B", hideSide)),
     inboxRow(goWaiting),
     h("div.group", {}, h("span.grow", {}, S.home.paused ? "Bots, paused" : "Bots"), S.home.paused > 0 && button({ class: "small resume", onclick: () => pauseAll(false) }, "Resume"), iconButton("plus", "New bot", newBot, 15)),
-    h("div.bots", {}, bots().map(botRow)),
+    h("div.bots", { ref: showOpen }, bots().map(botRow)),
     h("div.group.second", {}, h("span.cut", {}, `${row.bot.name}’s sessions`)),
     button({ class: "row-item", onclick: () => { S.drawer = false; fresh(); } }, icon("plus", 16), h("span.grow", {}, "New session"), !phone() && h("kbd", {}, "Alt N")),
     h("div.sessions", {}, helps(row.bot.id).map(([turn, owner, about]) => h("div.row.session-row", { key: `help-${turn.session}` }, button({ class: "open", title: about, onclick: () => goSession(owner.id, turn.session) }, h("span.cut.grow", {}, `For ${owner.name}`), h("i.dot"), h("small", { class: turn.asks ? "asks" : "" }, turn.asks ? "Asks" : lasts(turn.began_ms))))),
