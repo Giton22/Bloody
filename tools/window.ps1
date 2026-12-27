@@ -74,6 +74,8 @@ if ($Verb -in 'start', 'empty', 'again') {
   if ($Verb -eq 'empty') { $bhome = Join-Path $Trial 'empty'; if (Test-Path $bhome) { Remove-Item -Recurse -Force $bhome }; [void](New-Item -ItemType Directory $bhome) }
   $model = Start-Process node -ArgumentList "`"$repo/tools/fake-model.mjs`"", $port -PassThru -WindowStyle Hidden
   $env:BLOODY_HOME = $bhome
+  # A trial leaves nothing in the Credential Manager.
+  $env:BLOODY_KEYS = 'file'
   # What the window saves must not end up among the files of a person.
   $env:USERPROFILE = $Trial
   foreach ($k in 'OPENCODE_API_KEY','OPENAI_API_KEY','ANTHROPIC_API_KEY','GEMINI_API_KEY') { Remove-Item "Env:$k" -ErrorAction Ignore }

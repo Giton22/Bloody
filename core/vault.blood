@@ -1,0 +1,133 @@
+/// Windows keeps the keys, and `keys.json` only says so. Elsewhere, or if Windows does not take one, the key is
+/// in the file itself. The name in the Credential Manager has the folder of Bloody in it, so that another home
+/// never gets at these keys.
+namespace bloody
+
+/// What stands in `keys.json` for a key that Windows keeps. A real key has no spaces.
+priv const BY_WINDOWS: str = "kept by Windows"
+
+pub struct VaultProblem { why: str }
+
+/// Where Windows keeps the keys. `main` decides which one there is.
+pub shareable service Vault {
+    /// False if the keys belong into the file.
+    fn here() -> bool
+    fn read(home: Home, name: str) -> Option<str> fails { VaultProblem }
+    fn keep(home: Home, name: str, key: str) fails { VaultProblem }
+    fn drop(home: Home, name: str) fails { VaultProblem }
+}
+
+/// No such place, for other systems and for tests.
+pub layer Vault.File: Vault {
+    fn here() -> bool { false }
+    fn read(home: Home, name: str) -> Option<str> fails { VaultProblem } { .None }
+    fn keep(home: Home, name: str, key: str) fails { VaultProblem } { fail VaultProblem { why: "There is no such place" } }
+    fn drop(home: Home, name: str) fails { VaultProblem } {}
+}
+
+/// `BLOODY_KEYS=file` leaves the keys in the file, for tests and for a home that moves between computers.
+pub fn wants_vault() -> bool needs { std.sys.Env } { std.os.target() is .Windows && (std.sys.Env.var("BLOODY_KEYS") ?? "") != "file" }
+
+/// The Credential Manager.
+pub layer Vault.Windows(on: bool): Vault needs { WinCredSys } {
+    fn here() -> bool { on }
+    fn read(home: Home, name: str) -> Option<str> fails { VaultProblem } {
+        // A home from another computer may say that Windows has a key where there is no Windows.
+        if std.os.target() != .Windows { return .None }
+        cred_get(vault_name(home), name) catch { CredError { message, .. } => fail VaultProblem { why: message } }
+    }
+    fn keep(home: Home, name: str, key: str) fails { VaultProblem } {
+        cred_set(vault_name(home), name, key) catch { CredError { message, .. } => fail VaultProblem { why: message } }
+    }
+    fn drop(home: Home, name: str) fails { VaultProblem } {
+        if std.os.target() != .Windows { return }
+        let _ = cred_forget(vault_name(home), name) catch { CredError { message, .. } => fail VaultProblem { why: message } }
+    }
+}
+
+priv fn vault_name(home: Home) -> str { "Bloody in ${fold_path(home.root)}" }
+
+/// True if the key lies there and comes back as it was.
+priv fn in_vault(home: Home, name: str, key: str) -> bool needs { Vault } {
+    if !Vault.here() { return false }
+    try { Vault.keep(home, name, key)?; (Vault.read(home, name)? ?? "") == key } catch { VaultProblem { .. } => false }
+}
+
+/// The key with this name, or "". It fails if there is one that cannot be read.
+priv fn get_key(home: Home, name: str) -> str needs { std.sys.Fs, Vault } fails { std.sys.IoError } {
+    let value = read_keys(home)?.get(name) ?? ""
+    if value != BY_WINDOWS { return value }
+    (Vault.read(home, name) catch { VaultProblem { .. } => fail std.sys.IoError { kind: .Invalid, path: "the Windows Credential Manager" } }) ?? ""
+}
+
+priv fn put_key(home: Home, name: str, key: str) needs { std.sys.Fs, Vault } fails { std.sys.IoError } {
+    let value = if in_vault(home, name, key) { BY_WINDOWS.clone() } else { key.clone() }
+    let keys = read_keys(home)?
+    let was = keys.lookup(name) ?? ""
+    keys.insert(name.clone(), value.clone())
+    write_keys(home, keys)?
+    // An older key must not stay behind there.
+    if was == BY_WINDOWS && value != BY_WINDOWS { let _ = try Vault.drop(home, name) }
+}
+
+/// Returns one sentence if it is still there, else "".
+priv fn drop_key(home: Home, name: str) -> str needs { std.sys.Fs, Vault } fails { std.sys.IoError } {
+    let keys = read_keys(home)?
+    let .Some(value) = keys.remove(name) else { return "" }
+    if value == BY_WINDOWS { Vault.drop(home, name) catch { VaultProblem { why } => return "The key is still there. $why." } }
+    write_keys(home, keys)?
+    ""
+}
+
+/// All keys that a person saved.
+priv fn all_keys(home: Home) -> Vec<str> needs { std.sys.Fs, Vault } {
+    let found: Vec<str> = []
+    let keys = read_keys(home) ?? Map.new()
+    for name in keys.keys_view() {
+        let key = get_key(home, name) ?? ""
+        if !key.is_empty() { found.push(key) }
+    }
+    found
+}
+
+/// Gives Windows the keys that an older Bloody left in the file. One leaves the file only after it was read
+/// back. Call it once on every start.
+pub fn hand_over(home: Home) needs { std.sys.Fs, Vault } fails { std.sys.IoError } {
+    if !Vault.here() { return }
+    let first = read_keys(home)?
+    for name in first.keys_view() {
+        let key = first.get(name) ?? ""
+        if key.is_empty() || key == BY_WINDOWS || !in_vault(home, name, key) { continue }
+        // Another program may have written the file in between.
+        let now = read_keys(home)?
+        if (now.lookup(name) ?? "") != key { continue }
+        now.insert(name.clone(), BY_WINDOWS.clone())
+        write_keys(home, now)?
+    }
+}
+
+priv fn look_at_key(home: Home, name: str) -> KeyState needs { std.sys.Fs, Vault } fails { std.sys.IoError } {
+    let value = read_keys(home)?.get(name) ?? ""
+    if value.is_empty() { return KeyState {} }
+    let key = if value != BY_WINDOWS { value.clone() } else {
+        (Vault.read(home, name) catch { VaultProblem { why } => return KeyState { saved: true, trouble: "The key cannot be read. $why." } }) ?? ""
+    }
+    if key.is_empty() { return KeyState { trouble: "Windows does not have this key any more. Paste it again." } }
+    KeyState {
+        saved: true, hint: if key.len() > 12 { key[key.len() - 4..key.len()].clone() } else { "" }
+        trouble: if value != BY_WINDOWS && Vault.here() { "Windows did not take this key, so it is in keys.json, where other programs can read it." } else { "" }
+    }
+}
+
+/// The key a person saved for this provider, or "".
+pub fn saved_key(home: Home, choice: Choice) -> str needs { std.sys.Fs, Vault } fails { std.sys.IoError } { get_key(home, choice.key_name())? }
+
+/// Returns one sentence if the key cannot be right, else saves it and returns "".
+pub fn save_key(home: Home, choice: Choice, key: str) -> str needs { std.sys.Fs, Vault } fails { std.sys.IoError } {
+    let wrong = key_problem(key)
+    if wrong.is_empty() { put_key(home, choice.key_name(), key.trim())? }
+    wrong
+}
+
+/// Returns one sentence if the key is still there, else "".
+pub fn forget_key(home: Home, choice: Choice) -> str needs { std.sys.Fs, Vault } fails { std.sys.IoError } { drop_key(home, choice.key_name())? }

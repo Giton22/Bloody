@@ -1,6 +1,6 @@
 // Fills a folder with a home and a project, to try Bloody with something in it.
 // Usage: node tools/seed.mjs FOLDER [model port]. It makes FOLDER/home and FOLDER/bloody.
-// Set BLOODY_HOME to FOLDER/home, and give FOLDER/bloody to the window as its folder.
+// Set BLOODY_HOME to FOLDER/home and BLOODY_KEYS to file, and give FOLDER/bloody to the window as its folder.
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 

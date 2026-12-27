@@ -37,6 +37,7 @@
 
 - `core/providers.blood` lists the providers and keeps the keys. `core/catalog.blood` reads a provider's models and usage and checks the key.
 - A saved key comes before the environment variable. For another server the key belongs to its address, so it never goes to a different one.
+- `core/vault.blood` gives the keys to the Credential Manager of Windows, and `keys.json` then only says so. A key leaves the file only after it was read back. The names there have the folder of the home in them. Every program that you start for a test needs `BLOODY_KEYS=file`, or it leaves entries behind. Only `main` can provide `Vault.Windows`, tests use `Vault.File`.
 - Never send a key to a front end. `KeyState` holds its last four characters at most.
 - `work` reads the settings and the key for each turn, so a change needs no restart.
 - OpenCode Go refuses a request without `x-opencode-session`. `provider_headers` adds it.

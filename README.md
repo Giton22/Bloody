@@ -86,7 +86,7 @@ Everything is in `~/.bloody`, or in the folder that `BLOODY_HOME` names. Bots, n
 
 | File | Holds |
 | --- | --- |
-| `config.json`, `rules.json`, `keys.json` | Settings, your rules and your keys |
+| `config.json`, `rules.json`, `keys.json` | Settings, your rules and which keys there are. On Windows the keys themselves are in the Credential Manager, elsewhere in this file |
 | `SOUL.md`, `memory/`, `sessions/`, `jobs.json` | The first bot |
 | `bots/NAME/` | The same for every other bot |
 | `skills/NAME/SKILL.md` | Ways to do something, for all bots |

@@ -1,0 +1,72 @@
+namespace bloody
+
+/// A Credential Manager that can refuse. With `bad` it gives back something else than it got.
+priv layer TestVault(there: bool, full: bool, bad: bool): Vault {
+    let held: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new(Map.new())
+    fn here() -> bool { there }
+    fn read(home: Home, name: str) -> Option<str> fails { VaultProblem } { held.with { map => map.lookup("${home.root} $name") } }
+    fn keep(home: Home, name: str, key: str) fails { VaultProblem } {
+        if full { fail VaultProblem { why: "Windows could not save it: error 5" } }
+        held.with { mut map => map.insert("${home.root} $name", if bad { "something else" } else { key.clone() }) }
+    }
+    fn drop(home: Home, name: str) fails { VaultProblem } { held.with { mut map => { let _ = map.remove("${home.root} $name") } } }
+}
+
+test "Windows keeps the key and the file only says so" {
+    provide { std.sys.MemFs, TestVault(true, false, false) } {
+        let home = test_home()
+        home.prepare()?
+        put_key(home, "anthropic", "a-key-that-ends-in-1234")?
+        assert !std.sys.Fs.read_text(home.keys_path())?.contains("1234") && get_key(home, "anthropic")? == "a-key-that-ends-in-1234"
+        assert look_at_key(home, "anthropic")? == KeyState { saved: true, hint: "1234" } && all_keys(home) == ["a-key-that-ends-in-1234"]
+        assert drop_key(home, "anthropic")? == "" && Vault.read(home, "anthropic")?.is_none() && look_at_key(home, "anthropic")? == KeyState {}
+    }
+}
+
+test "a key from an older version moves once it was read back" {
+    provide { std.sys.MemFs, TestVault(true, false, false) } {
+        let home = test_home()
+        home.prepare()?
+        std.sys.write_text(home.keys_path(), r#"{"gemini":"old-one","https://a.example/v1":"old-two"}"#)?
+        hand_over(home)?
+        assert !std.sys.Fs.read_text(home.keys_path())?.contains("old-") && get_key(home, "gemini")? == "old-one" && get_key(home, "https://a.example/v1")? == "old-two"
+    }
+}
+
+test "a key that Windows does not take stays in the file, and the person knows" {
+    for (full, bad) in [(true, false), (false, true)] {
+        provide { std.sys.MemFs, TestVault(true, full, bad) } {
+            let home = test_home()
+            home.prepare()?
+            std.sys.write_text(home.keys_path(), r#"{"gemini":"old-one"}"#)?
+            hand_over(home)?
+            assert get_key(home, "gemini")? == "old-one"
+            put_key(home, "anthropic", "a-new-key")?
+            assert get_key(home, "anthropic")? == "a-new-key" && look_at_key(home, "anthropic")?.trouble.contains("keys.json")
+        }
+    }
+}
+
+test "without Windows the keys stay in the file" {
+    provide { std.sys.MemFs, TestVault(false, true, false) } {
+        let home = test_home()
+        home.prepare()?
+        put_key(home, "anthropic", "a-key")?
+        hand_over(home)?
+        assert std.sys.Fs.read_text(home.keys_path())?.contains("a-key") && look_at_key(home, "anthropic")? == KeyState { saved: true }
+    }
+}
+
+test "a key that somebody deleted in Windows is missed, not sent" {
+    provide { std.sys.MemFs, TestVault(true, false, false) } {
+        let home = test_home()
+        home.prepare()?
+        put_key(home, "anthropic", "a-key")?
+        Vault.drop(home, "anthropic")?
+        assert get_key(home, "anthropic")? == "" && look_at_key(home, "anthropic")? == KeyState { trouble: "Windows does not have this key any more. Paste it again." }
+    }
+}
+
+test "every home has names of its own" {
+    assert vault_name(Home { root: "/a" }) != vault_name(Home { root: "/b" })
+}
