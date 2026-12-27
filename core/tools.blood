@@ -206,7 +206,7 @@ priv const READ_LIMIT: u64 = 60000
 priv const OUTPUT_LIMIT: u64 = 30000
 
 @derive(std.Json)
-priv struct PathInput { path: str = "." }
+priv struct ListInput { path: str = ".", deep: bool = false }
 @derive(std.Json)
 priv struct ReadInput { path: str, offset: u64 = 0, charset: str = "" }
 @derive(std.Json)
@@ -243,8 +243,8 @@ priv const WHY: str = r#""why":{"type":"string","description":"One short sentenc
 pub fn tool_list(others: bool, hub: Hub = Hub {}, linked: Vec<Linked> = [], browser: str = "", no_web: bool = false) -> Vec<genai.Tool> {
     let tools: Vec<genai.Tool> = [
         genai.Tool {
-            name: "list_files", description: "List a folder. Folder names end with a slash.",
-            schema: r#"{"type":"object","properties":{"path":{"type":"string","description":"Use . for the workspace"}},"required":["path"],"additionalProperties":false}"#,
+            name: "list_files", description: "List a folder, also with all that lies in the folders inside if you want. Folder names end with a slash. Hidden files are in the list too, so you need no command to look around.",
+            schema: r#"{"type":"object","properties":{"path":{"type":"string","description":"Use . for the workspace"},"deep":{"type":"boolean","description":"true for the folders inside as well. Up to 500 names, and folders that programs fill are only named"}},"required":["path"],"additionalProperties":false}"#,
         },
         genai.Tool {
             name: "search_files", description: "Find the lines that contain a text in all text files below a folder. Upper and lower case count as the same. Folders that Git usually ignores are left out. Search the workspace first, and the other places you may read only if it is not there.",
@@ -280,7 +280,7 @@ pub fn tool_list(others: bool, hub: Hub = Hub {}, linked: Vec<Linked> = [], brow
             schema: "{\"type\":\"object\",\"properties\":{\"moves\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":500,\"items\":{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\",\"description\":\"The new path, or a folder with a slash at the end\"}},\"required\":[\"from\",\"to\"],\"additionalProperties\":false}},\"unclear\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Files that you leave alone because you are not sure about them, each with a few words why\"},$WHY},\"required\":[\"moves\"],\"additionalProperties\":false}",
         },
         genai.Tool {
-            name: "run_command", description: "Run a shell command in the workspace and return its output. PowerShell on Windows, sh elsewhere.",
+            name: "run_command", description: "Run a shell command in the workspace and return its output. PowerShell on Windows, sh elsewhere. The person usually has to read each command and say yes, so never use one to list, find, read, write, move or delete files: other tools do that.",
             schema: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"minLength\":1},\"timeout_seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":600},$WHY},\"required\":[\"command\"],\"additionalProperties\":false}",
         },
         genai.Tool {
@@ -670,7 +670,7 @@ priv fn title_of(path: str) -> str {
     if dot == 0 { name } else { name[0..dot].clone() }
 }
 
-priv fn list_files(desk: Desk, input: PathInput) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, Front } fails { Refused } {
+priv fn list_files(desk: Desk, input: ListInput) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, Front } fails { Refused } {
     tried_folder(desk, input.path)
     let path = desk.full(input.path)
     path = permit_read(desk, "list_files", path)?
@@ -679,10 +679,35 @@ priv fn list_files(desk: Desk, input: PathInput) -> std.json.Value needs { std.s
     }
     let names = [if entry.kind == .Dir { "${entry.name}/" } else { entry.name.clone() } for entry in found]
     names.sort()
+    let more = false
+    if input.deep {
+        let ground = ground_of(desk)
+        let open = reach_at(ground, path) is .Outside
+        let seen: Set<str> = Set.new()
+        let _ = seen.insert(fold_path(path))
+        let at: u64 = 0
+        // The folders right here come first, then what lies in them.
+        while at < names.len() {
+            let name = names[at].clone()
+            at += 1
+            if !name.ends_with("/") { continue }
+            let bare = name[0..name.len() - 1].clone()
+            if one_of(SKIPPED[..], name_of(bare)) { continue }
+            if names.len() >= 500 { more = true; break }
+            // Every folder is looked up again, because it can be a link that leads out of here.
+            let there = true_path(std.path.join(path, bare)) catch { Refused { .. } => continue }
+            let allowed = match reach_at(ground, there) { .Never(_) => false, .Outside => open && inside(path, there), _ => true }
+            if !allowed || !seen.insert(fold_path(there)) { continue }
+            let within = ["$name${entry.name}${if entry.kind == .Dir { "/" } else { "" }}" for entry in std.sys.Fs.list(there) ?? []]
+            within.sort()
+            for one in within { names.push(one.clone()) }
+        }
+    }
     let shown = std.num.min(names.len(), 500)
     let out = std.json.object()
     out.push("files", text_value(std.text.join([names[i].clone() for i in 0..shown], "\n")))
     if shown < names.len() { out.push("not_shown", count_value(names.len() - shown)) }
+    if more { out.push("truncated", .Bool(true)) }
     out.finish()
 }
 
@@ -851,7 +876,7 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
     if is_server_tool(call.name) { return use_server(desk, call)? }
     match call.name {
         "github_search" | "github_read" | "github_mine" | "github_write" => hub_step(desk, call)?,
-        "list_files" => list_files(desk, read_input<PathInput>(call)?)?,
+        "list_files" => list_files(desk, read_input<ListInput>(call)?)?,
         "search_files" => search_files(desk, read_input<FindInput>(call)?)?,
         "read_file" => read_file(desk, read_input<ReadInput>(call)?)?,
         "read_document" => read_document(desk, read_input<PaperInput>(call)?)?,
