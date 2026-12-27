@@ -44,32 +44,22 @@ priv layer Watch(desk: Desk, config: Config): genai.Middleware needs { std.sys.F
     /// A step is over, and the next one can take a message along. Bots that help hear nothing, because the
     /// person talks to the one that asked them.
     fn steer(_info: genai.StepInfo, mut steering: genai.Steering) {
-        if !desk.branch.is_empty() || Front.cancelled("") { return }
+        if Front.cancelled("") { return }
+        if sight_message(desk) is .Some(sight) { steering.add(sight.clone()) }
+        if !desk.branch.is_empty() { return }
         for message in Front.tidings() { steering.add(told_message(desk, message)) }
     }
-    fn delivery(outcome: genai.SteeringOutcome) { Front.heard(std.num.parse_u64(outcome.message.id) ?? 0, outcome.step is .Some(_)) }
+    fn delivery(outcome: genai.SteeringOutcome) { if outcome.message.id.starts_with("see-") { return }; Front.heard(std.num.parse_u64(outcome.message.id) ?? 0, outcome.step is .Some(_)) }
 }
 
 /// What a person says in the middle of a turn, for the model. Keys in it are asked about like in any other message.
 priv fn told_message(desk: Desk, message: Waiting) -> genai.SteeringMessage needs { std.sys.Fs, Front } {
     let text = sift_all(desk, with_files(Entry { speaker: .User, text: message.text.clone(), files: message.files.clone() }), "your message", true)
     let left = PICTURES
-    let parts = picture_parts(desk.base, message.files, mut left)
+    let parts = picture_parts(desk.base, message.files, mut left, desk.blind)
     if parts.is_empty() { return genai.SteeringMessage { id: "${message.id}", text } }
-    let content: Vec<std.json.Value> = []
     parts.push(.Text { text })
-    for part in parts {
-        let one = std.json.object()
-        match part {
-            .Image { media_type, data } => { one.push("type", text_value("image")); one.push("image", text_value(std.enc.base64_str(data, .Standard))); one.push("mediaType", text_value(media_type)) },
-            .Text { text: words } => { one.push("type", text_value("text")); one.push("text", text_value(words)) },
-        }
-        content.push(one.finish())
-    }
-    let whole = std.json.object()
-    whole.push("role", text_value("user"))
-    whole.push("content", .List(content.items))
-    genai.SteeringMessage { id: "${message.id}", text: message.text.clone(), message: .Some(whole.finish()) }
+    genai.SteeringMessage { id: "${message.id}", text: message.text.clone(), message: .Some(message_of(parts)) }
 }
 
 /// One request from a person, or from a job.
@@ -166,10 +156,11 @@ pub fn picture_problem(files: Vec<Attached>) -> str {
 }
 
 /// The pictures among these files for the model, as many as `left` says, and a word about each that it does not see.
-priv fn picture_parts(home: Home, files: Vec<Attached>, mut left: u64) -> Vec<genai.Part> needs { std.sys.Fs } {
+priv fn picture_parts(home: Home, files: Vec<Attached>, mut left: u64, blind: bool = false) -> Vec<genai.Part> needs { std.sys.Fs } {
     let parts: Vec<genai.Part> = []
     for file in files {
         if file.picture.is_empty() { continue }
+        if blind { parts.push(.Text { text: "[You do not see ${file.name}, because your model takes no pictures. Say so, and that the person can choose another model.]" }); continue }
         if left == 0 { parts.push(.Text { text: "[You do not see ${file.name} here, because only the latest $PICTURES pictures are shown.]" }); continue }
         let size = if (try std.sys.Fs.stat(file.path)) is .Ok(stat) { stat.len } else { 0 }
         if size > PICTURE_LIMIT { parts.push(.Text { text: "[You do not see ${file.name}, because it is larger than ${PICTURE_LIMIT / 1000000} MB. Say so if it matters.]" }); continue }
@@ -182,7 +173,7 @@ priv fn picture_parts(home: Home, files: Vec<Attached>, mut left: u64) -> Vec<ge
 }
 
 /// Puts the pictures of the latest messages into the history, where they still exist, and says which are missing.
-priv fn add_pictures(home: Home, entries: Vec<Entry>, mut messages: Vec<genai.Message>) needs { std.sys.Fs } {
+priv fn add_pictures(home: Home, entries: Vec<Entry>, mut messages: Vec<genai.Message>, blind: bool = false) needs { std.sys.Fs } {
     let left = PICTURES
     let at = messages.len()
     let i = entries.len()
@@ -191,7 +182,7 @@ priv fn add_pictures(home: Home, entries: Vec<Entry>, mut messages: Vec<genai.Me
         // Notes about finished turns have no message.
         if entries[i].speaker == .Note && (if entries[i].end is .Some(end) { end.state == "done" } else { true }) { continue }
         at -= 1
-        let parts = picture_parts(home, entries[i].files, mut left)
+        let parts = picture_parts(home, entries[i].files, mut left, blind)
         if parts.is_empty() { continue }
         if !messages[at].text.trim().is_empty() { parts.push(.Text { text: messages[at].text.clone() }) }
         messages[at].parts = move parts
@@ -260,7 +251,7 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
     if !turn.job.is_empty() { for job in load_jobs(home)? { if job.id == turn.job { before = last_told(job, zone_ms()) } } }
     if !turn.job.is_empty() { for job in load_jobs(home)? { if job.id == turn.job && may_offer(job, turn.text) { run = .Some(job.clone()) } } }
     let desk = Desk {
-        home: home.clone(), workspace: turn.workspace.clone(), mode: config.approvals.clone(), given, hub: hub_for(home, bot), linked: linked_for(home, bot), browser: browser_for(bot), forgets: bot.forgets || terms_of(whole).brief, no_web: bot.no_web, finder: finder_for(home, config), goal: goal is .Some(open) && open.state == "open", job: if run is .Some(job) { job.id.clone() } else { "" }
+        home: home.clone(), workspace: turn.workspace.clone(), mode: config.approvals.clone(), given, hub: hub_for(home, bot), linked: linked_for(home, bot), browser: browser_for(bot), forgets: bot.forgets || terms_of(whole).brief, no_web: bot.no_web, blind: Front.blind(config.choice(), config.model), finder: finder_for(home, config), goal: goal is .Some(open) && open.state == "open", job: if run is .Some(job) { job.id.clone() } else { "" }
         session: turn.session.clone(), base: home.clone(), turn: asked.at_ms
         to: leaves_for(config), secrets: own_keys(home, config), alone: turn.by_itself, terms: terms_of(whole), reins: reins_of(home, config)
         named: std.text.ascii_lower_str("${soul_text(home)?} ${std.text.join([entry.text.clone() for entry in whole if entry.speaker is .User], " ")}")
@@ -268,7 +259,7 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
     }
     let entries = sift_entries(desk, unfolded(whole, config.history_chars), asked.at_ms)
     let history = to_messages(entries, compatible)
-    add_pictures(home, entries, mut history)
+    add_pictures(home, entries, mut history, desk.blind)
     if turn.by_itself {
         let time = std.time.format_time(local_now().time)[0..5].clone()
         history[history.len() - 1].text = if turn.text.starts_with(REMINDER) { "It is $time, and the person wanted to be reminded of this now. They are not here. Say in a few sentences what is open and by when, and what they could do next. If things may have changed since, look first.\n\n${turn.text}" }
@@ -341,7 +332,7 @@ priv fn help_once(home: Home, desk: Desk, id: str, errand: Errand) -> str
         let model = config.model(own) catch { e => fail CallFailed { why: e.explain() } }
         let system = "${system_prompt(own, bot, desk.workspace, local_now(), [], desk.terms)?}\n\nAnother bot asks you for help with a task for the person. It gets your last message, so put the whole result in there.${more_tools(own, linked_for(own, bot))}"
         let inner = Desk {
-            home: own, workspace: desk.workspace.clone(), mode: stricter(desk.mode, config.approvals), given: desk.given.clone(), hub: hub_for(own, bot), linked: linked_for(own, bot), browser: browser_for(bot), forgets: bot.forgets || desk.terms.brief, no_web: bot.no_web, finder: finder_for(own, config)
+            home: own, workspace: desk.workspace.clone(), mode: stricter(desk.mode, config.approvals), given: desk.given.clone(), hub: hub_for(own, bot), linked: linked_for(own, bot), browser: browser_for(bot), forgets: bot.forgets || desk.terms.brief, no_web: bot.no_web, blind: Front.blind(config.choice(), config.model), finder: finder_for(own, config)
             session: desk.session.clone(), base: desk.base.clone(), turn: desk.turn, branch: id.clone(), helper: bot.id.clone()
             to: leaves_for(config), secrets: own_keys(own, config), alone: desk.alone, terms: desk.terms.clone(), reins: desk.reins.clone(), named: desk.named.clone(), unclear: desk.unclear
         }
