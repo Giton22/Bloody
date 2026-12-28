@@ -1,0 +1,107 @@
+namespace bloody
+
+/// Answers like a person does, and counts how often it was asked.
+priv service Questions { fn questions() -> Vec<Question> }
+priv layer Replies(allow: bool, way: str): Front, Questions {
+    let heard: std.sync.Mutex<Vec<Question>> = std.sync.Mutex.new([])
+    let paid: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn approve(question: Question) -> Verdict { heard.with { mut all => all.push(question.clone()) }; Verdict { allow, way: way.clone() } }
+    fn may_pay(maker: str) -> bool { paid.with { all => all.contains(maker) } }
+    fn let_pay(maker: str) { paid.with { mut all => all.push(maker.clone()) } }
+    fn questions() -> Vec<Question> { heard.with { all => all.clone() } }
+}
+
+priv fn passes(home: Home, cause: Cause, maker: str, helper: str = "") -> str needs { std.sys.Fs, Front } fails { std.NotFound } {
+    let one = find_maker(maker) ?? (fail std.NotFound {})
+    try { let pass = pass_for(home, cause, one, false, helper)?; "passes ${pass.maker}" } catch { CallFailed { why, .. } => why, genai.Error.Cancelled => "stopped", _ => "" }
+}
+
+priv fn job_home(job: Job) -> Home needs { std.sys.Fs } fails { std.sys.IoError, BotError, Malformed } {
+    let home = test_home()
+    home.prepare()?
+    save_job(home, job, std.time.utc(std.time.parse_rfc3339("2026-12-26T09:00:00Z")?), "j")?
+    home
+}
+
+test "a person may use every plan, and nobody else may without their word" {
+    provide { std.sys.MemFs, Replies(false, "") } {
+        let home = job_home(Job { text: "Sort the mail" })?
+        let job = Cause.Job { bot: home.bot_id(), id: "j" }
+        for maker in ["claude", "chatgpt"] {
+            assert passes(home, .Person, maker)? == "passes $maker" && Questions.questions().is_empty()
+            assert passes(home, .Nobody, maker)?.contains("nothing was sent") && Questions.questions().is_empty()
+        }
+        assert passes(home, .Job { bot: home.bot_id(), id: "gone" }, "claude")?.contains("nothing was sent") && Questions.questions().is_empty()
+        assert passes(home, job, "claude")? == "stopped" && passes(home, job, "chatgpt", "Quill")? == "You did not let this job use your ChatGPT plan, so nothing was sent."
+        let asked = Questions.questions()
+        assert asked.len() == 2 && asked[0].title == "Use your Claude plan for this job?" && asked[0].detail == "Every day at 08:00: Sort the mail" && load_jobs(home)?[0].plans.is_empty()
+    }
+}
+
+test "a yes counts for one run, or for the job from then on" {
+    provide { std.sys.MemFs } {
+        let home = job_home(Job { text: "Sort the mail", days: "hourly", at: 5 })?
+        let job = Cause.Job { bot: home.bot_id(), id: "j" }
+        provide { Replies(true, "time") } {
+            assert passes(home, job, "claude")? == "passes claude" && passes(home, job, "claude")? == "passes claude" && Questions.questions().len() == 1
+            // Another plan is another question, also when a bot helps.
+            assert passes(home, job, "chatgpt", "Quill")? == "passes chatgpt" && Questions.questions()[1].title == "Let Quill use your ChatGPT plan for this job?"
+            assert load_jobs(home)?[0].plans.is_empty()
+        }
+        provide { Replies(true, "") } {
+            assert passes(home, job, "claude")? == "passes claude"
+            assert load_jobs(home)?[0].may_use("claude") && load_jobs(home)?[0].a_day == 25
+        }
+        provide { Replies(false, "") } {
+            assert passes(home, job, "claude")? == "passes claude" && Questions.questions().is_empty()
+            assert !passes(home, job, "chatgpt")?.starts_with("passes")
+        }
+    }
+}
+
+test "a job runs on a plan only as often as the person allowed" {
+    provide { std.sys.MemFs } {
+        let home = job_home((Job { text: "x", days: "other", every: "*/20 * * * *", a_day: 2 }).allowed("claude"))?
+        assert load_jobs(home)?[0].a_day == 2 && cap_for(load_jobs(home)?[0]) == 100 && cap_for(Job { days: "daily" }) == 5
+        for day in ["2026-12-26", "2026-12-27"] {
+            for _ in 0..2 { assert !load_jobs(home)?[0].is_spent(day); job_began(home, "j", "s", 5, day)? }
+            assert load_jobs(home)?[0].is_spent(day)
+        }
+        // The form does not give it more runs.
+        save_job(home, Job { text: "y", ran_day: "", day_runs: 0, ..load_jobs(home)?[0].clone() }, std.time.utc(std.time.parse_rfc3339("2026-12-27T09:00:00Z")?), "")?
+        assert load_jobs(home)?[0].is_spent("2026-12-27") && !(Job { day_runs: 99, ran_day: "a" }).is_spent("a")
+    }
+}
+
+test "what other people start needs a rule, and strangers always need the owner" {
+    let rule = GuestRule { plans: ["claude", "chatgpt"], a_day: 5, each: 2 }
+    let friend = Guest { who: "anna", what: "#12", writes: true, open: false }
+    let (claude, codex) = (find_maker("claude"), find_maker("chatgpt"))
+    let asks = Entrance.Asks { title: "A stranger opened #12. Review it?" }
+    assert entrance(rule, friend, claude, true, 0, 0) is .Goes && entrance(rule, friend, codex, true, 0, 0) is .Goes
+    // Without write access, or from a fork.
+    assert entrance(rule, Guest { writes: false, ..friend.clone() }, claude, true, 0, 0) == asks && entrance(rule, Guest { fork: true, ..friend.clone() }, codex, true, 0, 0) == asks
+    // With a key, or on a plan for coding work that comes with one, it may.
+    assert entrance(rule, Guest { writes: false, ..friend.clone() }, .None, true, 0, 0) is .Goes
+    // A public repository.
+    let public = Guest { open: true, ..friend.clone() }
+    assert entrance(rule, public, claude, true, 0, 0) is .Goes && entrance(rule, public, codex, true, 0, 0) is .Asks(_)
+    // Without the word of the owner for that plan, too often, or from a program.
+    assert entrance(GuestRule { plans: ["chatgpt"], ..rule.clone() }, friend, claude, true, 0, 0) is .Asks(_)
+    assert entrance(rule, friend, claude, true, 5, 0) is .Stays(_) && entrance(rule, friend, claude, true, 2, 2) is .Stays(_) && entrance(rule, Guest { program: true, ..friend.clone() }, .None, false, 0, 0) is .Stays(_)
+    // Nobody gets a plan of the person in a chat.
+    let chat = Guest { place: "chat", ..friend.clone() }
+    assert entrance(rule, chat, claude, true, 0, 0) is .Asks(_) && entrance(rule, chat, .None, true, 0, 0) is .Asks(_) && entrance(rule, chat, .None, false, 0, 0) is .Goes
+    provide { std.sys.MemFs, Replies(true, "") } {
+        let home = test_home()
+        assert passes(home, .Guest { guest: friend.clone(), rule: rule.clone(), today: 0, theirs: 0 }, "claude")? == "passes claude"
+        assert !passes(home, .Guest { guest: Guest { writes: false, ..friend.clone() }, rule: rule.clone(), today: 0, theirs: 0 }, "claude")?.starts_with("passes")
+    }
+}
+
+test "only what begins by itself is a job, and a bot says so before it makes one" {
+    assert (Turn { session: "s", text: "", workspace: "", by_itself: true, job: "j" }).cause("scout") == .Job { bot: "scout", id: "j" }
+    assert (Turn { session: "s", text: "", workspace: "", job: "j" }).cause("scout") is .Person
+    // Nobody named the job.
+    provide { std.sys.MemFs, Replies(true, "") } { assert !passes(test_home(), (Turn { session: "s", text: "", workspace: "", by_itself: true }).cause("scout"), "claude")?.starts_with("passes") }
+}

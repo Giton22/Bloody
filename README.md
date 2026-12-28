@@ -81,6 +81,8 @@ Bloody starts the maker's own program and talks to it. You sign in there, in the
 
 When a plan is used up, Bloody says when it works again. It can go on by itself at that time if you tap "Continue at 15:40", or you use another model. Bloody never changes by itself who pays.
 
+What a bot does by itself uses a plan only after you allowed it for that job, and only as often in a day as you said. Until then it asks and waits, and nothing is sent.
+
 ### With a key
 
 | Provider | Variable that can hold the key |

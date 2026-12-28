@@ -141,6 +141,7 @@ pub fn load_bot_page(mut s: State) needs { std.sys.Fs, bloody.Board } {
     s.notes = bloody.list_notes(s.own(), .Own) ?? []
     s.rules = bloody.load_rules(s.home) ?? []
     s.jobs = bloody.load_jobs(s.own()) ?? []
+    s.payer = bloody.payer_of(s.own())
     s.job_runs = [bloody.last_run(s.own(), job) for job in s.jobs]
     let bot = s.open_bot()
     s.hub.state.link = bloody.load_connections(s.home).github
@@ -349,10 +350,14 @@ priv fn save_rule(mut s: State) needs { std.sys.Fs } {
 }
 
 /// Saves the open job. If something about it is wrong, it stays open and says so.
-priv fn save_job(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
+priv fn save_job(mut s: State, allow: bool = false) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
     let .Some(open) = s.job else { return }
     let edited = open.clone()
     let job = bloody.Job { text: edited.text.text.trim(), ..edited.job.clone() }
+    if !s.payer.id.is_empty() {
+        if edited.cap == .Some(0) { job = job.asks_for(s.payer.id) }
+        else if allow || job.may_use(s.payer.id) { let n = edited.cap_now(s.payer.id); if n > 0 { job = bloody.Job { a_day: n, plans: job.allowed(s.payer.id).plans, ..job.clone() } } }
+    }
     let problem = ""
     if is_job_day(job.days) { job.at = std.num.parse_u64(edited.clock.trim()) catch { _ => { problem = "Say how many minutes after the hour."; 0 } } }
     else { match bloody.parse_clock(edited.clock) { .Some(at) => job.at = at, .None => problem = "Write a time such as 08:00." } }
@@ -370,7 +375,7 @@ priv fn leave_job(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Rando
     let .Some(edit) = s.job else { return }
     let text = edit.text.text.trim()
     let same = text.is_empty()
-    for job in s.jobs { if job.id == edit.job.id && job.text == text && job.days == edit.job.days && job.day == edit.job.day && job.folder == edit.job.folder && job.limits == edit.job.limits && job_clock(job) == edit.clock { same = true } }
+    for job in s.jobs { if job.id == edit.job.id && job.text == text && job.days == edit.job.days && job.day == edit.job.day && job.folder == edit.job.folder && job.limits == edit.job.limits && job_clock(job) == edit.clock && (edit.cap is .None || edit.cap == .Some(edit.job.a_day)) { same = true } }
     if same { s.job = .None; return }
     save_job(mut s)
     if s.job is .Some(left) { let why = left.problem.clone(); s.job = .None; complain(mut s, "The job was not saved. $why") } else { tell(mut s, "Job saved") }
@@ -1110,7 +1115,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             else if s.note is .Some(_) && !(s.page == .Talk && s.composer.focused) { save_note(mut s) }
             else if s.aim is .Some(_) && !s.composer.focused { cmds.send(.SaveGoal) }
             else if s.new_rule is .Some(_) { cmds.send(.SaveRule) }
-            else if s.job is .Some(_) { cmds.send(.SaveJob) }
+            else if s.job is .Some(edit) { cmds.send(if edit.allows(s.payer) { .AllowJob } else { .SaveJob }) }
             else if s.page != .Settings && s.picks_model() {
                 let catalog = s.catalog(s.account.choice)
                 let query = s.search.trim()
@@ -1146,7 +1151,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             else if s.skill is .Some(_) { cmds.send(.SaveSkill) }
             else if s.soul is .Some(_) { cmds.send(.SaveSoul) }
             else if s.aim is .Some(_) && !s.composer.focused { cmds.send(.SaveGoal) }
-            else if s.job is .Some(_) { cmds.send(.SaveJob) }
+            else if s.job is .Some(edit) { cmds.send(if edit.allows(s.payer) { .AllowJob } else { .SaveJob }) }
             else if s.page == .Waiting && !s.palette && s.menu is .None && s.renames.is_empty() { if s.reply_of(s.reply_at).trim().is_empty() { settle_top(mut s, queue) } else { cmds.send(.Enter) } }
             // It answers only a question that the person sees.
             else if s.page != .Talk || s.palette || s.menu is .Some(_) || !s.renames.is_empty() { cmds.send(.Enter) }
@@ -1598,9 +1603,11 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .AddJob => { leave_job(mut s); s.job = .Some(JobEdit {}); cmds.focus(job_id()) },
         .EditJob(id) => { leave_job(mut s); for job in s.jobs.clone() { if job.id == id { s.job = .Some(JobEdit { job: job.clone(), clock: job_clock(job), text: Area.with(job.text) }); cmds.focus(job_id()) } } },
         .JobClock(text) => if s.job is .Some(job) { s.job = .Some(JobEdit { clock: text, problem: "", ..job.clone() }) },
+        .JobCap(n) => { close_menu(mut s); if s.job is .Some(job) { s.job = .Some(JobEdit { cap: .Some(n), ..job.clone() }) } },
         .JobDays(days) => { close_menu(mut s); if s.job is .Some(job) { s.job = .Some(JobEdit { job: bloody.Job { days: days.clone(), day: if days == "once" && job.job.day.is_empty() { std.time.format_date(std.time.civil_from_days((s.now_ms + s.zone_ms) / 86400000 + 1)) } else { job.job.day.clone() }, ..job.job.clone() }, clock: if is_job_day(days) { "0" } else if is_job_day(job.job.days) { "08:00" } else { job.clock.clone() }, ..job.clone() }) } },
         .JobDay(day) => { close_menu(mut s); if s.job is .Some(job) { s.job = .Some(JobEdit { job: bloody.Job { day, ..job.job.clone() }, problem: "", ..job.clone() }) } },
         .SaveJob => save_job(mut s),
+        .AllowJob => save_job(mut s, true),
         .DropJob => s.job = .None,
         .DeleteJob(id) => for job in s.jobs.clone() { if job.id == id {
             let _ = try bloody.delete_job(s.own(), id)
@@ -1726,7 +1733,7 @@ priv fn changes_something(msg: Msg) -> bool {
     match msg {
         .Unqueue { .. } | .DropEdit | .Rewind { .. } | .Fork { .. } | .GoOnWith { .. } | .UndoFile { .. } | .UndoTurn { .. } | .UndoAll | .PickModel { .. } | .PickMode { .. } | .PickFolder { .. } | .ToggleSkill { .. } => true,
         .SettleCheaper { .. } | .SaveGoal | .TakeGoal | .TurnGoal { .. } | .DropGoal { .. } | .SaveName | .DeleteSession { .. } | .Create | .Shape { .. } | .SaveSoul | .CopyBot { .. } | .DeleteBot { .. } | .BringGone { .. } | .DeleteSkill { .. } | .DropGone { .. } => true,
-        .Reach { .. } | .SetHub { .. } | .SetMail { .. } | .Seek { .. } | .SetPlace { .. } | .DropPlace { .. } | .SaveNote | .Forget { .. } | .SaveJob | .First { .. } | .DeleteJob { .. } | .ToggleJob { .. } | .Connect | .Disconnect => true,
+        .Reach { .. } | .SetHub { .. } | .SetMail { .. } | .Seek { .. } | .SetPlace { .. } | .DropPlace { .. } | .SaveNote | .Forget { .. } | .SaveJob | .AllowJob | .First { .. } | .DeleteJob { .. } | .ToggleJob { .. } | .Connect | .Disconnect => true,
         .SaveRule | .RuleAction { .. } | .RuleFolder { .. } | .DeleteRule { .. } | .RestingRules { .. } | .Undo => true,
         .Notify | .Theme { .. } | .TextSize { .. } | .Steps { .. } | .Motion { .. } => true,
         // Leaving a page saves what is written there.

@@ -93,6 +93,9 @@ pub struct Turn {
     pub trial: str = "",
 }
 
+/// Who began it. A person who answers in the session of a job is a person again.
+fn Turn.cause(turn: Turn, bot: str) -> Cause { if turn.by_itself { .Job { bot: bot.clone(), id: turn.job.clone() } } else { .Person } }
+
 pub struct Answer {
     pub text: str,
     /// The agent used all its steps before it finished.
@@ -257,7 +260,9 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
     }
     append_entries(home, turn.session, [asked.clone()])?
     let thoughts = config.this().about.thoughts
-    let whole = make_room(home, config, model, turn.session)?
+    let cause = turn.cause(home.bot_id())
+    let pass = if config.this().maker() is .Some(maker) { pass_for(home, cause, maker, config.this().as_it_is)? } else { Pass {} }
+    let whole = make_room(home, config, model, turn.session, cause)?
     let given: Vec<str> = []
     for entry in whole { for file in entry.files { given.push(file.path.clone()) } }
     let bot = config.fitted(load_bot(home) ?? Bot { name: "Bloody" })
@@ -271,7 +276,7 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
     let desk = Desk {
         home: home.clone(), workspace: turn.workspace.clone(), mode: if tries.is_empty() { config.approvals.clone() } else { "auto" }, trial: if tries.is_empty() { "" } else { "${trials_dir(home)}/$tries" }, bin: if tries.is_empty() { "" } else { "${trials_dir(home)}/$tries/.bin" }, given, hub: hub_for(home, bot), post: postman_for(home, bot), linked: linked_for(home, bot), browser: browser_for(bot), forgets: bot.forgets || terms_of(whole).brief, no_web: bot.no_web, blind: Front.blind(config.choice(), config.model), sees: Front.sees(config.choice(), config.model), finder: finder_for(home, config), goal: goal is .Some(open) && open.state == "open", job: if run is .Some(job) { job.id.clone() } else { "" }
         session: turn.session.clone(), base: home.clone(), turn: asked.at_ms
-        to: leaves_for(config), secrets: own_keys(home, config), alone: turn.by_itself, terms: terms_of(whole), reins: reins_of(home, config)
+        to: leaves_for(config), secrets: own_keys(home, config), alone: turn.by_itself, cause, terms: terms_of(whole), reins: reins_of(home, config)
         named: std.text.ascii_lower_str("${soul_text(home)?} ${std.text.join([entry.text.clone() for entry in whole if entry.speaker is .User], " ")}")
         unclear: !unclear_in(whole).is_empty()
     }
@@ -302,7 +307,7 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
         let words = sift_all(desk, "${system_prompt(home, bot, turn.workspace, local_now(), others, desk.terms)?}${trial_words(tries)}", "your notes and instructions", false)
         let ask = Asking {
             maker: maker.clone(), choice: config.choice(), model: config.model.clone(), as_it_is: config.this().as_it_is, system: words, tools: desk_tools(desk, true)
-            history: history.slice(0, history.len() - 1), message: last, said: said_mark(whole.slice(0, whole.len() - 1))
+            history: history.slice(0, history.len() - 1), message: last, said: said_mark(whole.slice(0, whole.len() - 1)), pass
         }
         let made = provide { DeskTools(desk) } { talk_through(desk, ask)? }
         append_entries(home, turn.session, from_messages(made.messages, 0, std.sys.Clock.wall().ns / 1000000, Front.all_told()))?
@@ -389,14 +394,15 @@ priv fn help_once(home: Home, desk: Desk, id: str, errand: Errand) -> str
         let model = config.model(own) catch { e => fail CallFailed { why: e.explain() } }
         let system = "${system_prompt(own, bot, desk.workspace, local_now(), [], desk.terms)?}\n\nAnother bot asks you for help with a task for the person. It gets your last message, so put the whole result in there."
         let inner = Desk {
-            home: own, workspace: desk.workspace.clone(), mode: if desk.trial.is_empty() { stricter(desk.mode, config.approvals) } else { "auto" }, given: desk.given.clone(), hub: hub_for(own, bot), post: postman_for(own, bot), linked: linked_for(own, bot), browser: browser_for(bot), forgets: bot.forgets || desk.terms.brief, no_web: bot.no_web, blind: Front.blind(config.choice(), config.model), sees: Front.sees(config.choice(), config.model), finder: finder_for(own, config)
+            home: own.clone(), workspace: desk.workspace.clone(), mode: if desk.trial.is_empty() { stricter(desk.mode, config.approvals) } else { "auto" }, given: desk.given.clone(), hub: hub_for(own, bot), post: postman_for(own, bot), linked: linked_for(own, bot), browser: browser_for(bot), forgets: bot.forgets || desk.terms.brief, no_web: bot.no_web, blind: Front.blind(config.choice(), config.model), sees: Front.sees(config.choice(), config.model), finder: finder_for(own, config)
             session: desk.session.clone(), base: desk.base.clone(), turn: desk.turn, branch: id.clone(), helper: bot.id.clone(), trial: desk.trial.clone(), bin: desk.bin.clone()
-            to: leaves_for(config), secrets: own_keys(own, config), alone: desk.alone, terms: desk.terms.clone(), reins: desk.reins.clone(), named: desk.named.clone(), unclear: desk.unclear
+            to: leaves_for(config), secrets: own_keys(own, config), alone: desk.alone, cause: desk.cause.clone(), terms: desk.terms.clone(), reins: desk.reins.clone(), named: desk.named.clone(), unclear: desk.unclear
         }
         let ask: Vec<genai.Message> = [genai.Message { role: .User, text: sift_all(inner, errand.task, "the task for ${bot.name}", true) }]
         defer drop_drawn(inner.base, Front.to_show(inner.branch))
         if config.this().maker() is .Some(maker) {
-            let asking = Asking { maker: maker.clone(), choice: config.choice(), model: config.model.clone(), as_it_is: config.this().as_it_is, system: sift_all(inner, system, "your notes and instructions", false), tools: desk_tools(inner, false), history: [], message: ask[0].clone(), said: "" }
+            let pass = pass_for(own, desk.cause, maker, config.this().as_it_is, bot.name, id)?
+            let asking = Asking { maker: maker.clone(), choice: config.choice(), model: config.model.clone(), as_it_is: config.this().as_it_is, system: sift_all(inner, system, "your notes and instructions", false), tools: desk_tools(inner, false), history: [], message: ask[0].clone(), said: "", pass }
             let made = provide { OnlyTalks } { provide { DeskTools(inner) } { talk_through(inner, asking)? } }
             Others.talk_end(made.id)
             answer_from(made.messages)
@@ -432,13 +438,13 @@ priv fn small_config(config: Config) -> Option<Config> {
 }
 
 /// Asks a small model for the name of a session. "" if it does not work out.
-priv fn think_title(home: Home, asked: str, answered: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Others, Vault } {
+priv fn think_title(home: Home, cause: Cause, asked: str, answered: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Others, Vault } {
     let .Some(config) = small_config(Config.load(home) ?? Config {}) else { return "" }
     let own = own_keys(home, config)
     let prompt = "Name this conversation in 2 to 6 plain words, like the subject of a mail. Answer with the name only, without quotes or a period, in the language of the person.\n\nPerson: ${one_line(cover(asked, own), 1500)}\n\nAnswer: ${one_line(cover(answered, own), 1500)}"
     let said = try {
         let model = config.model(home)?
-        ask_model(home, config.this(), model, [genai.Message { role: .User, text: prompt }], 2000)?
+        ask_model(home, cause, config.this(), model, [genai.Message { role: .User, text: prompt }], 2000)?
     } catch { _ => "" }
     let name = one_line(plain(said), 60)
     if name.starts_with("\"") && name.ends_with("\"") && name.len() > 2 { name[1..name.len() - 1].clone() } else { name }

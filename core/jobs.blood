@@ -22,7 +22,8 @@ pub struct Job {
     /// The session to go on in. Without one, every run begins its own.
     pub into: str = "",
     /// The last run: its session, when it began, and how it ended. `outcome` is "" before the first run,
-    /// "started", "stopped", "quiet" if there was nothing to report, "same" if Bloody looked and nothing changed, or
+    /// "started", "stopped", "quiet" if there was nothing to report, "same" if Bloody looked and nothing changed, "spent" if
+    /// it ran as often as it may in a day, or
     /// a kind of `Ended`.
     pub session: str = "",
     pub ran_ms: i64 = 0,
@@ -34,6 +35,12 @@ pub struct Job {
     /// What the bot answered the last time, so that it can compare, and when.
     pub told: str = "",
     pub told_ms: i64 = 0,
+    /// The plans that it may use by itself, by the ID of their maker, and how often in a day. The person said so.
+    pub plans: Vec<str> = [],
+    pub a_day: u64 = 0,
+    /// How often it ran on the day `ran_day`.
+    pub ran_day: str = "",
+    pub day_runs: u64 = 0,
     /// How it can be done without a model, if its bot offered that.
     pub cheaper: Option<Cheaper> = .None,
 }
@@ -89,6 +96,23 @@ priv fn too_often(plan: cron.Schedule) -> bool {
     true
 }
 
+/// How often a job runs on a day on which it runs most.
+fn runs_in_a_day(job: Job) -> u64 {
+    if job.days == "hourly" { return 24 }
+    if job.days != "other" { return 1 }
+    let .Some(plan) = schedule_of(job) else { return 1 }
+    // A week from a Monday at midnight.
+    let last: i64 = 1798416000
+    let (day, runs, most): (i64, u64, u64) = (0, 0, 1)
+    loop {
+        let .Some(next) = plan.next(last) else { return most }
+        if next > 1798416000 + 7 * 86400 { return most }
+        if next / 86400 == day { runs += 1 } else { day = next / 86400; runs = 1 }
+        most = std.num.max(most, runs)
+        last = next
+    }
+}
+
 pub fn load_jobs(home: Home) -> Vec<Job> needs { std.sys.Fs } fails { std.sys.IoError } {
     let text = read_or_empty(home.jobs_path())?
     if text.trim().is_empty() { return [] }
@@ -129,7 +153,7 @@ pub fn save_job(home: Home, job: Job, now: std.time.DateTime, id: str) needs { s
             if jobs[i].id != next.id { continue }
             // It may have run since the form was opened.
             let old = jobs[i].clone()
-            jobs[i] = Job { session: old.session.clone(), ran_ms: old.ran_ms, outcome: old.outcome.clone(), said: old.said.clone(), runs: old.runs, spent: old.spent.clone(), told: if old.text == next.text { old.told.clone() } else { "" }, told_ms: old.told_ms, cheaper: if old.text == next.text { old.cheaper.clone() } else { .None }, ..next.clone() }
+            jobs[i] = Job { session: old.session.clone(), ran_ms: old.ran_ms, outcome: old.outcome.clone(), said: old.said.clone(), runs: old.runs, spent: old.spent.clone(), told: if old.text == next.text { old.told.clone() } else { "" }, told_ms: old.told_ms, ran_day: old.ran_day.clone(), day_runs: old.day_runs, cheaper: if old.text == next.text { old.cheaper.clone() } else { .None }, ..next.clone() }
             known = true
         }
         if !known { jobs.push(next.clone()) }
@@ -141,10 +165,15 @@ pub fn delete_job(home: Home, id: str) needs { std.sys.Fs } fails { std.sys.IoEr
 }
 
 /// Remembers that a job runs now, and where.
-pub fn job_began(home: Home, id: str, session: str, now_ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn job_began(home: Home, id: str, session: str, now_ms: i64, day: str = "") needs { std.sys.Fs } fails { std.sys.IoError } {
     change_jobs(home) { mut jobs =>
-        for i in 0..jobs.len() { if jobs[i].id == id { jobs[i] = Job { session: session.clone(), ran_ms: now_ms, outcome: "started", said: "", ..jobs[i].clone() } } }
+        for i in 0..jobs.len() { if jobs[i].id == id { jobs[i] = Job { session: session.clone(), ran_ms: now_ms, outcome: "started", said: "", ran_day: day.clone(), day_runs: if jobs[i].ran_day == day { jobs[i].day_runs + 1 } else { 1 }, ..jobs[i].clone() } } }
     }?
+}
+
+/// Remembers that a job may use a plan by itself from now on.
+fn let_job(home: Home, id: str, maker: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    change_jobs(home) { mut jobs => for i in 0..jobs.len() { if jobs[i].id == id { jobs[i] = jobs[i].allowed(maker) } } }?
 }
 
 /// Remembers how the last run of a job ended. Another turn in its session counts too, for example when the
@@ -173,21 +202,17 @@ priv fn last_told(job: Job, zone: i64) -> str {
 
 priv fn Job.is_over(job: Job) -> bool { one_of(["done", "quiet", "same"][..], job.outcome) }
 
-/// Remembers that Bloody looked for a job and that nothing changed.
-pub fn job_same(home: Home, id: str, now_ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    change_jobs(home) { mut jobs => for i in 0..jobs.len() { if jobs[i].id == id { jobs[i] = Job { ran_ms: now_ms, outcome: "same", said: "", ..jobs[i].clone() } } } }?
+/// Remembers that a job did not start its bot: "same" if Bloody looked and nothing changed, or "spent".
+pub fn job_rests(home: Home, id: str, now_ms: i64, why: str = "same") needs { std.sys.Fs } fails { std.sys.IoError } {
+    change_jobs(home) { mut jobs => for i in 0..jobs.len() { if jobs[i].id == id { jobs[i] = Job { ran_ms: now_ms, outcome: why.clone(), said: "", ..jobs[i].clone() } } } }?
 }
-
-/// Whether a job could stop at a question that nobody is there to answer.
-pub fn may_stall(jobs: Vec<Job>, approvals: str) -> bool { approvals != "auto" && jobs.any({ job => job.on }) }
-
-pub const MAY_STALL: str = "This bot asks before commands. It may stop and wait while you are away."
 
 /// What to say about the last run, or `.None` before the first one.
 pub fn last_run(home: Home, job: Job) -> Option<LastRun> needs { std.sys.Fs, Board } {
     if job.outcome.is_empty() { return .None }
     // The session of the last real run has nothing to do with this look.
     if job.outcome == "same" { return .Some(LastRun { session: "", at_ms: job.ran_ms, text: "Nothing changed" }) }
+    if job.outcome == "spent" { return .Some(LastRun { session: "", at_ms: job.ran_ms, text: "It ran ${job.a_day} times in a day, the most that you allowed" }) }
     let live = Board.view(job.session)
     let (text, stuck) = if !live.asks.is_empty() { ("Waits for your answer".clone(), true) }
         else if live.busy { ("Works on it now".clone(), false) }

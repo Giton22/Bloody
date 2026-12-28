@@ -453,14 +453,14 @@ export const itemList = (q) => [h("div.items", { class: q.items[0].to ? "moves" 
   q.spared.length > 0 && h("p.spared", { key: "spared" }, `Stay as they are, because it is not sure: ${q.spared.join(" · ")}`)];
 
 /** An answer that stands next to the yes, like `Way.near` in core/tools.blood. */
-const near = (way) => way.choice === "one" || way.choice === "another";
+const near = (way) => ["one", "another", "time"].includes(way.choice);
 function askCard(ask) {
   const q = ask.question, run = q.kind === "run", diff = q.diff.lines.length > 0, who = q.bot ? mate(q.bot).bot : openBot(), narrow = phone(), inside = diff && !roomy();
   const offers = !q.strict && (run || q.kind === "change"), yes = answers(ask), no = q.no || "Don’t";
   // To try one is a step on the way, and the others are for those who look for them.
   const ways = q.ways.map((way) => button({ key: way.choice, class: near(way) ? "big" : "always", onclick: () => decide(ask.id, way.choice) }, way.label));
   const always = offers && button({ class: "always", onclick: (event) => openMenu(event, { kind: "always", ask }) }, "Always allow", icon("down", 13));
-  const instead = !["key", "limit"].includes(q.kind) && [asksAboutLines() && remarkChips(), h("form.instead", { onsubmit: (event) => { event.preventDefault(); if (saysInstead()) decide(ask.id, "no"); } }, h("input", { id: "instead", value: S.instead, placeholder: q.other || "Or say what to do instead", "aria-label": "Say what to do instead", autocomplete: "off", enterkeyhint: "send", oninput: (event) => { S.instead = event.target.value; render(); } }), saysInstead() ? button({ class: "small main", onclick: () => decide(ask.id, "no") }, "Tell it") : !narrow && h("kbd", {}, "Enter"))];
+  const instead = !["key", "limit", "plan"].includes(q.kind) && [asksAboutLines() && remarkChips(), h("form.instead", { onsubmit: (event) => { event.preventDefault(); if (saysInstead()) decide(ask.id, "no"); } }, h("input", { id: "instead", value: S.instead, placeholder: q.other || "Or say what to do instead", "aria-label": "Say what to do instead", autocomplete: "off", enterkeyhint: "send", oninput: (event) => { S.instead = event.target.value; render(); } }), saysInstead() ? button({ class: "small main", onclick: () => decide(ask.id, "no") }, "Tell it") : !narrow && h("kbd", {}, "Enter"))];
   return h("section.ask", { key: `ask-${ask.id}`, "aria-label": q.title }, !q.bot && h("i.thread"), h("div.asker", {}, face(who.shape, narrow ? 48 : 36, "asks")),
     h("h2", {}, h("span.grow", {}, q.bot ? `${who.name}: ${q.title}` : q.title), S.talk.asks.length > 1 && h("small", {}, `1 of ${S.talk.asks.length}`)), q.why && h("p", {}, q.why),
     h("div.about-it", {}, q.items.length ? itemList(q) : q.detail && !diff && h("pre", {}, q.detail), inside && diffView(q.diff),

@@ -137,6 +137,8 @@ priv struct Slot {
     told: Vec<Waiting> = [],
     doing: Vec<Doing> = [],
     pen: bool = false,
+    /// The plans that the person let this turn use.
+    pays: Vec<str> = [],
     /// Pictures for the next step of a bot, with its branch.
     sights: Vec<(str, Vec<Attached>)> = [],
 }
@@ -256,6 +258,9 @@ pub shareable service Board {
     fn granted(session: str, question: Question) -> bool
     /// See `Front.note_last`.
     fn note_last(session: str, address: str, name: str)
+    /// See `Front.may_pay`. It counts for one turn.
+    fn may_pay(session: str, maker: str) -> bool
+    fn let_pay(session: str, maker: str)
     fn last_at(session: str, address: str) -> str
     /// Like the ones of `Front`.
     fn key_ruling(session: str, mark: str, to: str, fresh: bool) -> Option<bool>
@@ -870,6 +875,8 @@ pub layer Board.Memory: Board {
         }
     }
     fn page_shot(session: str) -> Vec<u8> { state.with { s => s.shots.lookup(session) ?? [] } }
+    fn may_pay(session: str, maker: str) -> bool { state.with { s => if s.slots.get_view(session) is .Some(slot) { slot.pays.contains(maker) } else { false } } }
+    fn let_pay(session: str, maker: str) { state.with { mut s => change_slot(mut s, session) { mut slot => slot.pays.push(maker.clone()) } } }
     fn touch() { state.with { mut s => s.touches += 1 } }
     fn touches() -> u64 { state.with { s => s.touches } }
     fn paused() -> i64 { state.with { s => s.paused } }
@@ -939,6 +946,8 @@ pub layer BoardFront(home: Home, session: str): Front needs { Board, std.sys.Fs,
     fn tried(one: Attempt) { Board.add_source(session, one) }
     fn note_last(address: str, name: str) { Board.note_last(session, address, name) }
     fn last_at(address: str) -> str { Board.last_at(session, address) }
+    fn may_pay(maker: str) -> bool { Board.may_pay(session, maker) }
+    fn let_pay(maker: str) { Board.let_pay(session, maker) }
     fn let_in(sites: Vec<str>) { Board.grant(session, "site", Question { tool: "open_page", kind: "site", title: "", sites: sites.clone() }) }
     fn reach(ask: ServerCall, branch: str) -> ServerReply {
         Board.reach(ask)
@@ -1042,9 +1051,11 @@ pub fn run_claimed(home: Home, first: Turn)
     loop {
         // What needs no model does not wake the bot.
         if turn.by_itself && !turn.job.is_empty() {
-            if look_first(own, turn) is .Some(text) { turn.text = text.clone() } else {
+            let spent = (load_jobs(own) ?? []).any({ job => job.id == turn.job && job.is_spent(today()) })
+            let words = if spent { Option<str>.None } else { look_first(own, turn) }
+            if words is .Some(text) { turn.text = text.clone() } else {
                 let now = std.sys.Clock.wall().ns / 1000000
-                let _ = try job_same(own, turn.job, now)
+                let _ = try job_rests(own, turn.job, now, if spent { "spent" } else { "same" })
                 let .Some(waiting) = Board.finish(turn.session, "", true, now) else { return }
                 turn = turn_after(turn, waiting)
             }
@@ -1053,7 +1064,7 @@ pub fn run_claimed(home: Home, first: Turn)
         let tries = if turn.trial.is_empty() { trial_of(load_entries(own, turn.session) ?? []) } else { turn.trial.clone() }
         // Whoever closes Bloody in the middle of it finds this in the list. The end takes its place.
         if tries.is_empty() { keep_ended(home, Ended { bot: own.bot_id(), session: turn.session.clone(), at_ms: std.sys.Clock.wall().ns / 1000000, kind: "cut", text: CLOSED }) }
-        if !turn.job.is_empty() { let _ = try job_began(own, turn.job, turn.session, std.sys.Clock.wall().ns / 1000000) }
+        if !turn.job.is_empty() { let _ = try job_began(own, turn.job, turn.session, std.sys.Clock.wall().ns / 1000000, today()) }
         if turn.terms != (Terms {}) && !has_session(own, turn.session) { let _ = try set_terms(own, turn.session, turn.terms) }
         // Whoever set a reminder wants to hear of it at that time.
         let alone = turn.by_itself && !turn.text.starts_with(REMINDER)
@@ -1139,7 +1150,7 @@ priv fn name_session(home: Home, turn: Turn, answered: str) needs { std.sys.Fs, 
         if !entry.title.is_empty() { return }
     }
     if prompts != 1 { return }
-    let title = provide { BoardOthers(home.clone()) } { think_title(home, turn.text, answered) }
+    let title = provide { BoardOthers(home.clone()) } { think_title(home, turn.cause(home.bot_id()), turn.text, answered) }
     if title.is_empty() { return }
     let _ = try rename_session(home, turn.session, capital(title))
     Board.tell(home.bot_id(), turn.session, "named", title, false, false, 0)

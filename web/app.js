@@ -287,7 +287,13 @@ function finish({ bot }) {
   if (edit.kind === "job-line" && text !== mate(bot).bot.job) saveBot(bot, { job: text });
 }
 /** The job that a form describes. */
-export function jobOf({ job, clock, minute }) {
+/** How often a day the open job may use the plan of its bot, or 0 if it asks each time. */
+export const capOf = ({ job, cap }) => cap ?? (!job.id ? (job.days === "hourly" ? 25 : 5) : mayUse(job) ? job.a_day : 0);
+export const mayUse = (job) => Boolean(job.a_day && job.plans?.includes(S.bot?.payer.id));
+export function jobOf({ job, clock, minute, cap }) {
+  const { id } = S.bot?.payer ?? {};
+  if (id && cap === 0) job = { ...job, plans: (job.plans ?? []).filter((one) => one !== id) };
+  else if (id && cap && mayUse(job)) job = { ...job, a_day: cap };
   const [hour, late] = clock.split(":").map(Number);
   return { ...job, text: job.text.trim(), at: job.days === "hourly" ? Math.min(Math.max(Number(minute) || 0, 0), 59) : (hour || 0) * 60 + (late || 0) };
 }
@@ -792,7 +798,7 @@ async function work(one, what, order, said) {
 const folderOf = (one) => info(one.session)?.folder || S.home.workspace;
 /** What to say after an answer about the work itself, and not about one step of it. */
 const saidTo = (name, kind, choice) => (choice === "no" ? `${name} stops here` : choice === "another" ? `${name} tries another way` : kind === "stuck" ? `It is yours now, ${name} waits` : `${name} goes on`);
-export const answerMatter = (one, choice) => work(one, "decide", { number: one.ask.id, choice }, ["limit", "stuck"].includes(one.ask.question.kind) ? saidTo(mate(one.bot).bot.name, one.ask.question.kind, choice) : choice === "no" ? `Declined, ${mate(one.bot).bot.name} goes on without it` : choice === "like" ? `“${one.like}” is always allowed here now` : choice === "site" ? `${one.ask.question.ways[0].label} from now on` : `Allowed, ${mate(one.bot).bot.name} goes on`);
+export const answerMatter = (one, choice) => work(one, "decide", { number: one.ask.id, choice }, ["limit", "stuck", "plan"].includes(one.ask.question.kind) ? saidTo(mate(one.bot).bot.name, one.ask.question.kind, choice) : choice === "no" ? `Declined, ${mate(one.bot).bot.name} goes on without it` : choice === "like" ? `“${one.like}” is always allowed here now` : choice === "site" ? `${one.ask.question.ways[0].label} from now on` : `Allowed, ${mate(one.bot).bot.name} goes on`);
 export async function replyTo(one, words) {
   const text = words ?? (S.replies[one.session] ?? "").trim();
   if (!text) return;
