@@ -506,11 +506,12 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
   if (own) { S.text = redo?.text ?? ""; S.files = redo?.files ?? []; S.redo = undefined; if (redo) S.folder = redo.folder; if (remarks.length) S.remarks = []; keepDraft(); }
   // The last message and what came of it make room for the new one.
   if (again && talk && !waits) S.talk = { ...talk, turns: talk.turns.filter((turn) => turn.at_ms < from) };
-  if (!waits) S.sent = { id, text: text || `Look at ${files.length === 1 ? "this file" : "these files"}.`, files, at_ms: Date.now() };
+  const rests = Boolean(redo?.waited && redo.message.held && !now);
+  if (!waits && !rests) S.sent = { id, text: text || `Look at ${files.length === 1 ? "this file" : "these files"}.`, files, at_ms: Date.now() };
   S.follow = true;
   render();
   let done;
-  try { done = await call("/api/do/send", { bot, session: id, text, files: plain(files), folder, number: redo?.waited ?? 0, again, now, turn: from, terms: id ? undefined : S.terms }); }
+  try { done = await call("/api/do/send", { bot, session: id, text, files: plain(files), folder, number: redo?.waited ?? 0, held: rests, again, now, turn: from, terms: id ? undefined : S.terms }); }
   catch (problem) {
     S.sent = undefined;
     if (S.route.id !== id || S.route.bot !== bot) { complain(problem.message); return false; }
