@@ -15,6 +15,7 @@ async function order(plugin) {
   try { next = (await call("/api/do/plugin", { plugin })).plugins; wrong = next.problem; } catch (problem) { wrong = problem.message.replace(/\.$/, ""); }
   at.busy = "";
   if (next) S.settings.added = next;
+  if (plugin.what === "seek" || plugin.what === "look") { if (next?.page?.update) Object.assign(at, { page: next.page, picks: [], text: "", open: next.page.id, read: "" }); else if (next?.said) { at.text = ""; tell(next.said); } }
   if (wrong && plugin.what === "look") at.problem = wrong; else if (wrong) complain(`${wrong}.`);
   render();
   return wrong ? undefined : next;
@@ -30,7 +31,7 @@ async function change(plugin) {
 async function look(text) {
   if (!text.trim()) return;
   const next = await order({ what: "look", text: text.trim() }), at = plug();
-  if (!next) return;
+  if (!next || next.said || next.page?.update) return;
   Object.assign(at, { text: "", open: "", read: "", bot: S.route.bot || "bloody", page: next.page, picks: next.picks });
   render();
   requestAnimationFrame(() => document.querySelector(".newcomer")?.scrollIntoView({ block: "nearest" }));
@@ -40,11 +41,19 @@ export function later() {
   Object.assign(at, { page: undefined, picks: [] });
   render();
   if (page) order({ what: "later", hash: page.hash });
-  if (!phone()) requestAnimationFrame(() => document.querySelector(".add-plugin .field")?.focus());
+  if (!phone() && !page?.update) requestAnimationFrame(() => document.querySelector(".add-plugin .field")?.focus());
 }
 /** The page that waits for a yes, so that Escape can close it. */
 export const offers = () => Boolean(S.plug?.page || S.plug?.picks.length);
 
+/** Puts the new version in the place of the one that is here, or the one before back. The other one stays for the way back. */
+async function swap(plugin) {
+  const next = await change(plugin);
+  if (!next) return;
+  Object.assign(plug(), { page: undefined, read: "" });
+  tell(next.said, () => swap({ what: "back", id: next.added }));
+  render();
+}
 async function add(page) {
   const at = plug(), next = await change({ what: "add", hash: page.hash, bot: page.scoped ? at.bot : "" });
   if (!next) return;
@@ -82,14 +91,21 @@ function things(of, all) {
   const at = plug();
   return h("div.things", {}, all.map((one, i) => {
     const key = `${of}/${i}`, open = at.read === key, inside = [h("span.kind", {}, one.kind), h("b", {}, one.name), h("span.cut.note", {}, one.note), one.text && icon("down", 14)];
-    return h("div.thing", { key }, one.text ? button({ class: "line", "aria-expanded": String(open), onclick: () => { at.read = open ? "" : key; render(); } }, inside) : h("div.line", {}, inside), open && h("pre", {}, one.text));
+    return h("div.thing", { key }, one.text ? button({ class: "line", "aria-expanded": String(open), onclick: () => { at.read = open ? "" : key; render(); } }, inside) : h("div.line", {}, inside), open && h("pre", {}, one.change === "Changed" ? one.text.split("\n").map((text, k) => h("span", { key: `${k}`, class: text.startsWith("+") ? "add" : text.startsWith("-") ? "del" : "" }, `${text}\n`)) : one.text));
   }));
 }
 
+/** What a new version would do differently, below the version that is here. */
+function newer(page) {
+  const at = plug();
+  return h("section.newcomer.newer", { key: "newer", ref: seen, "aria-label": `Update ${page.name}?` }, h("h3", {}, `Update ${page.name}?`), h("p.from", {}, page.origin),
+    h("p.claim", {}, page.first), page.risky && h("p", {}, "It can do what you can do, so only update what you trust"), facts(page.changes), things("page", page.things),
+    h("div.acts", {}, button({ class: "big yes", disabled: Boolean(at.busy), onclick: () => swap({ what: "update", hash: page.hash }) }, at.busy === "update" ? "Updating" : "Update"), button({ class: "big", onclick: later }, "Not now")));
+}
 function offer(page) {
   const at = plug(), who = at.bot ? nameOf(at.bot) : "all bots";
   return h("section.card.newcomer", { key: "offer", "aria-label": `Add ${page.name}?` }, h("h3", {}, `Add ${page.name}?`), h("p.from", {}, page.origin),
-    h("p.claim", {}, page.first), page.runs.length > 0 && h("p", {}, "It can do what you can do, so only add what you trust"),
+    h("p.claim", {}, page.first), page.risky && h("p", {}, "It can do what you can do, so only add what you trust"),
     facts([...page.facts, ...(page.about ? [{ about: "The author says", text: `“${page.about}”` }] : [])]), things("page", page.things),
     page.tells.length > 0 && h("div.tells", {}, h("p", {}, "Its text tells somebody to run something. A bot asks you before it does"), h("pre", {}, page.tells.map((one) => `${one.from}: ${one.line}`).join("\n"))),
     h("div.acts", {}, button({ class: "big yes", disabled: Boolean(at.busy), onclick: () => add(page) }, at.busy === "add" ? "Adding" : page.scoped ? `Add for ${who}` : "Add"), button({ class: "big", onclick: later }, "Not now"), h("span.grow"),
@@ -102,11 +118,11 @@ function added(row) {
   const at = plug(), all = S.settings.added, on = row.on && !all.off && !all.plain, open = at.open === row.id, sure = S.sure === `plugin-${row.id}`;
   const unready = S.home.servers.some((one) => row.servers.includes(one.id) && (one.problem || one.env.some((value) => !value.ready)));
   const whose = () => row.scoped && on && button({ class: "picker", "aria-label": `Who has ${row.name}`, onclick: (event) => openMenu(event, { kind: "plug", id: row.id }) }, h("span.cut", {}, row.bot_name || "All bots"), icon("down", 13));
-  return h("div.plugin", { key: row.id }, h("div.setting", {}, button({ class: "about", "aria-expanded": String(open), onclick: () => { at.open = open ? "" : row.id; at.read = ""; S.sure = ""; render(); } }, h("b.cut", {}, row.name), h("span.cut", {}, on ? row.brief : "Switched off")),
+  return h("div.plugin", { key: row.id }, h("div.setting", {}, button({ class: "about", "aria-expanded": String(open), onclick: () => { at.open = open ? "" : row.id; at.read = ""; S.sure = ""; render(); } }, h("b.cut", {}, row.name), h("span.cut", { class: on && row.wrong ? "bad" : "" }, on ? row.wrong || row.brief : "Switched off")),
     on && (row.wants.length > 0 || unready) && small("Finish", () => finish(row), true), !phone() && whose(), !all.off && !all.plain && toggle(row.name, row.on, () => change({ what: row.on ? "off" : "on", id: row.id }))),
-  open && h("div.more", {}, phone() && whose(), facts([{ about: "From", text: `${row.from}${row.version ? `, version ${row.version}` : ""}` }, ...(row.by ? [{ about: "By", text: row.by }] : []), ...row.facts]), things(row.id, row.things),
+  open && at.page?.update && at.page.id === row.id ? h("div.more", {}, newer(at.page)) : open && h("div.more", {}, phone() && whose(), facts([{ about: "From", text: `${row.from}${row.version ? `, version ${row.version}` : ""}` }, ...(row.by ? [{ about: "By", text: row.by }] : []), { about: "Last used", text: row.used }, ...row.facts]), things(row.id, row.things),
     sure && row.missed.map((text) => h("p.missed", { key: text }, `${text}`)),
-    h("div.acts", {}, row.link && h("a.word", { href: row.link, target: "_blank", rel: "noopener noreferrer" }, "Look at it on GitHub"), h("span.grow"), button({ class: "word", onclick: () => remove(row) }, sure ? "Really remove it?" : "Remove"))));
+    h("div.acts", {}, row.link && h("a.word", { href: row.link, target: "_blank", rel: "noopener noreferrer" }, "Look at it on GitHub"), button({ class: "word", onclick: () => order({ what: "seek", id: row.id }) }, at.busy === "seek" ? "Looking" : "Look for updates"), row.back && button({ class: "word", onclick: () => swap({ what: "back", id: row.id }) }, row.back), h("span.grow"), button({ class: "word", onclick: () => remove(row) }, sure ? "Really remove it?" : "Remove"))));
 }
 
 /** Above what comes with Bloody: what the person added, and the way to more. */
@@ -114,7 +130,7 @@ export function addedCards(label) {
   const at = plug(), all = S.settings.added, looks = at.busy === "look";
   return [all.rows.length > 0 && [label("Added by you", !all.plain && button({ class: "word", onclick: () => change({ what: all.off ? "all-on" : "all-off" }) }, all.off ? "Switch them on again" : "Switch all off")), h("div.card.added", {}, all.rows.map(added)), all.plain && h("p.hint", {}, "Bloody was started without plugins, so they all rest")],
     label("Add a plugin"),
-    at.page ? offer(at.page) : at.picks.length ? picks(at.picks) : h("form.card.add-plugin", { key: "add-plugin", onsubmit: (event) => { event.preventDefault(); look(at.text); } },
+    at.page && !at.page.update ? offer(at.page) : at.picks.length ? picks(at.picks) : h("form.card.add-plugin", { key: "add-plugin", onsubmit: (event) => { event.preventDefault(); look(at.text); } },
       h("div.typed", {}, h("input.field", { value: at.text, placeholder: "github.com/somebody/something", "aria-label": "Address on GitHub, or a folder on that computer", inputmode: "url", autocomplete: "off", autocapitalize: "off", spellcheck: "false", oninput: (event) => { at.text = event.target.value; at.problem = ""; render(); } }), button({ class: "connect", type: "submit", disabled: looks || !at.text.trim() }, looks ? "Looking" : "Look at it")),
       at.problem && h("p.bad", { role: "alert", key: at.problem, ref: seen }, `${at.problem}.`), h("p.under", {}, "You see what it brings before anything is added. A folder on that computer works too"))];
 }

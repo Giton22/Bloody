@@ -14,7 +14,7 @@ pub struct PlugForm {
     pub aim: bool = false,
 }
 
-pub enum PlugMove { Text { text: str }, Look, Pick { address: str }, Read { key: str }, Bot { plugin: str, to: str }, Add, Later, Open { id: str }, Turn { id: str, on: bool }, Remove { id: str }, Every { on: bool }, Finish { id: str } }
+pub enum PlugMove { Text { text: str }, Look, Pick { address: str }, Read { key: str }, Bot { plugin: str, to: str }, Add, Later, Open { id: str }, Turn { id: str, on: bool }, Remove { id: str }, Seek { id: str }, Back { id: str }, Every { on: bool }, Finish { id: str } }
 
 pub fn plug_field() -> ui.Id { panel_id().child("settings").child("page").child("inner").child("add").child("typed").child("place") }
 
@@ -28,13 +28,15 @@ pub fn change_plug(mut s: State, what: PlugMove, sure: str, mut cmds: ui.Cmds<Ms
         .Pick(address) => if free { order_plug(mut s, bloody.PluginOrder { what: "look", text: address.clone() }) },
         .Read(key) => s.plug.read = if s.plug.read == key { "" } else { key.clone() },
         .Bot { plugin, to } => { close_menu(mut s); if plugin.is_empty() { s.plug.bot = to.clone() } else if free { order_plug(mut s, bloody.PluginOrder { what: "scope", id: plugin.clone(), bot: to.clone() }) } },
-        .Add => if s.plug.state.page is .Some(page) { if free { order_plug(mut s, bloody.PluginOrder { what: "add", hash: page.hash.clone(), bot: if page.scoped { s.plug.bot.clone() } else { "" } }) } },
+        .Seek(id) => if free { order_plug(mut s, bloody.PluginOrder { what: "seek", id: id.clone() }) },
+        .Back(id) => if free { order_plug(mut s, bloody.PluginOrder { what: "back", id: id.clone() }) },
+        .Add => if s.plug.state.page is .Some(page) { if free && page.update { order_plug(mut s, bloody.PluginOrder { what: "update", hash: page.hash.clone() }) } else if free { order_plug(mut s, bloody.PluginOrder { what: "add", hash: page.hash.clone(), bot: if page.scoped { s.plug.bot.clone() } else { "" } }) } },
         .Later => {
-            let hash = if s.plug.state.page is .Some(page) { page.hash.clone() } else { "" }
+            let (hash, update) = if s.plug.state.page is .Some(page) { (page.hash.clone(), page.update) } else { ("", false) }
             s.plug.state.page = .None
             s.plug.state.picks = []
             if !hash.is_empty() && free { order_plug(mut s, bloody.PluginOrder { what: "later", hash }) }
-            s.plug.aim = true
+            s.plug.aim = !update
         },
         .Open(id) => { s.plug.open = if s.plug.open == id { "" } else { id.clone() }; s.plug.read = "" },
         .Turn { id, on } => if free { order_plug(mut s, bloody.PluginOrder { what: if on { "on" } else { "off" }, id: id.clone() }) },
@@ -64,15 +66,18 @@ pub fn got_plug(mut s: State, what: str, next: bloody.PluginState) needs { std.s
     let old = s.plug.state.clone()
     s.plug.busy = ""
     s.plug.state = next.clone()
-    if what == "look" {
-        if next.page is .Some(page) { s.plug.text = ""; s.plug.open = ""; s.plug.read = ""; s.plug.bot = if s.bot.is_empty() { bloody.FIRST_BOT.clone() } else { s.bot.clone() }; let _ = page } else if next.picks.is_empty() { s.plug.aim = true }
+    if what == "look" || what == "seek" {
+        if next.page is .Some(page) && page.update { s.plug.text = ""; s.plug.open = page.id.clone(); s.plug.read = "" }
+        else if !next.said.is_empty() { s.plug.text = ""; tell(mut s, next.said) }
+        else if what == "seek" && !next.problem.is_empty() { s.plug.state.problem = ""; complain(mut s, "${next.problem}.") }
+        else if next.page is .Some(page) { s.plug.text = ""; s.plug.open = ""; s.plug.read = ""; s.plug.bot = if s.bot.is_empty() { bloody.FIRST_BOT.clone() } else { s.bot.clone() }; let _ = page } else if next.picks.is_empty() { s.plug.aim = true }
     } else if !next.problem.is_empty() {
         // The page stays, so that nobody has to look for it again.
-        if what == "add" { s.plug.state.page = old.page.clone() }
+        if what == "add" || what == "update" { s.plug.state.page = old.page.clone(); s.plug.state.problem = "" }
         complain(mut s, "${next.problem}.")
         return
     }
-    if what == "" || what == "look" || what == "later" { return }
+    if what == "" || what == "look" || what == "seek" || what == "later" { return }
     load_mates(mut s)
     s.config = bloody.Config.load(s.home) ?? s.config.clone()
     load_settings(mut s)
@@ -83,7 +88,8 @@ pub fn got_plug(mut s: State, what: str, next: bloody.PluginState) needs { std.s
             // The key is the next thing that a person wants to do.
             for want in row.wants { if s.seek.row(want) is .Some(_) { s.seek = SeekForm { open: want.clone(), state: s.seek.state.clone(), aim: true }; break } }
         }
-    } else if what == "remove" { s.plug.open = ""; for row in old.rows { if !next.rows.any({ one => one.id == row.id }) { tell(mut s, "${row.name} is removed") } } }
+    } else if what == "update" || what == "back" { s.plug.read = ""; tell(mut s, next.said, .Version { plugin: next.added.clone() }) }
+    else if what == "remove" { s.plug.open = ""; for row in old.rows { if !next.rows.any({ one => one.id == row.id }) { tell(mut s, "${row.name} is removed") } } }
     touch(mut s)
 }
 
@@ -110,29 +116,45 @@ priv fn thing_lines(mut v: ui.View<Msg>, s: State, of: str, things: Vec<bloody.P
                     line(mut v, "name", one.name, words(14.0, MEDIUM, t.ink), 170.0)
                     line(mut v, "note", one.note, words(13.5, REGULAR, t.muted), room - 216.0 - std.num.min(v.measure_text(one.name, font(14.0, MEDIUM)), 170.0))
                     v.space()
-                    if !one.text.is_empty() { sign(mut v, "more", if open { .Up } else { .Down }, 14.0, t.muted) }
+                    if !one.text.is_empty() { sign(mut v, "more", if open { .Down } else { .Right }, 14.0, t.muted) }
                 }
-                if open { v.col("words", ui.Box { pad: around(12.0, 8.0, 12.0, 10.0), style: v.style(ui.Style { bg: .Some(paint(t.panel)), radius: 9.0 }) }) { mut v => v.text_box("text", bloody.clip(one.text, 6000), .Fixed(room - 24.0), .Hug, v.style(words(13.0, MONO, t.second))) } }
+                if open { v.col("words", ui.Box { pad: around(12.0, 8.0, 12.0, 10.0), style: v.style(ui.Style { bg: .Some(paint(t.panel)), radius: 9.0 }) }) { mut v =>
+                    if one.change == "Changed" { changed_lines(mut v, bloody.clip(one.text, 6000), t, room - 24.0) } else { v.text_box("text", bloody.clip(one.text, 6000), .Fixed(room - 24.0), .Hug, v.style(words(13.0, MONO, t.second))) }
+                } }
             }
         }
     }
 }
 
+/// Lines of a text with what is new and what is gone.
+priv fn changed_lines(mut v: ui.View<Msg>, text: str, t: Ink, room: f32) {
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let color = if lines[i].starts_with("+") { t.add } else if lines[i].starts_with("-") { t.del } else { t.muted }
+        v.col("line-$i", ui.Box {}) { mut v => v.text_box("text", if lines[i].trim().is_empty() { " " } else { lines[i].clone() }, .Fixed(room), .Hug, v.style(words(13.0, MONO, color))) }
+    }
+}
+
 /// The page that comes before every plugin. Bloody made it from the files.
 priv fn draw_offer_page(mut v: ui.View<Msg>, s: State, page: bloody.PluginPage, t: Ink, room: f32) {
-    let inner = room - 38.0
-    let adds = s.plug.busy == "add"
-    v.col("page", ui.Box { style: v.style(card(t, 14.0, sides(18.0, 16.0))) }) { mut v =>
-        v.text_box("title", "Add ${page.name}?", .Fixed(inner), .Hug, v.style(words(17.0, SEMIBOLD, t.ink)))
+    v.col("page", ui.Box { style: v.style(card(t, 14.0, sides(18.0, 16.0))) }) { mut v => offer_lines(mut v, s, page, t, room - 38.0) }
+}
+
+/// What stands on that page. The one of a new version says what would be different, below the version that is here.
+priv fn offer_lines(mut v: ui.View<Msg>, s: State, page: bloody.PluginPage, t: Ink, inner: f32) {
+    let adds = s.plug.busy == "add" || s.plug.busy == "update"
+    let facts = if page.update { page.changes.clone() } else { page.facts.clone() }
+    v.col("lines", ui.Box {}) { mut v =>
+        v.text_box("title", if page.update { "Update ${page.name}?" } else { "Add ${page.name}?" }, .Fixed(inner), .Hug, v.style(words(17.0, SEMIBOLD, t.ink)))
         v.text_box("from", page.origin, .Fixed(inner), .Hug, v.style(words(13.5, REGULAR, t.muted)))
         gap(mut v, "gap-first", 12.0)
         v.text_box("first", page.first, .Fixed(inner), .Hug, v.style(words(15.0, SEMIBOLD, t.ink)))
-        if !page.runs.is_empty() { v.text_box("rights", "It can do what you can do, so only add what you trust", .Fixed(inner), .Hug, v.style(words(14.0, REGULAR, t.second))) }
+        if page.risky { v.text_box("rights", "It can do what you can do, so only ${if page.update { "update" } else { "add" }} what you trust", .Fixed(inner), .Hug, v.style(words(14.0, REGULAR, t.second))) }
         gap(mut v, "gap-facts", 8.0)
-        for i in 0..page.facts.len() { fact_line(mut v, i, page.facts[i], t, inner) }
-        if !page.about.is_empty() { fact_line(mut v, page.facts.len(), bloody.Fact { about: "The author says", text: "“${page.about}”" }, t, inner) }
+        for i in 0..facts.len() { fact_line(mut v, i, facts[i], t, inner) }
+        if !page.about.is_empty() && !page.update { fact_line(mut v, facts.len(), bloody.Fact { about: "The author says", text: "“${page.about}”" }, t, inner) }
         thing_lines(mut v, s, "page", page.things, t, inner)
-        if !page.tells.is_empty() {
+        if !page.tells.is_empty() && !page.update {
             v.col("tells", ui.Box { gap: 4.0, pad: around(0.0, 8.0, 0.0, 0.0) }) { mut v =>
                 v.text_box("title", "Its text tells somebody to run something. A bot asks you before it does", .Fixed(inner), .Hug, v.style(words(14.0, MEDIUM, t.ink)))
                 for i in 0..page.tells.len() { v.col("tell-$i", ui.Box {}) { mut v => v.text_box("text", "${page.tells[i].from}: ${page.tells[i].line}", .Fixed(inner), .Hug, v.style(words(13.0, MONO, t.second))) } }
@@ -141,10 +163,10 @@ priv fn draw_offer_page(mut v: ui.View<Msg>, s: State, page: bloody.PluginPage, 
         v.row("acts", ui.Box { gap: 8.0, align: .Center, pad: around(0.0, 14.0, 0.0, 0.0) }) { mut v =>
             let at = v.scope_id()
             let who = if s.plug.bot.is_empty() { "all bots" } else { s.mate(s.plug.bot).bot.name.clone() }
-            big_button(mut v, "add", if adds { "Adding" } else if page.scoped { "Add for $who" } else { "Add" }, "", t, true, .Plug(.Add))
+            big_button(mut v, "add", if page.update { if adds { "Updating" } else { "Update" } } else if adds { "Adding" } else if page.scoped { "Add for $who" } else { "Add" }, "", t, true, .Plug(.Add))
             big_button(mut v, "later", "Not now", "", t, false, .Plug(.Later))
             v.space()
-            if page.scoped { picker(mut v, "whose", t, if s.plug.bot.is_empty() { "For all bots" } else { "Try with $who first" }, 200.0, .Open { menu: .Plug(""), at: at.child("whose") }) }
+            if page.scoped && !page.update { picker(mut v, "whose", t, if s.plug.bot.is_empty() { "For all bots" } else { "Try with $who first" }, 200.0, .Open { menu: .Plug(""), at: at.child("whose") }) }
         }
     }
 }
@@ -177,7 +199,7 @@ priv fn added_row(mut v: ui.View<Msg>, s: State, row: bloody.PluginRow, t: Ink, 
         v.spacer("edge", .Fixed(9.0), .Fixed(1.0))
         v.col("about", ui.Box { w: .Fixed(room - aside - 40.0) }) { mut v =>
             line(mut v, "name", row.name, words(15.0, MEDIUM, if on { t.ink } else { t.muted }), room - aside - 40.0)
-            line(mut v, "brief", if on { row.brief.clone() } else { "Switched off" }, words(13.5, REGULAR, t.muted), room - aside - 40.0)
+            line(mut v, "brief", if !on { "Switched off" } else if !row.wrong.is_empty() { row.wrong.clone() } else { row.brief.clone() }, words(13.5, REGULAR, if on && !row.wrong.is_empty() { t.del } else { t.muted }), room - aside - 40.0)
         }
         v.space()
         if needs && on { small_button(mut v, "finish", "Finish", t, true, .Plug(.Finish { id: row.id.clone() })) }
@@ -187,15 +209,22 @@ priv fn added_row(mut v: ui.View<Msg>, s: State, row: bloody.PluginRow, t: Ink, 
     }
     if !open { return }
     let inner = room - 38.0
+    if s.plug.state.page is .Some(page) && page.update && page.id == row.id {
+        v.col("more", ui.Box { pad: around(18.0, 4.0, 18.0, 16.0) }) { mut v => offer_lines(mut v, s, page, t, inner) }
+        return
+    }
     v.col("more", ui.Box { pad: around(18.0, 4.0, 18.0, 14.0) }) { mut v =>
         fact_line(mut v, 100, bloody.Fact { about: "From", text: "${row.from}${if row.version.is_empty() { "" } else { ", version ${row.version}" }}" }, t, inner)
         if !row.by.is_empty() { fact_line(mut v, 101, bloody.Fact { about: "By", text: row.by.clone() }, t, inner) }
+        fact_line(mut v, 102, bloody.Fact { about: "Last used", text: row.used.clone() }, t, inner)
         for i in 0..row.facts.len() { fact_line(mut v, i, row.facts[i], t, inner) }
         thing_lines(mut v, s, row.id, row.things, t, inner)
         let sure = s.sure == "plugin-${row.id}"
         if sure { for i in 0..row.missed.len() { v.col("missed-$i", ui.Box {}) { mut v => v.text_box("text", row.missed[i], .Fixed(inner), .Hug, v.style(words(14.0, REGULAR, t.second))) } } }
         v.row("foot", ui.Box { h: .Fixed(34.0), gap: 12.0, align: .Center }) { mut v =>
             if !row.link.is_empty() { plain_word(mut v, "page", "Look at it on GitHub", t, .Visit(row.link.clone())) }
+            plain_word(mut v, "seek", if s.plug.busy == "seek" { "Looking" } else { "Look for updates" }, t, .Plug(.Seek { id: row.id.clone() }))
+            if !row.back.is_empty() { plain_word(mut v, "back", row.back, t, .Plug(.Back { id: row.id.clone() })) }
             v.space()
             plain_word(mut v, "remove", if sure { "Really remove it?" } else { "Remove" }, t, .Plug(.Remove { id: row.id.clone() }))
         }
@@ -216,7 +245,7 @@ pub fn draw_added(mut v: ui.View<Msg>, s: State, t: Ink, room: f32) {
         gap(mut v, "gap-added", 24.0)
     }
     label(mut v, "add-label", "Add a plugin", t, room) { _ => {} }
-    if state.page is .Some(page) { draw_offer_page(mut v, s, page, t, room) }
+    if state.page is .Some(page) && !page.update { draw_offer_page(mut v, s, page, t, room) }
     else if !state.picks.is_empty() { draw_picks(mut v, s, t, room) }
     else {
         let looks = s.plug.busy == "look"
