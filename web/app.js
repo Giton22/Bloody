@@ -189,14 +189,19 @@ function popped() {
   held = Boolean(history.state?.over);
   if (leaving) { left(); return; }
   if (was && !held && over()) { closeTop(); render(); return; }
+  clear();
+  arrive();
+}
+/** Closes whatever lies on top of the page, because another one comes. */
+function clear() {
   S.menu = S.palette = S.ask = undefined;
   if (S.draft) closeDraft();
   S.skill = S.quick = S.share = S.source = S.shown = S.rewind = undefined;
-  arrive();
 }
 
 export function go(path, replace) {
   if (leaving) { after_leaving = [path, replace]; return; }
+  clear();
   if (location.hash !== `#${path}`) history[replace || held ? "replaceState" : "pushState"](null, "", `#${path}`);
   else if (held) history.replaceState(null, "", `#${path}`);
   held = false;
@@ -1517,6 +1522,8 @@ addEventListener("pagehide", () => {
 });
 addEventListener("hashchange", () => { const key = /^#(?:([0-9a-f]{64})|pair=[\w-]{8,9})$/.test(location.hash) && location.hash; if (key) { history.replaceState(null, "", "#/"); unlock(key); } });
 addEventListener("keydown", keys);
+// "Really?" is only asked until something else is pressed.
+document.addEventListener("click", () => { const { sure } = S; if (sure && !sure.startsWith("slide-")) setTimeout(() => { if (S.sure === sure) { S.sure = ""; render(); } }); }, true);
 addEventListener("resize", () => { const was = phone(); S.wide = innerWidth; S.high = innerHeight; if (was !== phone()) arrive(); render(); });
 addEventListener("focus", () => { if (S.route.id) see(S.route.id); });
 // A phone may throw a page away that nobody looks at.
