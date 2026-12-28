@@ -145,11 +145,13 @@ export const eventInTalk = (row) => row && row.posts.length > 0 && h("div.event-
 
 // ---------- The page
 
-const slot = (text, choose, name) => button({ class: "slot", "aria-label": name, "aria-haspopup": "menu", onclick: choose }, h("span", {}, text), icon("down", 13));
+const pickSlot = (text, choose, name) => button({ class: "slot", "aria-label": name, "aria-haspopup": "menu", onclick: choose }, h("span", {}, text), icon("down", 13));
 const choose = (title, list) => (event) => openMenu(event, { kind: "list", title, list });
 
 function sentence(data, rule, bot) {
   const kind = data.kinds.find((one) => one.id === rule.kind)?.title ?? "", spot = data.spots.find((one) => one.on)?.title ?? (rule.chat?.name || rule.repo || "a place");
+  // With nothing connected there is nothing to choose from.
+  const slot = data.spots.length ? pickSlot : (text) => h("b", {}, text);
   return h("div.sentence", {}, h("p", {}, "When ", slot(kind, choose("When", () => data.kinds.map((one) => ({ title: one.title[0].toUpperCase() + one.title.slice(1), on: one.id === rule.kind, act: () => change({ kind: one.id }) }))), "What happens"),
       rule.kind === "label" && ["called ", field({ class: "slot-text", value: rule.label ?? "", placeholder: "bug", "aria-label": "Which label", oninput: (event) => { rule.label = event.target.value; } })], rule.kind === "label" ? " in " : " in ",
       slot(spot.split("/").pop(), choose("Where", () => data.spots.map((one) => ({ title: one.title, side: one.side, on: one.on, act: () => change({ repo_id: one.repo_id, chat: { channel: one.channel } }) }))), "Where")),
@@ -169,7 +171,7 @@ function form(data, parts) {
       rule.posts && !chat && h("div.setting.people", { key: "labels" }, h("div.about", {}, h("b", {}, "Labels that it may add")), field({ value: (rule.labels ?? []).join(", "), placeholder: "None", "aria-label": "Labels that it may add", oninput: (event) => { rule.labels = names(event.target.value); } })),
       row("Runs in", data.models.find((one) => same(one.once, rule.model))?.note ?? "", picker(data.runs, choose("Runs in", () => data.models.map((one) => ({ title: one.title, note: one.note, on: same(one.once, rule.model), act: () => change({ model: one.once }) }))), "wide-one")),
       row("At most", "For everybody together, and half of it for one person", segments("At most", [[5, "5 a day"], [10, "10"], [20, "20"]], rule.a_day, (a_day) => change({ a_day }))),
-      h("div.setting.event-acts", { key: "acts" }, small(now.busy === "try" ? "Looking" : chat ? "Try it with the latest message" : rule.kind === "issue" ? "Try it with the latest issue" : "Try it with the latest", () => !busy && tryIt(), !trial), small(rule.id ? "Save" : "Turn on", () => !busy && save(), Boolean(trial)), h("span.grow"), rule.id && word("Delete", () => drop(rule)), data.rules.length > 0 && word("Cancel", shut)),
+      h("div.setting.event-acts", { key: "acts" }, !data.off && small(now.busy === "try" ? "Looking" : chat ? "Try it with the latest message" : rule.kind === "issue" ? "Try it with the latest issue" : "Try it with the latest", () => !busy && tryIt(), !trial), small(rule.id ? "Save" : "Turn on", () => !busy && save(), Boolean(trial) || data.off), h("span.grow"), rule.id && word("Delete", () => drop(rule)), data.rules.length > 0 && word("Cancel", shut)),
       now.problem && h("p.bad", { role: "alert" }, now.problem)),
     trial && h("div.card.trial-event", { key: `trial-${trial.posts.length > 0}`, ref: seen }, h("div.about-draft", {}, face(bot.shape, 24, { runs: "live", waits: "live", draft: "done" }[trial.state] ?? "idle"), h("b", {}, trial.posts.length ? draftTitle(trial) : trial.name), h("small", {}, trial.posts.length ? (open(trial).length ? "Nothing is posted" : "") : { waits: "Begins in a moment", runs: `${bot.name} reads it. Nothing is posted` }[trial.state] ?? trial.note), h("span.grow"), trial.session && word("Open", () => goSession(trial.bot, trial.session))), trial.posts.length > 0 && draftOf(trial))];
 }
