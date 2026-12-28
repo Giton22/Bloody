@@ -306,11 +306,13 @@ function look() {
 const reachable = () => (/^(127\.|localhost$|\[::1\]$)/.test(location.hostname) ? S.settings.address : location.origin);
 /** A picture of the address for the camera of a phone. It is black on white in every look, or a camera would not read it. */
 const squareOf = (grid) => { const n = grid.length + 8, path = grid.flatMap((row, y) => [...row].map((dot, x) => (dot === "1" ? `M${x + 4} ${y + 4}h1v1h-1z` : ""))).join(""); return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${n} ${n}" shape-rendering="crispEdges"><rect width="${n}" height="${n}" fill="#fff"/><path d="${path}" fill="#000"/></svg>`)}`; };
-const invite = async () => { const made = await act("invite", { text: location.origin }); if (made) { S.invite = { code: made.text, grid: made.grid, until: Date.now() + 300000, was: S.settings.devices.length }; render(); } };
+const invite = async () => { const made = await act("invite", { text: location.origin }); if (made) { S.invite = { code: made.text, grid: made.grid, until: Date.now() + 300000, known: S.settings.devices.map((one) => one.id) }; render(); } };
 const dropDevice = async (one) => { const id = one?.id ?? "", sure = `device-${id}`; if (S.sure !== sure) { S.sure = sure; render(); return; } S.sure = ""; if (!(await act("drop-device", { text: id }))) return; if (!id || one.here) location.reload(); else { await loadSettings(); tell(`${one.name} can’t come in any more`); } };
 /** The devices of a server. Each one has a key of its own. */
 const devices = () => {
-  const all = S.settings.devices, open = S.invite && S.invite.until > Date.now() && all.length <= S.invite.was ? S.invite : undefined;
+  const all = S.settings.devices;
+  if (S.invite && (S.invite.until <= Date.now() || all.some((one) => !S.invite.known.includes(one.id)))) S.invite = undefined;
+  const open = S.invite;
   return [title("Web access", "Bloody runs on your server. Only the devices below can open it, each with a key of its own."),
     h("div.card", {}, all.map((one) => h("div.setting", { key: one.id }, h("div.about", {}, h("b.cut", {}, one.name), h("span", {}, one.here ? "This device" : `Added ${agoWords(one.since_ms)}, last here ${agoWords(one.seen_ms)}`)), button({ class: "word", onclick: () => dropDevice(one) }, S.sure === `device-${one.id}` ? "Really?" : one.here ? "Forget this device" : "Remove"))),
       !open && row("Add a device", "It gets a code that works once", small("Add", invite, true))),

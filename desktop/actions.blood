@@ -392,8 +392,33 @@ priv fn save_soul(mut s: State, text: str) -> bool needs { std.sys.Fs, bloody.Bo
     true
 }
 
+priv fn last_turn(s: State) -> str { if s.turns.is_empty() { "" } else { let turn = s.turns[s.turns.len() - 1].clone(); "${turn.id} ${turn.state}" } }
+
+priv const SPOTS: u64 = 40
+
+/// Remembers where the open session is read.
+priv fn keep_spot(mut s: State) {
+    if s.session.is_empty() || s.turns.is_empty() { return }
+    let rest: Vec<Reading> = [one.clone() for one in s.spots if one.session != s.session]
+    if !s.at_end && s.eyes is .Some(at) { rest.push(Reading { session: s.session.clone(), at, before: s.before, unfolded: s.unfolded.clone(), last: last_turn(s) }) }
+    s.spots = if rest.len() > SPOTS { rest.slice(rest.len() - SPOTS, rest.len()) } else { rest }
+}
+
+/// Goes back to it. False if there is nothing to go back to, or if there is something new to read.
+priv fn take_spot(mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for one in s.spots.clone() {
+        if one.session != s.session || one.last != last_turn(s) { continue }
+        s.unfolded = one.unfolded.clone()
+        if one.before != s.before { s.before = one.before; load_session(mut s) }
+        s.back_at = .Some(one.at)
+        return true
+    }
+    false
+}
+
 pub fn go_talk(mut s: State, bot: str, session: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
     keep_unsent(mut s)
+    keep_spot(mut s)
     close_forms(mut s)
     // A session that keeps nothing goes away when another one opens.
     let left: Undo = .Nothing
@@ -428,8 +453,9 @@ pub fn go_talk(mut s: State, bot: str, session: str, mut cmds: ui.Cmds<Msg>) nee
     take_unsent(mut s)
     mind_agent(mut s)
     if left is .Left { .. } { load_mates(mut s); tell(mut s, "That session kept nothing and is gone", left) }
-    s.follow = true
-    s.at_end = true
+    let back = take_spot(mut s)
+    s.follow = !back
+    s.at_end = !back
     if other { save_recent(s) }
     cmds.focus(composer_id(s))
 }
@@ -440,16 +466,18 @@ priv fn send(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
     if s.voice.on == "writes" { tell(mut s, "One moment, what you said is not written down yet"); return }
     end_remark(mut s)
     let open = s.composer.open_blanks()
-    if !open.is_empty() && s.files.is_empty() && s.composer.as_is != s.composer.text {
+    if open.len() > (if s.files.is_empty() { 0 } else { 1 }) && s.composer.as_is != s.composer.text {
         s.composer.as_is = s.composer.text.clone()
         let _ = s.composer.fill_next(s.now_ms, open[0])
         cmds.focus(composer_id(s))
         tell(mut s, "“${open[0][1..open[0].len() - 1]}” is not filled in yet. Send again to leave it like that")
         return
     }
+    // It was sent again, so that is settled.
+    if !open.is_empty() { s.toast = .None }
     // A question about a change takes them.
     let remarks: Vec<bloody.Remark> = if s.asks_about_lines() { [] } else { s.remarks.clone() }
-    let text = bloody.with_remarks(s.composer.text, remarks)
+    let text = bloody.with_remarks(if s.files.is_empty() { s.composer.text.clone() } else { bloody.about_files(s.composer.text, open) }, remarks)
     if (text.is_empty() && s.files.is_empty()) || !s.has_model() { return }
     if text.is_empty() { text = "Look at ${if s.files.len() == 1 { "this file" } else { "these files" }}." }
     let place: u64 = 0
@@ -1389,8 +1417,12 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .TakePage => { let _ = bloody.take_page(s.own(), s.session) },
         .Quiet => { s.quiet_typed = .None; change_config(mut s) { mut config => config.quiet = !config.quiet } },
         .QuietTime { late, text } => {
-            if bloody.parse_clock(text) is .Some(at) { change_config(mut s) { mut config => if late { config.quiet_to = at } else { config.quiet_from = at } } }
-            s.quiet_typed = .Some((late, text))
+            let was = if late { s.config.quiet_to } else { s.config.quiet_from }
+            if s.quiet_typed is .Some(typed) { if typed.0 == late { was = typed.2 } }
+            // A 9 is nine o'clock until it becomes a 99.
+            let now = bloody.parse_clock(text) ?? was
+            change_config(mut s) { mut config => if late { config.quiet_to = now } else { config.quiet_from = now } }
+            s.quiet_typed = .Some((late, text, if text.contains(":") { now } else { was }))
         },
         .PickDay(tokens) => { change_bot(mut s) { mut bot => bot.day_tokens = tokens }; close_menu(mut s) },
         .JobLimits(name) => { close_menu(mut s); if s.job is .Some(job) { s.job = .Some(JobEdit { job: bloody.Job { limits: name.clone(), ..job.job.clone() }, ..job.clone() }) } },

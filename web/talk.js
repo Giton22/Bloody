@@ -40,10 +40,14 @@ function markBlank(node) {
   for (const blank of openBlanks()) for (let from = node.value.indexOf(blank); from >= 0; from = node.value.indexOf(blank, from + 1)) if (from < at && at < from + blank.length) { node.setSelectionRange(from, from + blank.length); return; }
 }
 const bare = (blank) => blank.slice(1, -1);
-/** True once for a message with an open blank, which is marked then. */
-export function wantsBlank() {
-  const [first] = openBlanks();
-  if (!first || S.asIs === S.text) return false;
+/** A request that goes with a file is about that file where the one blank is that nobody filled in. */
+export const aboutFiles = (text) => { const open = openBlanks(); return open.length === 1 ? text.replaceAll(open[0], "(see what is attached)") : text; };
+/** True once for a message with an open blank, which is marked then. A file fills one. */
+export function wantsBlank(file) {
+  const [first, second] = openBlanks();
+  if (!(file ? second : first)) return false;
+  // It was sent again, so that is settled.
+  if (S.asIs === S.text) { S.toast = undefined; return false; }
   S.asIs = S.text;
   fillNext(first);
   tell(`“${bare(first)}” is not filled in yet. Send again to leave it like that`);

@@ -11,7 +11,7 @@ import { later, offers } from "/adding.js";
 import { saveAction } from "/making.js";
 import { lookAround } from "/servers.js";
 import { onlyFirst } from "/slide.js";
-import { wantsBlank } from "/talk.js";
+import { aboutFiles, wantsBlank } from "/talk.js";
 
 const read = (name, or) => { try { return JSON.parse(localStorage.getItem(`bloody.${name}`)) ?? or; } catch { return or; } };
 const write = (name, value) => { try { localStorage.setItem(`bloody.${name}`, JSON.stringify(value)); } catch { /* a private window may refuse */ } };
@@ -240,6 +240,7 @@ function arrive() {
   if (next.page === "home" && !phone()) next.page = "talk";
   leaveLast(next);
   const moved = !begun || next.bot !== was.bot || next.id !== was.id || next.page !== was.page || next.part !== was.part || next.tab !== was.tab;
+  if (moved) keepSpot(was);
   finish(was);
   if (moved && was.id && S.redo) redos.set(was.id, { redo: S.redo, text: S.text, files: S.files, folder: S.folder });
   S.route = next;
@@ -261,8 +262,10 @@ function arrive() {
       soon = undefined;
       redos.delete(next.id);
       S.unfolded.clear();
-    }
-    if (next.id) { see(next.id); loadTalk(); }
+      const spot = S.find ? undefined : spots.get(next.id);
+      S.back = spot;
+      if (next.id) { see(next.id); loadTalk(spot?.from); }
+    } else if (next.id) { see(next.id); loadTalk(); }
   }
   if (next.page === "bot") loadBot();
   if (next.page === "settings") { loadSettings(); S.seek = undefined; if (next.tab === "copies") openCopies(); if (next.tab === "skills" && next.part) openSkill(next.part); if (next.tab === "connections") { S.hub = { token: "" }; tendHub("check"); S.mail = undefined; if (S.home?.mail.length) checkMail(); lookAround(); } }
@@ -324,11 +327,11 @@ export function jobOf({ job, clock, minute, cap }) {
   return { ...job, text: job.text.trim(), at: job.days === "hourly" ? Math.min(Math.max(Number(minute) || 0, 0), 59) : (hour || 0) * 60 + (late || 0) };
 }
 
+/** A folder if work may go there, and "" for one outside of those that a server opens. */
+const opens = (path) => (path && S.home?.server && !S.home.folders.some((one) => path === one || path.startsWith(`${one}/`)) ? "" : path);
 const pickFolder = (at = S.route) => {
   const own = mate(at.bot).bot.folder, open = at.id && info(at.id)?.folder;
   const latest = bots().flatMap((row) => row.sessions).sort((a, b) => b.updated_ms - a.updated_ms)[0]?.folder;
-/** A folder if work may go there, and "" for one outside of those that a server opens. */
-const opens = (path) => (path && S.home?.server && !S.home.folders.some((one) => path === one || path.startsWith(`${one}/`)) ? "" : path);
   if (agentOf(at.bot)) return (open || agentOf(at.bot).folder).replaceAll("\\", "/");
   return [open, own, read("folder", ""), latest, S.home?.workspace].map((one) => opens((one || "").replaceAll("\\", "/"))).find(Boolean) ?? "";
 };
@@ -396,6 +399,26 @@ export async function wantAllModels() {
   for (const one of S.settings.providers) if (one.asks) wantModels({ provider: one.id, base_url: one.base_url });
 }
 
+/** Where the sessions that were left above their end were read. Something new in one of them counts instead. */
+const spots = new Map(), lastTurn = (talk) => talk.turns.length && `${talk.from + talk.turns.length} ${talk.turns.at(-1).state}`;
+function keepSpot({ page, id }) {
+  const log = document.getElementById("log");
+  if (page !== "talk" || !id || S.talk?.id !== id || !log) return;
+  spots.delete(id);
+  if (S.atEnd) return;
+  const top = log.getBoundingClientRect().top, turn = [...log.querySelectorAll("article.turn")].findLast((one) => one.getBoundingClientRect().top <= top + 40);
+  if (turn) spots.set(id, { id, from: S.talk.from, turn: turn.id, by: top - turn.getBoundingClientRect().top, unfolded: [...S.unfolded], last: lastTurn(S.talk) });
+}
+/** Goes back to it once the session is here. */
+function takeSpot() {
+  const spot = S.back;
+  S.back = undefined;
+  if (spot.id !== S.talk.id || spot.last !== lastTurn(S.talk)) return;
+  spot.unfolded.forEach((one) => S.unfolded.add(one));
+  S.follow = S.atEnd = false;
+  const there = () => { const log = document.getElementById("log"), turn = document.getElementById(spot.turn); if (log && turn && S.route.id === spot.id) log.scrollTop += turn.getBoundingClientRect().top - log.getBoundingClientRect().top + spot.by; };
+  requestAnimationFrame(() => { there(); requestAnimationFrame(there); });
+}
 let loading = false, missed = false;
 export async function loadTalk(from) {
   const { bot, id } = S.route;
@@ -410,6 +433,7 @@ export async function loadTalk(from) {
     if (old && next.from > old.from) { next.turns = [...old.turns.slice(0, next.from - old.from), ...next.turns]; next.from = old.from; }
     const known = S.talk?.id === id, asked = known ? S.talk.asks[0]?.id : undefined, ask = next.asks[0], field = document.activeElement;
     S.talk = next;
+    if (S.back) takeSpot();
     // Somebody answered on another device, or it was over by itself. What was being written stays.
     if (S.instead.trim() && !(asked ? next.asks.some((one) => one.id === asked) : ask)) {
       S.text = [S.text.trim(), S.instead.trim()].filter(Boolean).join("\n\n");
@@ -566,10 +590,10 @@ export const askAgentFolder = () => askFolder(S.folder || S.home.workspace.repla
 export async function send(text = S.text.trim(), files = S.files, again = false, folder = S.folder, now = false) {
   if (files.some((file) => file.loading)) { tell("A file is still on its way"); return false; }
   keepRemark(false);
-  if (text === S.text.trim() && !files.length && wantsBlank()) return false;
+  if (text === S.text.trim() && wantsBlank(files.length > 0)) return false;
   // A question about a change takes the remarks.
   const own = text === S.text.trim(), written = text, remarks = own && !asksAboutLines() ? S.remarks : [];
-  text = withRemarks(text, remarks);
+  text = withRemarks(own && files.length ? aboutFiles(text) : text, remarks);
   if (!text && !files.length) return false;
   if (!hasModel()) return false;
   if (agentOf() && !folder) { askAgentFolder(); return false; }
