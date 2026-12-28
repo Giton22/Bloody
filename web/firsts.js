@@ -1,6 +1,6 @@
 // The first useful things: what a person could get out of it this week, instead of what could be set up.
 import { button, focused, h, icon, small } from "/kit.js";
-import { S, act, bots, configOf, fresh, go, hasModel, mate, phone, render, send, tell } from "/app.js";
+import { S, act, bots, configOf, focusWrite, fresh, go, hasModel, mate, phone, render, send, tell } from "/app.js";
 import { askFolder, openMenu } from "/menus.js";
 
 /** True while the start page asks for one of them: at the very first start, or when somebody wants it. */
@@ -62,5 +62,5 @@ export function firsts(narrow) {
   const one = S.first && thing();
   return h("div.firsts", { key: "firsts", class: narrow ? "narrow" : "" },
     one ? card() : h("div.first-list", {}, S.home.firsts.map((each) => button({ key: each.id, class: "first", onclick: () => pick(each) }, icon(each.sign, 16), h("b", {}, each.title), h("span", {}, each.note)))),
-    one ? button({ class: "word", onclick: putBack }, "Back") : button({ class: "word", onclick: () => { S.first = false; render(); } }, "Something else"));
+    one ? button({ class: "word", onclick: putBack }, "Back") : button({ class: "word", onclick: () => { S.first = false; focusWrite(); } }, "Something else"));
 }
