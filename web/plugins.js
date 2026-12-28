@@ -75,7 +75,7 @@ export const isOff = (part) => S.home.config.parts_off.includes(part);
 export const offRow = (name) => [name, OFF, "", undefined, small("Plugins", () => goSettings("plugins"))];
 /** What a person connected and then switched off, on the page of the connections. */
 export function asleep(row) {
-  const names = [["web", "Web search", true], ["browser", "Browser", S.settings?.parts.some((one) => one.id === "browser" && !one.needs)], ["mail", "Mail", S.home.mail.length], ["github", "GitHub", S.home.github.way], ["programs", "Connected programs", S.home.servers.some((one) => one.on)]].filter(([id, , there]) => there && isOff(id)).map(([, name]) => name);
+  const names = [["web", "Web search", true], ["browser", "Browser", S.settings?.parts.some((one) => one.id === "browser" && !one.needs)], ["github", "GitHub", S.home.github.way], ["programs", "Connected programs", S.home.servers.some((one) => one.on)]].filter(([id, , there]) => there && isOff(id)).map(([, name]) => name);
   return names.length > 0 && h("div.card.asleep", {}, row(OFF, names.join(", "), small("Plugins", () => goSettings("plugins"))));
 }
 

@@ -1,7 +1,6 @@
 // Menus, the search over everything, and the picker for a folder. On a phone they come up from the lower edge.
 import { ALT, CTRL, ago, face, focused, folderName, h, icon, small } from "/kit.js";
 import { agentOf, setAgentFolder, capOf, goMemory, dropGoal, goalOf, writeGoal, S, act, pauseAll, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, dropPlace, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, openSource, phone, readAs, remind, render, sameChoice, serviceName, saveBot, saveRules, search, setPlace, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
-import { askFirst } from "/firsts.js";
 import { settleSearch } from "/plugins.js";
 import { whoItems } from "/adding.js";
 import { keepItems, madeItems } from "/making.js";
@@ -117,7 +116,7 @@ function goesItems() {
     // Turning this on in the middle would take away what is there already.
     (!had || now.brief) && { title: "Keep nothing", note: "Gone when you leave it, and no notes are saved", on: now.brief, stays: true, act: () => setTerms({ brief: !now.brief }) }].filter(Boolean);
 }
-const GOES = { talk: "cpu", title: "pen", help: "arrow", file: "file", photo: "image", note: "note", web: "globe", mail: "mail", key: "shield" };
+const GOES = { talk: "cpu", title: "pen", help: "arrow", file: "file", photo: "image", note: "note", web: "globe", key: "shield" };
 const goesLines = () => h("div.goes", {}, S.goes.map((one) => h("div", { key: one.kind }, icon(GOES[one.kind], 14), h("span", {}, one.text, one.to && h("b", {}, one.to), one.rest))));
 
 const setMode = (whose, mode) => { if (whose === "every") setting("approvals", mode); else if (whose === "draft") S.draft.approvals = mode; else saveBot(openBot().id, { approvals: mode }); };
@@ -205,7 +204,6 @@ const ITEMS = {
   seek: () => S.bot.searches.map(({ name, title, note }) => ({ title, note, on: (openBot().search ?? "") === name, act: () => saveBot(S.route.bot, { search: name }) })),
   instead: () => S.settings.insteads.map(({ name, title, note }) => ({ title, note, on: S.settings.search.instead === name, act: () => settleSearch("instead", name) })),
   list: ({ list }) => list(),
-  mail: ({ id }) => S.home.mail_levels.map(({ name, title, note }) => ({ title, note, on: (mate(id).bot.mail || "draft") === name, act: () => saveBot(id, { mail: name }) })),
   hub: ({ id }) => Object.entries(HUB).map(([choice, [title, note]]) => ({ title, note, on: (mate(id).bot.github || "look") === choice, act: () => saveBot(id, { github: choice }) })),
   "rule-action": ({ index }) => {
     const now = S.settings.rules[index]?.off ? "off" : S.settings.rules[index]?.action, site = S.settings.rules[index]?.kind === "site";
@@ -217,9 +215,9 @@ const ITEMS = {
     return [{ title: "Every folder", on: !now, act: () => changeRule(index, { folder: "" }) }, ...folders().map((path) => ({ icon: "folder", title: folderName(path), side: path, on: path === now, act: () => changeRule(index, { folder: path }) }))];
   },
 };
-const WIDTH = { list: 340, cap: 360, model: 340, goes: 420, mode: 456, limits: 456, calls: 480, browser: 420, folder: 420, always: 480, skills: 420, place: 380, hub: 360, mail: 400, seek: 360, instead: 400, tool: 380, whose: 260, "rule-action": 360, "rule-folder": 380, mention: 340, later: 300, keep: 340, letters: 460, days: 180, session: 190, bot: 190 };
-const TITLE = { cap: "How often it may use the plan", model: "Model", goes: "Where this goes", mode: "Permissions", limits: "Limits", calls: "When it works by itself", browser: "What it may do in its browser", folder: "Works in", always: "Always allow", skills: "Skills", days: "When", later: "Come back to this", keep: "Keep for next time", made: "Who gets it", plug: "Who gets it", letters: "Which line looks right?", place: "What it may do there", hub: "What it may do on GitHub", mail: "What it may do with your mail", seek: "Looks things up with", instead: "If it does not answer", tool: "What a bot may do with it", whose: "Whose choices", "rule-action": "What happens", "rule-folder": "Where it counts" };
-const TALL = new Set(["calls", "browser", "mode", "limits", "goes", "skills", "place", "hub", "mail", "seek", "instead", "tool", "rule-action"]);
+const WIDTH = { list: 340, cap: 360, model: 340, goes: 420, mode: 456, limits: 456, calls: 480, browser: 420, folder: 420, always: 480, skills: 420, place: 380, hub: 360, seek: 360, instead: 400, tool: 380, whose: 260, "rule-action": 360, "rule-folder": 380, mention: 340, later: 300, keep: 340, letters: 460, days: 180, session: 190, bot: 190 };
+const TITLE = { cap: "How often it may use the plan", model: "Model", goes: "Where this goes", mode: "Permissions", limits: "Limits", calls: "When it works by itself", browser: "What it may do in its browser", folder: "Works in", always: "Always allow", skills: "Skills", days: "When", later: "Come back to this", keep: "Keep for next time", made: "Who gets it", plug: "Who gets it", letters: "Which line looks right?", place: "What it may do there", hub: "What it may do on GitHub", seek: "Looks things up with", instead: "If it does not answer", tool: "What a bot may do with it", whose: "Whose choices", "rule-action": "What happens", "rule-folder": "Where it counts" };
+const TALL = new Set(["calls", "browser", "mode", "limits", "goes", "skills", "place", "hub", "seek", "instead", "tool", "rule-action"]);
 
 const items = () => ITEMS[S.menu.kind]?.(S.menu) ?? [];
 
@@ -291,7 +289,7 @@ function paletteItems() {
   const sessions = bots().flatMap((row) => row.sessions.map((one) => ({ one, bot: row.bot }))).sort((a, b) => b.one.updated_ms - a.one.updated_ms)
     .map(({ one, bot: whose }) => { const turn = turnOf(one.id); return { found: one.title, group: query ? "Sessions" : "Recent", id: one.id, icon: "note", title: one.title, note: whose.name, session: true, side: turn ? (turn.asks ? "Asks" : "Running") : ago(one.updated_ms), act: () => goSession(whose.id, one.id) }; });
   const mode = hasModel() && S.home ? configOf(bot).approvals : "ask", todo = [
-    { icon: "check", title: "Waiting on you", side: matters().length ? String(matters().length) : "", act: goWaiting }, { icon: "plus", title: "New session", side: phone() ? "" : `${ALT} N`, act: fresh }, S.home?.paused ? { icon: "right", title: "Resume all bots", act: () => pauseAll(false) } : { icon: "clock", title: "Pause all bots", note: S.running.length ? `${S.running.length} ${S.running.length === 1 ? "works" : "work"}` : "", act: () => pauseAll(true) }, { icon: "plus", title: "New bot", act: newBot }, S.home?.firsts?.length && hasModel() && { icon: "clock", title: "Set up one useful thing", act: askFirst },
+    { icon: "check", title: "Waiting on you", side: matters().length ? String(matters().length) : "", act: goWaiting }, { icon: "plus", title: "New session", side: phone() ? "" : `${ALT} N`, act: fresh }, S.home?.paused ? { icon: "right", title: "Resume all bots", act: () => pauseAll(false) } : { icon: "clock", title: "Pause all bots", note: S.running.length ? `${S.running.length} ${S.running.length === 1 ? "works" : "work"}` : "", act: () => pauseAll(true) }, { icon: "plus", title: "New bot", act: newBot },
     S.route.page === "talk" && S.route.id && { icon: "search", title: "Find in this session", side: phone() ? "" : `${CTRL} F`, act: findHere },
     S.route.id && !agentOf() && goalOf(S.route.id)?.goal.state !== "done" && { icon: "flag", title: ["open", "aside"].includes(goalOf(S.route.id)?.goal.state) ? "Change the goal" : "Keep this as a goal", act: () => writeGoal(S.route.bot, S.route.id) },
     S.route.id && S.talk?.changed.length && { icon: "file", title: "See this session’s changes", act: () => { S.showChanges = true; loadChanges(); } },

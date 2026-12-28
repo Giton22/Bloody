@@ -3,10 +3,8 @@ import { ALT, draw, folderName } from "/kit.js";
 import { page } from "/pages.js";
 import { tendHub } from "/hub.js";
 import { loadEvents } from "/events.js";
-import { putBack } from "/firsts.js";
 import { askFolder, menuShut } from "/menus.js";
 import { step as showNext } from "/shown.js";
-import { checkMail } from "/mail.js";
 import { openCopies } from "/copies.js";
 import { openSkill, tendTrial } from "/trials.js";
 import { later, offers } from "/adding.js";
@@ -189,7 +187,7 @@ export const busy = () => Boolean(S.talk?.busy || (S.sent && S.route.id));
  * its own for it. `held` says that we are on such a step, `leaving` that we are on the way off it.
  */
 let held = Boolean(history.state?.over), leaving = 0, after_leaving;
-const over = () => phone() && Boolean((S.menu && S.menu.kind !== "mention") || S.palette || S.ask || S.draft || S.skill || S.quick || S.share || S.source || S.shown || S.rewind || S.first?.id || S.drawer || S.edit?.kind === "rename" || (S.showChanges && S.route.id));
+const over = () => phone() && Boolean((S.menu && S.menu.kind !== "mention") || S.palette || S.ask || S.draft || S.skill || S.quick || S.share || S.source || S.shown || S.rewind || S.drawer || S.edit?.kind === "rename" || (S.showChanges && S.route.id));
 function hold() {
   if (leaving || S.locked) return;
   if (over() && !held) { history.pushState({ over: true }, "", location.hash); held = true; }
@@ -269,7 +267,6 @@ function arrive() {
   S.menu = S.palette = S.edit = undefined;
   S.drawer = false;
   S.sure = "";
-  if (moved && S.first) S.first = undefined;
   // The list says the same as a message about a bot.
   waiting = next.page === "waiting" ? [] : waiting.filter((one) => one.session !== next.id);
   if (S.toast?.bot && (next.page === "waiting" || (next.id && S.toast.session === next.id))) { S.toast = undefined; queueMicrotask(shutToast); }
@@ -291,7 +288,7 @@ function arrive() {
   }
   if (next.page !== "bot" || next.part !== "events") S.events = undefined;
   if (next.page === "bot") loadBot();
-  if (next.page === "settings") { loadSettings(); S.seek = undefined; if (S.account) S.account.chosen = false; if (next.tab === "copies") openCopies(); if (next.tab === "skills" && next.part) openSkill(next.part); if (next.tab === "connections") { S.hub = S.door = undefined; tendHub("check"); S.mail = undefined; if (S.home?.mail.length) checkMail(); lookAround(); } }
+  if (next.page === "settings") { loadSettings(); S.seek = undefined; if (S.account) S.account.chosen = false; if (next.tab === "copies") openCopies(); if (next.tab === "skills" && next.part) openSkill(next.part); if (next.tab === "connections") { S.hub = S.door = undefined; tendHub("check"); lookAround(); } }
   if (S.home && !bots().some((row) => row.bot.id === next.bot)) { go("/bloody", true); return; }
   render();
   // Only after the drawing is there a field to type in.
@@ -1371,7 +1368,6 @@ function closeTop() {
   else if (S.remark) S.remark = undefined;
   else if (S.drawer) S.drawer = false;
   else if (S.find) { stopFind(); }
-  else if (S.first?.id) putBack();
   else if (S.showChanges && S.route.id && !roomy()) S.showChanges = S.openedChanges = false;
   else if (pageShows() && S.route.id && !roomy()) { S.showPage = false; S.shutPage = S.route.id; }
   else return false;
@@ -1384,7 +1380,6 @@ export function back() {
   else if (S.account?.change || S.account?.another) Object.assign(S.account, { change: false, another: false, key: "", problem: "" });
   else if (S.route.tab === "plugins" && S.seek?.open) S.seek = undefined;
   else if (S.route.tab === "plugins" && offers()) later();
-  else if (S.route.tab === "connections" && S.mail?.open) S.mail = undefined;
   else if (S.route.tab === "connections" && S.hub?.open) Object.assign(S.hub, { open: "", token: "", problem: "", go: "", until: 0 });
   else if (S.route.page === "bot" || S.route.page === "settings" || S.route.page === "waiting") { history.length > 1 ? history.back() : fresh(); return true; }
   else if (S.talk?.asks.length) refuse(S.talk.asks[0]);

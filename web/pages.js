@@ -13,7 +13,6 @@ import { actionCards, actionDialog, shareDialog } from "/making.js";
 import { OFF, asleep, isOff, offRow, plugins } from "/plugins.js";
 import { alertRows } from "/alerts.js";
 import { askCard, serverPage } from "/far.js";
-import { boxes, mailCard, mailLevel, mailRest } from "/mail.js";
 import { shownDialog } from "/shown.js";
 import { approvalsName, approvalsNote, chip, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
 
@@ -142,8 +141,7 @@ function stateOf(mate) {
 /** What the person connected, as far as this bot may use it. */
 const linkRows = (bot) => {
   const tools = toolsLine(bot);
-  return [...(boxes().length ? [isOff("mail") ? offRow("Mail") : ["Mail", mailLevel(bot).note, mailLevel(bot).title, { kind: "mail", id: bot.id }]] : []),
-    ...(S.home.github.way ? [isOff("github") ? offRow("GitHub") : ["GitHub", hubNote(bot), HUB[bot.github || "look"][0], { kind: "hub", id: bot.id }]] : []), ...(tools ? [isOff("programs") ? offRow("Connections") : ["Connections", tools[0], tools[1], () => goTools(bot.id)]] : [])];
+  return [...(S.home.github.way ? [isOff("github") ? offRow("GitHub") : ["GitHub", hubNote(bot), HUB[bot.github || "look"][0], { kind: "hub", id: bot.id }]] : []), ...(tools ? [isOff("programs") ? offRow("Connections") : ["Connections", tools[0], tools[1], () => goTools(bot.id)]] : [])];
 };
 const choices = (bot) => {
   const config = configOf(bot), all = S.bot.skills, on = all.filter((skill) => !bot.skills_off.includes(skill.name)), browser = browserOf(bot);
@@ -345,7 +343,7 @@ const deleted = () => [title("Recently deleted", "Bots, sessions and skills stay
 
 /** What the bots can reach outside of that computer, and when they last could. */
 function connections() {
-  return [title("Connections", "What your bots can reach, and when they last could."), asleep(row), sourceCard(), mailCard(), mailRest(label, row, picker, word), hubCard(label, row, picker, word, [doorCard(), chatCard()]), serverCards(), h("div.known-links", { key: "known-links" }, word(S.known ? "Close" : "What each one can do", undefined, () => { S.known = !S.known; render(); }),
+  return [title("Connections", "What your bots can reach, and when they last could."), asleep(row), sourceCard(), hubCard(label, row, picker, word, [doorCard(), chatCard()]), serverCards(), h("div.known-links", { key: "known-links" }, word(S.known ? "Close" : "What each one can do", undefined, () => { S.known = !S.known; render(); }),
     S.known && h("div.card", {}, S.settings.known.map((one) => h("div.setting.known-link", { key: one.name }, h("b", {}, one.name), h("dl", {}, [["Reads", one.reads], ["Changes", one.changes], ["Events", one.events], ["Sign-in", one.signs]].map(([what, text]) => [h("dt", {}, what), h("dd", {}, text)]))))))];
 }
 
