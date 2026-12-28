@@ -122,7 +122,7 @@ function Save-Picture($path, $scale) {
   if ($scale -ne 1) { $s = [Drawing.Bitmap]::new([int]($r.Rr * $scale), [int]($r.B * $scale)); $g = [Drawing.Graphics]::FromImage($s); $g.InterpolationMode = 'HighQualityBicubic'; $g.DrawImage($b, 0, 0, $s.Width, $s.Height); $g.Dispose(); $b.Dispose(); $b = $s }
   $b.Save($path); "$path $($b.Width)x$($b.Height)"; $b.Dispose()
 }
-$codes = @{ Enter = 0x0D; Escape = 0x1B; Tab = 0x09; Back = 0x08; Delete = 0x2E; Up = 0x26; Down = 0x28; Left = 0x25; Right = 0x27; Home = 0x24; End = 0x23; Space = 0x20; PageUp = 0x21; PageDown = 0x22; ',' = 0xBC }
+$codes = @{ Enter = 0x0D; Escape = 0x1B; Tab = 0x09; Back = 0x08; Delete = 0x2E; Up = 0x26; Down = 0x28; Left = 0x25; Right = 0x27; Home = 0x24; F10 = 0x79; End = 0x23; Space = 0x20; PageUp = 0x21; PageDown = 0x22; ',' = 0xBC }
 foreach ($action in $Actions) {
   $name, $rest = $action -split ' ', 2; $a = @("$rest" -split ' ')
   switch ($name) {

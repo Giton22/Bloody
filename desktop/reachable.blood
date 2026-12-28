@@ -1,0 +1,160 @@
+/// The way through a page with the keyboard: Tab goes on below the edge, and the keys for a page scroll it.
+namespace bloody.desktop
+
+/// How far a key moves the page.
+@derive(Eq, Show, Copy)
+pub enum Leaf { Up, Down, PageUp, PageDown, Top, End }
+
+/// What waits for the scene: Tab was pressed, or a key that scrolls.
+@derive(Copy)
+pub struct Steps { tab: i8 = 0, leaf: Option<Leaf> = .None }
+
+/// Whether the pointer is over what is being drawn, or the keyboard is on it or on a part of it.
+pub fn State.over(s: State, mut v: ui.View<Msg>) -> bool {
+    let id = v.scope_id()
+    v.hover_within(id) || s.held_in.contains(id)
+}
+
+/// The keyboard is on this, and on everything around it.
+pub fn held_path(scene: ui.Scene<Msg>, held: ui.Id) -> Vec<ui.Id> {
+    let path: Vec<ui.Id> = []
+    let .Some(node) = scene.slab.v.decl.find(held) else { return path }
+    let at = node
+    while at != ui.NO_NODE { path.push(scene.slab.v.decl.id[at.to_u64()]); at = scene.slab.v.decl.parent[at.to_u64()] }
+    path
+}
+
+priv fn side_list(name: str) -> ui.Id { ui.key("root").child("body").child("side").child(name) }
+
+/// The bot or the session in the sidebar that the keyboard is on.
+pub fn held_row(s: State) -> Option<(Menu, ui.Id)> {
+    if s.held == ui.Id.none() { return .None }
+    for mate in s.mates {
+        let id = side_list("bots").child(mate.bot.id)
+        if s.held == id { return .Some((.Bot(mate.bot.id.clone()), id)) }
+    }
+    for info in s.mate(s.bot).sessions {
+        let id = side_list("sessions").child(info.id)
+        if s.held == id { return .Some((.Session(info.id.clone()), id)) }
+    }
+    .None
+}
+
+/// The row over or under the one that the keyboard is on.
+pub fn next_row(s: State, down: bool) -> Option<ui.Id> {
+    let list: Vec<ui.Id> = match held_row(s) {
+        .Some((.Bot(_), _)) => [side_list("bots").child(mate.bot.id) for mate in s.mates],
+        .Some((.Session(_), _)) => [side_list("sessions").child(info.id) for info in s.mate(s.bot).sessions],
+        _ => return .None,
+    }
+    for i in 0..list.len() {
+        if list[i] != s.held { continue }
+        if down { return if i + 1 < list.len() { .Some(list[i + 1]) } else { .None } }
+        return if i > 0 { .Some(list[i - 1]) } else { .None }
+    }
+    .None
+}
+
+/// Where the keyboard may go: into what lies on top, or anywhere.
+priv fn top_box(s: State, scene: ui.Scene<Msg>) -> u32 {
+    let layers = s.layers_open()
+    if layers.is_empty() || s.menu is .Some(.Mention) { return ui.NO_NODE }
+    scene.slab.v.decl.find(ui.key("root").child(layers[layers.len() - 1]).child("place").child("box")) ?? ui.NO_NODE
+}
+
+/// The part that scrolls around a node, unless it is one of the long lists that have ways of their own.
+priv fn scroll_around(scene: ui.Scene<Msg>, node: u32) -> Option<u32> {
+    let decl = scene.slab.v.decl
+    let at = decl.parent[node.to_u64()]
+    while at != ui.NO_NODE {
+        if decl.kind[at.to_u64()] is .Scroll { return .Some(at) }
+        at = decl.parent[at.to_u64()]
+    }
+    .None
+}
+
+/// What Tab goes to next. The toolkit knows only what can be seen, so what a page has below its edge is added here.
+priv fn next_stop(s: State, scene: ui.Scene<Msg>, forward: bool) -> Option<ui.Id> {
+    let decl = scene.slab.v.decl
+    let shown = scene.slab.shown
+    let seen: Set<u64> = Set.new()
+    for tab in scene.routing.displayed.tabs { let _ = seen.insert(tab.owner.key) }
+    let box = top_box(s, scene)
+    let own_ways: Vec<ui.Id> = [side_list("bots"), side_list("sessions"), log_id()]
+    let list: Vec<ui.Id> = []
+    for i in 0..decl.len() {
+        let id = decl.id[i]
+        if box != ui.NO_NODE && !lies_in(scene, i.to_u32(), box) { continue }
+        if !seen.contains(id.bits) {
+            if decl.kind[i] is .Scroll || (decl.msg[i] is .None && !(decl.kind[i] is .Button)) { continue }
+            if i >= shown.id.len() || shown.id[i] != id || !(shown.alpha[i] > 0.0) || !(shown.presented[i].w > 0.0) || !(shown.presented[i].h > 0.0) { continue }
+            let .Some(around) = scroll_around(scene, i.to_u32()) else { continue }
+            if own_ways.contains(decl.id[around.to_u64()]) { continue }
+        }
+        list.push(id)
+    }
+    if list.is_empty() { return .None }
+    let on = scene.focused()
+    for i in 0..list.len() {
+        if list[i] != on { continue }
+        return .Some(list[if forward { (i + 1) % list.len() } else { (i + list.len() - 1) % list.len() }])
+    }
+    .Some(if forward { list[0] } else { list[list.len() - 1] })
+}
+
+priv fn most_of(scene: ui.Scene<Msg>, id: ui.Id) -> f32 {
+    for range in scene.routing.displayed.scrolls { if range.key == id.bits { return range.most } }
+    0.0
+}
+
+/// Scrolls whatever is around something until it can be seen.
+priv fn bring(mut scene: ui.Scene<Msg>, id: ui.Id) {
+    let .Some(node) = scene.slab.v.decl.find(id) else { return }
+    let .Some(box) = scene.rect_of(id) else { return }
+    let .Some(around) = scroll_around(scene, node) else { return }
+    let page = scene.slab.v.decl.id[around.to_u64()]
+    let .Some(view) = scene.rect_of(page) else { return }
+    let air = std.num.min(40.0, std.num.max((view.h - box.h) / 2.0, 0.0))
+    let above = box.y - air - view.y
+    let below = box.y + box.h + air - view.y - view.h
+    let by = if above < 0.0 { above } else if below > 0.0 { std.num.min(below, above) } else { 0.0 }
+    if by != 0.0 && scene.eph.scroll_by(page, by, most_of(scene, page), scene.now_ns) { scene.invalidate() }
+}
+
+/// The largest part of what lies on top that has more than can be seen.
+priv fn main_scroll(s: State, scene: ui.Scene<Msg>) -> Option<ui.Id> {
+    let decl = scene.slab.v.decl
+    let box = top_box(s, scene)
+    let inside = if box != ui.NO_NODE { box } else { decl.find(panel_id()) ?? ui.NO_NODE }
+    if inside == ui.NO_NODE { return .None }
+    let best = ui.Id.none()
+    let size: f32 = 0.0
+    for range in scene.routing.displayed.scrolls {
+        if !(range.most > 0.5) { continue }
+        let id = ui.Id { bits: range.key }
+        let .Some(node) = decl.find(id) else { continue }
+        if !lies_in(scene, node, inside) { continue }
+        let .Some(rect) = scene.rect_of(id) else { continue }
+        if rect.w * rect.h > size { size = rect.w * rect.h; best = id }
+    }
+    if best == ui.Id.none() { .None } else { .Some(best) }
+}
+
+/// Does what the keys asked for. Returns where the keyboard goes.
+pub fn take_steps(mut s: State, mut scene: ui.Scene<Msg>) -> Option<ui.Id> {
+    let steps = std.mem.replace(mut s.steps, Steps {})
+    if steps.leaf is .Some(leaf) {
+        if leaf == .Up || leaf == .Down { if next_row(s, leaf == .Down) is .Some(row) { bring(mut scene, row); return .Some(row) } else if held_row(s) is .Some(_) { return .None } }
+        let .Some(page) = main_scroll(s, scene) else { return .None }
+        let .Some(view) = scene.rect_of(page) else { return .None }
+        let (most, at) = (most_of(scene, page), scene.scroll_of(page))
+        let leap = std.num.max(view.h - 64.0, 40.0)
+        let by = match leaf { .Up => -48.0, .Down => 48.0, .PageUp => -leap, .PageDown => leap, .Top => -at, .End => most - at }
+        if scene.eph.scroll_by(page, by, most, scene.now_ns) { scene.invalidate() }
+        return .None
+    }
+    if steps.tab == 0 { return .None }
+    let .Some(to) = next_stop(s, scene, steps.tab > 0) else { return .None }
+    bring(mut scene, to)
+    .Some(to)
+}

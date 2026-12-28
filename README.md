@@ -101,6 +101,7 @@ bloody help
 | Ctrl K | Search sessions, notes, bots and commands |
 | Ctrl F, Enter, Shift Enter | Find words in the open session, the next and the previous place. In a browser this is in the menu of the session |
 | Ctrl N, Ctrl B | New session, or hide the sidebar. In a browser a new session is Alt N |
+| Tab, Page Up, Page Down | Go through everything on a page, also below its edge. Up and Down go through the lists at the side, Delete deletes what is marked, Shift F10 opens its menu |
 | `@` | Name another bot |
 
 **On a phone:** open Settings, then Web access, turn on both switches and scan the code. The phone has to be in the same network.
