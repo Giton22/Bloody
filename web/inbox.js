@@ -3,7 +3,7 @@ import { ends, slide } from "/slide.js";
 import { CTRL, ago, button, count, face, folderName, h, icon, iconButton, small } from "/kit.js";
 import { showSide, docked, S, answerMatter, bots, dropHeld, goSession, goSettings, mate, matters, modelName, ownReply, phone, render, replyTo, retry, runMissed, seeAll, seeMatter, sendHeld, skipMissed } from "/app.js";
 import { answerFar, asker, byKeys, farNote } from "/far.js";
-import { eventMatter } from "/events.js";
+import { asked, eventMatter } from "/events.js";
 import { answers, diffView, haltActs, itemList } from "/talk.js";
 
 const word = (text, act, title) => button({ class: "word", onclick: act, title }, text);
@@ -31,7 +31,7 @@ const row = (one, sign, name, about, ...kids) => h("article.matter", { key: `${o
 const open = (one) => button({ class: "word open", onclick: () => goSession(one.owner, one.session) }, "Open", icon("right", 13));
 
 /** What it is about, the same for a question of this Bloody and of another computer. */
-const about = (one, q, said, diff) => q.kind === "event" ? h("p", {}, q.why) : q.kind === "draft" ? h("div.wanted", {}, q.sum && h("small", {}, q.sum), h("p", {}, q.detail), q.why && h("small.why", {}, q.why)) : [said === "asks" && h("p", {}, q.title), q.why && h("p", {}, q.why), diff ? h("div.change", {}, diffView(q.diff)) : q.items.length ? itemList(q) : q.detail && h("pre", {}, q.detail),
+const about = (one, q, said, diff) => q.kind === "event" ? [asked(q.because), h("p", {}, q.why)] : q.kind === "draft" ? [asked(q.because), h("div.wanted", {}, q.sum && h("small", {}, q.sum), h("p", {}, q.detail), q.why && h("small.why", {}, q.why))] : [said === "asks" && h("p", {}, q.title), q.why && h("p", {}, q.why), diff ? h("div.change", {}, diffView(q.diff)) : q.items.length ? itemList(q) : q.detail && h("pre", {}, q.detail),
   h("div.facts", {}, diff && h("span.add", {}, `+${q.diff.added}`), diff && q.diff.removed > 0 && h("span.del", {}, `−${q.diff.removed}`), q.sum && h("span.sum", {}, q.sum), q.folder && h("span", {}, icon("folder", 14), one.far ? q.folder : folderName(q.folder)), q.note && h("span", {}, icon("undo", 14), q.note), q.because && !(q.note && q.because.startsWith("This bot asks")) && h("span", {}, icon("shield", 14), q.because))];
 
 /** The question waits on another computer. There is no session to open here, so everything stands on the card. */

@@ -130,12 +130,15 @@ export function draftOf(row, more) {
       text && (mine ? word("Keep its words", () => { words()[row.id] = undefined; render(); }) : word("Change it", () => { words()[row.id] = { at_ms: text.at_ms, text: text.text }; render(); }))], h("span.grow"), onSite(row), more)];
 }
 
+/** What somebody wrote to call the bot, which its draft answers. */
+export const asked = (text) => text && h("p.asked", { key: "asked" }, text);
+
 /** The line in the list of everything that waits. */
 export function eventMatter(one) {
   const row = one.event, { bot } = mate(one.bot), draft = row.state === "draft", crowd = row.many > 0;
   const go = () => goPage(row.bot, "events");
   return h("article.matter.event", { key: `event-${row.id}` }, h("div.sign-of", {}, face(bot.shape, 30, draft ? "done" : "asks")), h("div.inside", {},
-    h("header", {}, h("h3.cut", {}, draft ? `${bot.name} wrote something for ${row.name}` : row.title), h("small.cut", {}, [row.repo, ago(row.at_ms)].join(" · "))),
+    h("header", {}, h("h3.cut", {}, draft ? `${bot.name} wrote something for ${row.name}` : row.asked && row.site === "Discord" ? row.name : row.title), h("small.cut", {}, [row.repo, ago(row.at_ms)].join(" · "))), asked(row.asked),
     draft ? draftOf(row, button({ class: "word open", onclick: () => goSession(row.bot, row.session) }, "Open", icon("right", 13)))
       : [h("p", {}, row.note), h("div.acts", {}, crowd ? [small("Sum them up", () => sumUp(row), true), small("Leave them", () => leaveAll(row)), word("Look at each", go)] : [button({ class: "small yes", onclick: () => start(row) }, row.yes), small("Leave it", () => leave(row))], h("span.grow"), !crowd && onSite(row))]));
 }
