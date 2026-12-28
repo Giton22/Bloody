@@ -40,12 +40,16 @@ function markBlank(node) {
   for (const blank of openBlanks()) for (let from = node.value.indexOf(blank); from >= 0; from = node.value.indexOf(blank, from + 1)) if (from < at && at < from + blank.length) { node.setSelectionRange(from, from + blank.length); return; }
 }
 const bare = (blank) => blank.slice(1, -1);
-/** A request that goes with a file is about that file where the one blank is that nobody filled in. */
-export const aboutFiles = (text) => { const open = openBlanks(); return open.length === 1 ? text.replaceAll(open[0], "(see what is attached)") : text; };
-/** True once for a message with an open blank, which is marked then. A file fills one. */
+const FILE_WORDS = /^(files?|text|documents?|doc|attachment|pictures?|photos?|image|screenshot|pdf|pages?|message|mail|email|letter|report|receipt|invoice|contract|table|spreadsheet|notes|article|paper|transcript)$/i;
+/** The blank that a file stands for, as `blank_of_file` in core/plugins.blood says. */
+const fileBlank = () => { const open = openBlanks(); if (S.blanks?.length === 1) return open[0]; const fits = open.filter((blank) => bare(blank).split(" ").some((word) => FILE_WORDS.test(word))); return fits.length === 1 ? fits[0] : undefined; };
+const stillOpen = (files) => { const filled = files ? fileBlank() : undefined; return openBlanks().filter((blank) => blank !== filled); };
+/** A request that goes with a file is about that file where its blank is. */
+export const aboutFiles = (text) => { const blank = fileBlank(); return blank ? text.replaceAll(blank, "(see what is attached)") : text; };
+/** True once for a message with an open blank, which is marked then. A file fills the one that is about it. */
 export function wantsBlank(file) {
-  const [first, second] = openBlanks();
-  if (!(file ? second : first)) return false;
+  const [first] = stillOpen(file);
+  if (!first) return false;
   // It was sent again, so that is settled.
   if (S.asIs === S.text) { S.toast = undefined; return false; }
   S.asIs = S.text;
@@ -53,7 +57,7 @@ export function wantsBlank(file) {
   tell(`“${bare(first)}” is not filled in yet. Send again to leave it like that`);
   return true;
 }
-const blankChips = () => { const open = openBlanks(); return S.blanks?.length > 1 && open.length > 0 && h("div.blanks", { key: "blanks" }, h("span", {}, "Still to fill in"), open.map((blank) => button({ key: blank, onclick: () => fillNext(blank) }, h("span.cut", {}, bare(blank)))), !phone() && h("kbd", {}, "Tab")); };
+const blankChips = () => { const open = stillOpen(S.files.length > 0); return S.blanks?.length > 1 && open.length > 0 && h("div.blanks", { key: "blanks" }, h("span", {}, "Still to fill in"), open.map((blank) => button({ key: blank, onclick: () => fillNext(blank) }, h("span.cut", {}, bare(blank)))), !phone() && h("kbd", {}, "Tab")); };
 /** Puts a request into the field, with the first blank marked. What was written after `from` goes into it. */
 export function request(one, from = 0) {
   // A request in which nothing was filled in makes room for another one.
