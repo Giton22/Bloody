@@ -1,7 +1,7 @@
 // This computer and a home server: the page in the settings, and the card for a question that waits on another computer.
 // See link.blood and pcs.blood in the core.
-import { agoWords, button, focused, h, icon, small } from "/kit.js";
-import { S, act, call, loadHome, render, tell } from "/app.js";
+import { agoWords, button, face, focused, h, icon, small } from "/kit.js";
+import { S, act, call, goPage, loadHome, phone, render, tell } from "/app.js";
 
 const form = () => (S.server ??= { address: "", code: "", busy: "", problem: "" });
 
@@ -36,7 +36,7 @@ function connectCard() {
 
 export function serverPage(title, label, row, toggle) {
   const { server, since_ms, now, allowed, answers } = S.settings.link, mine = form();
-  const about = title("Home server", "A Bloody that runs all the time, such as on a NAS. Connected with it, this computer can ask you on your phone.");
+  const about = title("Home server", "A Bloody that runs all the time, such as on a NAS. Connected with it, this computer can ask you on your phone, and the bots there can ask the ones here.");
   if (!server) return [about, connectCard(), h("p.hint", {}, "This computer calls the server. Nothing is opened here.")];
   return [about,
     h("div.card", {}, h("div.setting.place", {}, icon("home", 18), h("div.about", {}, h("b.cut", {}, server), h("span", { class: now.problem ? "plain" : "" }, now.problem ? `${now.problem}` : now.up ? `Connected ${agoWords(since_ms)}` : "Calling it")), small(S.sure === "server" ? "Really?" : "Disconnect", () => tend("drop"))), mine.problem && h("p.bad", { role: "alert" }, `${mine.problem}.`)),
@@ -44,8 +44,16 @@ export function serverPage(title, label, row, toggle) {
     h("div.card", {}, now.phones.length ? now.phones.map((one) => row(one.name, `${allowed.includes(one.id) ? "Sees what a bot here asks, and can answer" : "Sees nothing of this computer"} · on the server ${agoWords(one.seen_ms)}`, toggle(one.name, allowed.includes(one.id), () => tend(allowed.includes(one.id) ? "no-phone" : "phone", one.id))))
       : h("p.none", {}, now.up ? "No phone is paired with your server yet" : "Your phones show up here once the server answers")),
     h("p.hint", {}, "A yes from a phone counts once. Whoever controls your home server could then also allow things on this computer."),
+    label("Bots that may be asked"),
+    askCard(server, S.settings.link.asks, toggle, (choice, id) => tend(choice, id)),
+    h("p.hint", {}, "For errands from the bots there. They start without your notes and old chats, and can use only files and commands. Open folders for them on the page of a bot, under Places"),
     answers.length > 0 && [label("Answered on a phone"), h("div.card", {}, answers.map((one, i) => h("div.setting", { key: `${one.at_ms}-${i}` }, h("div.about", {}, h("b.cut", {}, `${one.bot}: ${one.what}`), h("span.cut", {}, `${one.said} · ${one.phone}, ${agoWords(one.at_ms)}`)))))]];
 }
+
+/** The bots here that somebody on the other side may ask, and whether they answer by themselves. */
+export const askCard = (where, rows, toggle, act) => h("div.card.may-ask", {}, rows.length ? rows.map((one) => h("div", { key: one.id },
+  h("div.setting", {}, face(one.shape, 26, one.on ? "idle" : "sleep"), h("div.about", {}, h("b.cut", {}, one.name), h("span", {}, one.note)), one.on && button({ class: "word", onclick: () => goPage(one.id, phone() ? "places" : "") }, "Folders"), toggle(`${one.name} may be asked`, one.on, () => act(one.on ? "no-ask" : "ask", one.id))),
+  one.on && h("div.setting.within", {}, h("div.about", {}, h("b", {}, "Answers by itself"), h("span", {}, one.reply ? "If it read only in open folders. Otherwise you see the answer first" : "You see each answer before it goes back")), toggle(`${one.name} answers by itself`, one.reply, () => act(one.reply ? "no-reply" : "reply", one.id))))) : h("p.none", {}, "No bot here can be asked"));
 
 /** Who asks: a bot here, or one on another computer. */
 export const asker = (one, mate) => (one.far ? { name: one.far.bot, shape: one.far.shape } : mate(one.bot).bot);
@@ -55,7 +63,7 @@ export const open = (one) => Boolean(one.ask) && !(one.far && (one.far.sent || o
 /** The answer stays on its card until the computer has it. */
 export async function answerFar(one, choice, text = "") {
   if (!open(one)) return;
-  one.far.sent = choice;
+  one.far.sent = text ? "told" : choice;
   render();
   if (!(await act("far", { path: one.far.pc, key: one.far.mark, choice, text }))) one.far.sent = "";
   else delete S.replies[one.far.mark];
@@ -63,4 +71,4 @@ export async function answerFar(one, choice, text = "") {
 }
 
 /** What stands below a question that this device cannot answer now, or "". */
-export const farNote = ({ far, ask }) => (far.sent ? `${far.sent === "no" ? "Declined" : "Allowed"}. On its way to ${far.name}` : far.here ? `${far.here}.` : !far.awake ? `${far.name} is asleep, or Bloody is closed there. You can answer once it is back.` : "");
+export const farNote = ({ far, ask }) => (far.sent === "told" ? `Your answer is on its way to ${far.name}` : far.sent ? `${far.sent === "no" ? "Declined" : "Allowed"}. On its way to ${far.name}` : far.here ? `${far.here}.` : !far.awake ? `${far.name} is asleep, or Bloody is closed there. You can answer once it is back.` : "");

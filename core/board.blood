@@ -464,7 +464,7 @@ pub layer Board.Memory: Board {
             let all = std.num.max(now_ms - slot.view.began_ms, 0).to_u64()
             Spent {
                 calls: slot.meter.calls, tokens: slot.view.input_tokens + slot.view.output_tokens, ms: if all > slot.meter.waited_ms { all - slot.meter.waited_ms } else { 0 }
-                cost: slot.meter.cost / 1000000, more: slot.meter.more.clone()
+                cost: slot.meter.cost / 1000000, more: slot.meter.more.clone(), waited_ms: slot.meter.waited_ms
             }
         }
     }
@@ -1087,7 +1087,8 @@ pub fn run_claimed(home: Home, first: Turn)
         // A trial tells its skill how it went, and nobody else.
         let tries = if turn.trial.is_empty() { trial_of(load_entries(own, turn.session) ?? []) } else { turn.trial.clone() }
         // Whoever closes Bloody in the middle of it finds this in the list. The end takes its place.
-        if tries.is_empty() { keep_ended(home, Ended { bot: own.bot_id(), session: turn.session.clone(), at_ms: std.sys.Clock.wall().ns / 1000000, kind: "cut", text: CLOSED }) }
+        let errand = if turn.far is .Some(far) { !far.task.is_empty() } else { false }
+        if tries.is_empty() && !errand { keep_ended(home, Ended { bot: own.bot_id(), session: turn.session.clone(), at_ms: std.sys.Clock.wall().ns / 1000000, kind: "cut", text: CLOSED }) }
         if !turn.job.is_empty() { let _ = try job_began(own, turn.job, turn.session, std.sys.Clock.wall().ns / 1000000, today()) }
         if turn.terms != (Terms {}) && !has_session(own, turn.session) { let _ = try set_terms(own, turn.session, turn.terms) }
         // Whoever set a reminder wants to hear of it at that time.
@@ -1117,6 +1118,7 @@ pub fn run_claimed(home: Home, first: Turn)
             let answer = run_streaming(own, config, model, turn)?
             state = "done"
             unfinished = answer.out_of_steps
+            if errand && !unfinished { send_back(home, turn, config, answer.text) }
             if answer.out_of_steps { "Used all $MOST_CALLS steps." } else { "" }
         } catch {
             std.sys.IoError { path, .. } => "Could not use $path.",
@@ -1137,6 +1139,8 @@ pub fn run_claimed(home: Home, first: Turn)
         if paused { error = BY_PAUSE } else if state == "stopped" && !cut { error = Board.ended_why(turn.session) }
         let missed = missed_in(turn.session)
         let used_up = Board.view(turn.session).input_tokens + Board.view(turn.session).output_tokens
+        // Whoever asked hears that it ended, and nothing of what went wrong here.
+        if errand && !cut { end_taken(home, turn.session, if state == "stopped" { "stopped" } else { "failed" }, "") }
         let steps = close_turn(own, turn.session, if cut { "cut" } else { state }, error, unfinished, used, if state == "failed" { halt } else { Halt {} })
         let said = answer_of(steps)
         let quiet = turn.by_itself && std.text.ascii_lower_str(said.trim()).starts_with("nothing to report") && missed.is_empty()
@@ -1150,6 +1154,7 @@ pub fn run_claimed(home: Home, first: Turn)
         // Closing Bloody stops it too, and then the job says that it was cut short.
         if !cut || paused { let _ = try job_ended(own, turn.session, if paused { "cut" } else if quiet { "quiet" } else if state == "stopped" { state } else { end.kind }, end.text, used_up, answer_of(steps)) }
         if !tries.is_empty() { settle_trial(home, tries, turn.session, if cut { "stopped" } else { state }, error, used.model, steps) }
+        else if errand {}
         else if cut { keep_ended(home, Ended { bot: own.bot_id(), session: turn.session.clone(), at_ms: std.sys.Clock.wall().ns / 1000000, kind: "cut", text: if paused { "You paused all bots in the middle of it." } else { CLOSED }, asks: late_ask(load_entries(own, turn.session) ?? []) is .Some(_) }) } else if state == "stopped" || quiet || (alone && end.kind == "done" && calls == "asked") { let _ = see(home, turn.session) } else { keep_ended(home, end) }
         // What is left ready for the person stays until they are done with it.
         if forgets(own, turn.session) { end_page(own, turn.session) }
@@ -1158,7 +1163,9 @@ pub fn run_claimed(home: Home, first: Turn)
             turn = turn_after(turn, waiting)
             continue
         }
-        if !tries.is_empty() { Board.touch(); return }
+        if !tries.is_empty() || errand { Board.touch(); return }
+        // Nobody waited in front of it for the answer of another Bloody.
+        if turn.far is .Some(_) { alone = true }
         if state == "failed" { Board.tell(own.bot_id(), turn.session, "failed", error, alone, false, began_ms) }
         if state == "done" {
             if !quiet { Board.tell(own.bot_id(), turn.session, "done", with_missed(first_words(said), missed), alone, is_urgent(said), began_ms) }
@@ -1169,7 +1176,7 @@ pub fn run_claimed(home: Home, first: Turn)
 }
 
 /// The turn for a message that waited for another one.
-priv fn turn_after(turn: Turn, waiting: Waiting) -> Turn { Turn { text: waiting.text.clone(), files: waiting.files.clone(), by_itself: false, job: "", once: .None, allowed: .None, now: false, trial: "", workspace: if waiting.folder.is_empty() { turn.workspace.clone() } else { waiting.folder.clone() }, ..turn.clone() } }
+priv fn turn_after(turn: Turn, waiting: Waiting) -> Turn { Turn { text: waiting.text.clone(), files: waiting.files.clone(), by_itself: false, job: "", far: .None, once: .None, allowed: .None, now: false, trial: "", workspace: if waiting.folder.is_empty() { turn.workspace.clone() } else { waiting.folder.clone() }, ..turn.clone() } }
 
 /// Lets the model for short jobs name a session after its first turn.
 priv fn name_session(home: Home, turn: Turn, answered: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Board, Vault } {

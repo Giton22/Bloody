@@ -93,6 +93,26 @@ The question then stands under "Waiting on you" on the phone, with the whole com
 
 The PC calls the server over https, so no port is open on it. It has a key of its own that opens nothing else on the server, and the PC itself checks each answer: that it is for exactly the question that it asks right now, and from a phone that you chose. It cannot check whether the server tells the truth about the phone, so whoever controls your server could then also allow things on your PC.
 
+## A bot asks one on your other machine
+
+The papers are on your PC, and you talk with a bot on the server. It can ask a bot on the PC for you, and the answer comes back into the same session. The same works from the PC to the server.
+
+1. Connect the PC as above. On the PC, open Settings, Home server, and switch on each bot that may be asked. For the other direction, open Settings, Web access on the server.
+2. If a bot may read a folder for that without a question, open its page, then the menu of the folder under Places, and choose "Open for errands".
+3. Tell the bot what you want, such as "Ask Patch on my PC when the lease ends".
+
+What a bot can do in such an errand is less than what it can do for you:
+
+- It starts without your notes and old chats. It cannot remember anything, make jobs or skills, search the web or ask further bots.
+- It reads freely only in folders that are open for errands. Everything else asks you each time, also with "Never asks" or an earlier "Always allow". What you never allow stays forbidden. On a server it runs no commands at all.
+- You see each answer before it goes back, and you can write your own instead. With "Answers by itself" that falls away for a bot that read only in open folders. An answer that is long, or one where Bloody took out something like a key, always waits for you.
+- Only text goes back, without the steps and without where your folders are.
+- At most 5 errands wait, and no more than 10 an hour and 40 a day are done. "Pause all bots" stops them too.
+
+If the PC sleeps, the errand waits for up to a day, and the session says so. If Bloody closes in the middle of one, the other side hears that nobody knows how much was done, and nothing is done twice. A bot on the PC asks you before it sends an errand to the server.
+
+What an errand reads goes to the model of the bot that does it, and the answer goes to the model of the bot that asked. The settings name the first one. Bots that run whole programs, such as Claude Code or Antigravity as a chat of its own, cannot be asked.
+
 ## Claude Code and Codex
 
 If you have a plan at Claude or ChatGPT, the bots on your server can use it. That goes through the program of its maker, Claude Code or Codex, and these run in a container of their own, `bloody-agents`. It has none of your folders, keys and sessions. It has only the program, its sign-in, and a small part of Bloody that starts it. The program gets the tools of the bot and no others, and if it does not confirm that, Bloody stops it.

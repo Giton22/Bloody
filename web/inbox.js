@@ -1,7 +1,7 @@
 // The page with everything that waits for the person, from every bot.
 import { ends, slide } from "/slide.js";
 import { ago, button, count, face, folderName, h, icon, iconButton, small } from "/kit.js";
-import { showSide, docked, S, answerMatter, bots, dropHeld, goSession, goSettings, mate, matters, modelName, phone, render, replyTo, retry, runMissed, seeAll, seeMatter, sendHeld, skipMissed } from "/app.js";
+import { showSide, docked, S, answerMatter, bots, dropHeld, goSession, goSettings, mate, matters, modelName, ownReply, phone, render, replyTo, retry, runMissed, seeAll, seeMatter, sendHeld, skipMissed } from "/app.js";
 import { answerFar, asker, farNote, open as canAnswer } from "/far.js";
 import { answers, diffView, haltActs, itemList } from "/talk.js";
 
@@ -11,6 +11,7 @@ const files = (path) => path.replaceAll("\\", "/").split("/").pop();
 /** What the bot wants, as the end of a sentence that begins with its name. */
 function wants({ question: q }) {
   if (q.kind === "run") return "wants to run a command";
+  if (q.kind === "reply") return `wants to ${q.title.replace("Send", "send").replace("?", "")}`;
   if (q.items.length && !q.title.startsWith("Do ")) return `wants to ${q.title[0].toLowerCase()}${q.title.slice(1, -1)}`;
   if (q.path && q.title.startsWith("Create ")) return `wants to create ${files(q.path)}`;
   if (q.path && q.diff.lines.length) return `wants to change ${files(q.path)}`;
@@ -33,12 +34,12 @@ const about = (one, q, said, diff) => [said === "asks" && h("p", {}, q.title), q
 
 /** The question waits on another computer. There is no session to open here, so everything stands on the card. */
 function farApproval(one, first) {
-  const { ask, far } = one, q = ask.question, note = farNote(one), text = S.replies[far.mark] ?? "", tellIt = () => { if (text.trim()) answerFar(one, "no", text.trim()); };
+  const { ask, far } = one, q = ask.question, note = farNote(one), text = S.replies[far.mark] ?? "", own = ownReply(q, text), tellIt = () => { if (text.trim()) answerFar(one, "no", text.trim()); };
   return h("article.matter.approval.far", { key: far.mark }, h("div.sign-of", {}, face(far.shape, 30, far.awake ? "asks" : "sleep")), h("div.inside", {},
     h("header", {}, h("h3.cut", {}, matterTitle(one)), h("small.cut", {}, [`On ${far.name}`, one.title, ago(one.at_ms)].filter(Boolean).join(" · "))), about(one, q, wants(ask), q.diff.lines.length > 0),
     note ? h("p.far-note", { role: "status" }, note) : [
-      h("div.acts", {}, ends(q) ? slide({ id: far.mark, question: q, act: () => answerMatter(one, "once") }) : button({ class: "small yes", onclick: () => answerMatter(one, "once") }, answers(ask), first && !phone() && h("kbd", {}, "Ctrl Enter")), small(q.no || "Don’t", () => answerMatter(one, "no")), q.ways.map((way) => word(way.label, () => answerMatter(one, way.choice)))),
-      !["key", "limit", "plan"].includes(q.kind) && h("form.reply", { onsubmit: (event) => { event.preventDefault(); tellIt(); } }, h("input", { value: text, placeholder: "Or say what to do instead", "aria-label": "Say what to do instead", autocomplete: "off", enterkeyhint: "send", oninput: (event) => { S.replies[far.mark] = event.target.value; render(); } }), text.trim() && button({ class: "small main", type: "submit" }, "Tell it"))]));
+      h("div.acts", {}, ends(q) ? slide({ id: far.mark, question: q, act: () => answerMatter(one, "once") }) : button({ class: "small yes", onclick: own ? tellIt : () => answerMatter(one, "once") }, own ? "Send my answer" : answers(ask), first && !phone() && !own && h("kbd", {}, "Ctrl Enter")), small(q.no || "Don’t", () => answerMatter(one, "no")), q.ways.map((way) => word(way.label, () => answerMatter(one, way.choice)))),
+      !["key", "limit", "plan"].includes(q.kind) && h("form.reply", { onsubmit: (event) => { event.preventDefault(); tellIt(); } }, h("input", { value: text, placeholder: q.other || "Or say what to do instead", "aria-label": q.other || "Say what to do instead", autocomplete: "off", enterkeyhint: "send", oninput: (event) => { S.replies[far.mark] = event.target.value; render(); } }), text.trim() && !own && button({ class: "small main", type: "submit" }, "Tell it"))]));
 }
 
 function approval(one, first) {

@@ -9,6 +9,8 @@ pub struct Place {
     pub folder: str,
     /// False if the bot may only look there.
     pub change: bool = false,
+    /// An errand from the home server, or on a server from a computer, may read here without a question.
+    pub far: bool = false,
 }
 
 /// What a bot may do at a path.
@@ -26,6 +28,8 @@ priv struct Ground {
     trial: str = "",
     /// On a server, the folders outside of which nothing is open. Its owner names them where the server is started.
     fence: Option<Vec<str>> = .None,
+    /// Only what is marked for errands is open, and only to look at.
+    errand: bool = false,
 }
 
 /// Folders that hold keys, passwords or a browser. Each one is a piece of a path in small letters.
@@ -79,8 +83,9 @@ priv fn ground_of(desk: Desk) -> Ground needs { std.sys.Fs } {
     let bot = load_bot(desk.home) ?? Bot { name: "this bot" }
     let places: Vec<Place> = []
     // One that is not there right now counts for nothing.
-    for place in bot.places { if (try std.path.resolve(place.folder)) is .Ok(folder) { places.push(Place { folder: forward(folder), change: place.change }) } }
-    Ground { name: bot.name.clone(), home: real_path(desk.home.root), work: real_path(desk.workspace), given: [real_path(file) for file in desk.given], places, trial: if desk.trial.is_empty() { "" } else { real_path(desk.trial) }, fence: if desk.home.server { .Some(desk.home.folders.clone()) } else { Option<Vec<str>>.None } }
+    let errand = !desk.terms.errand.is_empty()
+    for place in if errand { marked_places(bot) } else { bot.places } { if (try std.path.resolve(place.folder)) is .Ok(folder) { places.push(Place { folder: forward(folder), change: place.change && !errand }) } }
+    Ground { name: bot.name.clone(), home: real_path(desk.home.root), work: real_path(desk.workspace), given: [real_path(file) for file in desk.given], places, errand, trial: if desk.trial.is_empty() { "" } else { real_path(desk.trial) }, fence: if desk.home.server { .Some(desk.home.folders.clone()) } else { Option<Vec<str>>.None } }
 }
 
 /// What the bot may do at this path, which has no links in it any more.
@@ -98,7 +103,7 @@ priv fn reach_at(ground: Ground, real: str) -> Reach {
         nearest = .Some(place.clone())
     }
     if nearest is .Some(place) { return if place.change { .Change } else { .Look } }
-    if inside(ground.work, real) { .Change } else { .Outside }
+    if !ground.errand && !ground.work.is_empty() && inside(ground.work, real) { .Change } else { .Outside }
 }
 
 /// Whether it is a folder with nearly everything of a person in it: a whole drive, or one around what Bloody keeps.
@@ -132,7 +137,7 @@ priv fn permit_read(desk: Desk, tool: str, path: str) -> str needs { std.sys.Fs,
     let file = tool == "read_file" || tool == "edit_file"
     let folder = if file { folder_of(real) } else { real.clone() }
     // A whole drive is only given on the page of the bot, where it says what that means.
-    let gives = !touchy && is_folder(folder) && !is_big(desk.home, folder)
+    let gives = !touchy && !ground.errand && is_folder(folder) && !is_big(desk.home, folder)
     permit(desk, Question {
         tool: tool.clone(), kind: "outside", title: if file { "Read ${name_of(path)}?" } else { "Look into ${name_of(path)}?" }, detail: if fold_path(real) == fold_path(path) { path.clone() } else { "$path\nleads to $real" }, path: real.clone(), strict: true
         because: if touchy { if desk.to.is_empty() { "It may hold passwords or keys" } else { "It may hold passwords or keys, and they would go to ${desk.to}" } } else { "It isn’t in one of ${ground.name}’s places" }
@@ -169,6 +174,7 @@ priv fn leave_to_change(desk: Desk, paths: Vec<str>) -> Leave needs { std.sys.Fs
             .Never(why) => fail Refused { why: why.clone() },
             // What was found first may be the harder one.
             .Change => if is_touchy(real) && !leave.strict { leave.strict = true; leave.because = "It may hold passwords or keys" },
+            _ if ground.errand => leave = Leave { kind: "outside", strict: true, because: errand_because(desk) },
             .Look => leave = Leave { kind: "outside", strict: true, because: "${ground.name} may only look here" },
             .Outside => leave = Leave { kind: "outside", strict: true, because: "It isn’t in one of ${ground.name}’s places" },
         }
@@ -188,9 +194,17 @@ pub fn add_place(home: Home, bot: str, folder: str, change: bool = false) needs 
     if !home.opens(clean) { fail .Bad(fence_words(home.folders)) }
     if inside(real_path(home.root), real) || is_sealed(real) { fail .Bad("No bot may use ${name_of(clean)}, because it holds keys, passwords or what Bloody keeps about itself.") }
     let next = [place.clone() for place in own.places if fold_path(place.folder) != fold_path(clean)]
-    next.push(Place { folder: clean, change })
+    let far = own.places.any({ place => place.far && fold_path(place.folder) == fold_path(clean) })
+    next.push(Place { folder: clean, change, far })
     next.sort_by { a, b => fold_path(a.folder).cmp(fold_path(b.folder)) }
     own.places = move next
+    write_bot(home, own)?
+}
+
+/// Says whether an errand from the other side may read in a place without a question.
+pub fn mark_place(home: Home, bot: str, folder: str, far: bool) needs { std.sys.Fs } fails { BotError } {
+    let .Some(own) = load_bot(home.of(bot)) else { fail .Bad("There is no bot $bot.") }
+    for i in 0..own.places.len() { if fold_path(own.places[i].folder) == fold_path(folder) { own.places[i].far = far } }
     write_bot(home, own)?
 }
 

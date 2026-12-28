@@ -704,6 +704,10 @@ function withRemarks(text, remarks) {
 }
 
 export const stop = async () => { await act("stop", { session: S.route.id }); loadTalk(); };
+/** Whether the person wrote what goes out themselves, so the words of the bot stay here. */
+export const ownReply = (q, text = S.instead) => q.kind === "reply" && text.trim() !== "";
+/** Says no. Where the words in the field would go out as an answer, they stay here too. */
+export function refuse({ id, question }) { if (question.kind === "reply") S.instead = ""; decide(id, "no"); }
 export async function decide(id, choice) {
   keepRemark(false);
   const takes = choice === "no" && asksAboutLines(), text = choice === "no" ? withRemarks(S.instead.trim(), takes ? S.remarks : []) : "";
@@ -1131,7 +1135,7 @@ export async function saveBot(id, change) {
   await act("save-bot", { bot: id, made: bot });
   await loadHome();
 }
-/** Gives a bot a folder where it may look ("look") or work ("change"), or takes it away ("drop"). */
+/** Gives a bot a folder where it may look ("look") or work ("change"), takes it away ("drop"), or says whether errands from outside may read there ("far", "near"). */
 export async function setPlace(path, choice, bot = S.route.bot) {
   S.menu = undefined;
   render();
@@ -1374,7 +1378,7 @@ export function back() {
   else if (S.route.tab === "connections" && S.mail?.open) S.mail = undefined;
   else if (S.route.tab === "connections" && S.hub?.open) Object.assign(S.hub, { open: false, token: "", problem: "" });
   else if (S.route.page === "bot" || S.route.page === "settings" || S.route.page === "waiting") { history.length > 1 ? history.back() : fresh(); return true; }
-  else if (S.talk?.asks.length) decide(S.talk.asks[0].id, "no");
+  else if (S.talk?.asks.length) refuse(S.talk.asks[0]);
   else if (S.redo) { cancelRedo(); return true; }
   else if (busy()) stop();
   else if (S.showChanges) S.showChanges = false;

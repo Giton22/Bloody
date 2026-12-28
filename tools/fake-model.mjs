@@ -247,7 +247,7 @@ const papers = (results) => {
 const plan = (messages) => {
   const at = messages.findLastIndex((m) => m.role === "user");
   const content = messages[at]?.content;
-  const text = (typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join(" ")).trim().replace(/^\[The older part[\s\S]*?\]\n\n/, "").replace(/^It is \d\d:\d\d, and [\s\S]*?\n\n/, "");
+  const text = (typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join(" ")).trim().replace(/^\((?:‹)?(?:Asked|Answer)[^\n]*\)\n\n‹([\s\S]*)›$/, "$1").replace(/^\[The older part[\s\S]*?\]\n\n/, "").replace(/^It is \d\d:\d\d, and [\s\S]*?\n\n/, "");
   const done = messages.slice(at + 1).filter((m) => m.role === "assistant").length;
   const results = messages.slice(at + 1).filter((m) => m.role === "tool").map((m) => String(m.content));
   if (text.startsWith("Here is the older part")) return /ask: fail/.test(text) ? { say: "" } : { say: `The person asked about ${(text.match(/^Person: /gm) ?? []).length} things.\n\n- The first was: ${/Person: (.*)/.exec(text)?.[1] ?? "nothing"}\n- Nothing is open` };

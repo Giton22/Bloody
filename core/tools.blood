@@ -170,6 +170,10 @@ pub shareable service Others {
     fn hold_login(_login: str, _who: str, _take: bool) -> bool { true }
     /// What the program said about how much of the plan is used up.
     fn plan_used(_choice: Choice, _usage: Vec<UsageBar>) {}
+    /// The bots of another Bloody that may be asked, see far_tasks.blood.
+    fn far_bots() -> Vec<FarThere> { [] }
+    /// Gives one of them an errand. Returns why not, or "".
+    fn ask_far(_desk: Desk, _there: FarThere, _text: str) -> str { "Nobody can be asked from here." }
 }
 
 pub layer NoOthers: Others {
@@ -243,6 +247,8 @@ pub struct Desk {
     /// Who or what began this, for whoever pays for it.
     pub cause: Cause = .Nobody,
     pub terms: Terms = Terms {},
+    /// The bots elsewhere that it may ask.
+    pub far: Vec<FarThere> = [],
     pub reins: Reins = Reins {},
     /// What the person wrote here and told the bot for good, in small letters.
     pub named: str = "",
@@ -455,7 +461,7 @@ priv fn ask_first(desk: Desk, move question: Question) -> Verdict needs { std.sy
     // The person may write a rule in the middle of a turn, so they are read each time.
     let rules = load_rules(desk.home) catch { std.sys.IoError { path, .. } => fail Refused { why: "The person's rules in $path cannot be read, so nothing may run." } }
     // What it is about, in full, before anything happens.
-    question.folder = if question.kind == "site" || question.kind == "press" || question.kind == "hand" || question.kind == "github" || question.kind == "mail" || question.kind == "tool" || question.kind == "outside" { "" } else { desk.workspace.clone() }
+    question.folder = if question.kind == "site" || question.kind == "press" || question.kind == "hand" || question.kind == "github" || question.kind == "mail" || question.kind == "tool" || question.kind == "outside" || question.kind == "far" { "" } else { desk.workspace.clone() }
     question.bot = desk.helper.clone()
     question.branch = desk.branch.clone()
     question.step = desk.step.clone()
@@ -464,11 +470,14 @@ priv fn ask_first(desk: Desk, move question: Question) -> Verdict needs { std.sy
     let again = mind_unclear(desk, question)?
     // A command can reach everything, so no rule from other work counts for it in a trial.
     let tried = !desk.trial.is_empty() && question.kind == "run"
+    // An errand comes from outside, so what the person allowed for their own work does not count for it, and nothing lasts.
+    let errand = !desk.terms.errand.is_empty()
+    if errand { question.strict = true; question.ways = []; question.place = "" }
     if tried { question.strict = true; question.because = "This is a trial with copies, but a command can reach your real files" }
     let judged = if question.kind == "run" { weigh(rules, question.detail, desk.workspace) } else { Judgement { ruling: .Open } }
     match judged.ruling {
         .Never => fail Refused { why: "The person's rules never allow this command. Do not look for a way around it." },
-        .Allow => if !tried && again is .None { Front.begins(question); return Verdict { allow: true } },
+        .Allow => if !tried && !errand && again is .None { Front.begins(question); return Verdict { allow: true } },
         .Ask => question.strict = true,
         .Open => {},
     }
@@ -476,6 +485,7 @@ priv fn ask_first(desk: Desk, move question: Question) -> Verdict needs { std.sy
     if again is .Some(_) { question.strict = true; question.because = "Bloody closed while this ran, and nobody knows whether it was done" }
     question.because = if !question.because.is_empty() { question.because.clone() }
         else if !judged.because.is_empty() { judged.because.clone() }
+        else if errand { errand_because(desk) }
         else if question.kind == "run" { "This bot asks before every command" }
         else if question.kind == "change" { "This bot asks before every change" }
         else if question.kind == "delete" { "This bot asks before it deletes anything" }
@@ -487,6 +497,8 @@ priv fn ask_first(desk: Desk, move question: Question) -> Verdict needs { std.sy
     }
     verdict
 }
+
+priv fn errand_because(desk: Desk) -> str { "${capital(desk.terms.errand)} asked for this" }
 
 priv fn name_of(path: str) -> str { std.path.file_name(path.replace("\\", "/")) ?? path.clone() }
 
@@ -866,10 +878,12 @@ pub fn notebook(name: str) -> Notebook { match name { "user" => .User, "work" =>
 /// All the tools at a desk. A helper asks no other bots.
 priv fn desk_tools(desk: Desk, others: bool) -> Vec<genai.Tool> {
     let all = [tool.clone() for tool in own_tools(others) if !desk.home.server || tool.name != "run_command"]
+    if !desk.terms.errand.is_empty() { return [tool.clone() for tool in all if one_of(ERRAND_TOOLS[..], tool.name)] }
     for part in every_part() { for tool in part.tools(desk) { all.push(tool.clone()) } }
     // A helper has no session of its own.
     if others && !desk.session.is_empty() { for tool in goal_tools(desk.goal) { all.push(tool.clone()) } }
     if others && !desk.job.is_empty() { all.push(cheaper_tool()) }
+    if others && !desk.far.is_empty() { all.push(far_tool()) }
     all
 }
 
@@ -951,6 +965,7 @@ priv fn ask_bots(desk: Desk, call: genai.ToolCall) -> std.json.Value needs { Oth
 pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
     needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front, Others } fails { Refused }
 {
+    if !desk.terms.errand.is_empty() && !one_of(ERRAND_TOOLS[..], call.name) { fail Refused { why: "An errand from another place can only use files and commands here. Say what was not possible." } }
     // What a search or an address holds goes to somebody else than the model.
     let part = part_of(call.name)
     if (part is .Some(_) && !is_mail_tool(call.name) || call.name == "mail_draft") && find_keys(call.arguments, desk.secrets).any({ leak => leak.own || leak.kind != "password" }) { fail Refused { why: "This holds what looks like a key, and a key does not belong on the web. Leave it out." } }
@@ -984,6 +999,7 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
         "run_command" => run_command(desk, read_input<CommandInput>(call)?)?,
         "add_job" => add_job(desk, read_input<JobInput>(call)?)?,
         "ask_bots" => ask_bots(desk, call)?,
+        "ask_far" => ask_far(desk, call)?,
         "remember" => {
             let input = read_input<NoteInput>(call)?
             let fresh = remember(desk.home, notebook(input.book), input.text, today()) catch { e => fail Refused { why: e.explain() } }
@@ -1051,6 +1067,7 @@ pub fn call_label(call: genai.ToolCall, workspace: str) -> str {
     if call.name == "delete_files" || call.name == "move_files" || call.name == "photo_details" || call.name == SEE { return list_label(call, workspace) }
     if part_of(call.name) is .Some(part) { return part.label(call) }
     if call.name == CHECK_WORK { let input = std.json.decode<WorkInput>(call.arguments) ?? WorkInput {}; return if input.checks.is_empty() { "" } else { count_of(input.checks.len(), "thing", "things") } }
+    if call.name == "ask_far" { let input = std.json.decode<FarInput>(call.arguments) catch { _ => return "" }; return one_line(plain("${input.bot}: ${input.task}"), 160) }
     let input = std.json.Value.parse(call.arguments) catch { std.json.Bad { .. } => return "" }
     for key in ["command", "path", "name", "title", "query", "text"] {
         let .Some(value) = input.get_view(key) else { continue }

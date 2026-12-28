@@ -50,7 +50,7 @@ priv fn drop_forms(mut s: State) { s.soul = .None; s.skill = .None; s.share = .N
 priv const SHOWN: u64 = 30
 
 /// Reads the open session again.
-pub fn load_session(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+pub fn load_session(mut s: State) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
     if s.session.is_empty() { s.tries = ""; s.turns = []; s.cheap = .None; s.before = 0; s.changes = []; s.show_changes = false; return }
     let file = bloody.session_stamp(s.own(), s.session)
     let entries = bloody.load_entries(s.own(), s.session) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not read $path."); return } }
@@ -68,6 +68,7 @@ pub fn load_session(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
     s.turns = bloody.dress_turns(s.own(), s.session, bloody.turn_views(entries, s.live, s.before))
     s.live = bloody.with_late(s.live, s.turns)
     s.cheap = bloody.cheap_in(s.own(), s.session)
+    s.far_waits = bloody.far_waits_of(s.home, s.session, s.now_ms)
     mark_found(mut s, entries)
     s.tail = if s.sent is .None && !s.turns.is_empty() { bloody.Tail.of(s.session, file, entries) } else { bloody.Tail {} }
     read_changes(mut s)
@@ -87,7 +88,7 @@ priv fn steps_over(live: bloody.LiveView) -> u64 {
 }
 
 /// Draws the open turn as it is now. The turns before it do not change, so nobody reads them again.
-priv fn follow_turn(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+priv fn follow_turn(mut s: State) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
     if s.sent is .None && !s.turns.is_empty() {
         if s.tail.turn(s.own(), s.session, s.live) is .Some(turn) {
             let at = s.turns.len() - 1
@@ -148,6 +149,7 @@ pub fn load_bot_page(mut s: State) needs { std.sys.Fs, bloody.Board } {
     s.hub.state.link = bloody.load_connections(s.home).github
     s.post.boxes = bloody.load_connections(s.home).mail
     load_servers(mut s)
+    s.far_side = bloody.far_side(s.home)
     s.place_notes = [bloody.place_note(s.home, bot.name, place.folder) for place in bot.places]
     s.skills = bloody.skills_for(s.home, bot.id) ?? []
     s.soul_text = bloody.soul_text(s.own()) ?? ""
@@ -406,7 +408,7 @@ priv fn keep_spot(mut s: State) {
 }
 
 /// Goes back to it. False if there is nothing to go back to, or if there is something new to read.
-priv fn take_spot(mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn take_spot(mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
     for one in s.spots.clone() {
         if one.session != s.session || one.last != last_turn(s) { continue }
         s.unfolded = one.unfolded.clone()
@@ -798,7 +800,7 @@ priv fn follow_mention(mut s: State) {
     if !found && open { close_menu(mut s) }
 }
 
-priv fn start_note(mut s: State, move note: NoteEdit, mut cmds: ui.Cmds<Msg>, page: str) needs { std.sys.Fs, std.sys.Clock } {
+priv fn start_note(mut s: State, move note: NoteEdit, mut cmds: ui.Cmds<Msg>, page: str) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
     if s.note is .Some(_) { save_note(mut s) }
     s.note = .Some(move note)
     let _ = page
@@ -832,7 +834,7 @@ priv fn load_notes(mut s: State) needs { std.sys.Fs } {
     s.work_notes = bloody.list_notes(s.home, .Work) ?? []
 }
 
-priv fn save_note(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+priv fn save_note(mut s: State) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
     let .Some(open) = s.note else { return }
     let note = NoteEdit { text: open.text.trim(), ..open.clone() }
     if !note.text.is_empty() && note.text != note.old {
@@ -908,7 +910,7 @@ priv fn take_back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.
 }
 
 /// Saves a skill that the open bot offered as `was`.
-priv fn take_offer(mut s: State, offer: bloody.SkillOffer, was: str) needs { std.sys.Fs, std.sys.Clock } {
+priv fn take_offer(mut s: State, offer: bloody.SkillOffer, was: str) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
     let had = !(bloody.read_skill(s.home, bloody.skill_name(offer.name)) ?? "").is_empty()
     let saved = bloody.take_offer(s.own(), offer, was) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
     s.skill = .None
@@ -957,7 +959,7 @@ priv fn back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.C
     else if s.remark is .Some(_) { s.remark = .None; cmds.focus(after_remark(s)) }
     else if s.covers() { s.show_changes = false }
     else if s.page_covers() { shut_page(mut s) }
-    else if s.question() is .Some(open) { cmds.send(.Decide { id: open.id, choice: "no" }) }
+    else if s.question() is .Some(open) { cmds.send(.Refuse(open.id)) }
     else if s.redo is .Some(_) { drop_redo(mut s, mut cmds) }
     else if s.live.busy { bloody.Board.stop(s.session) }
     else if s.show_changes { s.show_changes = false }
@@ -1343,6 +1345,8 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .ShowFolder => s.wants.push(.Show(s.folder.clone())),
 
         .Decide { id, choice } => decide(mut s, id, choice, queue),
+        // The words in the field would go out as an answer, and "no" is for them too.
+        .Refuse { id } => { if s.question() is .Some(open) && open.question.kind == "reply" { s.instead = "" }; decide(mut s, id, "no", queue) },
         .Write => cmds.focus(composer_id(s)),
         .CheckStep(words) => if !s.live.busy { let _ = send_text(mut s, words, [], "", queue, looks) },
         .DropStep { turn, step } => speak(mut s, s.open_bot().id, s.session, turn, step, "no"),
@@ -1758,6 +1762,11 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             let places = s.open_bot().places
             if at < places.len() { set_place(mut s, s.bot.clone(), bloody.Place { change, ..places[at].clone() }) }
         },
+        .MarkPlace { at, far } => {
+            close_menu(mut s)
+            let places = s.open_bot().places
+            if at < places.len() { bloody.mark_place(s.home, s.bot, places[at].folder, far) catch { e => complain(mut s, e.explain()) }; load_mates(mut s); load_bot_page(mut s) }
+        },
         .DropPlace(at) => {
             close_menu(mut s)
             let places = s.open_bot().places
@@ -1842,7 +1851,7 @@ priv fn changes_something(msg: Msg) -> bool {
     match msg {
         .Unqueue { .. } | .DropEdit | .Rewind { .. } | .Fork { .. } | .GoOnWith { .. } | .UndoFile { .. } | .UndoTurn { .. } | .UndoAll | .PickModel { .. } | .PickMode { .. } | .PickFolder { .. } | .ToggleSkill { .. } => true,
         .SettleCheaper { .. } | .SaveGoal | .TakeGoal | .TurnGoal { .. } | .DropGoal { .. } | .SaveName | .DeleteSession { .. } | .Create | .Shape { .. } | .SaveSoul | .CopyBot { .. } | .DeleteBot { .. } | .BringGone { .. } | .DeleteSkill { .. } | .DropGone { .. } => true,
-        .Reach { .. } | .SetHub { .. } | .SetMail { .. } | .Seek { .. } | .SetPlace { .. } | .DropPlace { .. } | .SaveNote | .Forget { .. } | .SaveJob | .AllowJob | .First { .. } | .DeleteJob { .. } | .ToggleJob { .. } | .Connect | .Disconnect => true,
+        .Reach { .. } | .SetHub { .. } | .SetMail { .. } | .Seek { .. } | .SetPlace { .. } | .MarkPlace { .. } | .DropPlace { .. } | .SaveNote | .Forget { .. } | .SaveJob | .AllowJob | .First { .. } | .DeleteJob { .. } | .ToggleJob { .. } | .Connect | .Disconnect => true,
         .SaveRule | .RuleAction { .. } | .RuleFolder { .. } | .DeleteRule { .. } | .RestingRules { .. } | .Undo => true,
         .Notify | .Theme { .. } | .Wear { .. } | .Follow | .Density { .. } | .TextSize { .. } | .Steps { .. } | .Motion { .. } => true,
         // Leaving a page saves what is written there.

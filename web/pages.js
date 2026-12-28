@@ -9,7 +9,7 @@ import { skillPage } from "/trials.js";
 import { actionCards, actionDialog, shareDialog } from "/making.js";
 import { OFF, asleep, isOff, offRow, plugins } from "/plugins.js";
 import { alertRows } from "/alerts.js";
-import { serverPage } from "/far.js";
+import { askCard, serverPage } from "/far.js";
 import { boxes, mailCard, mailLevel, mailRest } from "/mail.js";
 import { shownDialog } from "/shown.js";
 import { approvalsName, approvalsNote, chip, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
@@ -96,7 +96,7 @@ const editJob = (job, when) => { S.edit = { kind: "job", job: { days: "weekdays"
 async function runJob(job) { const { bot } = S.route, done = await act("send", { bot, text: job.text, folder: job.folder || openBot().folder || S.folder, job }); if (done) { await loadHome().catch(() => {}); goSession(bot, done.id); } }
 /** Where the bot may look besides the folder of a session. */
 const addPlace = () => askFolder(S.folder, (path) => setPlace(path, "look"), `Where may ${openBot().name} look?`);
-const places = (none = "Only the folder of its session. It asks before it looks anywhere else", reach = S.home.server ? "Your server opens no other folders than those you named when you started it" : "Commands can reach anything your account can reach. Allowed commands and “Never asks” can run without asking") => [h("div.card", { key: "places" }, S.bot.places.length ? S.bot.places.map((one) => h("div.setting.place", { key: one.folder }, icon("folder", 16), h("div.about", {}, h("b.cut", {}, folderName(one.folder)), h("span", { class: one.note ? "" : "cut" }, one.note || one.folder)), picker(one.change ? "Look and change" : "Look", (event) => openMenu(event, { kind: "place", place: one })))) : h("p.none", {}, none)),
+const places = (none = "Only the folder of its session. It asks before it looks anywhere else", reach = S.home.server ? "Your server opens no other folders than those you named when you started it" : "Commands can reach anything your account can reach. Allowed commands and “Never asks” can run without asking") => [h("div.card", { key: "places" }, S.bot.places.length ? S.bot.places.map((one) => h("div.setting.place", { key: one.folder }, icon("folder", 16), h("div.about", {}, h("b.cut", {}, folderName(one.folder)), h("span", { class: one.note ? "" : "cut" }, `${one.far && S.bot.far_side ? "Open for errands · " : ""}${one.note || one.folder}`)), picker(one.change ? "Look and change" : "Look", (event) => openMenu(event, { kind: "place", place: one })))) : h("p.none", {}, none)),
   h("p.hint.open", { key: "places-hint" }, icon("shield", 14), h("span", {}, reach))];
 
 function jobs() {
@@ -327,7 +327,9 @@ const devices = () => {
     h("div.card", {}, all.map((one) => h("div.setting", { key: one.id }, h("div.about", {}, h("b.cut", {}, one.name), h("span", {}, one.here ? "This device" : one.pc ? `A computer with a Bloody of its own, ${S.awake?.includes(one.id) ? "awake" : "asleep or closed"}` : `Added ${agoWords(one.since_ms)}, last here ${agoWords(one.seen_ms)}`)), button({ class: "word", onclick: () => dropDevice(one) }, S.sure === `device-${one.id}` ? "Really?" : one.here ? "Forget this device" : "Remove"))),
       !open && row("Add a device", "It gets a code that works once", small("Add", invite, true))),
     open && h("div.card.pad.invite", { key: "invite" }, open.grid.length > 0 && h("img", { src: squareOf(open.grid), alt: "The address with the code, for a camera" }), h("div", {}, h("b", {}, "Point the camera of the other device here"), h("p", {}, "Or open ", h("span.address", {}, location.origin), " there and type"), h("p.code", {}, open.code), h("p", {}, "It works once, for the next 5 minutes"), h("p", {}, "To connect a Bloody on your computer, copy the link and paste it there, in Settings, Home server"), h("div.pair-acts", {}, small("Copy the link", () => copyText(`${location.origin}/#pair=${open.code}`)), button({ class: "word", onclick: () => { S.invite = undefined; render(); } }, "Done")))),
-    all.length > 1 && button({ class: "word all-out", onclick: () => dropDevice() }, S.sure === "device-" ? "Really? This device too" : "Remove all devices")];
+    all.length > 1 && button({ class: "word all-out", onclick: () => dropDevice() }, S.sure === "device-" ? "Really? This device too" : "Remove all devices"),
+    S.settings.pcs.map((pc) => [label(`${pc.name} may ask`), askCard(pc.name, pc.asks, toggle, async (choice, text) => { if (await act("may-ask", { path: pc.id, text, choice })) await loadSettings(); })]),
+    S.settings.pcs.length > 0 && h("p.hint", {}, "For errands from the bots on that computer. They start without your notes and old chats, and can use only files. Open folders for them on the page of a bot, under Places")];
 };
 const web = () => S.settings.paired ? devices() : [title("Web access", "You use Bloody in a browser right now, with the same bots and sessions as on your computer."),
   h("div.card", {}, reachable() ? row("Use another device too", "The address holds the key, so treat it like a password", small("Copy the address", () => copyText(`${reachable()}/#${S.token}`), true)) : row("Use another device too", "Only this computer can open Bloody now. Turn on “Phones and other computers” in the window, under Web access"), row("Forget this browser", "It then needs the address with the key again", small(S.sure === "leave" ? "Really?" : "Forget it", () => { if (S.sure !== "leave") { S.sure = "leave"; render(); return; } localStorage.removeItem("bloody.token"); location.reload(); }))), h("p.hint", {}, "You turn web access off in the window on your computer")];
