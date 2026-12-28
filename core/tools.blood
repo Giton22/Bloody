@@ -834,6 +834,21 @@ priv fn done() -> std.json.Value {
 
 pub fn notebook(name: str) -> Notebook { match name { "user" => .User, "work" => .Work, _ => .Own } }
 
+/// All the tools at a desk. A helper asks no other bots.
+priv fn desk_tools(desk: Desk, others: bool) -> Vec<genai.Tool> {
+    let all = tool_list(others, desk.hub, desk.linked, desk.browser, desk.no_web, desk.post)
+    // A helper has no session of its own.
+    if others && !desk.session.is_empty() { for tool in goal_tools(desk.goal) { all.push(tool.clone()) } }
+    if others && !desk.job.is_empty() { all.push(cheaper_tool()) }
+    all
+}
+
+/// What is wrong with the input of a tool, for the model that wrote it. It has the schema already, so this only names the places.
+priv fn input_words(schema: str, arguments: str) -> str {
+    let issues = genai.json_issues(schema, if arguments.trim().is_empty() { "{}" } else { arguments.clone() }) catch { _ => return "The input does not fit what this tool takes." }
+    "The input does not fit what this tool takes, so nothing happened. Correct this and call it again:\n${std.text.join(issues.map { one => one.text() }, "\n")}"
+}
+
 priv fn read_input<T: std.Json>(call: genai.ToolCall) -> T fails { Refused } {
     std.json.decode<T>(call.arguments) catch { bad => fail Refused { why: "Invalid arguments. Check `${bad.field ?? "the JSON"}`." } }
 }
@@ -1033,6 +1048,14 @@ priv fn written_path(desk: Desk, call: genai.ToolCall) -> str {
 }
 
 pub layer DeskTools(desk: Desk): genai.Tools needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front, Others } {
+    /// Nothing is repaired. The model hears what is wrong, in place of its whole input once more.
+    fn repair_call(call: genai.ToolCall, issue: genai.SDKError, _history: Vec<genai.Message>) -> genai.ToolRepair {
+        if issue.kind != .Some(.InvalidToolInput) { return .Default }
+        for tool in desk_tools(desk, true) {
+            if tool.name == call.name { return .Failed(.Value(.Str(sift_all(desk, input_words(tool.schema, call.arguments), "the input of ${call.name}", true)))) }
+        }
+        .Default
+    }
     fn execute(call: genai.ToolCall) -> str fails { genai.Error } {
         if Front.cancelled(desk.branch) { fail .Cancelled }
         let start = std.sys.Clock.wall().ns / 1000000

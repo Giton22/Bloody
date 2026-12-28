@@ -67,6 +67,41 @@ test "a declined tool changes nothing and the model hears why" {
     }
 }
 
+/// A model that calls a tool with a wrong input, and hands on what it heard about it.
+priv layer CarelessModel(arguments: str): genai.StreamTransport needs { genai.Observer } {
+    fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        let delta = std.json.object()
+        let reason = "stop"
+        if request.body.contains("tool_call_id") {
+            let body = std.json.Value.parse(request.body) ?? .Null
+            let messages = body.get("messages") ?? .Null
+            delta.push("content", (messages.at(messages.len() - 1) ?? .Null).get("content") ?? .Null)
+        } else {
+            reason = "tool_calls"
+            delta.push("tool_calls", std.json.Value.parse("[{\"index\":0,\"id\":\"w1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":${std.json.encode(arguments)}}}]") ?? .Null)
+        }
+        stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":${delta.finish().encode()},\"finish_reason\":\"$reason\"}]}\n\ndata: [DONE]\n\n")?
+    }
+}
+
+priv fn careless(session: str, arguments: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Front, Vault } fails { CallFailed, genai.Error, std.sys.IoError } {
+    let model = genai.Model { provider: .Compatible("http://127.0.0.1:1/v1"), id: "test" }
+    provide { Relay(""), NoOthers } { provide { CarelessModel(arguments) } { run_with(test_home(), Config {}, model, Turn { session: session.clone(), text: "write a note", workspace: "/work" })?.text } }
+}
+
+test "a model hears what is wrong with its input, and not all of it once more" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, TestFront(false), Vault.File } {
+        test_home().prepare()?
+        let told = careless("s-1", r#"{"path":5,"text":"a long letter"}"#)?
+        assert told.contains("/path: must be a string, not a number") && told.contains("/content: is missing") && told.contains("/text: is not a known field. Known: path, content")
+        assert !told.contains("a long letter") && Tally.asked() == 0
+        assert careless("s-2", r#"{"path":"a.txt","content":"cut sh"#)?.contains("is not valid JSON")
+        // A key in the place of a name goes the way of every other key.
+        let key = "sk-ant-api03-${"Zq7LmT2vXc9R".clone()}${"w4Kp8NsB1dHy6JfG3uEa5"}"
+        assert !careless("s-3", "{\"$key\":1}")?.contains(key) && Tally.last().kind == "key"
+    }
+}
+
 /// A model that thinks first, and refuses a request without its earlier thoughts. DeepSeek does that.
 priv layer ThinkingModel: genai.StreamTransport needs { genai.Observer } {
     fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
