@@ -91,7 +91,7 @@ if ($Verb -in 'start', 'empty', 'again') {
   [void](New-Item -ItemType Directory -Force $env:APPDATA)
   # Edge does not start for a bot without this folder.
   [void](New-Item -ItemType Directory -Force (Join-Path $Trial 'AppData/Local'))
-  foreach ($k in 'OPENCODE_API_KEY','OPENAI_API_KEY','ANTHROPIC_API_KEY','GEMINI_API_KEY') { Remove-Item "Env:$k" -ErrorAction Ignore }
+  foreach ($k in 'OPENCODE_API_KEY','OPENAI_API_KEY','ANTHROPIC_API_KEY','GEMINI_API_KEY','OPENROUTER_API_KEY') { Remove-Item "Env:$k" -ErrorAction Ignore }
   $p = Start-Process "$repo/dist/bloody-desktop.exe" -ArgumentList "`"$(Join-Path $Trial 'bloody')`"" -PassThru -RedirectStandardError "$Trial/window.err"
   foreach ($i in 1..100) { Start-Sleep -m 50; $p.Refresh(); if ($p.MainWindowHandle -ne 0 -or $p.HasExited) { break } }
   if ($p.MainWindowHandle -eq 0) { $model.Kill(); "no window, exit code $($p.ExitCode)"; Get-Content "$Trial/window.err"; exit 1 }

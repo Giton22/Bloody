@@ -170,6 +170,11 @@ pub fn got_hub(mut s: State, next: bloody.HubState, problem: str) needs { bloody
     touch(mut s)
 }
 
+/// Notes which services have a key in the environment.
+pub fn find_keys(mut s: State) needs { std.sys.Env } {
+    s.found_keys = [one.id.clone() for one in bloody.providers() if !one.variable.is_empty() && std.sys.Env.var_non_empty(one.variable) is .Some(_)]
+}
+
 priv fn load_settings(mut s: State) needs { std.sys.Fs, std.sys.Env, bloody.Board, bloody.Vault } {
     load_servers(mut s)
     s.rules = bloody.load_rules(s.home) ?? []
@@ -177,6 +182,7 @@ priv fn load_settings(mut s: State) needs { std.sys.Fs, std.sys.Env, bloody.Boar
     s.work_notes = bloody.list_notes(s.home, .Work) ?? []
     s.skills = bloody.list_skills(s.home) ?? []
     s.account.keys = bloody.key_state(s.home, s.config, s.account.choice) ?? bloody.KeyState {}
+    find_keys(mut s)
     s.shelf.lines = [(skill.name.clone(), bloody.trial_line(s.home, skill.name).1) for skill in s.skills]
     s.gone = bloody.list_gone(s.home)
     s.movers = [one.name.clone() for one in bloody.list_movers()]
@@ -205,21 +211,19 @@ pub fn ready_choices(s: State) -> Vec<bloody.Choice> {
 
 priv fn take_catalogs(mut s: State) needs { bloody.Board } {
     let next: Vec<bloody.Catalog> = []
-    let wanted: Vec<bloody.Choice> = [bloody.Choice { provider: provider.id.clone() } for provider in bloody.providers() if provider.id != "compatible"]
+    let wanted: Vec<bloody.Choice> = [one.choice.clone() for one in s.config.in_use(s.all_bots())]
     for choice in ready_choices(s) { if !wanted.contains(choice) { wanted.push(choice.clone()) } }
     if !wanted.contains(s.account.choice) { wanted.push(s.account.choice.clone()) }
     for choice in wanted { if bloody.Board.catalog(choice) is .Some(catalog) { next.push(catalog.clone()) } }
     if next != s.catalogs { s.catalogs = move next }
 }
 
-/// Every provider with a key gets its list, so that a model is one click away.
+/// Every service with a key gets its list, and so does every one that needs none, so that a model is one click away.
 pub fn want_all_models(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>) needs { std.sys.Fs, std.sys.Env, bloody.Board, bloody.Vault } {
-    for provider in bloody.providers() {
-        let choice = bloody.Choice { provider: provider.id.clone() }
-        if provider.id == "compatible" { continue }
-        if (bloody.key_state(s.home, s.config, choice) ?? bloody.KeyState {}).present() { want_models(mut s, choice, false, queue, looks) }
+    for one in s.config.in_use(s.all_bots()) {
+        let keys = bloody.key_state(s.home, s.config, one.choice) ?? bloody.KeyState {}
+        if bloody.asks_itself(s.config, s.all_bots(), one, keys) { want_models(mut s, one.choice, false, queue, looks) }
     }
-    if s.config.provider == "compatible" && s.has_model() { want_models(mut s, s.config.choice(), false, queue, looks) }
     for choice in ready_choices(s) { want_models(mut s, choice, false, queue, looks) }
 }
 
@@ -553,32 +557,54 @@ priv fn decide(mut s: State, id: u64, choice: str, queue: std.sync.Channel<blood
 }
 
 priv fn show_provider(mut s: State, choice: bloody.Choice, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>) needs { std.sys.Fs, std.sys.Env, bloody.Board, bloody.Vault } {
-    s.account = Account { choice: choice.clone(), address: if choice.base_url.is_empty() { if s.config.provider == "compatible" { s.config.base_url.clone() } else { "http://127.0.0.1:11434/v1" } } else { choice.base_url.clone() } }
-    s.account.keys = bloody.key_state(s.home, s.config, choice) ?? bloody.KeyState {}
+    let service = s.config.service(choice)
+    s.account = Account {
+        choice: service.choice.clone(), keys: bloody.key_state(s.home, s.config, choice) ?? bloody.KeyState {}
+        // What most people would type stands there already.
+        name: if service.added { service.name.clone() } else if service.about.address.is_empty() { "" } else { s.config.free_name(service.about.name) }
+        address: if service.added { service.address.clone() } else { service.about.address.clone() }
+    }
     s.search = ""
-    if s.account.keys.present() { want_models(mut s, choice, false, queue, looks) }
+    if bloody.asks_itself(s.config, s.all_bots(), service, s.account.keys) { want_models(mut s, choice, false, queue, looks) }
     take_catalogs(mut s)
 }
 
-priv fn connect(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>) needs { std.sys.Fs, std.sys.Env, bloody.Board, bloody.Vault } {
-    let choice = s.account.choice.clone()
-    if choice.provider == "compatible" { choice.base_url = s.account.address.trim() }
-    let problem = if choice.provider == "compatible" { bloody.address_problem(choice.base_url) } else if s.account.key.trim().is_empty() { "Paste a key first." } else { "" }
+priv fn connect(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, bloody.Board, bloody.Vault } {
     if s.account.trying { return }
-    if problem.is_empty() && !s.account.key.trim().is_empty() {
-        problem = bloody.want_try(looks, choice, s.account.key)
-        if problem.is_empty() {
-            s.account.choice = move choice
-            s.account.trying = true
-            s.account.problem = ""
-            take_catalogs(mut s)
-            return
-        }
+    let (now, key) = (s.account.clone(), s.account.key.trim())
+    let (choice, wrong) = bloody.join_service(s.home, bloody.Joining { choice: now.choice.clone(), name: now.name.clone(), address: now.address.clone(), key: key.clone(), another: now.another }) catch {
+        std.sys.IoError { path, .. } => (now.choice.clone(), "Could not write $path."),
+        e => (now.choice.clone(), e.explain()),
     }
-    if !problem.is_empty() { s.account.problem = move problem; return }
-    let keys = bloody.key_state(s.home, s.config, choice) ?? bloody.KeyState {}
-    s.account = Account { choice: choice.clone(), address: s.account.address.clone(), keys: move keys }
-    want_models(mut s, choice, true, queue, looks)
+    if wrong.is_empty() && !key.is_empty() { wrong = bloody.want_try(looks, choice, key) }
+    if !wrong.is_empty() { s.account.problem = move wrong; return }
+    if (try bloody.Config.load(s.home)) is .Ok(config) { s.config = config.clone() }
+    s.account = Account { choice: choice.clone(), name: now.name.trim(), address: now.address.trim(), key: key.clone(), trying: !key.is_empty(), change: now.change && !key.is_empty(), keys: bloody.key_state(s.home, s.config, choice) ?? bloody.KeyState {} }
+    if key.is_empty() { want_models(mut s, choice, true, queue, looks) } else { take_catalogs(mut s) }
+    touch(mut s)
+}
+
+/// Takes a service away, with its key. The ones that everybody has only lose the key.
+priv fn disconnect(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>, sure: bool) needs { std.sys.Fs, std.sys.Env, bloody.Board, bloody.Vault } {
+    let service = s.shown_service()
+    if service.can_go() {
+        let needed = bloody.needed_by(s.config, s.all_bots(), service.choice)
+        if !needed.is_empty() { complain(mut s, needed); return }
+    }
+    if !sure { s.sure = "key"; return }
+    let left = try { if service.can_go() { bloody.drop_service(s.home, service.choice)? } else { bloody.forget_key(s.home, service)? } } catch {
+        std.sys.IoError { path, .. } => "Could not write $path.",
+        e => e.explain(),
+    }
+    if !left.is_empty() { complain(mut s, left); show_provider(mut s, service.choice, queue, looks); return }
+    bloody.Board.set_catalog(bloody.Catalog { choice: service.choice.clone() })
+    take_catalogs(mut s)
+    if service.can_go() {
+        if (try bloody.Config.load(s.home)) is .Ok(config) { s.config = config.clone() }
+        tell(mut s, "${service.name} is gone")
+    }
+    show_provider(mut s, if service.can_go() { bloody.current_choice(s.home) } else { service.choice.clone() }, queue, looks)
+    touch(mut s)
 }
 
 priv fn pick_model(mut s: State, whose: Whose, choice: bloody.Choice, id: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
@@ -823,7 +849,7 @@ priv fn close_draft(mut s: State) {
 }
 
 /// Closes what lies on top, one thing at a time.
-priv fn back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
+priv fn back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, bloody.Board, std.sys.Env, bloody.Vault } {
     if s.palette { s.palette = false; s.search = ""; s.items = []; s.cursor = 0; cmds.focus(composer_id(s)) }
     else if s.menu is .Some(_) { close_menu(mut s); if s.page == .Talk && s.layers_open().is_empty() { cmds.focus(composer_id(s)) } }
     else if s.draft is .Some(_) { close_draft(mut s) }
@@ -839,7 +865,7 @@ priv fn back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.C
     else if s.new_rule is .Some(_) { s.new_rule = .None }
     else if s.job is .Some(_) { s.job = .None }
     else if s.soul is .Some(_) { s.soul = .None }
-    else if s.account.change { s.account.change = false; s.account.key = "" }
+    else if s.account.change || s.account.another { s.account.change = false; s.account.another = false; s.account.key = ""; s.account.problem = ""; s.account.keys = bloody.key_state(s.home, s.config, s.account.choice) ?? bloody.KeyState {} }
     else if s.page == .Talk && s.wants_first() && (if s.first is .Some(open) { !open.id.is_empty() } else { false }) { first_back(mut s) }
     else if s.page != .Talk { s.page = .Talk; cmds.focus(composer_id(s)) }
     else if s.find is .Some(_) { stop_find(mut s); cmds.focus(composer_id(s)) }
@@ -914,7 +940,7 @@ priv fn tick(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
         let refused = s.catalog(s.account.choice).refused.clone()
         s.account.trying = false
         if refused.is_empty() {
-            s.account = Account { choice: s.account.choice.clone(), address: s.account.address.clone(), keys: bloody.key_state(s.home, s.config, s.account.choice) ?? bloody.KeyState {} }
+            s.account = Account { choice: s.account.choice.clone(), name: s.account.name.clone(), address: s.account.address.clone(), keys: bloody.key_state(s.home, s.config, s.account.choice) ?? bloody.KeyState {} }
         } else { s.account.problem = refused; s.account.change = true }
     }
     if s.now_ms > s.unsent_ms + 1000 { s.unsent_ms = s.now_ms; if s.page == .Talk { keep_unsent(mut s) }; save_drafts(mut s) }
@@ -1090,7 +1116,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
                 else if s.hub.open && !s.hub.token.trim().is_empty() { cmds.send(.TendHub("token")) }
             }
             else if s.page == .Settings && s.tab != .Models {}
-            else if s.page == .Settings || !s.has_model() { if !s.account.key.is_empty() || s.account.choice.provider == "compatible" { connect(mut s, queue, looks) } }
+            else if s.page == .Settings || !s.has_model() { if !s.account.key.is_empty() || !s.is_connected() && (s.shown_service().about.free || s.account.keys.present()) || s.account.change { connect(mut s, queue, looks) } }
             else if s.page == .Talk && s.wants_first() { if s.first is .Some(open) { if open.id == "prices" { cmds.send(.First(if (if open.found is .Some(look) { look.ready } else { false }) { .Go } else { .Look })) } } }
             else if s.page == .Talk {
                 if s.find is .Some(_) && !s.composer.focused && s.instead.trim().is_empty() { find_next(mut s, true) }
@@ -1556,16 +1582,20 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             let _ = send_text(mut s, job.text, [], folder, queue, looks, 0, false, 0, job.id)
         } },
 
-        .Provider(id) => { show_provider(mut s, bloody.Choice { provider: id }, queue, looks); cmds.focus(key_id(s)) },
+        .Provider(choice) => { show_provider(mut s, choice, queue, looks); if !s.is_connected() { cmds.focus(first_field(s)) } },
+        .ServiceName(text) => { s.account.name = text; s.account.problem = "" },
         .Address(text) => { s.account.address = text; s.account.problem = "" },
         .Key(text) => { s.account.key = text; s.account.problem = "" },
         .Connect => connect(mut s, queue, looks),
-        .ChangeKey => { s.account.change = true; s.account.key = ""; cmds.focus(key_id(s)) },
-        .Disconnect => if sure == "key" {
-            let left = bloody.forget_key(s.home, s.account.choice) catch { std.sys.IoError { path, .. } => "Could not write $path." }
-            show_provider(mut s, s.account.choice.clone(), queue, looks)
-            if !left.is_empty() { complain(mut s, left) }
-        } else { s.sure = "key" },
+        .ChangeKey => { s.account.change = true; s.account.key = ""; s.account.problem = ""; cmds.focus(key_id(s)) },
+        .AnotherAccount => {
+            let service = s.shown_service()
+            show_provider(mut s, bloody.Choice { provider: service.about.id.clone() }, queue, looks)
+            s.account.another = true
+            s.account.keys = bloody.KeyState {}
+            cmds.focus(key_id(s))
+        },
+        .Disconnect => disconnect(mut s, queue, looks, sure == "key"),
         .AddRule(site) => { s.new_rule = .Some(""); s.for_site = site; cmds.focus(rule_id(site)) },
         .RuleText(text) => s.new_rule = .Some(text),
         .SaveRule => save_rule(mut s),

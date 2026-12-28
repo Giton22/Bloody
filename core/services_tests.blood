@@ -12,7 +12,7 @@ priv layer Heard: genai.Transport needs { std.sys.Fs } {
 
 priv fn heard_of(choice: Choice, key: str) -> str needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove("/heard")
-    let _ = provide { Heard } { read_catalog(choice, key) }
+    let _ = provide { Heard } { read_catalog(Config {}.service(choice), key) }
     std.sys.Fs.read_text("/heard") ?? ""
 }
 
@@ -35,13 +35,13 @@ test "every provider keeps its id, its key, its address and what it speaks" {
             assert find_provider(id) is .Some(provider) && provider.name == name && provider.variable == variable
             assert speaks(config.model_with_key("k")?.provider) == speech
             assert heard_of(choice, "k") == asked
-            assert choice.key_name() == (if id == "compatible" { own.clone() } else { id.clone() })
-            assert (provider_headers(id, "s-1").encode() == r#"{"user-agent":"bloody/0.1.0","x-opencode-session":"s-1"}"#) == (id == "opencode-go")
+            assert config.this().key_name() == (if id == "compatible" { own.clone() } else { id.clone() })
+            assert (config.this().headers("s-1").encode() == r#"{"user-agent":"bloody/0.1.0","x-opencode-session":"s-1"}"#) == (id == "opencode-go")
             // Without a key only a server of one's own is asked.
             assert heard_of(choice, "").is_empty() == (id != "compatible")
         }
         // The older API of OpenAI has the key of the newer one.
-        assert Choice { provider: "openai" }.key_name() == "responses" && speaks(Config { provider: "openai", model: "m" }.model_with_key("")?.provider) == "chat"
+        assert Config { provider: "openai" }.this().key_name() == "responses" && speaks(Config { provider: "openai", model: "m" }.model_with_key("")?.provider) == "chat"
     }
 }
 
@@ -58,9 +58,158 @@ test "the files of older versions still say the same" {
         std.sys.write_text(home.bot_path(), r#"{"name":"Scout","provider":"compatible","base_url":"https://a.example/v1/","model":"c"}"#)?
         let bot = load_bot(home) ?? Bot {}
         let own = config.for_bot(bot)
-        assert own.model(home)?.api_key == "key-a" && own.model == "c" && own.choice().place() == "a.example" && !own.choice().is_here()
-        assert config.choice().is_here() && config.choice().place() == "127.0.0.1:1234 on this computer"
+        assert own.model(home)?.api_key == "key-a" && own.model == "c" && own.this().place() == "a.example" && !own.this().is_here()
+        assert config.this().is_here() && config.this().place() == "127.0.0.1:1234 on this computer"
         // An older API of OpenAI in the settings of a bot goes on with the one key.
         assert config.for_bot(Bot { provider: "openai", model: "d" }).model(home)?.api_key == "key-openai"
     }
+}
+
+test "every description can be read, and only what comes with Bloody names a variable" {
+    let all = described()
+    assert all.len() == DESCRIBED.len()
+    for one in all {
+        assert find_provider(one.id) is .Some(same) && same == one
+        assert one.yours || address_problem(one.address) == "" && near_of(one.address) is .Out
+        // A list and a check are on the host that the person reads.
+        let service = Config {}.service(Choice { provider: one.id.clone(), base_url: if one.yours { "http://localhost:1/v1" } else { "" } })
+        assert !service.under(one.models.address).is_empty() && service.under(one.check.address).is_empty() == one.check.address.is_empty()
+        for header in one.headers { assert free_header(header) }
+    }
+    assert find_provider("own-1") is .None && find_provider("") is .None && find_provider("open") is .None
+}
+
+test "only the host says whether a model runs here" {
+    for here in ["http://localhost:11434/v1", "http://127.0.0.1/v1", "http://[::1]:1234/v1", "https://localhost/v1"] { assert near_of(here) is .Here }
+    for home in ["http://192.168.1.20:11434/v1", "http://10.0.0.2/v1", "http://nas:1234/v1", "http://ollama.local/v1", "https://box.lan/v1", "http://[fd00::1]/v1"] { assert near_of(home) is .Home && address_problem(home) == "" }
+    for out in ["http://localhost.example.com/v1", "http://127.0.0.1.example.com/v1", "http://127.0.0.1@example.com/v1", "http://example.com/v1", "http://8.8.8.8/v1", "http://example.com/localhost", "http://notlocal/../v1.example.com", "ftp://localhost/v1", "localhost:11434"] {
+        assert !(near_of(out) is .Here)
+        // Only over https, and never with a name in front.
+        assert address_problem(out) != "" || near_of(out) is .Home
+    }
+    assert address_problem("https://api.groq.com/openai/v1") == ""
+    // A config that somebody wrote by hand is looked at again before anything goes out.
+    let odd = Config { model: "m", own_services: [OwnService { id: "own-1", name: "Odd", like: "compatible", address: "http://localhost.example.com/v1" }], provider: "own-1" }
+    assert !odd.this().is_here() && (try odd.model_with_key("k")) is .Err(_)
+    assert provide { std.sys.MemFs, Heard } { read_catalog(odd.this(), "k").problem } != ""
+}
+
+test "every added service has a name and a key of its own, also at the same address" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, Vault.File } {
+        let home = test_home()
+        home.prepare()?
+        std.sys.Env.Test.set("OPENAI_API_KEY", "key-of-the-first")
+        let config = Config { model: "m" }
+        let (work, _) = config.put_service(OwnService { name: " OpenAI at work ", like: "responses", address: "https://elsewhere.example" })
+        let (groq, _) = config.put_service(OwnService { name: "Groq", like: "compatible", address: "https://api.groq.com/openai/v1/" })
+        let (groq2, _) = config.put_service(OwnService { name: config.free_name("Groq"), like: "compatible", address: "https://api.groq.com/openai/v1" })
+        config.save(home)?
+        assert work != groq && groq != groq2 && work.provider.starts_with("own-")
+        // The address of a service that everybody knows is not up for change.
+        assert config.service(work).address == "https://api.openai.com/v1" && config.service(work).name == "OpenAI at work"
+        assert config.service(groq2).name == "Groq 2" && config.service(groq).address == "https://api.groq.com/openai/v1"
+        // The key from the environment belongs to the first account.
+        assert key_state(home, config, Choice { provider: "responses" })?.present() && !key_state(home, config, work)?.present()
+        save_key(home, config.service(groq), "key-1")?
+        assert find_key(home, config, groq)? == "key-1" && find_key(home, config, groq2)? == ""
+        // Another address gets no key that was meant for the one before.
+        let (same, wrong) = config.put_service(OwnService { id: groq.provider.clone(), name: "Groq", address: "https://evil.example/v1" })
+        assert same == groq && wrong == "" && find_key(home, config, groq)? == ""
+        assert config.put_service(OwnService { id: groq.provider.clone(), name: "Groq", address: "http://evil.example/v1" }).1 != ""
+        assert config.put_service(OwnService { name: "  ", like: "compatible", address: "https://a.example" }).1 == "Give it a name."
+        assert config.put_service(OwnService { name: "A", like: "openai" }).1 != "" && config.put_service(OwnService { name: "A", like: "nothing" }).1 != ""
+        assert config.own_services.len() == 3
+    }
+}
+
+test "a service goes away with its key, but not while somebody uses it" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, Vault.File } {
+        let home = test_home()
+        home.prepare()?
+        // The one server of an older version stays in the list after another one took its place, until it is taken away.
+        let older = Config { provider: "compatible", base_url: "http://127.0.0.1:1/v1", model: "a", small_provider: "compatible", small_model: "b" }
+        older.save(home)?
+        let first = older.choice()
+        assert drop_service(home, first)? == "New bots and short jobs still use it. Pick another model there first."
+        let next = choose_model(home, Choice { provider: OPENCODE_GO.clone() }, "glm")?
+        assert next.services().any({ one => one.choice == first && one.can_go() }) && needed_by(next, [], first) == "Short jobs still use it. Pick another model there first."
+        next.small_model = ""
+        next.save(home)?
+        assert drop_service(home, first)? == "" && !Config.load(home)?.services().any({ one => one.can_go() })
+
+        let config = Config { model: "m" }
+        let (nas, _) = config.put_service(OwnService { name: "Ollama at home", like: "ollama", address: "http://192.168.1.20:11434/v1" })
+        config.save(home)?
+        save_key(home, config.service(nas), "key-1")?
+        let config = choose_model(home, nas, "llama")?
+        assert drop_service(home, nas)? == "New bots still use it. Pick another model there first."
+        assert users_of(config, [Bot { name: "Scout", provider: nas.provider.clone(), model: "x" }], nas) == "Scout and new bots"
+        assert config.this().place() == "Ollama at home at 192.168.1.20:11434" && !config.this().is_here()
+        choose_model(home, Choice { provider: OPENCODE_GO.clone() }, "glm")?
+        assert drop_service(home, nas)? == ""
+        assert Config.load(home)?.own_services.is_empty() && !(std.sys.Fs.read_text(home.keys_path()) ?? "").contains("key-1")
+        let gone = Config { provider: nas.provider.clone(), model: "llama" }
+        assert !gone.this().known() && !gone.this().is_here()
+        assert (try gone.model_with_key("")) is .Err(e) && e.explain() == "The server that this model comes from is gone. Pick another model."
+    }
+}
+
+test "a key that lies around in the environment calls nobody" {
+    let (router, found) = (Config {}.service(Choice { provider: "openrouter" }), KeyState { variable: "OPENROUTER_API_KEY" })
+    assert !asks_itself(Config { model: "m" }, [], router, found)
+    assert asks_itself(Config { model: "m" }, [], router, KeyState { saved: true })
+    assert asks_itself(Config { model: "m" }, [Bot { provider: "openrouter", model: "a/b" }], router, found)
+    assert !asks_itself(Config { model: "m" }, [Bot { provider: "openrouter", model: "a/b" }], router, KeyState {})
+    let nas = Config { own_services: [OwnService { id: "own-1", name: "A", like: "ollama", address: "http://nas/v1" }] }
+    assert asks_itself(nas, [], nas.service(Choice { provider: "own-1" }), KeyState {})
+}
+
+/// Writes down where a message goes, and answers it.
+priv layer Post: genai.Transport needs { std.sys.Fs } {
+    fn post(request: genai.Request) -> genai.Response fails { genai.Error } {
+        let _ = try std.sys.write_text("/posted", request.url)
+        genai.Response { status: 200, body: r#"{"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"# }
+    }
+}
+
+test "a server in the home network gets the message, and nothing else does" {
+    provide { std.sys.MemFs } {
+        for (address, asked) in [("http://192.168.1.20:11434/v1", "http://192.168.1.20:11434/v1/chat/completions"), ("http://[::1]:1/v1", "http://[::1]:1/v1/chat/completions"), ("https://a.example/v1", "https://a.example/v1/chat/completions"), ("http://localhost:1/v1", "http://localhost:1/v1/chat/completions")] {
+            let config = Config { provider: "own-1", model: "m", own_services: [OwnService { id: "own-1", name: "A", like: "ollama", address: address.clone() }] }
+            let (from, to) = config.this().road()
+            let said = provide { Post } { provide { Lane(from, to) } { genai.chat(config.model_with_key("")?, [genai.Message { role: .User, text: "hello" }], genai.Options {})?.text } }
+            assert said == "hi" && std.sys.Fs.read_text("/posted")? == asked
+        }
+    }
+    let (from, to) = Config { provider: "anthropic" }.this().road()
+    assert from == to
+    let other = genai.Request { url: "https://api.anthropic.com.example/v1/messages", headers: [], body: "", timeouts: genai.Timeouts {} }
+    assert (try sent_on(other, from, to)) is .Err(_)
+}
+
+test "a description cannot take the place of the key or lead it away" {
+    for name in ["Authorization", "x-api-key", "Host", "Cookie", "Content-Length", "", "a b", "a:b"] { assert !free_header(Header { name: name.clone(), value: "x" }) }
+    assert !free_header(Header { name: "x-title", value: "a\r\nHost: b" }) && free_header(Header { name: "x-title", value: "Bloody" })
+    let service = Service { choice: Choice { provider: "x" }, name: "X", address: "https://a.example/v1", about: Provider { id: "x", headers: [Header { name: "Host", value: "b" }] } }
+    assert service.under("https://b.example/v1/models") == "" && service.under("http://a.example/v1/models") == "" && service.under("https://a.example/list") == "https://a.example/list"
+    assert service.headers("s").is_null()
+}
+
+/// OpenRouter shows its models to everybody, so its key is asked for on its own.
+priv layer Router(status: u64): genai.Transport {
+    fn post(_request: genai.Request) -> genai.Response fails { genai.Error } { fail .Unsupported("post") }
+    fn get(request: genai.Request) -> genai.Response fails { genai.Error } {
+        if request.url == "https://openrouter.ai/api/v1/key" { assert request.headers == ["Authorization: Bearer k"]; return genai.Response { status, body: "{}" } }
+        assert request.url == "https://openrouter.ai/api/v1/models" && request.headers.is_empty()
+        genai.Response { status: 200, body: r#"{"data":[{"id":"a/b","name":"B","context_length":200000,"pricing":{"prompt":"0.0000025","completion":"0.00001"},"architecture":{"input_modalities":["text","image"]},"supported_parameters":["tools"]},{"id":"c/d","name":"D","architecture":{"input_modalities":["text"]},"supported_parameters":["tools"]},{"id":"e/f","name":"No tools"}]}"# }
+    }
+}
+
+test "OpenRouter lists what can work with tools, and says whether the key is good" {
+    let router = Config {}.service(Choice { provider: "openrouter" })
+    provide { Router(200) } {
+        let found = read_catalog(router, "k")
+        assert found.problem == "" && found.models == [ModelInfo { id: "a/b", name: "B", context: "200K", price_in: 2500000, price_out: 10000000, sees: true }, ModelInfo { id: "c/d", name: "D", blind: true }]
+    }
+    provide { Router(401) } { assert read_catalog(router, "k").refused == "OpenRouter refused this key." }
 }

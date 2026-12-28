@@ -41,8 +41,9 @@ pub fn Catalog.price(catalog: Catalog, model: str) -> (u64, u64) {
 }
 
 /// A price such as "0.0000025" dollars for one token.
-priv fn price_of(row: std.json.Value, key: str) -> u64 {
-    let value = (row.get("pricing") ?? .Null).get(key) ?? .Null
+priv fn price_of(row: std.json.Value, path: str) -> u64 {
+    if path.is_empty() { return 0 }
+    let value = deep(row, path)
     let dollars = value.as_f64() ?? (std.num.parse_f64(value.as_str() ?? "") ?? 0.0)
     if dollars > 0.0 && dollars < 0.1 { (dollars * 1000000000000.0 + 0.5).to_u64() } else { 0 }
 }
@@ -80,34 +81,25 @@ priv fn go_models(root: std.json.Value) -> Vec<ModelInfo> {
     first
 }
 
-/// OpenAI lists every model it has. These words mark the ones that do not chat.
-priv const NOT_CHAT: [str; 14] = [
-    "embedding", "tts", "whisper", "image", "audio", "realtime", "transcribe", "moderation", "dall-e", "sora", "instruct", "babbage", "davinci", "computer-use",
-]
-
-priv fn chats(id: str) -> bool {
-    for word in NOT_CHAT { if id.contains(word) { return false } }
-    true
-}
-
-priv fn list_models(provider: str, root: std.json.Value) -> Vec<ModelInfo> {
-    if provider == OPENCODE_GO { return go_models(root) }
+/// Reads a list the way its description says.
+priv fn list_models(how: ModelList, root: std.json.Value) -> Vec<ModelInfo> {
+    if how.reader == "opencode-go" { return go_models(root) }
     let found: Vec<ModelInfo> = []
-    if provider == "gemini" {
-        for row in rows_of(root, "models") {
-            if !rows_of(row, "supportedGenerationMethods").any({ way => way.as_str() == .Some("generateContent") }) { continue }
-            let id = text_of(row, "name").replace("models/", "")
-            found.push(ModelInfo { id, name: text_of(row, "displayName"), context: short_count((row.get("inputTokenLimit") ?? .Null).as_u64() ?? 0) })
-        }
-        return found
+    for row in rows_of(root, how.list) {
+        if !how.where.is_empty() && !rows_of(row, how.where).any({ one => one.as_str() == .Some(how.has.clone()) }) { continue }
+        let id = text_of(row, how.id)
+        if !how.cut.is_empty() && id.starts_with(how.cut) { id = id[how.cut.len()..id.len()].clone() }
+        if id.is_empty() || how.without.any({ word => id.contains(word) }) { continue }
+        let name = text_of(row, how.name)
+        let takes = if how.takes.is_empty() { std.json.Value.Null } else { deep(row, how.takes) }
+        let kinds = [(takes.at(i) ?? .Null).as_str() ?? "" for i in 0..takes.len()]
+        let sees = how.sees || kinds.any({ kind => kind.starts_with("image") })
+        found.push(ModelInfo {
+            blind: !kinds.is_empty() && !sees, sees, name: if name.is_empty() { id.clone() } else { move name }, id
+            context: if how.context.is_empty() { "" } else { short_count(deep(row, how.context).as_u64() ?? 0) }, price_in: price_of(row, how.price_in), price_out: price_of(row, how.price_out)
+        })
     }
-    for row in rows_of(root, "data") {
-        let id = text_of(row, "id")
-        if id.is_empty() || (provider != "compatible" && !chats(id)) { continue }
-        let name = text_of(row, "display_name")
-        found.push(ModelInfo { blind: takes_no_pictures(row.get("architecture") ?? .Null, "input_modalities"), sees: provider == "anthropic" || takes_pictures(row.get("architecture") ?? .Null, "input_modalities"), name: if name.is_empty() { id.clone() } else { move name }, id, price_in: price_of(row, "prompt"), price_out: price_of(row, "completion") })
-    }
-    if provider != "anthropic" { found.sort_by { a, b => a.id.cmp(b.id) } }
+    if !how.in_order { found.sort_by { a, b => a.id.cmp(b.id) } }
     found
 }
 
@@ -135,39 +127,37 @@ priv fn refusal(name: str, status: u64, body: str) -> str {
     }
 }
 
-/// Asks the provider for its models, and checks the key on the way.
-pub fn read_catalog(choice: Choice, key: str) -> Catalog needs { genai.Transport } {
-    let catalog = Catalog { choice: choice.clone() }
-    let provider = find_provider(choice.provider) ?? Provider { id: "", name: "The provider", note: "" }
-    let name = if provider.id == "compatible" { "The server" } else { provider.name.clone() }
-    let go = provider.id == OPENCODE_GO
-    // Only a server of one's own works without a key. OpenCode Go shows its models to everybody,
-    // but a list alone would look as if they could be used.
-    if key.is_empty() && provider.id != "compatible" { return catalog }
-    let bearer = "Authorization: Bearer $key"
-    let (url, headers): (str, Vec<str>) = match provider.id {
-        "opencode-go" => ("$GO/v1/models", []),
-        "responses" => ("https://api.openai.com/v1/models", [bearer.clone()]),
-        "anthropic" => ("https://api.anthropic.com/v1/models?limit=1000", ["x-api-key: $key", "anthropic-version: 2023-06-01"]),
-        "gemini" => ("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000", ["x-goog-api-key: $key"]),
-        _ => ("${trim_slash(choice.base_url)}/models", if key.is_empty() { [] } else { [bearer.clone()] }),
-    }
+/// Asks a service for its models, and checks the key on the way. The key only goes to the host of its address.
+pub fn read_catalog(service: Service, key: str) -> Catalog needs { genai.Transport } {
+    let catalog = Catalog { choice: service.choice.clone() }
+    let (name, about) = (service.name.clone(), service.about.clone())
+    // Only a server of one's own works without a key. Some show their models to everybody, but a list alone would look as
+    // if they could be used.
+    if !service.known() || key.is_empty() && !about.free { return catalog }
+    let wrong = address_problem(service.address)
+    if !wrong.is_empty() { catalog.problem = wrong; return catalog }
     try {
-        let reply = ask_provider(url, move headers)?
+        let reply = ask_provider(service.under(about.models.address), if about.models.open { [] } else { service.key_headers(key) })?
         if reply.status == 200 {
-            catalog.models = list_models(provider.id, std.json.Value.parse(reply.body) ?? .Null)
+            catalog.models = list_models(about.models, std.json.Value.parse(reply.body) ?? .Null)
             if catalog.models.is_empty() { catalog.problem = "$name did not list any models. Type a model ID instead." }
         } else {
             catalog.problem = refusal(name, reply.status, reply.body)
             // A server without a list can still take the key.
             if reply.status != 404 { catalog.refused = catalog.problem.clone() }
         }
-        if go {
-            let account = ask_provider("$GO/v1/usage", [bearer.clone(), "User-Agent: bloody/0.1.0"])?
-            if account.status == 200 { catalog.usage = used(std.json.Value.parse(account.body) ?? .Null) }
+        let check = service.under(about.check.address)
+        if !check.is_empty() {
+            let headers = service.key_headers(key)
+            for one in about.check.headers { if free_header(one) { headers.push("${one.name}: ${one.value}") } }
+            let account = ask_provider(check, move headers)?
+            if account.status == 200 { if about.check.reader == "opencode-go" { catalog.usage = used(std.json.Value.parse(account.body) ?? .Null) } }
             else { catalog.problem = refusal(name, account.status, account.body); catalog.refused = catalog.problem.clone() }
         }
-    } catch { _ => { catalog.problem = "Could not reach ${if provider.id == "compatible" { "the server" } else { name }}. Check the connection and the address."; catalog.refused = catalog.problem.clone() } }
+    } catch { _ => {
+        catalog.problem = if service.is_here() && service.added { "$name does not answer at ${host_in(service.address)}. Is it running?" } else { "Could not reach $name. Check the connection${if about.yours { " and the address" } else { "" }}." }
+        catalog.refused = catalog.problem.clone()
+    } }
     catalog
 }
 
@@ -212,13 +202,15 @@ pub fn look_up(looks: std.sync.Channel<Look>, home: Home)
         let look = looks.recv() catch { std.sync.ChannelClosed { .. } => return }
         match look {
             .Models(choice) => {
-                let key = find_key(home, Config.load(home) ?? Config {}, choice) ?? ""
-                Board.set_catalog(provide { genai.Curl } { read_catalog(choice, key) })
+                let config = Config.load(home) ?? Config {}
+                let key = find_key(home, config, choice) ?? ""
+                Board.set_catalog(provide { genai.Curl } { read_catalog(config.service(choice), key) })
             },
             .Try { choice, key } => {
-                let next = provide { genai.Curl } { read_catalog(choice, key) }
+                let service = (Config.load(home) ?? Config {}).service(choice)
+                let next = provide { genai.Curl } { read_catalog(service, key) }
                 if next.refused.is_empty() {
-                    next.refused = save_key(home, choice, key) catch { std.sys.IoError { path, .. } => "Could not save the key in $path." }
+                    next.refused = save_key(home, service, key) catch { std.sys.IoError { path, .. } => "Could not save the key in $path." }
                 }
                 if next.refused.is_empty() { Board.set_catalog(next) } else {
                     let known = Board.catalog(choice) ?? Catalog { choice: choice.clone() }

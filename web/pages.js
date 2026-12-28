@@ -1,6 +1,6 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, settleCheaper, disconnect, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, setPlace, setting, showProvider, takeOffer, saveFold, tell, tendHub, tryCommand, turnOf, turnPage, unlock } from "/app.js";
+import { pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, settleCheaper, disconnect, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, takeOffer, saveFold, tell, tendHub, tryCommand, turnOf, turnPage, unlock } from "/app.js";
 import { inbox, inboxRow } from "/inbox.js";
 import { DAYS, HUB, TABS, askFolder, browserOf, chosen, countModels, dayAfter, folderDialog, callsOf, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { goTools, serverCards, sourceCard, toolsLine } from "/servers.js";
@@ -169,25 +169,37 @@ function phoneBotPage(all, text, own) {
 
 // ---------- Settings
 
-const paid = (id) => ({ "opencode-go": "One subscription, many models", compatible: "Ollama, LM Studio, OpenRouter" })[id] ?? "Paid per use";
-const providerTitle = (one) => (one.id === "compatible" ? "Your own server" : one.name);
+/** The key, and for a service of one's own its name and address. */
 function keyForm(one) {
-  const a = S.account, other = one.id === "compatible", problem = a.problem || catalogOf(a.choice ?? { provider: one.id, base_url: other ? a.address : "" }).problem;
+  const a = S.account, own = one.added || one.is_new || a.another, problem = a.problem || (!a.another && catalogOf({ provider: one.id, base_url: one.base_url }).problem);
+  const plain = (text) => text.trim().replace(/\/$/, ""), moved = one.added && one.yours && plain(a.address) !== plain(one.address), open = one.yours && a.address.trim().startsWith("http://") && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])([:/]|$)/.test(a.address.trim());
+  const first = !phone() && (a.chosen || !hasModel()), keep = one.added && one.key.saved && !moved;
   return h("form.key-form", { key: `form-${one.id}`, onsubmit: (event) => { event.preventDefault(); if (!a.busy) connect(); } },
-    other && field({ value: a.address, placeholder: "Address, such as http://localhost:11434/v1", "aria-label": "Address", inputmode: "url", autocapitalize: "off", oninput: (event) => { a.address = event.target.value; } }),
-    h("div.typed", {}, field({ type: "password", value: a.key, placeholder: other ? "API key, if the server needs one" : "Paste your API key", "aria-label": "API key", autocomplete: "off", ref: !other && (a.chosen || (!hasModel() && !phone())) ? focused : undefined, oninput: (event) => { a.key = event.target.value; } }), h("button.connect", { type: "submit", disabled: a.busy }, a.busy ? "Asking" : "Connect")),
+    own && h("div.typed.own", {}, field({ value: a.name, placeholder: one.like === "compatible" ? "Name, such as Groq" : "Name", "aria-label": "Name", ref: first && one.is_new ? focused : undefined, oninput: (event) => { a.name = event.target.value; } }),
+      one.yours && field({ value: a.address, placeholder: "Address, such as https://api.groq.com/openai/v1", "aria-label": "Address", inputmode: "url", autocapitalize: "off", oninput: (event) => { a.address = event.target.value; render(); } })),
+    h("div.typed", {}, field({ type: "password", value: a.key, placeholder: keep ? "Leave this empty to keep the key" : one.key.variable && !a.another ? `Leave this empty to use the key in ${one.key.variable}` : one.free ? "API key, if the server needs one" : "Paste your API key", "aria-label": "API key", autocomplete: "off", ref: first && !one.is_new ? focused : undefined, oninput: (event) => { a.key = event.target.value; } }), h("button.connect", { type: "submit", disabled: a.busy }, a.busy ? "Asking" : one.added && a.change ? "Save" : "Connect")),
     problem && !a.busy && h("p.bad", {}, problem),
-    h("div.form-foot", {}, h("span.grow", {}, other ? "A server on that computer needs no key" : S.settings?.windows_keeps ? "Windows keeps it on that computer" : "Stays on that computer"), one.keys_page && h("a", { href: one.keys_page, target: "_blank", rel: "noopener noreferrer" }, one.id === "opencode-go" ? "Subscribe or get a key" : "Get a key")));
+    h("div.form-foot", {}, h("span.grow", {}, moved && one.key.saved ? "The key stays with the old address, so paste it again" : open ? "Only for your home, because nothing is encrypted on the way" : one.yours ? "A server on that computer needs no key" : S.settings?.windows_keeps ? "Windows keeps it on that computer" : "Stays on that computer"), one.keys_page && h("a", { href: one.keys_page, target: "_blank", rel: "noopener noreferrer" }, one.keys_words)));
+}
+
+/** What stands beside a service in a list, and whether a click opens it or begins with it. */
+function beside(one) {
+  const { models, problem } = catalogOf({ provider: one.id, base_url: one.base_url });
+  return one.is_new ? [one.brief, "plus"] : models.length ? ["Connected", "right"] : one.yours || one.added ? [problem ? "It does not answer" : "Asking", "right"] : [one.key.variable ? "A key is on that computer" : one.brief, "plus"];
 }
 
 function models() {
-  const a = S.account, one = S.settings.providers.find((p) => p.id === a.provider) ?? S.settings.providers[0], { key } = one, other = one.id === "compatible", config = S.home.config;
-  const catalog = catalogOf({ provider: one.id, base_url: other ? config.base_url : "" }), has = key.saved || Boolean(key.variable) || (other && catalog.models.length > 0), [small1, small2] = chosen("small");
-  const said = [key.saved ? (key.hint ? `Key ends in ${key.hint}.` : "Key saved.") : key.variable ? `Uses the key in ${key.variable}.` : "", catalog.loading ? "Asking for the models" : catalog.problem ? "It does not work." : catalog.models.length ? `It works, with ${count(catalog.models.length, "model")}.` : ""].filter(Boolean).join(" ");
-  return [title("Models"), h("div.card.account", {}, h("div.line-1", {}, h("div.about", {}, h("b", {}, providerTitle(one)), h("span", { class: has && catalog.problem ? "bad" : "" }, has ? said : one.note)), has && !a.change && [small(key.saved ? "Change key" : "Use another key", () => { a.change = true; render(); }), key.saved && small(S.sure === "key" ? "Really?" : "Disconnect", disconnect)]),
-    !has || a.change ? keyForm(one) : catalog.problem && h("p.trouble-line", {}, catalog.problem), key.trouble && !a.change && h("p.trouble-line", {}, key.trouble), has && catalog.usage.length > 0 && h("div.usage", {}, catalog.usage.map(usageBar))),
+  const a = S.account, one = serviceOf(a) ?? S.settings.providers[0], { key } = one, choice = { provider: one.id, base_url: one.base_url }, config = S.home.config;
+  const catalog = catalogOf(choice), has = !a.another && (key.saved || (Boolean(key.variable) && (one.asks || catalog.models.length > 0)) || (one.free && !one.is_new && catalog.models.length > 0)), opened = a.change || a.another, [small1, small2] = chosen("small");
+  const where = one.yours && one.added ? `At ${one.address.replace(/^https?:\/\//, "")}.` : "";
+  const said = [where, key.saved ? (key.hint ? `Key ends in ${key.hint}.` : "Key saved.") : key.variable ? `Uses the key in ${key.variable}.` : "", catalog.loading ? "Asking for the models" : catalog.problem ? "It does not work." : catalog.models.length ? `It works, with ${count(catalog.models.length, "model")}.` : ""].filter(Boolean).join(" ");
+  const others = S.settings.providers.filter((p) => p !== one || a.another).map((p) => [p, ...beside(p)]), line = (list) => list.map(([p, side, sign]) => button({ key: p.id + p.base_url, class: "choice provider", onclick: () => showProvider({ provider: p.id, base_url: p.base_url }, true) }, h("b.grow.cut", {}, p.name), h("span.side", {}, side), icon(sign, 15)));
+  return [title("Models"), h("div.card.account", {}, h("div.line-1", {}, h("div.about", {}, h("b", {}, a.another ? `Another ${one.kind} account` : one.name), h("span", { class: has && catalog.problem ? "bad" : "" }, has ? said : where || one.note)),
+      opened ? small("Cancel", () => showProvider(choice)) : has && small(one.added ? "Change" : key.saved ? "Change key" : "Use another key", () => { a.change = true; a.problem = ""; render(); }), !opened && (one.can_go || (has && key.saved)) && small(S.sure === "key" ? "Really?" : one.can_go ? "Remove" : "Disconnect", disconnect)),
+    !has || opened ? keyForm(one) : catalog.problem && h("p.trouble-line", {}, catalog.problem), key.trouble && !opened && h("p.trouble-line", {}, key.trouble), has && catalog.usage.length > 0 && h("div.usage", {}, catalog.usage.map(usageBar)),
+    has && !opened && !one.yours && h("div.another", {}, word("Another account", "plus", () => showProvider({ provider: one.like }, true, true)))),
     (countModels() > 0 || hasModel()) && h("div.card.uses", {}, row("New bots use", "Every bot can have its own model", picker(config.model ? modelName(config, config.model) : "Pick a model", (event) => openMenu(event, { kind: "model", whose: "every" }))), row("Short jobs use", "Names of sessions. A small model is enough", picker(small2 ? modelName(small1, small2) : "None", (event) => openMenu(event, { kind: "model", whose: "small" })))),
-    label("Other providers"), h("div.card", {}, S.settings.providers.filter((p) => p.id !== one.id).map((p) => { const known = catalogOf({ provider: p.id, base_url: p.id === "compatible" ? config.base_url : "" }).models.length > 0; return button({ key: p.id, class: "choice provider", onclick: () => showProvider(p.id, true) }, h("b.grow", {}, providerTitle(p)), h("span.side", {}, known ? "Connected" : paid(p.id)), icon(known ? "right" : "plus", 15)); }))];
+    label("Other providers"), h("div.card", {}, line(others.filter(([, , sign]) => sign === "right")), line(others.filter(([p, , sign]) => sign !== "right" && !p.is_new)), line(others.filter(([p]) => p.is_new)))];
 }
 
 async function notify() {
@@ -283,13 +295,13 @@ function settings() {
 const sleepy = Array.from({ length: 34 }, (_, i) => 30 + ((i * 37) % 23) + (i === 21 ? 46 : 0));
 function setup() {
   if (!S.settings || !S.account) return h("div.wait");
-  const a = S.account, wide = S.wide - 16, deep = Math.min(Math.max(118 + (S.high - 820) * 0.3, 80), 150), catalog = catalogOf(a.choice ?? { provider: a.provider, base_url: a.provider === "compatible" ? a.address : "" }), choose = catalog.models.length > 0 && !a.change;
+  const a = S.account, wide = S.wide - 16, deep = Math.min(Math.max(118 + (S.high - 820) * 0.3, 80), 150), catalog = catalogOf({ provider: a.provider, base_url: a.base_url }), choose = catalog.models.length > 0 && !a.change;
   const typed = (a.find ?? "").trim(), fit = typed && choose ? fitting(a, typed, catalog.models.map((one) => `${one.name} ${one.id}`)) : undefined;
   const found = fit ? catalog.models.map((one) => [one, fit(`${one.name} ${one.id}`)]).filter(([, at]) => at).sort((x, y) => x[1].i - y[1].i).map(([one]) => one) : catalog.models;
   return h("div.setup", { key: "setup" }, drips(phone() ? S.wide : wide, deep, phone() ? sleepy.slice(12, 25) : sleepy, { shape: "drop", mood: choose ? "idle" : "sleep", size: 88, key: "drips" }), h("div.inner", { style: `padding-top: ${deep + 66}px` },
     h("h1", {}, choose ? "Pick a model" : "Bring a model"), h("p", {}, choose ? "Bloody is awake. This is what every new bot thinks with, and you can change it at any time." : "Bloody lives on your computer and sleeps until it has a model to think with. Every bot you add later can have its own."),
     choose ? [h("div.card.pad", {}, h("label.find", {}, icon("search", 16), h("input", { value: a.find ?? "", placeholder: `Search ${catalog.models.length} models`, "aria-label": "Search models", ref: phone() ? undefined : focused, oninput: (event) => { a.find = event.target.value; render(); }, onkeydown: (event) => { if (event.key === "Enter" && a.find?.trim()) { event.preventDefault(); chooseModel("every", catalog.choice, found[0]?.id ?? a.find.trim()); } } })), h("div.list", {}, found.map((one, i) => button({ key: one.id, class: `item strong ${i === 0 && a.find?.trim() ? "lit" : ""}`, onclick: () => chooseModel("every", catalog.choice, one.id) }, h("span.title.cut", {}, one.name), h("span.grow"), h("span.side", {}, one.context))), !found.length && button({ class: "item strong", onclick: () => chooseModel("every", catalog.choice, a.find.trim()) }, `Use the model ID “${a.find.trim()}”`))), word("Another provider or key", "undo", () => { a.change = true; render(); })]
-      : h("div.card.pad", {}, S.settings.providers.map((one) => one.id === a.provider ? h("div.opened", { key: one.id }, h("div.line-1", {}, h("b.grow", {}, providerTitle(one)), h("span", {}, a.busy ? "Asking for the models" : paid(one.id))), keyForm(one)) : button({ key: one.id, class: "choice", onclick: () => showProvider(one.id, true) }, h("b.grow", {}, providerTitle(one)), h("span.side", {}, paid(one.id)), icon("right", 14))))));
+      : h("div.card.pad", {}, S.settings.providers.map((one) => one === serviceOf(a) ? h("div.opened", { key: one.id }, h("div.line-1", {}, h("b.grow", {}, one.name), h("span", {}, a.busy ? "Asking for the models" : one.brief)), keyForm(one)) : button({ key: one.id, class: "choice", onclick: () => showProvider({ provider: one.id, base_url: one.base_url }, true) }, h("b.grow", {}, one.name), h("span.side", {}, one.brief), icon("right", 14))))));
 }
 
 function locked() {

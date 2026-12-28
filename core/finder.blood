@@ -8,24 +8,23 @@ pub struct Finder {
     pub name: str = "",
     /// What a rule names.
     pub site: str = "",
-    pub choice: Choice = Choice {},
+    pub service: Service = Service {},
     /// The models to try, the one for short jobs first. A Model cannot cross threads, so each search builds its own.
     pub models: Vec<str> = [],
     pub key: str = "",
 }
 
-/// Gemini has a search too, but Google wants its own suggestions shown with it, so those bots use Exa.
-priv fn finder_site(provider: str) -> str {
-    match provider { "openai" | "responses" => "openai.com", "anthropic" => "anthropic.com", _ => "" }
-}
+/// What a rule about the search of this service names, or "" if it has none. Gemini has one too, but Google wants its own
+/// suggestions shown with it, so those bots use Exa.
+priv fn finder_site(service: Service) -> str { service.about.search.clone() }
 
-/// Whether bots that take their model from this provider search through it.
-pub fn finds_itself(provider: str) -> bool { !finder_site(provider).is_empty() }
+/// Whether bots that take their model from this service search through it.
+pub fn finds_itself(service: Service) -> bool { !finder_site(service).is_empty() }
 
 /// Who looks things up for a bot, as a person reads it.
 pub fn finder_name(config: Config) -> str {
-    if finds_itself(config.provider) { if find_provider(config.provider) is .Some(provider) { return provider.name.clone() } }
-    SEARCH_NAME.clone()
+    let service = config.this()
+    if finds_itself(service) { service.name.clone() } else { SEARCH_NAME.clone() }
 }
 
 /// One line about what a bot may do on the web.
@@ -36,20 +35,20 @@ pub fn web_line(bot: Bot, config: Config, rules: Vec<Rule>) -> str {
 }
 
 /// What a rule about the searches of a bot names.
-priv fn searches_at(config: Config) -> str { if finds_itself(config.provider) { finder_site(config.provider) } else { SEARCH_SITE.clone() } }
+priv fn searches_at(config: Config) -> str { if finds_itself(config.this()) { finder_site(config.this()) } else { SEARCH_SITE.clone() } }
 
 /// Whether a rule about this site is about searches.
-pub fn is_search_site(site: str) -> bool { site == SEARCH_SITE || site == "openai.com" || site == "anthropic.com" }
+pub fn is_search_site(site: str) -> bool { site == SEARCH_SITE || described().any({ one => one.search == site && !site.is_empty() }) }
 
 priv fn finder_for(home: Home, config: Config) -> Finder needs { std.sys.Fs, std.sys.Env, Vault } {
-    if !finds_itself(config.provider) { return Finder {} }
-    // The search is a part of the newer API of OpenAI only.
-    let own = if config.provider == "openai" { Config { provider: "responses", ..config.clone() } } else { config.clone() }
+    if !finds_itself(config.this()) { return Finder {} }
+    // The search is a part of the newer API of OpenAI only, which has the same key.
+    let own = if config.this().about.keys_of.is_empty() { config.clone() } else { Config { provider: config.this().about.keys_of.clone(), ..config.clone() } }
     let key = own.key(home) catch { _ => return Finder {} }
     let names: Vec<str> = []
-    if small_config(config) is .Some(small) { if finder_site(small.provider) == finder_site(config.provider) { names.push(small.model.clone()) } }
+    if small_config(config) is .Some(small) { if small.this().key_name() == own.this().key_name() { names.push(small.model.clone()) } }
     if !names.contains(config.model) { names.push(config.model.clone()) }
-    Finder { name: finder_name(config), site: finder_site(config.provider), choice: config.choice(), models: names, key }
+    Finder { name: finder_name(config), site: finder_site(config.this()), service: own.this(), models: names, key }
 }
 
 /// Nothing of a search shows while it runs, but it ends when the person stops the turn.
@@ -62,7 +61,7 @@ priv const HITS: u64 = 8
 
 /// Asks the provider. It is paid for like every other call, so it counts like one.
 priv fn find_with(finder: Finder, id: str, query: str, goal: str) -> Vec<Paper> needs { genai.StreamTransport, genai.Observer, Front } fails { genai.Error } {
-    let model = genai.Model { provider: if finder.choice.provider == "anthropic" { .Anthropic } else { .Responses }, id: id.clone(), api_key: finder.key.clone() }
+    let model = finder.service.model(id, finder.key)
     let ask = "Search the web for: $query${if goal.is_empty() || goal == query { "" } else { "\nWhat it is for: $goal" }}\n\nSearch once, and a second time only if that finds nothing useful. Then write one block for each page that helps, $HITS at most, the best one first, and nothing before or after them:\n\nTitle: the title of the page\nURL: its whole address, as the search gave it\nText:\nWhat the page says about it, close to its own words, with the numbers and dates, in 120 words at most.\n---"
     let args = std.json.object()
     let tool = if model.provider is .Anthropic { args.push("maxUses", count_value(2)); genai.provider_tool("anthropic.web_search_20250305", "web_search", args.finish()) } else { genai.provider_tool("openai.web_search", "web_search", args.finish()) }
@@ -71,7 +70,7 @@ priv fn find_with(finder: Finder, id: str, query: str, goal: str) -> Vec<Paper> 
         // Without these defaults the library leaves out the sources.
         ..genai.Options.sdk()
     })?
-    Front.on_usage(finder.choice, model.id, said.input_tokens ?? 0, said.output_tokens ?? 0)
+    Front.on_usage(finder.service.choice, model.id, said.input_tokens ?? 0, said.output_tokens ?? 0)
     let known: Vec<(str, str)> = []
     for source in said.sources {
         let (address, title) = (bare_address(text_in(source, "url")), one_line(plain(text_in(source, "title")), 160))

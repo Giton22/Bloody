@@ -69,13 +69,16 @@ Leave out `.exe` on macOS and Linux. The requests to a model go through `curl`, 
 
 The first start asks for a provider and a key. In a terminal, run `bloody setup`. Later, the settings change both, and every bot can use a model of its own.
 
-| Provider | Variable read when no key is saved |
+| Provider | Variable that can hold the key |
 | --- | --- |
 | OpenCode Go, a subscription | `OPENCODE_API_KEY` |
 | OpenAI | `OPENAI_API_KEY` |
 | Anthropic | `ANTHROPIC_API_KEY` |
 | Gemini | `GEMINI_API_KEY` |
-| Your own server, such as Ollama, LM Studio or OpenRouter | |
+| OpenRouter | `OPENROUTER_API_KEY` |
+| Ollama, LM Studio, or any other server that speaks OpenAI's API | |
+
+A key in such a variable is used once you connect the provider, and not before. You can have as many servers of your own as you want, each with a name, and more than one account of the same provider. An address needs `https://`, except on your computer and in your home network. A key goes to the address that you gave it for and to no other one.
 
 For OpenCode Go, subscribe and make a key in the [OpenCode console](https://opencode.ai/console/go).
 

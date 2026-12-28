@@ -156,32 +156,42 @@ pub fn picked(answer: str, ids: Vec<str>) -> str {
 }
 
 priv fn setup(home: bloody.Home)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, Console, bloody.Vault } fails { Stop }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, Console, bloody.Vault } fails { Stop }
 {
     try {
         let config = bloody.Config.load(home) catch { bloody.ConfigError.NoModel => bloody.Config {}, e => fail Stop { message: e.explain() } }
-        let list = bloody.providers()
-        for i in 0..list.len() { say("${i + 1}  ${list[i].name}. ${list[i].note}\n") }
-        let provider = picked(question("\nProvider: ")?, [p.id.clone() for p in list])
-        let .Some(info) = bloody.find_provider(provider) else { fail Stop { message: "There is no provider $provider." } }
-        let choice = bloody.Choice { provider: info.id.clone() }
-        if info.id == "compatible" {
-            let address = question("Address [${config.base_url}]: ")?
-            choice.base_url = if address.is_empty() { config.base_url.clone() } else { address }
-            let wrong = bloody.address_problem(choice.base_url)
+        let list = config.services()
+        for one in bloody.providers() { if one.yours { list.push(config.service(bloody.Choice { provider: one.id.clone() })) } }
+        for i in 0..list.len() { say("${i + 1}  ${list[i].name}. ${list[i].about.note}\n") }
+        let picked_id = picked(question("\nProvider: ")?, [one.choice.provider.clone() for one in list])
+        let found_at = [one.clone() for one in list if one.choice.provider == picked_id]
+        if found_at.is_empty() { fail Stop { message: "There is no provider $picked_id." } }
+        let service = found_at[0].clone()
+        let about = service.about.clone()
+        let join = bloody.Joining { choice: service.choice.clone(), name: service.name.clone(), address: service.address.clone() }
+        if service.is_new(false) {
+            let usual = config.free_name(about.name)
+            let name = question("Name [$usual]: ")?
+            let address = question(if about.address.is_empty() { "Address: " } else { "Address [${about.address}]: " })?
+            join.name = if name.is_empty() { usual } else { name }
+            join.address = if address.is_empty() { about.address.clone() } else { address }
+            let wrong = bloody.address_problem(join.address)
             if !wrong.is_empty() { fail Stop { message: wrong } }
         }
-        let known = bloody.key_state(home, config, choice)?
-        if !info.keys_page.is_empty() { say("Get a key at ${info.keys_page}\n") }
-        let hint = if known.present() { "API key [keep the one you have]: " } else if info.id == "compatible" { "API key [none]: " } else { "API key: " }
+        let known = bloody.key_state(home, config, service.choice)?
+        if !about.keys_page.is_empty() { say("Get a key at ${about.keys_page}\n") }
+        let hint = if known.present() { "API key [keep the one you have]: " } else if about.free { "API key [none]: " } else { "API key: " }
         let typed = question(hint)?
-        let key = if typed.is_empty() { bloody.find_key(home, config, choice)? } else { typed.clone() }
-        if key.is_empty() && info.id != "compatible" { fail Stop { message: "${info.name} needs a key." } }
-        let found = provide { genai.Curl } { bloody.read_catalog(choice, key) }
+        join.key = typed.clone()
+        let (choice, unfit) = bloody.join_service(home, join)?
+        if !unfit.is_empty() { fail Stop { message: unfit } }
+        service = bloody.Config.load(home)?.service(choice)
+        let key = if typed.is_empty() { bloody.find_key(home, bloody.Config.load(home)?, choice)? } else { typed.clone() }
+        let found = provide { genai.Curl } { bloody.read_catalog(service, key) }
         // A key that does not work must not replace one that does.
         if !found.refused.is_empty() { fail Stop { message: found.refused.clone() } }
         if !typed.is_empty() {
-            let wrong = bloody.save_key(home, choice, typed)?
+            let wrong = bloody.save_key(home, service, typed)?
             if !wrong.is_empty() { fail Stop { message: wrong } }
         }
         if !found.problem.is_empty() { say("${found.problem}\n") }

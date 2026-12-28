@@ -111,6 +111,8 @@ export function configOf(bot) {
   return { model: bot.model || every.model, provider: bot.model ? bot.provider : every.provider, base_url: bot.model ? bot.base_url : every.base_url, approvals: bot.approvals || every.approvals, limits: bot.limits || every.limits };
 }
 export const sameChoice = (a, b) => a.provider === b.provider && (a.provider !== "compatible" || a.base_url === b.base_url);
+/** The name and the place of a service, which the page has from the start. */
+export const serviceName = (choice) => S.home?.services.find((one) => sameChoice(one.choice, choice)) ?? { name: choice.provider, here: false };
 export function modelName(choice, id) {
   for (const catalog of S.home?.catalogs ?? []) if (sameChoice(catalog.choice, choice)) for (const model of catalog.models) if (model.id === id) return model.name;
   return (id ?? "").split("/").pop();
@@ -319,8 +321,8 @@ export async function loadBot() { const { bot } = S.route; try { const page = aw
 export async function loadSettings() {
   try {
     S.settings = await call("/api/settings");
-    if (!S.account) showProvider(S.home?.config.provider ?? "opencode-go");
-    for (const one of S.settings.providers) if (one.key.saved || one.key.variable) wantModels({ provider: one.id, base_url: one.id === "compatible" ? S.home.config.base_url : "" });
+    if (!S.account) { const { model, provider, base_url } = S.home?.config ?? {}; showProvider(model ? { provider: provider === "openai" ? "responses" : provider, base_url: provider === "compatible" ? base_url : "" } : { provider: "opencode-go" }); }
+    for (const one of S.settings.providers) if (one.asks) wantModels({ provider: one.id, base_url: one.base_url });
     render();
   } catch (problem) { complain(problem.message); }
 }
@@ -336,7 +338,7 @@ export async function wantModels(choice, again) {
 /** Every provider with a key gets its list, so that a model is one click away. */
 export async function wantAllModels() {
   if (!S.settings) { try { S.settings = await call("/api/settings"); } catch { return; } }
-  for (const one of S.settings.providers) if (one.key.saved || one.key.variable || (one.id === "compatible" && S.home.config.provider === "compatible" && S.home.config.model)) wantModels({ provider: one.id, base_url: one.id === "compatible" ? S.home.config.base_url : "" });
+  for (const one of S.settings.providers) if (one.asks) wantModels({ provider: one.id, base_url: one.base_url });
 }
 
 let loading = false, missed = false;
@@ -1095,29 +1097,45 @@ export async function settleCheaper(bot, job, to, was) {
 }
 export async function deleteJob(job) { const { bot } = S.route; S.edit = undefined; await act("delete-job", { bot, job }); await loadBot(); tell("Job deleted", async () => { await act("save-job", { bot, job }); loadBot(); }); }
 
-export function showProvider(id, chosen) {
-  S.account = { chosen, provider: id, address: S.home?.config.base_url ?? "", key: "", problem: "", change: false, busy: false };
+/** What the page of the models shows about a service: one that is there, or one that a person could add. */
+export const serviceOf = (choice) => S.settings?.providers.find((one) => one.id === choice.provider && one.base_url === (choice.base_url ?? "")) ?? S.settings?.providers.find((one) => one.id === choice.provider);
+/** `another` is one more account of the same service. */
+export function showProvider(choice, chosen, another) {
+  const one = serviceOf(choice);
+  // What most people would type stands there already.
+  S.account = { chosen, another: Boolean(another), provider: choice.provider, base_url: one?.base_url ?? choice.base_url ?? "", name: one ? (one.added ? one.name : one.free_name) : "", address: one?.address ?? "", key: "", problem: "", change: false, busy: false };
   render();
 }
+const accountChoice = () => ({ provider: S.account.provider, base_url: S.account.base_url });
 export async function connect() {
-  const a = S.account, choice = { provider: a.provider, base_url: a.provider === "compatible" ? a.address.trim() : "" };
+  const a = S.account;
   a.busy = true; a.problem = ""; render();
   try {
-    await call("/api/do/connect", { ...choice, key: a.key });
+    const { id } = await call("/api/do/connect", { ...accountChoice(), text: a.name.trim(), path: a.address.trim(), key: a.key, again: a.another });
+    // From here on it is a service like the others, also if its key is wrong.
+    if (id !== a.provider) { a.provider = id; a.base_url = ""; }
+    a.another = false;
+    const choice = accountChoice();
     for (let i = 0; i < 100; i++) { await new Promise((done) => setTimeout(done, 250)); await loadHome(); if (!catalogOf(choice).loading) break; }
     a.problem = catalogOf(choice).refused || catalogOf(choice).problem;
-    a.change = true;
-    if (!a.problem) { a.key = ""; a.change = false; a.choice = choice; }
+    a.change = Boolean(a.problem);
+    if (!a.problem) a.key = "";
     await loadSettings();
   } catch (problem) { a.problem = problem.message; }
   a.busy = false;
   render();
 }
+/** Takes a service away, with its key. The ones that everybody has only lose the key. */
 export async function disconnect() {
+  const choice = accountChoice(), one = serviceOf(choice);
+  if (one.needed) { complain(one.needed); return; }
   if (S.sure !== "key") { S.sure = "key"; render(); return; }
   S.sure = "";
-  await act("disconnect", { provider: S.account.provider, base_url: S.account.address });
-  await loadHome(); await loadSettings(); showProvider(S.account.provider);
+  if (!(await act("disconnect", choice))) { render(); return; }
+  if (one.can_go) tell(`${one.name} is gone`);
+  S.account = undefined;
+  await loadHome(); await loadSettings();
+  if (!one.can_go) showProvider(choice);
 }
 /** Does something about the connection to GitHub: "gh" or "token" connects, "drop" ends it, "check" looks whether it works. */
 export async function tendHub(what) {
@@ -1200,7 +1218,7 @@ function closeTop() {
 export function back() {
   const menu = S.menu?.from;
   if (closeTop()) { /* one thing at a time */ }
-  else if (S.account?.change) S.account.change = false;
+  else if (S.account?.change || S.account?.another) Object.assign(S.account, { change: false, another: false, key: "", problem: "" });
   else if (S.route.page === "bot" || S.route.page === "settings" || S.route.page === "waiting") { history.length > 1 ? history.back() : fresh(); return true; }
   else if (S.talk?.asks.length) decide(S.talk.asks[0].id, "no");
   else if (S.redo) { cancelRedo(); return true; }

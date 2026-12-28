@@ -1,6 +1,6 @@
 // Menus, the search over everything, and the picker for a folder. On a phone they come up from the lower edge.
 import { ago, face, focused, folderName, h, icon, small } from "/kit.js";
-import { goMemory, dropGoal, goalOf, writeGoal, S, act, pauseAll, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, dropPlace, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, openSource, phone, readAs, remind, render, sameChoice, saveBot, saveRules, search, setPlace, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
+import { goMemory, dropGoal, goalOf, writeGoal, S, act, pauseAll, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, dropPlace, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, openSource, phone, readAs, remind, render, sameChoice, serviceName, saveBot, saveRules, search, setPlace, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
 import { askFirst } from "/firsts.js";
 import { toolItems, whoseItems } from "/servers.js";
 import { approvalsName, approvalsNote, name } from "/talk.js";
@@ -50,7 +50,6 @@ const take = (item) => { if (!item.stays) S.menu = undefined; item.act(); render
 
 // ---------- What the menus offer
 
-const providerName = (choice) => (choice.provider === "compatible" ? choice.base_url.replace(/^https?:\/\//, "") : S.settings?.providers.find((one) => one.id === choice.provider)?.name ?? { "opencode-go": "OpenCode Go", openai: "OpenAI", responses: "OpenAI", anthropic: "Anthropic", gemini: "Gemini" }[choice.provider] ?? choice.provider);
 const ready = () => (S.home?.catalogs ?? []).filter((one) => one.models.length);
 export const countModels = () => ready().reduce((all, one) => all + one.models.length, 0);
 
@@ -72,18 +71,21 @@ function modelItems({ whose, search: text }) {
   const [choice, model] = chosen(whose), query = text.trim(), list = [], every = S.home.config;
   if (!query && every.model) {
     if (whose === "bot" || whose === "draft") list.push({ title: "The same as new bots", side: modelName(every, every.model), on: !model, act: () => chooseModel(whose, {}, "") });
-    if (whose === "small") list.push({ title: "None", side: "Titles are the first line", on: !model, act: () => chooseModel(whose, {}, "") });
+    if (whose === "small") {
+      list.push({ title: "None", side: "Titles are the first line", on: !model, act: () => chooseModel(whose, {}, "") });
+      for (const from of ready()) { const { small, name } = serviceName(from.choice), one = from.models.find((other) => other.id === small); if (one) list.push({ group: "Small and quick", title: one.name, side: name, on: one.id === model && sameChoice(from.choice, choice), act: () => chooseModel(whose, from.choice, one.id) }); }
+    }
   }
   let exact = false, all = [];
   for (const from of ready()) {
-    const group = providerName(from.choice), here = from.models, mine = (one) => one.id === model && sameChoice(from.choice, choice);
+    const group = serviceName(from.choice).name, here = from.models, mine = (one) => one.id === model && sameChoice(from.choice, choice);
     exact ||= here.some((one) => one.id === query);
     // The one in use comes first, so that it is easy to find.
     for (const one of [...here.filter(mine), ...here.filter((other) => !mine(other))]) all.push({ found: `${one.name} ${one.id}`, group, title: one.name, side: one.context, on: mine(one), act: () => chooseModel(whose, from.choice, one.id) });
   }
   list.push(...(query ? best(S.menu, query, all) : all));
-  if (query && !exact && !/\s/.test(query)) for (const from of ready()) list.push({ group: "Use this ID", title: query, side: providerName(from.choice), act: () => chooseModel(whose, from.choice, query) });
-  if (whose === "bot" && ["talk", "home"].includes(S.route.page) && !query) list.push({ group: " ", icon: "globe", title: "Where this goes", side: /^http:..(127\.0\.0\.1|localhost)/.test(configOf(openBot()).provider === "compatible" ? configOf(openBot()).base_url : "") ? "This computer" : providerName(configOf(openBot())), stays: true, act: () => { S.menu = { ...S.menu, kind: "goes", at: -1 }; loadGoes(); } });
+  if (query && !exact && !/\s/.test(query)) for (const from of ready()) list.push({ group: "Use this ID", title: query, side: serviceName(from.choice).name, act: () => chooseModel(whose, from.choice, query) });
+  if (whose === "bot" && ["talk", "home"].includes(S.route.page) && !query) list.push({ group: " ", icon: "globe", title: "Where this goes", side: serviceName(configOf(openBot())).here ? "This computer" : serviceName(configOf(openBot())).name, stays: true, act: () => { S.menu = { ...S.menu, kind: "goes", at: -1 }; loadGoes(); } });
   list.push({ group: " ", icon: "gear", title: "Providers and keys", act: () => goSettings("models") });
   return list;
 }

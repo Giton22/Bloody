@@ -3,11 +3,13 @@ namespace bloody
 /// The contents of `config.json`. A key that a person saves is in `keys.json`, not here.
 @derive(std.Json, Eq)
 pub struct Config {
-    /// opencode-go, openai, responses, anthropic, gemini or compatible.
+    /// The ID of a service in services.blood, or of one in `own_services`.
     pub provider: str = "opencode-go",
     pub model: str = "",
-    /// Used by the compatible provider only.
+    /// Used by "compatible" only, which older versions had for a server of the person's own.
     pub base_url: str = "http://127.0.0.1:11434/v1",
+    /// The services that the person added.
+    pub own_services: Vec<OwnService> = [],
     /// The environment variable with the key. Leave it empty to use the provider's usual one.
     pub api_key_env: str = "",
     /// "ask" confirms commands and changes, "edits" only commands, "auto" nothing. A bot can have its own.
@@ -54,6 +56,7 @@ pub enum ConfigError {
     Unreadable { path: str },
     Invalid { path: str, field: str },
     UnknownProvider { name: str },
+    BadAddress { why: str },
     UnknownApprovals { value: str },
     NoModel,
     NoKey { name: str },
@@ -64,7 +67,8 @@ pub fn ConfigError.explain(e: ConfigError) -> str {
     match e {
         .Unreadable(path) => "Could not read $path.",
         .Invalid { path, field } => "$path is not valid JSON for a config. Check `$field`.",
-        .UnknownProvider(name) => "Unknown provider `$name`. Use opencode-go, openai, responses, anthropic, gemini or compatible.",
+        .UnknownProvider(name) => if name.starts_with(ADDED) { "The server that this model comes from is gone. Pick another model." } else { "Unknown provider `$name`. Use ${std.text.join([one.id.clone() for one in described()], ", ")}." },
+        .BadAddress(why) => why.clone(),
         .UnknownApprovals(value) => "Unknown approvals setting `$value`. Use ask, edits or auto.",
         .NoModel => "No model is chosen yet.",
         .NoKey(name) => "There is no API key for $name yet.",
@@ -105,22 +109,16 @@ pub fn Config.key(config: Config, home: Home) -> str needs { std.sys.Fs, std.sys
     let _ = config.model_with_key("")?
     if config.model.is_empty() { fail .NoModel }
     let key = find_key(home, config, config.choice()) catch { std.sys.IoError { path, .. } => fail .Unreadable(path.clone()) }
-    if key.is_empty() && (config.provider != "compatible" || !config.api_key_env.is_empty()) {
-        fail .NoKey(if find_provider(config.provider) is .Some(provider) { provider.name.clone() } else { "the provider" })
-    }
+    let service = config.this()
+    if key.is_empty() && (!service.about.free || !config.api_key_env.is_empty()) { fail .NoKey(service.name.clone()) }
     key
 }
 
 /// A Model cannot cross threads, so each worker builds its own.
 pub fn Config.model_with_key(config: Config, key: str) -> genai.Model fails { ConfigError } {
-    let provider: genai.Provider = match config.provider {
-        "opencode-go" => .Compatible("$GO/openai/v1"),
-        "openai" => .OpenAI,
-        "responses" => .Responses,
-        "anthropic" => .Anthropic,
-        "gemini" => .Gemini,
-        "compatible" => .Compatible(config.base_url.clone()),
-        _ => fail .UnknownProvider(config.provider.clone()),
-    }
-    genai.Model { provider: move provider, id: config.model.clone(), api_key: key.clone() }
+    let service = config.this()
+    if !service.known() { fail .UnknownProvider(config.provider.clone()) }
+    let wrong = address_problem(service.address)
+    if !wrong.is_empty() { fail .BadAddress(wrong) }
+    service.model(config.model, key)
 }

@@ -144,7 +144,8 @@ pub fn run_streaming(home: Home, config: Config, model: genai.Model, turn: Turn)
     needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Front, Board, Vault }
     fails { genai.Error, CallFailed, std.sys.IoError }
 {
-    provide { Relay(""), BoardOthers(home.clone()) } { provide { genai.StreamCurl } { run_with(home, config, model, turn)? } }
+    let (from, to) = config.this().road()
+    provide { Relay(""), BoardOthers(home.clone()) } { provide { genai.StreamCurl } { provide { Road(from, to) } { run_with(home, config, model, turn)? } } }
 }
 
 /// Larger pictures are refused by some providers.
@@ -201,7 +202,7 @@ priv fn add_pictures(home: Home, entries: Vec<Entry>, mut messages: Vec<genai.Me
 
 priv fn agent_options(home: Home, config: Config, session: str, system: str, others: bool, desk: Desk) -> genai.AgentOptions {
     let linked = desk.linked.view_of()
-    let compatible = config.provider == OPENCODE_GO || config.provider == "compatible"
+    let service = config.this()
     let all_tools = desk_tools(desk, others)
     let options = genai.Options {
         system: system.clone(),
@@ -210,8 +211,8 @@ priv fn agent_options(home: Home, config: Config, session: str, system: str, oth
         max_retries: 2,
         allow_empty: true,
         // This also makes the library keep what a model thinks, and send it back between steps.
-        stream_retries: if compatible { .Some(0) } else { .None },
-        headers: provider_headers(config.provider, session),
+        stream_retries: if service.about.thoughts { .Some(0) } else { .None },
+        headers: service.headers(session),
         // Models that think can take minutes.
         timeouts: genai.Timeouts { total_ms: 900000, first_chunk_ms: 180000, idle_ms: 120000 },
     }
@@ -227,7 +228,7 @@ priv fn reins_of(home: Home, config: Config) -> Reins needs { std.sys.Fs, std.sy
 }
 
 /// Who gets the conversation, or "" for a model on this computer.
-priv fn leaves_for(config: Config) -> str { let choice = config.choice(); if choice.is_here() { "" } else { choice.place() } }
+priv fn leaves_for(config: Config) -> str { let service = config.this(); if service.is_here() { "" } else { service.place() } }
 
 /// What is different while nobody is there to say yes.
 priv fn alone_words(desk: Desk) -> str {
@@ -245,7 +246,7 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
         folder: turn.workspace.clone(), by_itself: turn.by_itself, trial: turn.trial.clone()
     }
     append_entries(home, turn.session, [asked.clone()])?
-    let compatible = model.provider is .Compatible { .. }
+    let thoughts = config.this().about.thoughts
     let whole = make_room(home, config, model, turn.session)?
     let given: Vec<str> = []
     for entry in whole { for file in entry.files { given.push(file.path.clone()) } }
@@ -265,7 +266,7 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
         unclear: !unclear_in(whole).is_empty()
     }
     let entries = sift_entries(desk, unfolded(whole, config.history_chars), asked.at_ms)
-    let history = to_messages(entries, compatible)
+    let history = to_messages(entries, thoughts)
     add_pictures(home, entries, mut history, desk.blind)
     if turn.by_itself {
         let time = std.time.format_time(local_now().time)[0..5].clone()
@@ -348,7 +349,8 @@ priv fn help_once(home: Home, desk: Desk, id: str, errand: Errand) -> str
         let ask: Vec<genai.Message> = [genai.Message { role: .User, text: sift_all(inner, errand.task, "the task for ${bot.name}", true) }]
         let options = agent_options(home, config, desk.session, sift_all(inner, system, "your notes and instructions", false), false, inner)
         defer drop_drawn(inner.base, Front.to_show(inner.branch))
-        let run = provide { Relay(id.clone()), NoOthers } { provide { genai.StreamCurl, DeskTools(inner), Watch(inner.clone(), config.clone()) } { genai.stream_agent(model, ask, options)? } }
+        let (from, to) = config.this().road()
+        let run = provide { Relay(id.clone()), NoOthers } { provide { genai.StreamCurl } { provide { Road(from, to) } { provide { DeskTools(inner), Watch(inner.clone(), config.clone()) } { genai.stream_agent(model, ask, options)? } } } }
         check_run(run)?
         answer_in(run)
     } catch {
@@ -382,7 +384,7 @@ pub fn think_title(home: Home, asked: str, answered: str) -> str needs { std.sys
     let prompt = "Name this conversation in 2 to 6 plain words, like the subject of a mail. Answer with the name only, without quotes or a period, in the language of the person.\n\nPerson: ${one_line(cover(asked, own), 1500)}\n\nAnswer: ${one_line(cover(answered, own), 1500)}"
     let said = try {
         let model = config.model(home)?
-        provide { genai.Curl } { genai.chat(model, [genai.Message { role: .User, text: prompt }], genai.Options { max_tokens: 2000, headers: provider_headers(config.provider, "titles") })?.text }
+        ask_once(config.this(), model, [genai.Message { role: .User, text: prompt }], 2000)?
     } catch { _ => "" }
     let name = one_line(plain(said), 60)
     if name.starts_with("\"") && name.ends_with("\"") && name.len() > 2 { name[1..name.len() - 1].clone() } else { name }

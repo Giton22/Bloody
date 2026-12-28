@@ -62,12 +62,17 @@
 
 ## Models and keys
 
-- `core/providers.blood` lists the providers and keeps the keys. `core/catalog.blood` reads a provider's models and usage and checks the key.
-- A saved key comes before the environment variable. For another server the key belongs to its address, so it never goes to a different one.
-- `core/vault.blood` gives the keys to the Credential Manager of Windows, and `keys.json` then only says so. A key leaves the file only after it was read back. The names there have the folder of the home in them. Every program that you start for a test needs `BLOODY_KEYS=file`, or it leaves entries behind. Only `main` can provide `Vault.Windows`, tests use `Vault.File`.
+- `core/services.blood` has a description for each provider, in the form that a file could have. It says what is there and never what it may do. No other code asks for a provider by its name: ask its description through `config.service(choice)`. What a description cannot say goes through a reader in the core that it names, such as the one for the usage of OpenCode Go, and every description could name it.
+- What a person adds is in `own_services` of the config: a server of their own or a second account. Its ID stays the same for as long as it is there, and its address is a part of the name of its key, so another address never gets the key. A `Choice` with "compatible" and an address is how older versions wrote down their one server, and it goes on working.
+- `near_of` is the only place that says whether a model runs on this computer, from the host that `http.parse_url` finds. The check for keys is off for such a model, so never decide it from the beginning of a text, and never let a description say it. Without https an address has to be there or in the home network, and a person has to have typed it.
+- `Road` and `Lane` send a request to the address of the service, since the library has fixed ones for three of its four ways to speak. They refuse a request that was meant for another address.
+- Bloody asks a service by itself only if `asks_itself` says so. A key that lies in the environment is no reason to call anybody.
+- `core/providers.blood` keeps the keys. `core/catalog.blood` reads the models and the usage and checks the key.
+- A saved key comes before the environment variable.
+- `core/vault.blood` gives the keys to the Credential Manager of Windows, and `keys.json` then only says so. A key leaves the file only after it was read back. The names there have the folder of the home in them. Every program that you start for a test needs `BLOODY_KEYS=file`, or it leaves entries behind. Take away every `*_API_KEY` too, since the keys in your environment are real. Only `main` can provide `Vault.Windows`, tests use `Vault.File`.
 - Never send a key to a front end. `KeyState` holds its last four characters at most.
 - `work` reads the settings and the key for each turn, so a change needs no restart.
-- OpenCode Go refuses a request without `x-opencode-session`. `provider_headers` adds it.
+- OpenCode Go refuses a request without `x-opencode-session`. Its description has it. `free_header` keeps a description from setting the header of the key, the host or the connection.
 - `stream_retries` in `core/turn.blood` is set because genai-blood keeps a model's thoughts only then. DeepSeek and others refuse a conversation whose thoughts are missing.
 
 ## The window

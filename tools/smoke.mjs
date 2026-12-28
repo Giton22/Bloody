@@ -15,6 +15,8 @@ const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 writeFileSync(join(home, "config.json"), JSON.stringify({ port }));
 
 const model = spawn(process.execPath, [join(root, "tools/fake-model.mjs"), String(port + 1)], { stdio: "ignore" });
+// Keys that lie around on this computer belong to somebody.
+for (const name of Object.keys(process.env)) if (/_API_KEY$/.test(name)) delete process.env[name];
 let gateway, printed;
 function begin() {
   printed = "";
@@ -68,7 +70,15 @@ try {
   await listed((c) => /refused this key/.test(c.refused));
   await order("connect", { ...server, key: "sk-secret-0042" });
   assert((await listed((c) => c.models.length)).models.some((m) => m.id === "fake"));
+  // A server with a name of its own, whose key is not the one of the same address above.
+  const own = (await order("connect", { provider: "compatible", text: "Second", path: server.base_url, key: "sk-secret-0043" })).id;
+  await until("the models of the second server", async () => (await get("home")).catalogs.find((c) => c.choice.provider === own && c.models.length));
+  await order("choose-model", { provider: own, model: "fake" });
+  assert.equal((await get("home")).services.find((one) => one.choice.provider === own).name, "Second");
+  assert.equal((await call("/api/do/disconnect", { provider: own })).status, 400);
   await order("choose-model", { ...server, model: "thinking" });
+  await order("disconnect", { provider: own });
+  assert(!(await get("settings")).providers.some((one) => one.id === own));
   const thinker = await send("run: echo thought");
   await order("decide", { session: thinker, number: (await asked(thinker)).id, choice: "once" });
   assert.equal(last(await idle(thinker)).error, "");
