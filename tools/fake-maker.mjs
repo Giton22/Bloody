@@ -43,8 +43,9 @@ const note = (what) => appendFileSync(join(folder, "log.txt"), `${who} ${process
 const say = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const again = () => Math.floor(Date.now() / 1000) + Number(/^limit (\d+)/.exec(mode())?.[1] ?? 5400);
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
-const paid = Object.keys(process.env).filter((name) => /^(ANTHROPIC|OPENAI|CODEX_API|CLAUDE_CODE|GEMINI|GOOGLE)/.test(name));
-note(`starts ${args.join(" ").slice(0, 60)}${paid.length ? ` with ${paid.join(" ")}` : ""}`);
+const named = ["CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_DISABLE_ARTIFACT"];
+const paid = Object.keys(process.env).filter((name) => /^(ANTHROPIC|OPENAI|CODEX_API|CLAUDE_CODE|GEMINI|GOOGLE)/.test(name) && !named.includes(name));
+note(`starts ${who === "claude" ? `for ${process.env.CLAUDE_CODE_ENTRYPOINT ?? "nobody"} ` : ""}${args.join(" ").slice(0, 60)}${paid.length ? ` with ${paid.join(" ")}` : ""}`);
 
 if (args[0] === "auth" && args[1] === "status") {
   const how = { out: { loggedIn: false, authMethod: "none", apiProvider: "firstParty" }, key: { loggedIn: true, authMethod: "api_key", apiProvider: "firstParty" } }[mode()];
@@ -160,7 +161,7 @@ if (who === "claude") {
     if (one.type === "control_request") {
       const reply = (response) => say({ type: "control_response", response: { subtype: "success", request_id: one.request_id, response } });
       if (one.request.subtype === "interrupt") { stopped = true; return reply({}); }
-      const account = { out: {}, key: { apiProvider: "firstParty", apiKeySource: "ANTHROPIC_API_KEY" } }[mode()] ?? { email: "anna@example.com", subscriptionType: "Claude Max", apiProvider: "firstParty" };
+      const account = { out: { tokenSource: "none", apiProvider: "firstParty" }, key: { tokenSource: "none", apiKeySource: "ANTHROPIC_API_KEY", apiProvider: "firstParty" } }[mode()] ?? { email: "anna@example.com", subscriptionType: "Claude Max", apiProvider: "firstParty" };
       return reply({ commands: [], models: [{ value: "default", displayName: "Default (recommended)" }, { value: "opus", displayName: "Opus" }, { value: "sonnet", displayName: "Sonnet" }, { value: "haiku", displayName: "Haiku" }], account });
     }
     if (one.type !== "user") return;
@@ -314,14 +315,15 @@ if (who === "agy") {
     const reply = (result) => say({ jsonrpc: "2.0", id: one.id, result });
     const refuse = (error) => say({ jsonrpc: "2.0", id: one.id, error });
     const p = one.params;
-    if (one.method === "initialize") return reply({ protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } }, authMethods: [] });
+    if (one.method === "initialize") return reply({ protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} }, _meta: { antigravity: { systemPrompt: { append: true } } } }, authMethods: [] });
     if (mode() === "out") return refuse({ code: -32000, message: "Authentication required" });
     if (one.method === "session/new" || one.method === "session/resume") {
       const all = sessions();
       if (p.sessionId && !all[p.sessionId]) return refuse({ code: -32002, message: "Session not found" });
       session = p.sessionId ?? `session-${process.pid}`; cwd = p.cwd; servers = p.mcpServers;
       all[session] ??= []; writeFileSync(kept, JSON.stringify(all));
-      note(`${one.method} in ${cwd}`);
+      const told = p._meta?.antigravity?.systemPrompt?.append;
+      note(`${one.method} in ${cwd}${told ? ` with instructions ${told.replaceAll("\n", " | ").slice(0, 300)}` : ""}`);
       return reply(state());
     }
     if (one.method === "session/set_model") { note(`model ${p.modelId}`); return /^(gemini|claude)-/.test(p.modelId) ? reply({}) : refuse({ code: -32602, message: "Unknown model" }); }

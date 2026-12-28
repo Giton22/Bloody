@@ -11,10 +11,19 @@ namespace bloody
 priv const ANNEX_WORD: str = "agents"
 priv const REACH_WORD: str = "reach-agents"
 priv const SIGN_WORD: str = "sign-in"
+priv const AS_IT_IS: str = "as-it-is"
+/// What Claude Code takes to sign in at the Console, where each use is paid.
+priv const CONSOLE_WORD: str = "--console"
+/// A key of the person's own for Claude Code, if they gave one to the other container.
+priv const ANNEX_KEY: str = "ANTHROPIC_API_KEY"
 
 /// The first line from Bloody. `wants` is "look", "add", "sign-in" or "run". Nothing in it is a command.
 @derive(std.Json, Eq)
-priv struct AnnexAsk { wants: str = "", id: str = "", model: str = "", words: str = "" }
+priv struct AnnexAsk {
+    wants: str = "", id: str = "", model: str = "", words: str = ""
+    /// The person said that the program may pay however it is set up there.
+    as_it_is: bool = false,
+}
 
 /// How many talks and questions there are at once.
 priv const ANNEX_SEATS: u64 = 16
@@ -44,7 +53,7 @@ pub fn annex_asked() -> bool needs { std.sys.Env } {
 pub fn serve_annex() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Poll, std.tasks.Tasks } {
     let args = std.os.args()
     if args[0] == REACH_WORD { return reach_through(args) }
-    if args[0] == SIGN_WORD { return sign_in_here(if args.len() > 1 { args[1].clone() } else { "" }) }
+    if args[0] == SIGN_WORD { return sign_in_here(args.slice(1, args.len())) }
     keep_annex()
 }
 
@@ -55,7 +64,7 @@ priv fn annex_start(home: Home, ask: Asking, key: str, id: str) -> TalkStart nee
     let words = "${talks_dir(home)}/${std.enc.hex_32(std.hash.blake3(std.bytes.of_str(id)))[0..16]}.md"
     std.sys.Fs.make_dir_all(talks_dir(home))?
     std.sys.write_text(words, ask.system)?
-    TalkStart { id: id.clone(), key: key.clone(), program: std.sys.Process.self_path() ?? "", args: [REACH_WORD.clone(), "run", ask.maker.id.clone(), ask.model.clone(), words.clone()], cwd: home.root.clone(), files: [words] }
+    TalkStart { id: id.clone(), key: key.clone(), program: std.sys.Process.self_path() ?? "", args: [REACH_WORD.clone(), "run", ask.maker.id.clone(), ask.model.clone(), words.clone(), if ask.as_it_is { AS_IT_IS.clone() } else { "" }], cwd: home.root.clone(), files: [words] }
 }
 
 /// Asks the other container for something that it answers at once, and how the program stands after that.
@@ -82,7 +91,7 @@ pub fn tend_annex(home: Home, id: str, wants: str) -> str needs { std.sys.Env, s
 /// what they are: "o" is for the output, "e" is for the last words.
 priv fn reach_through(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Poll } {
     if args.len() < 3 { return 2 }
-    let ask = AnnexAsk { wants: args[1].clone(), id: args[2].clone(), model: if args.len() > 3 { args[3].clone() } else { "" }, words: if args.len() > 4 { read_or_empty(args[4]) ?? "" } else { "" } }
+    let ask = AnnexAsk { wants: args[1].clone(), id: args[2].clone(), model: if args.len() > 3 { args[3].clone() } else { "" }, words: if args.len() > 4 { read_or_empty(args[4]) ?? "" } else { "" }, as_it_is: args.len() > 5 && args[5] == AS_IT_IS }
     let line = std.sys.Unix.connect(annex_door(annex_folder())) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("$ANNEX_GONE"); return 1 } }
     defer std.sys.Net.close_quiet(move line)
     let failed = false
@@ -128,6 +137,7 @@ fn annex_row(row: PlanRow, maker: Maker, now: SignedIn) -> PlanRow {
     if !now.doing.is_empty() { return PlanRow { note: "$runs. ${now.doing}", act: "", button: "", ..out } }
     if !now.code.is_empty() { return PlanRow { note: "$runs. It waits for you", act: "", button: "", link: now.link.clone(), code: now.code.clone(), code_ends_ms: now.code_ends_ms, ..out } }
     let out = PlanRow { trouble: now.trouble.clone(), ..out }
+    if now.state == "other" && maker.engine is .Claude { return out }
     match now.state {
         "missing" => PlanRow { note: "$runs, which is not on this server yet", act: "add", button: "Add ${maker.runs}", ..out },
         "out" | "other" | "wrong" => PlanRow {
@@ -180,17 +190,27 @@ layer Annex.Memory: Annex needs { std.sys.Clock } {
     fn saw(now: SignedIn) { let at = std.sys.Clock.wall().ns; state.with { mut s => s.seen.insert(now.id.clone(), (at, now.clone())) } }
 }
 
-/// What a program there sees around it: where its own things are, and nothing that could change who pays.
-priv fn annex_env(root: str, maker: Maker) -> Vec<str> needs { std.sys.Env } {
+/// The key that the person gave to the other container for this program, or "".
+priv fn annex_key(maker: Maker) -> str needs { std.sys.Env } { if maker.engine is .Claude { std.sys.Env.var_non_empty(ANNEX_KEY) ?? "" } else { "" } }
+
+/// Whether that key pays: only once the person said that the program may pay as it is set up, and never in the place of a
+/// plan that it is signed in with, because then the page says that the plan pays.
+priv fn key_pays(maker: Maker, as_it_is: bool, state: str) -> bool needs { std.sys.Env } { as_it_is && state != "ready" && !annex_key(maker).is_empty() }
+
+/// What a program there sees around it: where its own things are, and nothing that could change who pays, but for the key of
+/// the person if it is `with_key`.
+priv fn annex_env(root: str, maker: Maker, with_key: bool) -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = ["HOME=$root", "PATH=$root/bin:/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", "DISABLE_AUTOUPDATER=1", "${maker.keeps}=$root/${maker.file}"]
     for name in ["TERM", "TZ", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR"] { if std.sys.Env.var_non_empty(name) is .Some(value) { env.push("$name=$value") } }
+    for one in maker.says { env.push("${one.0}=${one.1}") }
+    if with_key { let key = annex_key(maker); if !key.is_empty() { env.push("$ANNEX_KEY=$key") } }
     env
 }
 
-priv fn annex_command(root: str, maker: Maker, args: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+priv fn annex_command(root: str, maker: Maker, args: Vec<str>, with_key: bool = false) -> std.sys.Command needs { std.sys.Env } {
     let cmd = std.sys.command("$root/bin/${maker.file}")
     cmd.args = args.clone()
-    cmd.env = .Some(annex_env(root, maker))
+    cmd.env = .Some(annex_env(root, maker, with_key))
     cmd.cwd = "$root/work"
     cmd
 }
@@ -204,17 +224,27 @@ priv fn annex_root() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.Io
     root
 }
 
+/// What to tell a program so that it signs in as the person `asked`, or nothing if this is another one or cannot do that.
+priv fn sign_in_words(maker: Maker, asked: Vec<str>) -> Vec<str> {
+    if asked.is_empty() || asked[0] != maker.file || asked.len() > 2 { return [] }
+    let words = if maker.engine is .Codex { ["login", "--device-auth"] } else { maker.sign_in.clone() }
+    if asked.len() == 2 { if asked[1] != CONSOLE_WORD || !(maker.engine is .Claude) { return [] }; words.push(CONSOLE_WORD.clone()) }
+    words
+}
+
 /// Signs in with the program itself, in the terminal of the person. What is typed there goes to nobody else.
-priv fn sign_in_here(name: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+priv fn sign_in_here(asked: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let root = annex_root() ?? ""
+    let name = if asked.is_empty() { "" } else { asked[0].clone() }
     for maker in annex_makers() {
-        if maker.file != name { continue }
+        let how = sign_in_words(maker, asked)
+        if how.is_empty() { continue }
         if root.is_empty() || !(std.sys.Fs.exists("$root/bin/$name") ?? false) { std.sys.Stdio.eprintln("${maker.runs} is not here. Add it in Bloody first, under Settings, Models. If it is there already, this is the wrong container: take the one named bloody-agents."); return 1 }
-        let cmd = annex_command(root, maker, if maker.engine is .Codex { ["login", "--device-auth"] } else { maker.sign_in.clone() })
+        let cmd = annex_command(root, maker, how)
         let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, ..std.sys.SpawnOptions.piped() }) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("${maker.runs} did not start."); return 1 } }
         return match child.wait() ?? .Unknown { .Code { code } => code, _ => 1 }
     }
-    std.sys.Stdio.eprintln("Usage: bloody-gateway sign-in claude\n       bloody-gateway sign-in codex")
+    std.sys.Stdio.eprintln("Usage: bloody-gateway sign-in claude\n       bloody-gateway sign-in claude $CONSOLE_WORD\n       bloody-gateway sign-in codex")
     2
 }
 
@@ -281,6 +311,8 @@ priv fn annex_look(root: str, maker: Maker) -> SignedIn needs { std.sys.Fs, std.
     let done = std.sys.run_bytes(cmd, 100000) catch { std.sys.IoError { .. } => return SignedIn { state: "wrong", version, ..now } }
     let said = "${std.text.from_utf8_lossy(done.stdout)}\n${std.text.from_utf8_lossy(done.stderr)}"
     let (state, plan) = if maker.engine is .Claude { claude_says(said) } else { codex_says(said) }
+    // It was asked without the key, so a plan counts first.
+    if state == "out" && !annex_key(maker).is_empty() { state = "other" }
     let trouble = if state == "ready" && now.trouble == SIGN_FAILED { "" } else { now.trouble.clone() }
     let one = SignedIn { state, plan, version, trouble, ..now.clone() }
     // Nothing is kept if something began in between.
@@ -289,8 +321,8 @@ priv fn annex_look(root: str, maker: Maker) -> SignedIn needs { std.sys.Fs, std.
 }
 
 /// Runs the program and carries lines until one side ends. What it gets to start with is put together here, so that Bloody
-/// can only choose the model and the words.
-priv fn annex_talk(root: str, maker: Maker, ask: AnnexAsk, line: std.os.Fd, mut heard: std.bytes.Bytes, seat: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+/// can only choose the model and the words, and say that the person lets it pay as it is set up.
+priv fn annex_talk(root: str, maker: Maker, ask: AnnexAsk, line: std.os.Fd, mut heard: std.bytes.Bytes, seat: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, Annex } fails { std.sys.IoError } {
     let (words, tools) = ("$root/talks/$seat.md", "$root/talks/tools.json")
     let args = codex_args()
     if maker.engine is .Claude {
@@ -299,7 +331,9 @@ priv fn annex_talk(root: str, maker: Maker, ask: AnnexAsk, line: std.os.Fd, mut 
         args = claude_args(ask.model, words, tools)
     }
     defer { let _ = try std.sys.Fs.remove(words) }
-    let child = std.sys.spawn_io(annex_command(root, maker, args), std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => { say_there(line, "e", "It did not start")?; return } }
+    // It is asked only if there is a key that could pay.
+    let with_key = key_pays(maker, ask.as_it_is, "") && key_pays(maker, true, annex_look(root, maker).state)
+    let child = std.sys.spawn_io(annex_command(root, maker, args, with_key), std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => { say_there(line, "e", "It did not start")?; return } }
     let pipe = Piped { child: move child, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), current: "", why: "", changed: false, ended: false }
     let why = carry_talk(line, mut heard, mut pipe) catch { std.sys.IoError { .. } => "" }
     let Piped { child, .. } = move pipe

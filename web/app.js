@@ -403,7 +403,7 @@ export async function tendPlan(plan, what = plan.act) {
   if (what === "key") { showProvider(plan.choice, true); return; }
   if (what === "pick") { showProvider(plan.choice, true); wantModels(plan.choice); return; }
   // What the other container of a server needs from the person stands in the row.
-  if (what === "how") { S.how = S.how === plan.id ? "" : plan.id; render(); for (let i = 0; i < 200 && S.how === plan.id && (S.route.page === "settings" || !hasModel()) && planOf(plan.id)?.state !== "ready"; i++) { await new Promise((done) => setTimeout(done, 3000)); await checkPlans(); } return; }
+  if (what === "how") { S.how = S.how === plan.id ? "" : plan.id; render(); for (let i = 0; i < 200 && S.how === plan.id && (S.route.page === "settings" || !hasModel()) && !["ready", "other"].includes(planOf(plan.id)?.state); i++) { await new Promise((done) => setTimeout(done, 3000)); await checkPlans(); } return; }
   const done = await act("plan", { text: plan.id, choice: what });
   if (!done) return;
   if (what === "chat") { await loadHome(); goBot(done.id); return; }

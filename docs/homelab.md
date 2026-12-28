@@ -121,6 +121,8 @@ If you have a plan at Claude or ChatGPT, the bots on your server can use it. Tha
    - **Claude Code:** open the shell of `bloody-agents` and type `bloody-gateway sign-in claude`. With Docker it is `docker compose exec agents bloody-gateway sign-in claude`. It shows an address. Sign in there and paste the code that you get back into that shell, never into Bloody.
 3. Press "Use it", then pick one of its models for a bot.
 
+Claude Code also works there without a plan, and then you pay for each use. Put `--console` behind the line above to sign in at the Anthropic Console, or give `bloody-agents` a key of your own as `ANTHROPIC_API_KEY` under `environment`. The button then says "Use it as it is set up", and nothing is paid that way before you press it. If there is a plan too, the row shows the plan and the key stays away from it.
+
 What each plan costs beyond its limits and which work may use it is the same as on your PC, and a job on a plan asks you once. The folder `agents` holds the sign-ins, so treat it like a password. To sign out, delete `agents/claude` or `agents/codex` and end the session on the page of Claude or ChatGPT.
 
 Without this container: take the part `agents` and the lines with `meet` out of the file.

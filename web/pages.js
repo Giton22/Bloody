@@ -224,7 +224,7 @@ function beside(one) {
 
 /** A sign-in on a server: a page and a code for any device, or what to type in the other container. */
 const codeCard = (one) => h("div.sign-on", {}, h("p", {}, "Open this page on any device, sign in and type the code. ", h("a", { href: one.link, target: "_blank", rel: "noopener noreferrer" }, one.link.replace("https://", ""))), h("div.to-type", {}, h("b", {}, one.code), word("Copy", "copy", () => copyText(one.code)), h("span.grow"), h("span", {}, `Good until ${new Date(one.code_ends_ms).toTimeString().slice(0, 5)}`)), h("p.hint", {}, "If ChatGPT says that codes are off, allow them there under Settings, Security first. Type a code only that you asked for yourself."));
-const howCard = (one) => h("div.sign-on", {}, h("p", {}, "Open the shell of the container bloody-agents on your server and type this:"), h("div.to-type", {}, h("b.command.grow", {}, one.command), word("Copy", "copy", () => copyText(one.command))), h("p.hint", {}, `It shows an address. Sign in there and paste the code that you get back into that shell, never into Bloody. This page notices when you are done.`));
+const howCard = (one) => h("div.sign-on", {}, h("p", {}, "Open the shell of the container bloody-agents on your server and type this:"), h("div.to-type", {}, h("b.command.grow", {}, one.command), word("Copy", "copy", () => copyText(one.command))), h("p.hint", {}, `It shows an address. Sign in there and paste the code that you get back into that shell, never into Bloody. This page notices when you are done. To pay for each use at the Anthropic Console in the place of a plan, put --console behind it.`));
 
 /** What people pay for anyway, through the programs of the makers. */
 function plansCard() {

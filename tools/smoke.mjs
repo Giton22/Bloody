@@ -208,6 +208,10 @@ try {
     const refused = last(await idle(await send("hi", { provider, model })));
     assert.deepEqual([refused.state, refused.answer_text], ["failed", ""], "a program with more tools than ours hears nothing");
   }
+  writeFileSync(join(makers, "claude.txt"), "out");
+  assert.match(last(await idle(await send("hi", { provider: "claude-plan", model: "opus" }))).error, /Nobody is signed in to Claude Code/);
+  const starts = readFileSync(join(makers, "log.txt"), "utf8").split("\n").filter((one) => /^claude \d+ starts/.test(one));
+  assert(starts.length && starts.every((one) => one.includes(" starts for bloody ") && !one.includes(" with ")), "Claude Code hears who starts it, and nothing that could change who pays");
   console.log("ok  a plan answers through the program of its maker, with the tools of Bloody only");
 
   const agent = (await order("plan", { text: "google", choice: "chat" })).id;
@@ -239,6 +243,14 @@ try {
   const late = spawnSync(program, ["carry-tools", box], { input: `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "search_notes", arguments: { query: "rent" } } })}\n`, encoding: "utf8", timeout: 20000 });
   assert.deepEqual([JSON.parse(late.stdout).result.isError, late.status], [true, 0]);
   rmSync(box, { recursive: true, force: true });
+  // It has no instructions of ours in its own chats. A task from another bot comes with some, in the place that it has for them.
+  assert.doesNotMatch(gave, /with instructions/);
+  // The folder is its own already, so nobody is asked.
+  const handed = await send("ask: Antigravity read: a.txt", { folder: work });
+  await idle(handed);
+  const told = readFileSync(join(makers, "log.txt"), "utf8").slice(gave.length);
+  assert.match(told, /session\/new in .* with instructions Another bot asks you for help/);
+  assert.match(told, /hears 1: read: a\.txt/);
   await order("delete-bot", { bot: agent });
   console.log("ok  Antigravity works as a bot of its own in one folder, asks, and Undo covers what is true");
 
