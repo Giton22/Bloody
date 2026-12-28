@@ -239,7 +239,7 @@ function arrive() {
     if (next.id) { see(next.id); loadTalk(); }
   }
   if (next.page === "bot") loadBot();
-  if (next.page === "settings") { loadSettings(); if (next.tab === "copies") openCopies(); if (next.tab === "skills" && next.part) openSkill(next.part); if (next.tab === "connections") { S.hub = { token: "" }; tendHub("check"); S.mail = undefined; if (S.home?.mail.length) checkMail(); lookAround(); } }
+  if (next.page === "settings") { loadSettings(); S.seek = undefined; if (next.tab === "copies") openCopies(); if (next.tab === "skills" && next.part) openSkill(next.part); if (next.tab === "connections") { S.hub = { token: "" }; tendHub("check"); S.mail = undefined; if (S.home?.mail.length) checkMail(); lookAround(); } }
   if (S.home && !bots().some((row) => row.bot.id === next.bot)) { go("/bloody", true); return; }
   render();
   // Only after the drawing is there a field to type in.
@@ -1219,6 +1219,9 @@ export function back() {
   const menu = S.menu?.from;
   if (closeTop()) { /* one thing at a time */ }
   else if (S.account?.change || S.account?.another) Object.assign(S.account, { change: false, another: false, key: "", problem: "" });
+  else if (S.route.tab === "plugins" && S.seek?.open) S.seek = undefined;
+  else if (S.route.tab === "connections" && S.mail?.open) S.mail = undefined;
+  else if (S.route.tab === "connections" && S.hub?.open) Object.assign(S.hub, { open: false, token: "", problem: "" });
   else if (S.route.page === "bot" || S.route.page === "settings" || S.route.page === "waiting") { history.length > 1 ? history.back() : fresh(); return true; }
   else if (S.talk?.asks.length) decide(S.talk.asks[0].id, "no");
   else if (S.redo) { cancelRedo(); return true; }

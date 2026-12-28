@@ -1,0 +1,415 @@
+/// The searches that a bot can look things up with. Each one is a description and nothing else: where it is, where the
+/// words, the number and the key go, and where in its answer the list, the title, the address, the text and the date
+/// stand. A blank is put in as a value and never as a piece of text. There are no conditions and no loops, so what a
+/// description cannot say goes through a reader in the core that it names.
+namespace bloody
+
+/// Something that goes along with a search.
+@derive(std.Json, Eq)
+pub struct Blank {
+    pub name: str,
+    /// "$query", "$goal", "$count", or a text of its own.
+    pub value: str = "",
+    /// A number, true or false instead of a text, where a search wants JSON.
+    pub bare: bool = false,
+}
+
+/// What an answer with this number means, as the rest of a sentence after the name of the search.
+@derive(std.Json, Eq)
+pub struct Says { pub status: u64, pub text: str }
+
+@derive(std.Json, Eq)
+pub struct Search {
+    pub id: str = "",
+    pub name: str = "",
+    pub note: str = "",
+    /// The same in a few words, for a list.
+    pub brief: str = "",
+    /// Where it is, or "" if only the person can say that.
+    pub address: str = "",
+    /// Behind the address.
+    pub path: str = "",
+    /// The person gives the address. Only such a one may be on this computer or in the network at home.
+    pub yours: bool = false,
+    /// It needs no key.
+    pub free: bool = false,
+    pub keys_page: str = "",
+    /// The environment variable that often has the key. Only the descriptions of Bloody itself may name one.
+    pub variable: str = "",
+    /// The header for the key, and what stands in front of it there.
+    pub key_header: str = "",
+    pub key_before: str = "",
+    pub headers: Vec<Header> = [],
+    /// The blanks go as JSON, and not behind the address.
+    pub post: bool = false,
+    pub asks: Vec<Blank> = [],
+    /// Paths into the answer, such as "web.results".
+    pub list: str = "results",
+    pub title: str = "title",
+    pub link: str = "url",
+    pub text: str = "content",
+    /// A list with more pieces of the page.
+    pub more: str = "",
+    pub date: str = "",
+    pub says: Vec<Says> = [],
+    /// The reader in the core, "exa" or "model".
+    pub reader: str = "",
+}
+
+priv const SEARCHES: [str; 6] = [
+    r#"{"id":"model","name":"Comes with the model","note":"OpenAI and Anthropic have a search of their own, which they may charge for. Every other bot looks things up with Exa.","brief":"OpenAI’s or Anthropic’s own, else Exa","free":true,"reader":"model"}"#
+    r#"{"id":"exa","name":"Exa","note":"Free, without an account, up to a limit of its own.","brief":"Free, without a key","address":"https://mcp.exa.ai/mcp","free":true,"reader":"exa"}"#
+    r#"{"id":"brave","name":"Brave","note":"An index of its own. Paid per search, with some free ones each month.","brief":"An index of its own","address":"https://api.search.brave.com","path":"/res/v1/web/search",
+        "keys_page":"https://api-dashboard.search.brave.com/app/keys","variable":"BRAVE_API_KEY","key_header":"X-Subscription-Token",
+        "asks":[{"name":"q","value":"$query"},{"name":"count","value":"$count"}],
+        "list":"web.results","text":"description","more":"extra_snippets","date":"page_age",
+        "says":[{"status":404,"text":"wants a plan for this key first"},{"status":422,"text":"refused this key"}]}"#
+    r#"{"id":"tavily","name":"Tavily","note":"Made for bots. Some searches are free each month.","brief":"Made for bots","address":"https://api.tavily.com","path":"/search",
+        "keys_page":"https://app.tavily.com","variable":"TAVILY_API_KEY","key_header":"Authorization","key_before":"Bearer ","post":true,
+        "asks":[{"name":"query","value":"$query"},{"name":"max_results","value":"$count","bare":true},{"name":"include_published_date","value":"true","bare":true}],"date":"published_date",
+        "says":[{"status":432,"text":"has no searches left for this key"},{"status":433,"text":"has no searches left for this key"}]}"#
+    r#"{"id":"kagi","name":"Kagi","note":"Without ads. Paid per search.","brief":"Without ads","address":"https://kagi.com","path":"/api/v1/search",
+        "keys_page":"https://kagi.com/api/keys","variable":"KAGI_API_KEY","key_header":"Authorization","key_before":"Bearer ","post":true,
+        "asks":[{"name":"query","value":"$query"},{"name":"limit","value":"$count","bare":true}],"list":"data.search","text":"snippet","date":"time"}"#
+    r#"{"id":"searxng","name":"SearXNG","note":"A server of your own that asks many searches at once.","brief":"A server of your own","path":"/search","yours":true,"free":true,
+        "asks":[{"name":"q","value":"$query"},{"name":"format","value":"json"}],"date":"publishedDate",
+        "says":[{"status":403,"text":"does not answer in JSON yet. Add json to the formats in its settings.yml"}]}"#
+]
+
+/// Every search that comes with Bloody, in the order in which to offer them.
+pub fn searches() -> Vec<Search> {
+    let all: Vec<Search> = []
+    for text in SEARCHES { all.push(std.json.decode<Search>(text) catch { std.json.Bad { .. } => continue }) }
+    all
+}
+
+pub fn find_search(id: str) -> Option<Search> {
+    for one in searches() { if one.id == id { return .Some(one.clone()) } }
+    .None
+}
+
+/// Where a search of the person's own is.
+@derive(std.Json, Eq)
+pub struct OwnSearch { pub like: str = "", pub address: str = "" }
+
+/// A search together with its address.
+@derive(Eq)
+pub struct Lookup { pub about: Search = Search {}, pub address: str = "" }
+
+fn Config.lookup(config: Config, id: str) -> Lookup {
+    let .Some(about) = find_search(id) else { return Lookup {} }
+    if !about.yours { return Lookup { address: about.address.clone(), about } }
+    for own in config.own_searches { if own.like == id { return Lookup { about, address: own.address.clone() } } }
+    Lookup { about }
+}
+
+/// The search that a bot has: its provider's own, Exa, or another one.
+fn Config.looks_with(config: Config) -> Lookup {
+    let id = config.search.clone()
+    if id.is_empty() || id == "model" { id = if finds_itself(config.this()) { "model" } else { "exa" } }
+    let found = config.lookup(id)
+    // One that a newer Bloody knows.
+    if found.about.id.is_empty() { Lookup { about: Search { id: id.clone(), name: id }, address: "" } } else { found }
+}
+
+/// The name in front of its key. The address of one's own is a part of it, so that a key never goes to another one.
+fn Lookup.key_name(one: Lookup) -> str { if one.about.yours { "search-${one.about.id} ${one.address}" } else { "search-${one.about.id}" } }
+
+fn search_key(home: Home, one: Lookup) -> str needs { std.sys.Fs, std.sys.Env, Vault } fails { std.sys.IoError } {
+    if one.about.key_header.is_empty() { return "" }
+    let key = get_key(home, one.key_name())?
+    if !key.is_empty() || one.about.variable.is_empty() { return key }
+    std.sys.Env.var_non_empty(one.about.variable) ?? ""
+}
+
+/// What a rule about this search names.
+fn Lookup.site(one: Lookup) -> str {
+    let site = site_of(one.address)
+    if !site.is_empty() { return if one.about.reader == "exa" { SEARCH_SITE.clone() } else { site } }
+    // A computer at home has a name without a dot.
+    let host = std.text.ascii_lower_str(host_in(one.address).split(":")[0])
+    if host.is_empty() { "" } else { "$host.local" }
+}
+
+/// Whether what it finds is the public web, word for word. Everything else is looked through for keys.
+fn Lookup.is_public(one: Lookup) -> bool { one.about.reader == "exa" || one.about.reader == "model" }
+
+/// The value of a blank.
+priv fn fill_in(blank: Blank, query: str, goal: str) -> str {
+    match blank.value { "$$query" => query.clone(), "$$goal" => goal.clone(), "$$count" => "$HITS", _ => blank.value.clone() }
+}
+
+/// What curl gets on its input, so that neither the key nor the words stand where another program could read them.
+fn search_input(one: Lookup, key: str, query: str, goal: str) -> str {
+    let about = one.about
+    let url = "${one.address}${about.path}"
+    let lines = quoted_line("header", "accept: application/json")
+    for header in about.headers { if free_header(header) { lines.push(quoted_line("header", "${header.name}: ${header.value}")) } }
+    if !key.is_empty() && !about.key_header.is_empty() { lines.push(quoted_line("header", "${about.key_header}: ${about.key_before}$key")) }
+    if about.post {
+        let body = std.json.object()
+        for blank in about.asks {
+            let value = fill_in(blank, query, goal)
+            body.push(blank.name, if blank.bare { std.json.Value.parse(value) ?? .Null } else { text_value(value) })
+        }
+        lines.push(quoted_line("header", "content-type: application/json"))
+        lines.push(quoted_line("data-raw", body.finish().encode()))
+    } else {
+        let parts = ["${escaped(blank.name)}=${escaped(fill_in(blank, query, goal))}" for blank in about.asks]
+        url = "$url?${std.text.join(parts, "&")}"
+    }
+    lines.push(quoted_line("url", url))
+    lines
+}
+
+priv fn lookup_command(address: str, host: str) -> std.sys.Command {
+    let cmd = std.sys.command("curl")
+    // "-q" has to be the first one, so that no file of the person changes what follows.
+    cmd.args = [
+        "-q", "--silent", "--globoff", "--noproxy", "*", "--proto", "=http,https", "--compressed", "--connect-timeout", "8", "--max-time", "25", "--max-filesize", "$PAGE_BYTES"
+        "--user-agent", "Mozilla/5.0 (compatible; reader)", "--write-out", "\\n%{http_code}\\n%{content_type}\\n%{redirect_url}"
+    ]
+    let url = http.parse_url(address) catch { http.BadUrl { .. } => return cmd }
+    if !host.is_empty() && http.parse_ip(url.host.replace("[", "").replace("]", "")) is .None { cmd.args.push("--resolve"); cmd.args.push("${url.host}:${url.port}:$host") }
+    cmd.args.push("--config")
+    cmd.args.push("-")
+    cmd
+}
+
+/// What it still needs before anything can be sent, or "".
+fn search_lacks(one: Lookup, key: str) -> str {
+    if one.about.path.is_empty() { "needs a newer Bloody" } else if one.address.is_empty() { "has no address yet" } else if key.is_empty() && !one.about.free { "has no key yet" } else { "" }
+}
+
+/// Asks a search. What is wrong comes as the rest of a sentence after its name, and never has a word of the answer in
+/// it, where the key could stand again.
+fn ask_lookup(branch: str, one: Lookup, key: str, query: str, goal: str) -> Vec<Paper> needs { std.sys.Dns, std.sys.Process, std.sys.Clock, Front } fails { Refused } {
+    let about = one.about
+    let missing = search_lacks(one, key)
+    if !missing.is_empty() { fail Refused { why: missing } }
+    let url = http.parse_url(one.address) catch { http.BadUrl { .. } => fail Refused { why: "has no address that works" } }
+    if !address_problem(one.address).is_empty() { fail Refused { why: "has no address that works" } }
+    // The person typed the address of their own one, so it may be anywhere. Nothing else gets into the network at home.
+    let hosts: Vec<str> = if about.yours { [""] } else { public_addresses(url.host) catch { Refused { .. } => fail Refused { why: "cannot be reached. This computer may be offline" } } }
+    let input = search_input(one, key, query, goal)
+    let done: Option<Ran> = .None
+    for i in 0..std.num.min(hosts.len(), 2) {
+        let ran = run_watched(branch, lookup_command(one.address, hosts[i]), 30, PAGE_BYTES + 100000, input) catch { std.sys.IoError { .. } => fail Refused { why: "needs curl, which did not start" } }
+        if ran.stopped { fail Refused { why: STOPPED } }
+        let silent = ran.code is .Some(code) && (code == 7 || code == 28)
+        done = .Some(move ran)
+        if !silent { break }
+    }
+    let .Some(ran) = done else { fail Refused { why: "does not answer" } }
+    let (moved, got) = read_reply(ran, url) catch { Refused { why } => fail Refused { why: why.replace("${url.host} ", "").replace(".", "") } }
+    // The key and the words are only for the address that the person saw.
+    if !moved.is_empty() { fail Refused { why: "sends to another address, ${moved.split("?")[0]}, and Bloody does not follow it" } }
+    if got.status != 200 { fail Refused { why: search_trouble(about, got.status) } }
+    let value = std.json.Value.parse(std.text.from_utf8_lossy(got.body)) catch { std.json.Bad { .. } => fail Refused { why: "gave an answer that is no JSON" } }
+    if !about.list.is_empty() && deep(value, about.list) is .Null && value.is_null() { fail Refused { why: "gave an answer that Bloody cannot read" } }
+    read_found(about, value)
+}
+
+priv fn search_trouble(about: Search, status: u64) -> str {
+    for one in about.says { if one.status == status { return one.text.clone() } }
+    match status {
+        401 | 403 => if about.key_header.is_empty() { "does not let Bloody search" } else { "refused this key" },
+        402 | 429 => "allows no more searches for now",
+        _ => "has a problem of its own ($status)",
+    }
+}
+
+/// The pages in an answer.
+fn read_found(about: Search, value: std.json.Value) -> Vec<Paper> {
+    let hits: Vec<Paper> = []
+    let list = deep(value, about.list)
+    for i in 0..list.len() {
+        let row = list.at(i) ?? .Null
+        let address = (deep(row, about.link).as_str() ?? "").trim()
+        if hits.len() == HITS { break }
+        if !(address.starts_with("http://") || address.starts_with("https://")) || address.contains(" ") || site_of(address).is_empty() { continue }
+        let text = in_plain(deep(row, about.text).as_str() ?? "")
+        if !about.more.is_empty() {
+            let more = deep(row, about.more)
+            for k in 0..more.len() { let piece = in_plain((more.at(k) ?? .Null).as_str() ?? ""); if !piece.is_empty() && !text.contains(piece) { text.push("\n\n$piece") } }
+        }
+        let day = if about.date.is_empty() { "" } else { day_in(deep(row, about.date).as_str() ?? "") }
+        let words = text.trim()
+        if words.len() > 4000 { words = "${words[0..words.floor_char_boundary(4000)].trim_end()} …" }
+        if words.is_empty() { words = "The search found this page. Read it to see what it says." }
+        let title = one_line(in_plain(deep(row, about.title).as_str() ?? ""), 160)
+        hits.push(Paper { title: if title.is_empty() { site_of(address) } else { title }, path: one_line(plain(address), 2000), pages: ["${if day.is_empty() { "" } else { "Dated $day\n\n" }}$words"] })
+    }
+    hits
+}
+
+/// A piece of a page without the marks that a search puts around the words it found.
+priv fn in_plain(text: str) -> str {
+    if !text.contains("</") && !text.contains("&") { return plain(text).trim() }
+    let source = if text.contains("</") { text.clone() } else { text.replace("<", "&lt;") }
+    plain(page_text(source)).trim()
+}
+
+/// The day in "2025-04-01T13:20:42" or "Tue, 11 Mar 2025 17:00:00 GMT", or "".
+priv fn day_in(text: str) -> str {
+    let clean = text.trim()
+    let is_digit = [clean.len() > i && clean.byte(i) >= '0' && clean.byte(i) <= '9' for i in 0..10]
+    if clean.len() >= 10 && clean.byte(4) == '-' && clean.byte(7) == '-' && is_digit[0] && is_digit[3] && is_digit[5] && is_digit[8] && is_digit[9] { return clean[0..10].clone() }
+    let parts = clean.split(" ")
+    if parts.len() >= 4 && parts[0].ends_with(",") && parts[1].len() <= 2 && parts[2].len() == 3 && parts[3].len() == 4 { return one_line(plain("${parts[1]} ${parts[2]} ${parts[3]}"), 20) }
+    ""
+}
+
+/// A search as a page shows it. It never has the key.
+@derive(std.Json, Eq)
+pub struct SearchRow {
+    pub id: str, pub name: str, pub note: str, pub brief: str
+    /// Where the words go, what the person typed, and what a rule about it names.
+    pub place: str = "", pub address: str = "", pub site: str = ""
+    /// What stands above the field for its key or its address.
+    pub about: str = "",
+    pub yours: bool = false, pub free: bool = false, pub keys_page: str = ""
+    /// It can be used now, and new bots use it.
+    pub ready: bool = false, pub on: bool = false
+    pub keys: KeyState = KeyState {}
+}
+
+@derive(std.Json, Eq)
+pub struct SearchState {
+    pub rows: Vec<SearchRow> = [],
+    /// What happens when a search does not answer: "", "always" or "never", see `instead_names`.
+    pub instead: str = "",
+    /// Whether that ever matters: Exa has nobody to help it out.
+    pub helped: bool = false,
+    pub problem: str = "",
+}
+
+/// What a person should know before they add a search.
+priv fn search_about(about: Search, place: str) -> str {
+    if about.yours { return "Your searches go to your own server. Say where it runs. Connecting looks one thing up, to see whether it answers." }
+    "Your searches go to $place. It needs a key from ${about.name}. Connecting looks one thing up, to see whether the key works."
+}
+
+pub fn search_state(home: Home) -> SearchState needs { std.sys.Fs, std.sys.Env, Vault } {
+    let config = Config.load(home) ?? Config {}
+    let state = SearchState { instead: config.search_instead.clone() }
+    let used = if config.search.is_empty() { "model" } else { config.search.clone() }
+    for about in searches() {
+        let one = config.lookup(about.id)
+        let keys = if about.key_header.is_empty() { KeyState {} } else { look_at_key(home, one.key_name()) ?? KeyState {} }
+        // A key that only lies around is offered, and used once the person chose this search.
+        if !keys.saved && !about.variable.is_empty() && std.sys.Env.var_non_empty(about.variable) is .Some(_) { keys.variable = about.variable.clone() }
+        let ready = if about.yours { !one.address.is_empty() } else { about.free || keys.saved || !keys.variable.is_empty() && used == about.id }
+        state.rows.push(SearchRow { id: about.id.clone(), name: about.name.clone(), note: about.note.clone(), brief: about.brief.clone(), place: if one.address.is_empty() { "" } else { host_in(one.address) }, address: if about.yours { one.address.clone() } else { "" }, site: one.site(), about: if about.path.is_empty() { "" } else { search_about(about, host_in(one.address)) }, yours: about.yours, free: about.free, keys_page: about.keys_page.clone(), ready, on: used == about.id, keys })
+        if ready && !about.path.is_empty() { state.helped = true }
+    }
+    if used == "model" && (finds_itself(config.this()) || list_bots(home).any({ bot => finds_itself(config.for_bot(bot).this()) })) { state.helped = true }
+    state
+}
+
+/// What can happen when a search does not answer.
+pub fn instead_names() -> [str; 3] { ["", "always", "never"] }
+pub fn instead_title(name: str) -> str { match name { "always" => "Asks Exa", "never" => "Does without", _ => "Asks me first" } }
+pub fn instead_note(name: str, who: str) -> str { match name { "always" => "Exa gets the words then, without a question", "never" => "The bot says that it could not look", _ => "“$who didn’t answer. Ask Exa?”" } }
+
+/// The search that the words about what helps out speak of.
+pub fn SearchState.who(state: SearchState) -> str {
+    for row in state.rows { if row.on && row.id != "exa" && row.id != "model" { return row.name.clone() } }
+    "Brave"
+}
+
+/// Does one thing about the searches: "use" makes one the usual one, "connect" tries a key or an address and keeps it,
+/// "drop" forgets them, "instead" says what happens when one does not answer, and "" only says what there is.
+pub fn tend_search(home: Home, what: str, id: str, address: str, key: str) -> SearchState needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process, std.sys.Clock, Vault } {
+    if what != "connect" { return settle_search(home, what, id) }
+    let problem = try { provide { NoFront } { connect_search(home, id, address, key)? } } catch { std.sys.IoError { path, .. } => "Could not write $path", e => e.explain() }
+    // The page ends the sentence.
+    SearchState { problem: if problem.ends_with(".") { problem[0..problem.len() - 1].clone() } else { problem }, ..search_state(home) }
+}
+
+/// The same for what is done at once, because nobody has to be asked.
+pub fn settle_search(home: Home, what: str, id: str) -> SearchState needs { std.sys.Fs, std.sys.Env, Vault } {
+    let problem = try {
+        match what {
+            "use" => use_search(home, id)?,
+            "drop" => drop_search(home, id)?,
+            "instead" => if instead_names()[..].any({ one => one == id }) { let config = Config.load(home)?; config.search_instead = id.clone(); config.save(home)?; "" } else { "There is no such choice" },
+            _ => "",
+        }
+    } catch { std.sys.IoError { path, .. } => "Could not write $path", e => e.explain() }
+    SearchState { problem, ..search_state(home) }
+}
+
+priv fn use_search(home: Home, id: str) -> str needs { std.sys.Fs, std.sys.Env, Vault } fails { ConfigError, std.sys.IoError } {
+    let config = Config.load(home)?
+    let one = config.lookup(id)
+    if one.about.id.is_empty() { return "There is no such search" }
+    if one.about.yours && one.address.is_empty() { return "Give its address first" }
+    if !one.about.free && search_key(home, one)?.is_empty() { return "Paste a key first" }
+    config.search = if id == "model" { "" } else { id.clone() }
+    config.save(home)?
+    ""
+}
+
+/// One search shows whether the key and the address work. A key that does not work never replaces one that does.
+priv fn connect_search(home: Home, id: str, address: str, key: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process, std.sys.Clock, Vault, Front } fails { ConfigError, std.sys.IoError } {
+    let config = Config.load(home)?
+    let one = config.lookup(id)
+    if one.about.id.is_empty() || one.about.path.is_empty() { return "There is no such search" }
+    let name = one.about.name
+    if one.about.yours {
+        one.address = whole_address(address)
+        if one.address.ends_with(one.about.path) { one.address = one.address[0..one.address.len() - one.about.path.len()].clone() }
+        if one.address.is_empty() { return "Type its address first" }
+        let wrong = address_problem(one.address)
+        if !wrong.is_empty() { return wrong }
+    }
+    let typed = key.trim()
+    if !typed.is_empty() { let wrong = key_problem(typed); if !wrong.is_empty() { return wrong } }
+    let sent = if typed.is_empty() { search_key(home, one)? } else { typed.clone() }
+    if sent.is_empty() && !one.about.free { return "Paste a key first" }
+    let _ = ask_lookup("", one, sent, "open source", "") catch { Refused { why } => return "$name $why" }
+    if !typed.is_empty() { put_key(home, one.key_name(), typed)? }
+    // Somebody may have changed something else in between.
+    config = Config.load(home)?
+    if one.about.yours {
+        config.own_searches = [own.clone() for own in config.own_searches if own.like != id]
+        config.own_searches.push(OwnSearch { like: id.clone(), address: one.address.clone() })
+    }
+    config.search = id.clone()
+    config.save(home)?
+    ""
+}
+
+/// Every bot that used it goes back to what every bot has.
+priv fn drop_search(home: Home, id: str) -> str needs { std.sys.Fs, Vault } fails { ConfigError, std.sys.IoError } {
+    let config = Config.load(home)?
+    let one = config.lookup(id)
+    if one.about.id.is_empty() { return "There is no such search" }
+    let left = drop_key(home, one.key_name())?
+    if !left.is_empty() { return left }
+    config.own_searches = [own.clone() for own in config.own_searches if own.like != id]
+    if config.search == id { config.search = "" }
+    config.save(home)?
+    for bot in list_bots(home) { if bot.search == id { save_bot(home, Bot { search: "", ..bot.clone() }) catch { BotError.Io { path } => fail std.sys.IoError { kind: .Denied, path: path.clone() }, BotError.Bad { why } => return why } } }
+    ""
+}
+
+/// The searches that a bot can have, with what they are called: the usual one first, then those that work.
+pub fn search_choices(state: SearchState) -> Vec<(str, str, str)> {
+    let list: Vec<(str, str, str)> = []
+    for row in state.rows { if row.on { list.push(("", "Like every bot", if row.id == "model" { row.brief.clone() } else { "${row.name} now" })) } }
+    for row in state.rows { if row.ready || row.on { list.push((row.id.clone(), row.name.clone(), row.brief.clone())) } }
+    list
+}
+
+/// Looks whether a search works again, for the page of the sources.
+fn check_search(desk: Desk, site: str) needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process, std.sys.Clock, Vault, Front } {
+    let config = Config.load(desk.home) catch { _ => return }
+    for about in searches() {
+        let one = config.lookup(about.id)
+        if one.is_public() || one.site() != site { continue }
+        let problem = try { let _ = ask_lookup("", one, search_key(desk.home, one)?, "open source", "")?; "" } catch { Refused { why } => "It $why", std.sys.IoError { .. } => "It has a key that cannot be read" }
+        tried(desk, "web", site, "Web search, ${about.name}", problem)
+    }
+}

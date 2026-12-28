@@ -2,10 +2,11 @@
 import { ago, face, focused, folderName, h, icon, small } from "/kit.js";
 import { goMemory, dropGoal, goalOf, writeGoal, S, act, pauseAll, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, dropPlace, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, openSource, phone, readAs, remind, render, sameChoice, serviceName, saveBot, saveRules, search, setPlace, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
 import { askFirst } from "/firsts.js";
+import { settleSearch } from "/plugins.js";
 import { toolItems, whoseItems } from "/servers.js";
 import { approvalsName, approvalsNote, name } from "/talk.js";
 
-export const TABS = [["models", "cpu", "Models"], ["permissions", "shield", "Permissions"], ["connections", "link", "Connections"], ["memory", "note", "Shared memory"], ["skills", "skill", "Skills"], ["look", "sun", "Look"], ["web", "globe", "Web access"], ["copies", "copy", "Copies"], ["deleted", "bin", "Recently deleted"]];
+export const TABS = [["models", "cpu", "Models"], ["permissions", "shield", "Permissions"], ["connections", "link", "Connections"], ["plugins", "plug", "Plugins"], ["memory", "note", "Shared memory"], ["skills", "skill", "Skills"], ["look", "sun", "Look"], ["web", "globe", "Web access"], ["copies", "copy", "Copies"], ["deleted", "bin", "Recently deleted"]];
 /** What a bot may do on GitHub, like `hub_choices` in the core. */
 export const HUB = { off: ["Off", "Does nothing there"], look: ["Look", "Searches and reads, and never writes"], write: ["Look and write", "Shows you every text before it goes out"] };
 export const DAYS = [["daily", "Every day"], ["weekdays", "Weekdays"], ["hourly", "Every hour"], ["mon", "Mondays"], ["tue", "Tuesdays"], ["wed", "Wednesdays"], ["thu", "Thursdays"], ["fri", "Fridays"], ["sat", "Saturdays"], ["sun", "Sundays"]];
@@ -175,6 +176,8 @@ const ITEMS = {
   later: ({ turn }) => (S.talk?.later ?? []).map((day) => ({ title: day.title, side: day.when, act: () => remind({ session: S.route.id, turn, kind: "reminder", title: S.talk.title, day: day.day }) })),
   place: ({ place }) => [["look", "Look", "Reads what is in there. Any change asks you first"], ["change", "Look and change", "Changes follow the permissions of this bot"]].map(([id, title, note]) => ({ title, note, on: place.change === (id === "change"), act: () => setPlace(place.folder, id) }))
     .concat({ group: " ", icon: "x", title: "Remove from the list", act: () => dropPlace(place) }),
+  seek: () => S.bot.searches.map(({ name, title, note }) => ({ title, note, on: (openBot().search ?? "") === name, act: () => saveBot(S.route.bot, { search: name }) })),
+  instead: () => S.settings.insteads.map(({ name, title, note }) => ({ title, note, on: S.settings.search.instead === name, act: () => settleSearch("instead", name) })),
   mail: ({ id }) => S.home.mail_levels.map(({ name, title, note }) => ({ title, note, on: (mate(id).bot.mail || "draft") === name, act: () => saveBot(id, { mail: name }) })),
   hub: ({ id }) => Object.entries(HUB).map(([choice, [title, note]]) => ({ title, note, on: (mate(id).bot.github || "look") === choice, act: () => saveBot(id, { github: choice }) })),
   "rule-action": ({ index }) => {
@@ -187,9 +190,9 @@ const ITEMS = {
     return [{ title: "Every folder", on: !now, act: () => changeRule(index, { folder: "" }) }, ...folders().map((path) => ({ icon: "folder", title: folderName(path), side: path, on: path === now, act: () => changeRule(index, { folder: path }) }))];
   },
 };
-const WIDTH = { model: 340, goes: 420, mode: 456, limits: 456, calls: 480, browser: 420, folder: 420, always: 480, skills: 420, place: 380, hub: 360, mail: 400, tool: 380, whose: 260, "rule-action": 360, "rule-folder": 380, mention: 340, later: 300, letters: 460, days: 180, session: 190, bot: 190 };
-const TITLE = { model: "Model", goes: "Where this goes", mode: "Permissions", limits: "Limits", calls: "When it works by itself", browser: "What it may do in its browser", folder: "Works in", always: "Always allow", skills: "Skills", days: "When", later: "Come back to this", letters: "Which line looks right?", place: "What it may do there", hub: "What it may do on GitHub", mail: "What it may do with your mail", tool: "What a bot may do with it", whose: "Whose choices", "rule-action": "What happens", "rule-folder": "Where it counts" };
-const TALL = new Set(["calls", "browser", "mode", "limits", "goes", "skills", "place", "hub", "mail", "tool", "rule-action"]);
+const WIDTH = { model: 340, goes: 420, mode: 456, limits: 456, calls: 480, browser: 420, folder: 420, always: 480, skills: 420, place: 380, hub: 360, mail: 400, seek: 360, instead: 400, tool: 380, whose: 260, "rule-action": 360, "rule-folder": 380, mention: 340, later: 300, letters: 460, days: 180, session: 190, bot: 190 };
+const TITLE = { model: "Model", goes: "Where this goes", mode: "Permissions", limits: "Limits", calls: "When it works by itself", browser: "What it may do in its browser", folder: "Works in", always: "Always allow", skills: "Skills", days: "When", later: "Come back to this", letters: "Which line looks right?", place: "What it may do there", hub: "What it may do on GitHub", mail: "What it may do with your mail", seek: "Looks things up with", instead: "If it does not answer", tool: "What a bot may do with it", whose: "Whose choices", "rule-action": "What happens", "rule-folder": "Where it counts" };
+const TALL = new Set(["calls", "browser", "mode", "limits", "goes", "skills", "place", "hub", "mail", "seek", "instead", "tool", "rule-action"]);
 
 const items = () => ITEMS[S.menu.kind]?.(S.menu) ?? [];
 

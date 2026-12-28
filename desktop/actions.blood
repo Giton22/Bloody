@@ -185,6 +185,7 @@ priv fn load_settings(mut s: State) needs { std.sys.Fs, std.sys.Env, bloody.Boar
     find_keys(mut s)
     s.shelf.lines = [(skill.name.clone(), bloody.trial_line(s.home, skill.name).1) for skill in s.skills]
     s.gone = bloody.list_gone(s.home)
+    s.seek.state = bloody.search_state(s.home)
     s.movers = [one.name.clone() for one in bloody.list_movers()]
 }
 
@@ -866,6 +867,9 @@ priv fn back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.C
     else if s.job is .Some(_) { s.job = .None }
     else if s.soul is .Some(_) { s.soul = .None }
     else if s.account.change || s.account.another { s.account.change = false; s.account.another = false; s.account.key = ""; s.account.problem = ""; s.account.keys = bloody.key_state(s.home, s.config, s.account.choice) ?? bloody.KeyState {} }
+    else if s.page == .Settings && s.tab == .Plugins && !s.seek.open.is_empty() { cmds.send(.Seek(.Close)) }
+    else if s.page == .Settings && s.tab == .Connections && s.post.open { cmds.send(.Post(.Close)) }
+    else if s.page == .Settings && s.tab == .Connections && s.hub.open { cmds.send(.HubOpen) }
     else if s.page == .Talk && s.wants_first() && (if s.first is .Some(open) { !open.id.is_empty() } else { false }) { first_back(mut s) }
     else if s.page != .Talk { s.page = .Talk; cmds.focus(composer_id(s)) }
     else if s.find is .Some(_) { stop_find(mut s); cmds.focus(composer_id(s)) }
@@ -991,6 +995,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             tick(mut s, queue, looks)
             if std.mem.take(mut s.called) { if s.alerted is .Some(item) { if item.kind == "hushed" { cmds.send(.GoWaiting) } else if s.matters.any({ one => one.session == item.session }) { cmds.send(.GoSession { bot: item.bot.clone(), id: item.session.clone() }) } } }
             if s.adrift { s.adrift = false; cmds.focus(if s.aim is .Some(_) && !s.live.busy { aim_id() } else if s.question() is .Some(_) && !s.typing { instead_id() } else if s.has_model() { composer_id(s) } else { key_id(s) }) }
+            if std.mem.take(mut s.seek.aim) { focus_seek(s.seek, mut cmds) }
             if !s.post.aim.is_empty() { cmds.focus(post_id(std.mem.take(mut s.post.aim))) }
             if s.palette || s.menu is .Some(_) { s.items = items(s) }
             return
@@ -1046,6 +1051,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             if id != s.bot { go_talk(mut s, id, "", mut cmds) }
             close_forms(mut s)
             load_bot_page(mut s)
+            s.seek = SeekForm { state: bloody.search_state(s.home) }
             s.page = .Bot
         },
         .GoSettings(tab) => {
@@ -1059,6 +1065,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             load_settings(mut s)
             want_all_models(mut s, queue, looks)
             if tab == .Copies { change_copies(mut s, .Close); if s.copies.busy.is_empty() { tend_copies(mut s, "", "") } }
+            s.seek = SeekForm { state: s.seek.state.clone() }
             if tab == .Connections { s.hub.state.link = bloody.load_connections(s.home).github; s.hub.open = false; s.hub.token = ""; tend_hub(mut s, "check"); s.post = MailForm { boxes: bloody.load_connections(s.home).mail }; if !s.post.boxes.is_empty() { s.wants.push(.Mail { what: "check", address: "", key: "", server: "" }) }; s.wants.push(.Sources { what: "", one: .None }) }
         },
         .GoWaiting => {
@@ -1115,6 +1122,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
                 else if s.post.open && s.post.ready() { cmds.send(.Post(.Connect)) }
                 else if s.hub.open && !s.hub.token.trim().is_empty() { cmds.send(.TendHub("token")) }
             }
+            else if s.page == .Settings && s.tab == .Plugins { if s.seek.ready() { cmds.send(.Seek(.Connect)) } }
             else if s.page == .Settings && s.tab != .Models {}
             else if s.page == .Settings || !s.has_model() { if !s.account.key.is_empty() || !s.is_connected() && (s.shown_service().about.free || s.account.keys.present()) || s.account.change { connect(mut s, queue, looks) } }
             else if s.page == .Talk && s.wants_first() { if s.first is .Some(open) { if open.id == "prices" { cmds.send(.First(if (if open.found is .Some(look) { look.ready } else { false }) { .Go } else { .Look })) } } }
@@ -1641,6 +1649,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .GoTools(bot) => { s.reach.whose = bot; cmds.send(.GoSettings(.Connections)) },
         .Post(what) => change_post(mut s, what, sure, mut cmds),
         .Copies(what) => change_copies(mut s, what),
+        .Seek(what) => change_seek(mut s, what, sure, mut cmds),
         .SetMail { bot, to } => {
             close_menu(mut s)
             let next = s.mate(bot).bot
@@ -1702,7 +1711,7 @@ priv fn changes_something(msg: Msg) -> bool {
     match msg {
         .Unqueue { .. } | .DropEdit | .Rewind { .. } | .Fork { .. } | .GoOnWith { .. } | .UndoFile { .. } | .UndoTurn { .. } | .UndoAll | .PickModel { .. } | .PickMode { .. } | .PickFolder { .. } | .ToggleSkill { .. } => true,
         .SettleCheaper { .. } | .SaveGoal | .TakeGoal | .TurnGoal { .. } | .DropGoal { .. } | .SaveName | .DeleteSession { .. } | .Create | .Shape { .. } | .SaveSoul | .CopyBot { .. } | .DeleteBot { .. } | .BringGone { .. } | .DeleteSkill { .. } | .DropGone { .. } => true,
-        .Reach { .. } | .SetHub { .. } | .SetMail { .. } | .SetPlace { .. } | .DropPlace { .. } | .SaveNote | .Forget { .. } | .SaveJob | .First { .. } | .DeleteJob { .. } | .ToggleJob { .. } | .Connect | .Disconnect => true,
+        .Reach { .. } | .SetHub { .. } | .SetMail { .. } | .Seek { .. } | .SetPlace { .. } | .DropPlace { .. } | .SaveNote | .Forget { .. } | .SaveJob | .First { .. } | .DeleteJob { .. } | .ToggleJob { .. } | .Connect | .Disconnect => true,
         .SaveRule | .RuleAction { .. } | .RuleFolder { .. } | .DeleteRule { .. } | .RestingRules { .. } | .Undo => true,
         .Notify | .Theme { .. } | .TextSize { .. } | .Steps { .. } | .Motion { .. } => true,
         // Leaving a page saves what is written there.

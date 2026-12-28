@@ -169,11 +169,22 @@ priv fn search_web(desk: Desk, input: WebInput) -> std.json.Value needs { std.sy
         permit_search(desk, finder.site, "${finder.name} looks it up and may charge for it", detail)?
         for model in finder.models {
             let hits = try { provide { Hushed(desk.branch) } { provide { genai.StreamCurl } { find_with(finder, model, query, goal)? } } } catch { e => { if Front.cancelled(desk.branch) { fail Refused { why: STOPPED } }; failed = explain_error(e); continue } }
-            if hits.is_empty() { failed = "Nothing was found."; continue }
+            if hits.is_empty() { failed = "${finder.name} found nothing."; continue }
             return hits_text(desk, hits, "The search wrote what each page says, so these are not its exact words")
         }
+    } else if !finder.name.is_empty() {
+        failed = finder.trouble.clone()
+        if failed.is_empty() {
+            permit_search(desk, finder.site, "${finder.name} looks it up and gets these words, nothing else", detail)?
+            let hits = ask_lookup(desk.branch, finder.lookup, finder.key, query, goal) catch { Refused { why } => { if why == STOPPED { fail Refused { why } }; failed = why; [] } }
+            tried(desk, "web", finder.site, "Web search, ${finder.name}", if failed.is_empty() { "" } else { "It $failed" })
+            // What stands on the web is public, but this may be a search at work.
+            if !hits.is_empty() { return sift_value(desk, hits_text(desk, hits, "These are pieces of the pages", finder.lookup.key_name()), "what ${finder.name} found") }
+            if failed.is_empty() { failed = "found nothing" }
+        }
+        failed = "${finder.name} $failed."
     }
-    permit_search(desk, SEARCH_SITE, if failed.is_empty() { "$SEARCH_NAME looks it up and gets these words, nothing else" } else { "${finder.name} could not look it up. $SEARCH_NAME would get these words, nothing else" }, detail)?
+    if failed.is_empty() { permit_search(desk, SEARCH_SITE, "$SEARCH_NAME looks it up and gets these words, nothing else", detail)? } else { permit_instead(desk, finder, failed, detail)? }
     let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"web_search_exa\",\"arguments\":{\"query\":${text_value(query).encode()},\"objective\":${text_value(if goal.is_empty() { query } else { goal }).encode()},\"numResults\":6}}}"
     let got = ask_search(desk, body)?
     let hits = read_hits(std.text.from_utf8_lossy(got.body))
@@ -187,12 +198,32 @@ priv fn permit_search(desk: Desk, site: str, because: str, detail: str) needs { 
     })?
 }
 
-/// Keeps what a search found as sources, and gives it to the bot.
-priv fn hits_text(desk: Desk, hits: Vec<Paper>, what: str) -> std.json.Value needs { std.sys.Fs } {
+/// Another search gets the same words only after a yes of its own. One for the first search does not count for it, not
+/// even one for good.
+priv fn permit_instead(desk: Desk, finder: Finder, failed: str, detail: str) needs { std.sys.Fs, Front } fails { Refused } {
+    let rules = load_rules(desk.home) catch { std.sys.IoError { path, .. } => fail Refused { why: "The person's rules in $path cannot be read, so nothing may be opened." } }
+    let ruling = weigh_site(rules, SEARCH_SITE)
+    if finder.instead == "never" || ruling is .Never { fail Refused { why: "$failed The person wants no other search instead. Do without it, and say that you could not look." } }
+    let strict = ruling is .Ask
+    if finder.instead == "always" && !strict { return }
+    // Whoever chose a search wants to know when another one gets the words, also where the bot asks about nothing else.
+    let mode = if finder.models.is_empty() { "ask" } else { desk.mode.clone() }
+    permit(Desk { mode, ..desk.clone() }, Question {
+        tool: "search_web", kind: "site", title: if failed.ends_with(" found nothing.") { "${finder.name} found nothing. Ask $SEARCH_NAME?" } else { "${finder.name} didn’t answer. Ask $SEARCH_NAME?" }, detail: detail.clone(), yes: "Ask $SEARCH_NAME"
+        because: "$failed $SEARCH_NAME would get these words, nothing else", sites: [INSTEAD.clone()], strict, ways: if strict { [] } else { [Way { label: "Always ask $SEARCH_NAME then", choice: "instead" }] }
+    })?
+}
+
+/// Stands for Exa where it only helps out. No rule for a site has a space in it.
+priv const INSTEAD: str = "exa.ai instead"
+
+/// Keeps what a search found as sources, and gives it to the bot. What an added search found belongs to it alone and is
+/// never taken for the public page: `whose` is the name of its key.
+priv fn hits_text(desk: Desk, hits: Vec<Paper>, what: str, whose: str = "") -> std.json.Value needs { std.sys.Fs } {
     let home = if desk.base.root.is_empty() { desk.home.clone() } else { desk.base.clone() }
     let text = ""
     for hit in hits {
-        let page = Paper { id: page_id(hit.path), kind: "Web page", stamp: "search", title: hit.title.clone(), path: hit.path.clone(), pages: [hit.pages[0].clone()] }
+        let page = Paper { id: page_id(if whose.is_empty() { hit.path.clone() } else { "$whose ${hit.path}" }), kind: "Web page", stamp: "search", title: hit.title.clone(), path: hit.path.clone(), pages: [hit.pages[0].clone()] }
         // What was read of the page itself is more than what the search says about it.
         if kept_paper(home, page.id) is .None { let _ = try keep_paper(home, page) }
         text.push("# ${hit.title}\n${hit.path}\nLink to cite: ${link_words(page, 1)}\n\n${hit.pages[0]}\n\n")

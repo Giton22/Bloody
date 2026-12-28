@@ -1,0 +1,149 @@
+namespace bloody
+
+priv const BRAVE_SAYS: str = r#"{"type":"search","web":{"results":[
+    {"title":"Cats &amp; age","url":"https://example.org/cats","description":"They live <strong>15 years</strong>.","extra_snippets":["Some live 20 years.","They live 15 years."],"page_age":"2025-04-01T13:20:42"},
+    {"title":"Bad","url":"javascript:alert(1)","description":"No."},{"title":"Inside","url":"http://localhost/x","description":"No."},{"url":"https://www.example.com/b","description":""}]}}"#
+
+priv fn pages_from(id: str, text: str) -> Vec<Paper> { read_found(find_search(id) ?? Search {}, std.json.Value.parse(text) ?? .Null) }
+
+priv fn trouble_of(id: str, status: u64) -> str { search_trouble(find_search(id) ?? Search {}, status) }
+
+test "every description can be read and says where its answer is" {
+    assert [one.id.clone() for one in searches()] == ["model", "exa", "brave", "tavily", "kagi", "searxng"]
+    for one in searches() {
+        assert !one.name.is_empty() && !one.note.is_empty() && !one.brief.is_empty()
+        if !one.reader.is_empty() { continue }
+        assert one.asks.any({ blank => blank.value == "$$query" }) && one.free == one.key_header.is_empty() && one.yours == one.address.is_empty()
+        assert one.yours || one.address.starts_with("https://")
+        assert one.headers.all({ header => free_header(header) })
+    }
+}
+
+test "the words, the number and the key go where the description says, and only on the input of curl" {
+    let config = Config { own_searches: [OwnSearch { like: "searxng", address: "http://nas:8080" }] }
+    let query = "cats \"15 years\"\\ & <b>$$goal"
+    let brave = search_input(config.lookup("brave"), "k-1", query, "x")
+    assert brave.contains("header = \"X-Subscription-Token: k-1\"\n") && brave.contains("url = \"https://api.search.brave.com/res/v1/web/search?q=cats%20%2215%20years%22%5C%20%26%20%3Cb%3E%24goal&count=8\"\n") && !brave.contains("data-raw")
+    let tavily = search_input(config.lookup("tavily"), "k-2", query, "x")
+    let sent = [one.replace("data-raw = \"", "") for one in tavily.split("\n") if one.starts_with("data-raw = ")][0].replace("}\"", "}").replace("\\\"", "\"").replace("\\\\", "\\")
+    let body = std.json.Value.parse(sent) ?? .Null
+    assert deep(body, "query").as_str() == .Some(query.clone()) && deep(body, "max_results").as_u64() == .Some(8) && tavily.contains("header = \"Authorization: Bearer k-2\"\n") && tavily.contains("url = \"https://api.tavily.com/search\"\n")
+    let own = search_input(config.lookup("searxng"), "", "cats", "")
+    assert own.contains("url = \"http://nas:8080/search?q=cats&format=json\"\n") && !own.contains("uthorization")
+    let line = std.text.join(lookup_command("https://kagi.com", "1.2.3.4").args, " ")
+    assert line.starts_with("-q ") && line.ends_with("--resolve kagi.com:443:1.2.3.4 --config -") && !line.contains("--location")
+}
+
+test "all of them give the same result" {
+    let brave = pages_from("brave", BRAVE_SAYS)
+    assert brave.len() == 2 && brave[0].title == "Cats & age" && brave[0].path == "https://example.org/cats" && brave[0].pages[0] == "Dated 2025-04-01\n\nThey live 15 years.\n\nSome live 20 years."
+    assert brave[1].title == "example.com" && brave[1].pages[0].contains("Read it")
+    let tavily = pages_from("tavily", r#"{"results":[{"title":"A","url":"https://a.org/","content":"One < two","published_date":"Tue, 11 Mar 2025 17:00:00 GMT"},{"title":"B","url":"https://b.org/","content":"Two","published_date":null}]}"#)
+    assert tavily[0].pages[0] == "Dated 11 Mar 2025\n\nOne < two" && tavily[1].pages[0] == "Two"
+    let kagi = pages_from("kagi", r#"{"meta":{"trace":"x"},"data":{"search":[{"url":"https://a.org/","title":"A","snippet":"It&#39;s here","time":"2012-02-23T07:00:59Z"}]}}"#)
+    assert kagi[0].pages[0] == "Dated 2012-02-23\n\nIt's here"
+    assert pages_from("searxng", r#"{"query":"q","results":[{"url":"https://a.org/","title":"A","content":"C","publishedDate":null}]}"#)[0].pages[0] == "C"
+    for broken in ["{}", "[]", "null", r#"{"results":"no"}"#, r#"{"results":[1,null,{"url":5}]}"#] { for one in searches() { assert pages_from(one.id, broken).is_empty() } }
+}
+
+test "what an answer without a page means" {
+    assert trouble_of("brave", 422) == "refused this key" && trouble_of("brave", 429) == "allows no more searches for now" && trouble_of("tavily", 432) == "has no searches left for this key" && trouble_of("kagi", 401) == "refused this key" && trouble_of("searxng", 403).contains("settings.yml") && trouble_of("kagi", 500).contains("(500)")
+}
+
+test "a bot looks with its own choice, else with the one of every bot, else with what its model has" {
+    assert finder_name(Config {}) == "Exa" && finder_name(Config { provider: "responses" }) == "OpenAI" && finder_name(Config { provider: "responses", search: "exa" }) == "Exa" && finder_name(Config { provider: "responses", search: "kagi" }) == "Kagi"
+    let every = Config { search: "brave", provider: "anthropic" }
+    assert finder_name(every.for_bot(Bot {})) == "Brave" && finder_name(every.for_bot(Bot { search: "model" })) == "Anthropic" && finder_name(every.for_bot(Bot { search: "searxng" })) == "SearXNG"
+    assert finder_name(Config { search: "tomorrow" }) == "tomorrow"
+    assert searches_at(every) == "api.search.brave.com" && searches_at(Config {}) == "exa.ai" && searches_at(Config { search: "searxng", own_searches: [OwnSearch { like: "searxng", address: "http://nas:8080" }] }) == "nas.local"
+    assert web_line(Bot {}, every, [Rule { text: "brave.com", kind: "site" }]) == "Through Brave, without asking"
+    assert is_search_site(every, "api.search.brave.com") && is_search_site(every, "exa.ai") && is_search_site(every, "openai.com") && !is_search_site(every, "example.org") && !is_search_site(every, "")
+}
+
+test "a search that does not answer asks for the next one by name, and that yes is its own" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Env.Test, Vault.File, TestFront(true), NoOthers } {
+        let home = test_home()
+        home.prepare()?
+        // Private addresses, so nothing goes out after the yes.
+        std.sys.DnsTable.set("mcp.exa.ai", ["10.0.0.1"])
+        std.sys.DnsTable.set("api.search.brave.com", ["10.0.0.1"])
+        let call = genai.ToolCall { id: "1", name: "search_web", arguments: r#"{"query":"cats"}"# }
+        let desk = Desk { home: home.clone(), workspace: "/w", finder: finder_for(home, Config { search: "brave" }) }
+        // Without a key nobody has to say yes to it first.
+        let _ = try run_tool(desk, call)
+        assert Tally.asked() == 1 && Tally.last().title == "Brave didn’t answer. Ask Exa?" && Tally.last().because.starts_with("Brave has no key yet. Exa would get these words") && Tally.last().ways[0].choice == "instead"
+        put_key(home, "search-brave", "made-up")?
+        desk.finder = finder_for(home, Config { search: "brave" })
+        // A yes for good to Exa was for the bots that have it, and not for this.
+        save_rules(home, [Rule { text: "exa.ai", kind: "site" }, Rule { text: "api.search.brave.com", kind: "site" }])?
+        let _ = try run_tool(desk, call)
+        assert Tally.asked() == 2 && Tally.last().sites == ["exa.ai instead"] && Tally.last().because.starts_with("Brave cannot be reached")
+        // Also where the bot asks about nothing else.
+        let _ = try run_tool(Desk { mode: "auto", ..desk.clone() }, call)
+        assert Tally.asked() == 3
+        desk.finder.instead = "always"
+        let _ = try run_tool(desk, call)
+        assert Tally.asked() == 3
+        desk.finder.instead = "never"
+        assert (try run_tool(desk, call)) is .Err(Refused { why }) && why.contains("wants no other search")
+        desk.finder.instead = "always"
+        save_rules(home, [Rule { text: "exa.ai", kind: "site", action: "never" }, Rule { text: "api.search.brave.com", kind: "site" }])?
+        assert (try run_tool(desk, call)) is .Err(_) && Tally.asked() == 3
+    }
+}
+
+test "always asking the next one is a setting and no rule for its site" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        let _ = Board.begin("bloody", "s-1", 1)
+        let ask = Question { tool: "search_web", kind: "site", title: "Brave didn’t answer. Ask Exa?", sites: ["exa.ai instead"], ways: [Way { label: "Always", choice: "instead" }] }
+        let exa = Question { tool: "search_web", kind: "site", title: "Search the web?", sites: ["exa.ai"] }
+        let open = Board.ask("s-1", ask)
+        assert decide(home, "s-1", open, "instead", "")? && Config.load(home)?.search_instead == "always" && load_rules(home)?.is_empty()
+        assert Board.granted("s-1", ask) && !Board.granted("s-1", exa)
+        let second = Board.ask("s-1", exa)
+        assert decide(home, "s-1", second, "once", "")? && Board.granted("s-1", exa)
+    }
+}
+
+test "a search is chosen, forgotten, and never shows its key" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, Vault.File } {
+        let home = test_home()
+        home.prepare()?
+        assert tend_search(home, "use", "brave", "", "").problem == "Paste a key first" && tend_search(home, "use", "searxng", "", "").problem == "Give its address first" && tend_search(home, "use", "nobody", "", "").problem == "There is no such search"
+        // Nobody answers here, so nothing is kept.
+        assert tend_search(home, "connect", "brave", "", "bad key").problem.starts_with("A key has no spaces") && tend_search(home, "connect", "brave", "", "made-up").problem.starts_with("Brave ") && read_keys(home)?.is_empty()
+        assert tend_search(home, "connect", "searxng", "http://searx.example.org", "").problem == "Start the address with https://, or with http:// for this computer or one in your home" && tend_search(home, "connect", "searxng", "http://nas:8080/search", "").problem.starts_with("SearXNG ") && Config.load(home)?.own_searches.is_empty()
+        assert !search_state(home).helped
+        Config { provider: "responses", model: "m", ..Config.load(home)? }.save(home)?
+        assert search_state(home).helped
+        put_key(home, "search-brave", "made-up-0123456789")?
+        let state = tend_search(home, "use", "brave", "", "")
+        assert state.helped && state.who() == "Brave" && state.rows[2].site == "api.search.brave.com"
+        assert state.problem == "" && state.rows[2].on && state.rows[2].ready && state.rows[2].keys.hint == "6789" && state.rows[2].place == "api.search.brave.com" && !std.json.encode(state).contains("made-up")
+        assert [id.clone() for (id, _, _) in search_choices(state)] == ["", "model", "exa", "brave"]
+        save_bot(home, Bot { search: "brave", ..load_bot(home) ?? Bot { id: "bloody", name: "Bloody" } })?
+        let gone = tend_search(home, "drop", "brave", "", "")
+        assert gone.rows[0].on && !gone.rows[2].ready && read_keys(home)?.is_empty() && (load_bot(home) ?? Bot { search: "x" }).search == ""
+        // A key in the environment is offered, and used after the person chose it.
+        std.sys.Env.Test.set("KAGI_API_KEY", "made-up-too")
+        let offered = tend_search(home, "", "", "", "")
+        assert !offered.rows[4].ready && offered.rows[4].keys.variable == "KAGI_API_KEY" && tend_search(home, "use", "kagi", "", "").rows[4].ready
+        assert own_keys(home, Config {}).contains("made-up-too")
+        assert tend_search(home, "instead", "never", "", "").instead == "never" && tend_search(home, "instead", "sometimes", "", "").problem == "There is no such choice"
+    }
+}
+
+test "what an added search found is looked through for keys and is never taken for the page itself" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, TestFront(false) } {
+        let home = test_home()
+        home.prepare()?
+        let key = "ghp${"_"}${"A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"}"
+        let desk = Desk { home: home.clone(), workspace: "/w", to: "OpenCode Go" }
+        let hits: Vec<Paper> = [Paper { title: "Notes", path: "https://wiki.example.org/a", pages: ["The token is $key."] }]
+        let text = sift_value(desk, hits_text(desk, hits, "Pieces", "search-searxng http://nas:8080"), "what SearXNG found").encode()
+        assert !text.contains(key) && text.contains("wiki.example.org")
+        assert kept_paper(home, page_id("https://wiki.example.org/a")) is .None && kept_paper(home, page_id("search-searxng http://nas:8080 https://wiki.example.org/a")) is .Some(_)
+    }
+}

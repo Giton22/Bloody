@@ -1,0 +1,168 @@
+/// The page of the plugins: with what the bots look things up.
+namespace bloody.desktop
+
+/// The searches, and the form for a key or an address of one.
+pub struct SeekForm {
+    pub state: bloody.SearchState = bloody.SearchState {},
+    /// The search with an open form, or "".
+    pub open: str = "",
+    pub address: str = "",
+    /// Gone once it is saved.
+    pub key: str = "",
+    /// What Bloody does about it right now, or "".
+    pub busy: str = "",
+    pub problem: str = "",
+    /// The next tick puts the caret into the form again.
+    pub aim: bool = false,
+}
+
+pub enum SeekMove { Pick { id: str }, Open { id: str }, Close, Address { text: str }, Key { text: str }, Connect, Drop { id: str }, Instead { to: str }, Bot { to: str } }
+
+fn SeekForm.row(form: SeekForm, id: str) -> Option<bloody.SearchRow> {
+    for row in form.state.rows { if row.id == id { return .Some(row.clone()) } }
+    .None
+}
+
+/// It has a key or an address that a person can change.
+priv fn is_mine(row: bloody.SearchRow) -> bool { row.keys.saved || !row.address.is_empty() }
+
+pub fn seek_id(field: str) -> ui.Id {
+    panel_id().child("settings").child("page").child("inner").child("searches").child("form").child("typed").child(field)
+}
+
+priv fn focus_seek(form: SeekForm, mut cmds: ui.Cmds<Msg>) { if form.row(form.open) is .Some(row) { cmds.focus(seek_id(if row.yours { "address" } else { "key" })) } }
+
+pub fn SeekForm.ready(form: SeekForm) -> bool {
+    let .Some(row) = form.row(form.open) else { return false }
+    form.busy.is_empty() && (if row.yours { !form.address.trim().is_empty() } else { !form.key.trim().is_empty() || row.keys.saved || !row.keys.variable.is_empty() })
+}
+
+/// Asks the core for something that is done at once.
+priv fn settle_seek(mut s: State, what: str, id: str) -> bool needs { std.sys.Fs, std.sys.Env, bloody.Vault } {
+    s.seek.state = bloody.settle_search(s.home, what, id)
+    s.config = bloody.Config.load(s.home) ?? s.config.clone()
+    if s.seek.state.problem.is_empty() { return true }
+    complain(mut s, s.seek.state.problem.clone())
+    false
+}
+
+pub fn change_seek(mut s: State, what: SeekMove, sure: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, bloody.Vault } {
+    match what {
+        .Pick(id) => {
+            let .Some(row) = s.seek.row(id) else { return }
+            if !row.ready { cmds.send(.Seek(if s.seek.open == id { .Close } else { .Open(id.clone()) })); return }
+            if row.on || !s.seek.busy.is_empty() { return }
+            s.seek.open = ""
+            let _ = settle_seek(mut s, "use", id)
+        },
+        .Open(id) => if s.seek.busy.is_empty() {
+            let address = if s.seek.row(id) is .Some(row) { row.address.clone() } else { "" }
+            s.seek = SeekForm { open: id.clone(), address, state: s.seek.state.clone() }
+            focus_seek(s.seek, mut cmds)
+        },
+        .Close => if s.seek.busy.is_empty() { s.seek = SeekForm { state: s.seek.state.clone() } },
+        .Address(text) => { s.seek.address = text.clone(); s.seek.problem = "" },
+        .Key(text) => { s.seek.key = text.clone(); s.seek.problem = "" },
+        .Connect => if s.seek.ready() {
+            s.seek.busy = "connect"
+            s.seek.problem = ""
+            s.wants.push(.Seek { what: "connect", id: s.seek.open.clone(), address: s.seek.address.trim(), key: s.seek.key.trim() })
+        },
+        .Drop(id) => if sure != "search-$id" { s.sure = "search-$id" } else if s.seek.busy.is_empty() {
+            let name = if s.seek.row(id) is .Some(row) { row.name.clone() } else { "" }
+            if settle_seek(mut s, "drop", id) { s.seek = SeekForm { state: s.seek.state.clone() }; load_mates(mut s); tell(mut s, "$name is disconnected") }
+        },
+        .Instead(to) => { close_menu(mut s); let _ = settle_seek(mut s, "instead", to) },
+        .Bot(to) => {
+            close_menu(mut s)
+            let next = s.open_bot()
+            next.search = to.clone()
+            bloody.save_bot(s.home, next) catch { _ => complain(mut s, "This could not be saved") }
+            load_mates(mut s)
+        },
+    }
+}
+
+pub fn got_seek(mut s: State, next: bloody.SearchState) needs { std.sys.Fs, bloody.Board } {
+    s.seek.busy = ""
+    s.seek.problem = next.problem.clone()
+    s.seek.state = next.clone()
+    s.config = bloody.Config.load(s.home) ?? s.config.clone()
+    if !next.problem.is_empty() { s.seek.aim = true; return }
+    let name = if s.seek.row(s.seek.open) is .Some(row) { row.name.clone() } else { "" }
+    s.seek = SeekForm { state: next.clone() }
+    tell(mut s, "Your bots look things up with $name now")
+    touch(mut s)
+}
+
+pub fn draw_plugins(mut v: ui.View<Msg>, s: State, t: Ink, room: f32) {
+    page_title(mut v, "Plugins", "What your bots work with, besides their model.", t, room)
+    label(mut v, "searches-label", "Web search", t, room) { _ => {} }
+    v.col("searches", ui.Box { style: v.style(card(t, 14.0, ui.Insets.all(1.0))) }) { mut v =>
+        let first = true
+        for row in s.seek.state.rows {
+            if !first { rule(mut v, "edge-${row.id}", t) }
+            first = false
+            seek_row(mut v, s, row, t, room)
+            if s.seek.open == row.id { draw_seek_form(mut v, s, row, t, room) }
+        }
+    }
+    if s.seek.state.helped {
+        gap(mut v, "gap-instead", 12.0)
+        v.col("instead", ui.Box { style: v.style(card(t, 14.0, sides(0.0))) }) { mut v =>
+            let at = v.scope_id()
+            setting_row(mut v, "row", "If it does not answer", bloody.instead_note(s.seek.state.instead, s.seek.state.who()), t, room, true, 190.0, 64.0) { mut v =>
+                picker(mut v, "pick", t, bloody.instead_title(s.seek.state.instead), 130.0, .Open { menu: .Instead, at: at.child("row").child("pick") })
+            }
+        }
+    }
+    v.col("hint", ui.Box { pad: around(0.0, 12.0, 0.0, 0.0) }) { mut v => v.text_box("text", "A bot can have another one, on its page", .Fixed(room - 8.0), .Hug, v.style(words(13.0, REGULAR, t.muted))) }
+}
+
+/// A click takes the search, or asks for what it still needs.
+priv fn seek_row(mut v: ui.View<Msg>, s: State, row: bloody.SearchRow, t: Ink, room: f32) {
+    let open = s.seek.open == row.id
+    let side = if row.on || row.ready || open { "" } else if !row.keys.variable.is_empty() { "A key is on this computer" } else { "" }
+    let keyed = if row.ready && !row.keys.hint.is_empty() { ", with the key that ends in ${row.keys.hint}" } else { "" }
+    v.row(row.id, ui.Box { h: .Fixed(58.0), gap: 12.0, align: .Center, style: v.style(press(t, .None, t.raise, 12.0, 0.0)) }) { mut v =>
+        v.on_click(.Seek(.Pick { id: row.id.clone() }))
+        if row.on { v.describe(ui.SELECTED, "") }
+        v.spacer("edge", .Fixed(7.0), .Fixed(1.0))
+        v.col("about", ui.Box { w: .Fixed(room - 230.0) }) { mut v =>
+            line(mut v, "name", row.name, words(15.0, MEDIUM, t.ink), room - 230.0)
+            line(mut v, "brief", if !row.address.is_empty() { row.place.clone() } else { "${row.brief}$keyed" }, words(13.5, REGULAR, t.muted), room - 230.0)
+        }
+        v.space()
+        if !side.is_empty() { v.text("side", side, v.style(words(13.5, REGULAR, t.muted))) }
+        if row.ready && is_mine(row) && !open { plain_word(mut v, "change", "Change", t, .Seek(.Open { id: row.id.clone() })) }
+        if row.on { sign(mut v, "on", .Check, 16.0, t.ink) } else if !row.ready && !open { sign(mut v, "on", .Plus, 15.0, t.second) } else { v.spacer("on", .Fixed(16.0), .Fixed(1.0)) }
+        v.spacer("end", .Fixed(1.0), .Fixed(1.0))
+    }
+}
+
+priv fn draw_seek_form(mut v: ui.View<Msg>, s: State, row: bloody.SearchRow, t: Ink, room: f32) {
+    let form = s.seek
+    let button = if form.busy == "connect" { "Asking" } else if is_mine(row) { "Save" } else { "Connect" }
+    v.col("form", ui.Box { gap: 8.0, pad: around(19.0, 2.0, 15.0, 14.0) }) { mut v =>
+        v.col("about", ui.Box { pad: around(0.0, 0.0, 0.0, 4.0) }) { mut v => v.text_box("text", row.about, .Fixed(room - 36.0), .Hug, v.style(words(13.5, REGULAR, t.second))) }
+        v.row("typed", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if row.yours { entry(mut v, "address", "Your address, such as http://localhost:8080", form.address, t, t.panel, 40.0, 14.0) { move text => Msg.Seek(.Address { text }) } }
+            else { entry(mut v, "key", if row.keys.saved { "Leave this empty to keep the key" } else if !row.keys.variable.is_empty() { "Leave this empty to use the key in ${row.keys.variable}" } else { "Paste your key from ${row.name}" }, form.key, t, t.panel, 40.0, 14.0, true) { move text => Msg.Seek(.Key { text }) } }
+            small_button(mut v, "connect", button, t, true, .Seek(.Connect), form.ready())
+        }
+        if !form.problem.is_empty() { v.text_box("problem", "${form.problem}.", .Fixed(room - 36.0), .Hug, v.style(words(13.5, MEDIUM, t.del))) }
+        v.row("foot", ui.Box { h: .Fixed(28.0), gap: 12.0, align: .Center }) { mut v =>
+            v.text("where", if row.yours { "It gets your words and nothing else" } else if s.windows_keeps { "It stays in Windows and only ever goes to ${row.name}" } else { "It stays on this computer and only ever goes to ${row.name}" }, v.style(words(13.0, REGULAR, t.muted)))
+            v.space()
+            if !row.keys_page.is_empty() && !row.keys.saved { plain_word(mut v, "page", "Get a key", t, .Visit(row.keys_page.clone())) }
+            if is_mine(row) { plain_word(mut v, "drop", if s.sure == "search-${row.id}" { "Really?" } else { "Disconnect" }, t, .Seek(.Drop { id: row.id.clone() })) }
+            plain_word(mut v, "cancel", "Cancel", t, .Seek(.Close))
+        }
+    }
+}
+
+/// What the search of a bot is called on its page.
+pub fn seek_name(s: State, id: str) -> str {
+    if id.is_empty() { return "Like every bot" }
+    if s.seek.row(id) is .Some(row) { row.name.clone() } else { id.clone() }
+}
