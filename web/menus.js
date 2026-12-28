@@ -11,12 +11,22 @@ export const HUB = { off: ["Off", "Does nothing there"], look: ["Look", "Searche
 export const DAYS = [["daily", "Every day"], ["weekdays", "Weekdays"], ["hourly", "Every hour"], ["mon", "Mondays"], ["tue", "Tuesdays"], ["wed", "Wednesdays"], ["thu", "Thursdays"], ["fri", "Fridays"], ["sat", "Saturdays"], ["sun", "Sundays"]];
 
 
+/** A date like "2027-01-14", so many days from today. */
+export function dayAfter(days) { const at = new Date(); at.setDate(at.getDate() + days); return `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, "0")}-${String(at.getDate()).padStart(2, "0")}`; }
+
+/** What the keyboard is on, and what it was on before that. */
+let on, before;
+document.addEventListener("focusin", ({ target }) => { if (target !== on && !target.closest(".menu")) { before = on; on = target; } });
+const writes = (node) => node?.isConnected && /^(input|textarea)$/i.test(node.tagName);
+
 export function openMenu(event, menu) {
   event.stopPropagation();
   event.preventDefault();
   const anchor = event.currentTarget;
   if (S.menu?.anchor === anchor) { close(); return; }
-  S.menu = { at: -1, search: "", ...menu, anchor };
+  // Closed again, the field goes on from where it was, unless a key opened the menu.
+  const from = on === anchor ? before : on;
+  S.menu = { at: -1, search: "", ...menu, anchor, from: event.detail && !phone() && writes(from) && from };
   if (menu.kind === "model") wantAllModels();
   if (menu.kind === "goes") loadGoes();
   // The arrow keys go on from what is chosen now.
@@ -28,6 +38,12 @@ function close() {
   S.menu = undefined;
   render();
   if (kind !== "mention" && anchor?.isConnected) requestAnimationFrame(() => { if (!S.menu && document.activeElement === document.body) anchor.focus({ preventScroll: true }); });
+}
+let last;
+/** After each drawing: puts the keyboard back into the field that a menu took it from. */
+export function menuShut() {
+  if (last && !S.menu && writes(last.from) && !writes(document.activeElement)) last.from.focus({ preventScroll: true });
+  last = S.menu;
 }
 /** Does what an item says, and closes the menu unless the item needs it. */
 const take = (item) => { if (!item.stays) S.menu = undefined; item.act(); render(); };

@@ -2,6 +2,7 @@
 import { draw, folderName } from "/kit.js";
 import { page } from "/pages.js";
 import { putBack } from "/firsts.js";
+import { menuShut } from "/menus.js";
 import { step as showNext } from "/shown.js";
 import { checkMail } from "/mail.js";
 import { openCopies } from "/copies.js";
@@ -1197,6 +1198,7 @@ function closeTop() {
 }
 /** What Escape does, one thing at a time. Returns false if there was nothing. */
 export function back() {
+  const menu = S.menu?.from;
   if (closeTop()) { /* one thing at a time */ }
   else if (S.account?.change) S.account.change = false;
   else if (S.route.page === "bot" || S.route.page === "settings" || S.route.page === "waiting") { history.length > 1 ? history.back() : fresh(); return true; }
@@ -1207,7 +1209,8 @@ export function back() {
   else if (S.showPage) { S.showPage = false; S.shutPage = S.route.id; }
   else return false;
   render();
-  if (S.route.page === "talk" && !phone()) (document.getElementById("instead") ?? document.getElementById("write"))?.focus();
+  // What lies over the page keeps the keyboard, and a field that opened a menu gets it back.
+  if (S.route.page === "talk" && !phone() && !menu && !S.draft && !S.skill && !S.ask && !S.source && !S.shown && !S.rewind) (document.getElementById("instead") ?? document.getElementById("write"))?.focus();
   return true;
 }
 
@@ -1227,6 +1230,7 @@ function look() {
 let high = 0;
 function after() {
   hold();
+  menuShut();
   const first = S.route.page === "waiting" ? matters().find((one) => one.ask)?.ask.id ?? 0 : 0;
   if (first !== top.id) Object.assign(top, { id: first, since: Date.now() });
   const log = document.getElementById("log");
