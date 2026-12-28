@@ -87,6 +87,56 @@ priv fn as_number(cell: str, mark: str) -> xlsx.Cell {
     if (try std.num.parse_f64("$sign$whole.$rest")) is .Ok(n) { .Number(n) } else { text }
 }
 
+/// What people write next to an amount of money, and next to a share.
+priv const UNITS: [str; 34] = ["€", "$$", "£", "¥", "₹", "₩", "₽", "₺", "₴", "₪", "US$$", "CA$$", "A$$", "R$$", "EUR", "USD", "GBP", "CHF", "JPY", "CAD", "AUD", "HUF", "PLN", "CZK", "SEK", "NOK", "DKK", "RON", "Ft", "zł", "Kč", "kr", "lei", "%"]
+
+/// An amount with its currency, taken apart: "-$$1,200.50" is "$$" before "-1,200.50".
+priv struct Priced { before: str = "", after: str = "", number: str }
+
+priv fn priced(cell: str) -> Option<Priced> {
+    let text = cell.trim().replace("\u{2212}", "-").replace("\u{00a0}", " ").replace("\u{202f}", " ")
+    let minus = text.starts_with("-")
+    let rest = if minus { text[1..text.len()].trim() } else { text }
+    let first: u64 = 0
+    while first < rest.len() && !(rest.byte(first) >= '0' && rest.byte(first) <= '9') { first += 1 }
+    let end = rest.len()
+    while end > first && !(rest.byte(end - 1) >= '0' && rest.byte(end - 1) <= '9') { end -= 1 }
+    if first >= end || digits_of(rest[first..end].clone()).is_empty() { return .None }
+    let (before, after) = (rest[0..first].clone(), rest[end..rest.len()].clone())
+    if !minus && before.ends_with("-") { minus = true; before = before[0..before.len() - 1].clone() }
+    // One of the two is there, and not both.
+    if before.is_empty() == after.is_empty() || before.trim() == "%" || !UNITS[..].any({ unit => unit == before.trim() || unit == after.trim() }) { return .None }
+    .Some(Priced { before, after, number: "${if minus { "-" } else { "" }}${rest[first..end]}" })
+}
+
+/// The one currency or "%" of all amounts in a column, or nothing if they differ or some have none.
+priv fn unit_of(cells: Vec<str>) -> Option<Priced> {
+    let unit: Option<Priced> = .None
+    for cell in cells {
+        if !digits_of(cell).is_empty() { return .None }
+        let .Some(one) = priced(cell) else { continue }
+        if unit is .Some(had) { if had.before != one.before || had.after != one.after { return .None } } else { unit = .Some(one.clone()) }
+    }
+    unit
+}
+
+/// How Excel shows the numbers of a column with this unit.
+priv fn form_of(unit: Priced, cells: Vec<str>, mark: str) -> str {
+    let most: u64 = 0
+    if !mark.is_empty() { for cell in cells { if priced(cell) is .Some(one) { if (try one.number.rfind(mark)) is .Ok(at) { most = std.num.max(most, one.number.len() - at - 1) } } } }
+    let decimals = if most == 0 { "" } else { ".${std.text.repeat("0", std.num.min(most, 6))}" }
+    if unit.after.trim() == "%" { return "0$decimals${if unit.after.starts_with(" ") { " " } else { "" }}%" }
+    "${if unit.before.is_empty() { "" } else { "\"${unit.before}\"" }}#,##0$decimals${if unit.after.is_empty() { "" } else { "\"${unit.after}\"" }}"
+}
+
+priv fn as_amount(cell: str, unit: Option<Priced>, mark: str) -> xlsx.Cell {
+    if unit is .None { return as_number(cell, mark) }
+    let .Some(one) = priced(cell) else { return .Text(cell.clone()) }
+    let found = as_number(one.number, mark)
+    let .Some(n) = found.as_number() else { return .Text(cell.clone()) }
+    if one.after.trim() == "%" { .Number(n / 100.0) } else { found }
+}
+
 priv fn whole_of(text: str) -> Option<i64> { let n: Option<i64> = try std.num.parse_i64(text); n }
 
 priv fn as_cell(value: std.json.Value) -> xlsx.Cell {
@@ -105,24 +155,29 @@ priv fn as_cell(value: std.json.Value) -> xlsx.Cell {
     }
 }
 
-/// The rows of a table in an answer as cells. The first one has the names of the columns.
-priv fn table_cells(table: Passage) -> Vec<Vec<xlsx.Cell>> {
+/// The rows of a table in an answer as cells, and how Excel shows each column. The first row has the names of the columns.
+priv fn table_cells(table: Passage) -> (Vec<Vec<xlsx.Cell>>, Vec<str>) {
     let texts = [[plain(cell.text).trim().clone() for cell in row] for row in table.lines]
     let wide: u64 = 0
     for row in texts { wide = std.num.max(wide, row.len()) }
-    let marks = [decimal_mark([texts[r][c].clone() for r in 1..texts.len() if c < texts[r].len()]) for c in 0..wide]
-    [[if texts[r][c].is_empty() { xlsx.Cell.Empty } else if r == 0 { xlsx.Cell.Text(texts[r][c].clone()) } else { as_number(texts[r][c], marks[c]) } for c in 0..texts[r].len()] for r in 0..texts.len()]
+    let columns = [[texts[r][c].clone() for r in 1..texts.len() if c < texts[r].len()] for c in 0..wide]
+    let units = [unit_of(column) for column in columns]
+    let marks = [decimal_mark([if priced(cell) is .Some(one) { one.number.clone() } else { cell.clone() } for cell in column]) for column in columns]
+    let forms = [if units[c] is .Some(unit) { form_of(unit, columns[c], marks[c]) } else { "" } for c in 0..wide]
+    let cells = [[if texts[r][c].is_empty() { xlsx.Cell.Empty } else if r == 0 { xlsx.Cell.Text(texts[r][c].clone()) } else { as_amount(texts[r][c], units[c], marks[c]) } for c in 0..texts[r].len()] for r in 0..texts.len()]
+    (cells, forms)
 }
 
 /// A table of an answer as an Excel file.
 pub fn table_book(table: Passage, title: str) -> Vec<u8> fails { Unread } {
-    let rows = table_cells(table)
+    let (rows, forms) = table_cells(table)
     let sheet = xlsx.Sheet.new(sheet_name(title, []), move rows)
-    book_bytes([move sheet])?
+    book_bytes([move sheet], [forms])?
 }
 
 /// The bytes of a workbook, or what is wrong with it in words for a person.
-priv fn book_bytes(move sheets: Vec<xlsx.Sheet>) -> Vec<u8> fails { Unread } {
+/// `forms` says for each sheet how Excel shows the numbers of each column, where that is known.
+priv fn book_bytes(move sheets: Vec<xlsx.Sheet>, forms: Vec<Vec<str>> = []) -> Vec<u8> fails { Unread } {
     let (cells, size): (u64, u64) = (0, 0)
     for sheet in sheets { for row in sheet.rows { for cell in row {
         cells += 1
@@ -133,7 +188,7 @@ priv fn book_bytes(move sheets: Vec<xlsx.Sheet>) -> Vec<u8> fails { Unread } {
     } } }
     if cells == 0 { fail Unread { why: "There is nothing in it" } }
     if cells > CELLS || size > BOOK_ROOM { fail Unread { why: "This is too much for one Excel file" } }
-    let looks = [look_of(sheet) for sheet in sheets]
+    let looks = [look_of(sheets[i], if i < forms.len() { forms[i].clone() } else { [] }) for i in 0..sheets.len()]
     let plain_book = xlsx.write_workbook(xlsx.Workbook.new(move sheets)) catch { wrong => fail Unread { why: "Excel would not open it: ${wrong.message()}" } }
     dressed(plain_book, looks) catch { _ => plain_book }
 }
@@ -142,11 +197,11 @@ priv fn book_bytes(move sheets: Vec<xlsx.Sheet>) -> Vec<u8> fails { Unread } {
 
 /// How a sheet is shown: how wide each column is, whether it holds amounts with decimals, and whether the first row
 /// has the names of the columns.
-priv struct SheetLook { wide: Vec<u64> = [], amounts: Vec<bool> = [], head: bool = false }
+priv struct SheetLook { wide: Vec<u64> = [], amounts: Vec<bool> = [], forms: Vec<str> = [], head: bool = false }
 
-priv fn look_of(sheet: xlsx.Sheet) -> SheetLook {
+priv fn look_of(sheet: xlsx.Sheet, forms: Vec<str> = []) -> SheetLook {
     let count = sheet.col_count()
-    let look = SheetLook { wide: [8u64 for _ in 0..count], amounts: [false for _ in 0..count], head: sheet.rows.len() > 1 && !sheet.rows[0].is_empty() && sheet.rows[0].all({ cell => cell is .Text(_) }) }
+    let look = SheetLook { wide: [8u64 for _ in 0..count], amounts: [false for _ in 0..count], forms: [if c < forms.len() { forms[c].clone() } else { "" } for c in 0..count], head: sheet.rows.len() > 1 && !sheet.rows[0].is_empty() && sheet.rows[0].all({ cell => cell is .Text(_) }) }
     for c in 0..count {
         let odd = false
         for row in sheet.rows {
@@ -157,7 +212,7 @@ priv fn look_of(sheet: xlsx.Sheet) -> SheetLook {
         }
         if odd { look.amounts[c] = false }
         // One long remark should not push all others off the screen.
-        look.wide[c] = std.num.min(look.wide[c], 60) + 3
+        look.wide[c] = std.num.min(look.wide[c], 60) + 3 + (if look.forms[c].contains("\"") { 6 } else { 0 })
     }
     look
 }
@@ -173,12 +228,12 @@ priv fn dressed(book: Vec<u8>, looks: Vec<SheetLook>) -> Vec<u8> fails { zip.Err
     let options = zip.Options.default()
     for entry in from.entries() {
         let text = std.text.from_utf8(from.bytes(entry.path, options)?)?
-        for i in 0..looks.len() { if entry.path == "xl/worksheets/sheet${i + 1}.xml" { text = dressed_sheet(text, looks[i])? } }
+        for i in 0..looks.len() { if entry.path == "xl/worksheets/sheet${i + 1}.xml" { text = dressed_sheet(text, looks[i], all_forms(looks))? } }
         if entry.path == "[Content_Types].xml" { text = put_before(text, "</Types>", "<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>")? }
         if entry.path == "xl/_rels/workbook.xml.rels" { text = put_before(text, "</Relationships>", "<Relationship Id=\"rIdLook\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>")? }
         out.put(entry.path, std.bytes.of_str(text), .Deflated)?
     }
-    out.put("xl/styles.xml", std.bytes.of_str(BOOK_STYLES), .Deflated)?
+    out.put("xl/styles.xml", std.bytes.of_str(styles_with(all_forms(looks))), .Deflated)?
     out.to_bytes()
 }
 
@@ -187,7 +242,22 @@ priv fn put_before(text: str, mark: str, words: str) -> str fails { Unread } {
     "${text[0..at]}$words${text[at..text.len()]}"
 }
 
-priv fn dressed_sheet(text: str, look: SheetLook) -> str fails { Unread } {
+/// Every way to show numbers that these sheets need, once.
+priv fn all_forms(looks: Vec<SheetLook>) -> Vec<str> {
+    let all: Vec<str> = []
+    for look in looks { for form in look.forms { if !form.is_empty() && !all.contains(form) { all.push(form.clone()) } } }
+    all
+}
+
+/// The styles with one more for each of these ways, behind the three that are always there.
+priv fn styles_with(forms: Vec<str>) -> str {
+    if forms.is_empty() { return BOOK_STYLES.clone() }
+    let named = std.text.join(["<numFmt numFmtId=\"${164 + i}\" formatCode=\"${forms[i].replace("&", "&amp;").replace("\"", "&quot;")}\"/>" for i in 0..forms.len()], "")
+    let used = std.text.join(["<xf numFmtId=\"${164 + i}\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>" for i in 0..forms.len()], "")
+    BOOK_STYLES.replace("<fonts count", "<numFmts count=\"${forms.len()}\">$named</numFmts><fonts count").replace("<cellXfs count=\"3\">", "<cellXfs count=\"${3 + forms.len()}\">").replace("</cellXfs>", "$used</cellXfs>")
+}
+
+priv fn dressed_sheet(text: str, look: SheetLook, forms: Vec<str>) -> str fails { Unread } {
     let parts = text.split("<c r=\"")
     let out = std.bytes.Bytes.with_capacity(text.len() + text.len() / 8)
     let cols = std.text.join(["<col min=\"${c + 1}\" max=\"${c + 1}\" width=\"${look.wide[c]}\" customWidth=\"1\"/>" for c in 0..look.wide.len()], "")
@@ -201,7 +271,9 @@ priv fn dressed_sheet(text: str, look: SheetLook) -> str fails { Unread } {
         while at < part.len() && part.byte(at) >= 'A' && part.byte(at) <= 'Z' { col = col * 26 + (part.byte(at) - 'A').to_u64() + 1; at += 1 }
         let first = part[at..part.len()].starts_with("1\"")
         let number = !part[0..std.num.min(part.find(">") ?? part.len(), part.len())].contains(" t=")
-        out.push_str(if first && look.head { "<c s=\"1\" r=\"" } else if number && col > 0 && col <= look.amounts.len() && look.amounts[col - 1] { "<c s=\"2\" r=\"" } else { "<c r=\"" })
+        let own: u64 = 0
+        if number && col > 0 && col <= look.forms.len() { for k in 0..forms.len() { if forms[k] == look.forms[col - 1] { own = k + 3 } } }
+        out.push_str(if own > 0 && !(first && look.head) { "<c s=\"$own\" r=\"" } else if first && look.head { "<c s=\"1\" r=\"" } else if number && col > 0 && col <= look.amounts.len() && look.amounts[col - 1] { "<c s=\"2\" r=\"" } else { "<c r=\"" })
         out.push_str(part)
     }
     out.to_str() catch { _ => fail Unread { why: "Not as expected" } }
