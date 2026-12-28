@@ -268,7 +268,7 @@ function arrive() {
     } else if (next.id) { see(next.id); loadTalk(); }
   }
   if (next.page === "bot") loadBot();
-  if (next.page === "settings") { loadSettings(); S.seek = undefined; if (next.tab === "copies") openCopies(); if (next.tab === "skills" && next.part) openSkill(next.part); if (next.tab === "connections") { S.hub = { token: "" }; tendHub("check"); S.mail = undefined; if (S.home?.mail.length) checkMail(); lookAround(); } }
+  if (next.page === "settings") { loadSettings(); S.seek = undefined; if (S.account) S.account.chosen = false; if (next.tab === "copies") openCopies(); if (next.tab === "skills" && next.part) openSkill(next.part); if (next.tab === "connections") { S.hub = { token: "" }; tendHub("check"); S.mail = undefined; if (S.home?.mail.length) checkMail(); lookAround(); } }
   if (S.home && !bots().some((row) => row.bot.id === next.bot)) { go("/bloody", true); return; }
   render();
   // Only after the drawing is there a field to type in.
@@ -356,11 +356,12 @@ export async function loadHome() {
   render();
 }
 export async function loadBot() { const { bot } = S.route; try { const page = await call(`/api/bots/${bot}`); if (S.route.bot === bot) { S.bot = { id: bot, ...page }; if (S.edit?.kind === "soul" && S.edit.text === S.edit.was) S.edit.text = S.edit.was = page.soul; render(); } } catch (problem) { complain(problem.message); } }
-export async function loadSettings() {
+/** With `only` it asks for no models. It has to be so for every change that the page hears of, because their answer is one. */
+export async function loadSettings(only = false) {
   try {
     S.settings = await call("/api/settings");
     if (!S.account) { const { model, provider, base_url } = S.home?.config ?? {}; showProvider(model && !S.settings.providers.find((one) => one.id === provider)?.runs ? { provider: provider === "openai" ? "responses" : provider, base_url: provider === "compatible" ? base_url : "" } : { provider: "opencode-go" }); }
-    for (const one of S.settings.providers) if (one.asks) wantModels({ provider: one.id, base_url: one.base_url });
+    if (!only) for (const one of S.settings.providers) if (one.asks) wantModels({ provider: one.id, base_url: one.base_url });
     if (S.settings.plans.some((one) => one.state === "asking")) checkPlans();
     render();
   } catch (problem) { complain(problem.message); }
@@ -558,9 +559,9 @@ async function pulse() {
 async function sync() {
   await loadHome();
   if (S.route.page === "bot") await loadBot();
-  if (S.route.page === "settings") { await loadSettings(); if (S.route.tab === "skills" && S.route.part) await tendTrial(); }
+  if (S.route.page === "settings") { await loadSettings(true); if (S.route.tab === "skills" && S.route.part) await tendTrial(); }
   // The first screen has the plans too.
-  else if (S.settings && !hasModel()) await loadSettings();
+  else if (S.settings && !hasModel()) await loadSettings(true);
   if (S.route.id) await loadTalk(S.talk?.from);
 }
 function refresh() { loadHome().catch(() => {}); if (S.route.id) loadTalk(); }
