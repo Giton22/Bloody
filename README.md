@@ -185,3 +185,7 @@ Everything is in `~/.bloody`, or in the folder that `BLOODY_HOME` names. Bots, n
 
 The typefaces are [Host Grotesk](https://github.com/Element-Type/HostGrotesk) and [Geist Mono](https://github.com/vercel/geist-font), both under the SIL Open Font License. Its text is next to the fonts in `web/assets`.
 Documents are read with [anydoc](https://github.com/bangedorrunt/bloody-anydoc) and [pdf-inspector](https://github.com/bangedorrunt/bloody-pdf-inspector), both under the MIT licence, and Excel files are written with [blood-xlsx](https://github.com/adonm/blood-xlsx) under the Apache licence, see [docs/licences.txt](docs/licences.txt).
+
+## Licence
+
+[MIT](LICENSE). The packages and typefaces above keep their own licences.
