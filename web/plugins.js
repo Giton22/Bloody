@@ -1,6 +1,6 @@
 // The page of the plugins: what comes with Bloody, and with what the bots look things up.
 import { button, focused, h, icon, seen, toggle } from "/kit.js";
-import { S, act, call, complain, goSettings, loadHome, loadSettings, phone, render, tell } from "/app.js";
+import { S, act, call, complain, goSettings, loadHome, loadSettings, phone, render, tell, thatPlace } from "/app.js";
 import { openMenu } from "/menus.js";
 import { addedCards } from "/adding.js";
 
@@ -48,14 +48,14 @@ function form(one) {
   return h("form.key-form", { key: `form-${one.id}`, onsubmit: (event) => { event.preventDefault(); if (ready) connect(one); } }, h("p", {}, one.about),
     h("div.typed", {}, h("input.field", { value: now[name], placeholder: label, "aria-label": label, type: one.yours ? "text" : "password", inputmode: one.yours ? "url" : undefined, autocomplete: "off", autocapitalize: "off", spellcheck: "false", ref: phone() ? undefined : focused, oninput: (event) => { now[name] = event.target.value; now.problem = ""; render(); } }), h("button.connect", { type: "submit", disabled: !ready }, now.busy ? "Asking" : isMine(one) ? "Save" : "Connect")),
     now.problem && h("p.bad", { role: "alert", key: now.problem, ref: seen }, `${now.problem}.`),
-    h("div.form-foot", {}, h("span.grow", {}, one.yours ? "It gets your words and nothing else" : `It stays ${S.settings.windows_keeps ? "in Windows on that computer" : "on that computer"} and only ever goes to ${one.name}`), one.keys_page && !one.keys.saved && h("a", { href: one.keys_page, target: "_blank", rel: "noopener noreferrer" }, "Get a key"), isMine(one) && button({ class: "word", onclick: () => drop(one) }, S.sure === `search-${one.id}` ? "Really?" : "Disconnect"), button({ class: "word", onclick: close }, "Cancel")));
+    h("div.form-foot", {}, h("span.grow", {}, one.yours ? "It gets your words and nothing else" : `It stays ${S.settings.windows_keeps ? "in Windows on that computer" : `on ${thatPlace()}`} and only ever goes to ${one.name}`), one.keys_page && !one.keys.saved && h("a", { href: one.keys_page, target: "_blank", rel: "noopener noreferrer" }, "Get a key"), isMine(one) && button({ class: "word", onclick: () => drop(one) }, S.sure === `search-${one.id}` ? "Really?" : "Disconnect"), button({ class: "word", onclick: close }, "Cancel")));
 }
 
 /** A click takes the search, or asks for what it still needs. */
 function line(one) {
   const shown = seek().open === one.id, keyed = one.ready && one.keys.hint ? `, with the key that ends in ${one.keys.hint}` : "";
   return h("div.search", { key: one.id }, h("div.search-line", {}, button({ class: "choice two", "aria-pressed": one.ready ? String(one.on) : undefined, "aria-expanded": one.ready ? undefined : String(shown), onclick: () => pick(one) },
-    h("span.about", {}, h("b", {}, one.name), h("span.cut", {}, one.address ? one.place : `${one.brief}${keyed}`)), !one.ready && !shown && one.keys.variable && h("span.side", {}, "A key is on that computer"), one.on ? icon("check", 16) : !one.ready && !shown ? icon("plus", 15) : h("i.no-sign")),
+    h("span.about", {}, h("b", {}, one.name), h("span.cut", {}, one.address ? one.place : `${one.brief}${keyed}`)), !one.ready && !shown && one.keys.variable && h("span.side", {}, `A key is on ${thatPlace()}`), one.on ? icon("check", 16) : !one.ready && !shown ? icon("plus", 15) : h("i.no-sign")),
     one.ready && isMine(one) && !shown && button({ class: "word", onclick: () => open(one) }, "Change")), shown && form(one));
 }
 

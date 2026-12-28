@@ -1,0 +1,60 @@
+namespace bloody
+
+test "the newest program comes from its maker, with the sum that it has to have" {
+    let sum = "b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5"
+    let manifest = "{\"platforms\":{\"linux-x64\":{\"binary\":\"claude\",\"checksum\":\"$sum\",\"size\":326460080},\"linux-arm64\":{\"checksum\":\"no\"}}}"
+    assert official_claude("2.1.358", manifest, false) == .Some(Official { version: "2.1.358", url: "https://downloads.claude.ai/claude-code-releases/2.1.358/linux-x64/claude", sum: sum.clone(), size: 326460080 })
+    // A page that says something else is no version, and a sum that is none stops it.
+    assert official_claude("<html>", manifest, false) is .None && official_claude("../x", manifest, false) is .None && official_claude("2.1.358", manifest, true) is .None
+    let release = "{\"tag_name\":\"rust-v0.180.0\",\"assets\":[{\"name\":\"codex-x86_64-unknown-linux-musl.zst\"},{\"name\":\"codex-x86_64-unknown-linux-musl.tar.gz\",\"size\":127284127,\"digest\":\"sha256:$sum\",\"browser_download_url\":\"https://elsewhere.example\"}]}"
+    assert official_codex(release, false) == .Some(Official { version: "0.180.0", url: "https://github.com/openai/codex/releases/download/rust-v0.180.0/codex-x86_64-unknown-linux-musl.tar.gz", sum, size: 127284127, packed: true })
+    assert official_codex(release, true) is .None && official_codex(release.replace("rust-v0", "a/b"), false) is .None && official_codex("", false) is .None
+}
+
+test "a code counts only with a page of its maker" {
+    let said = "\u{1b}[90mOpen\u{1b}[0m this link\n   \u{1b}[94mhttps://auth.openai.com/codex/device\u{1b}[0m\n2. Enter this one-time code (expires in 15 minutes)\n   \u{1b}[94mK7QF-3MXPA\u{1b}[0m\n"
+    assert code_in(said) == ("https://auth.openai.com/codex/device", "K7QF-3MXPA")
+    assert code_in(said.replace("auth.openai.com", "auth.example.com")) == ("", "") && code_in("https://auth.openai.com/codex/device one-time") == ("", "") && code_in("") == ("", "")
+}
+
+test "one thing at a time is done there, and a code that waits is one" {
+    provide { std.sys.Clock.Fixed, Annex.Memory } {
+        assert Annex.take("claude") == "" && Annex.want("claude", "add") && !Annex.want("claude", "add") && Annex.want("chatgpt", "sign-in")
+        assert Annex.take("claude") == "add" && Annex.now("claude").doing == "Looking for the newest one" && !Annex.want("claude", "add")
+        Annex.set(SignedIn { id: "chatgpt", code: "K7QF-3MXPA", trouble: "old" })
+        assert Annex.take("chatgpt") == "sign-in" && !Annex.want("chatgpt", "add")
+        Annex.set(SignedIn { id: "chatgpt" })
+        assert Annex.want("chatgpt", "add") && Annex.now("chatgpt").trouble == ""
+        // A look holds for a moment, and not over something that began.
+        assert Annex.lately("claude") is .None
+        Annex.saw(SignedIn { id: "claude", state: "ready" })
+        assert (Annex.lately("claude") ?? SignedIn { id: "" }).state == "ready"
+        Annex.set(SignedIn { id: "claude" })
+        assert Annex.lately("claude") is .None
+    }
+}
+
+test "a server has the plans only with the other container, and each row says what to do next" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, Board.Memory, Vault.File } {
+        let home = test_home().serve(["/work"])
+        home.prepare()?
+        assert !home.has_annex() && !plan_rows(home, Config {}, []).any({ row => !row.runs.is_empty() }) && use_plan(home, "claude", true)? == NOT_SERVED && tend_annex(home, "claude", "add") == NOT_SERVED
+        std.sys.Env.Test.set("BLOODY_AGENTS", "/meet")
+        assert !test_home().has_annex() && home.has_annex() && use_plan(home, "google", true)? == NOT_SERVED && use_plan(home, "claude", true, true)? == NOT_SERVED && tend_annex(home, "google", "add") == NOT_SERVED
+        assert use_plan(home, "claude", true)? == "" && Config.load(home)?.plans == ["claude"]
+        let row_of = PlanRow { id: "claude", name: "Claude", runs: "Claude Code" }
+        let claude = makers()[0].clone()
+        let codex = makers()[1].clone()
+        assert annex_row(row_of, claude, SignedIn { id: "claude", state: "missing" }).act == "add"
+        let out = annex_row(row_of, claude, SignedIn { id: "claude", state: "out", trouble: "No" })
+        assert out.act == "how" && out.command == "bloody-gateway sign-in claude" && out.trouble == "No" && annex_row(row_of, codex, SignedIn { id: "chatgpt", state: "out" }).act == "sign-in"
+        let waits = annex_row(row_of, codex, SignedIn { id: "chatgpt", state: "out", code: "K7QF-3MXPA", link: "https://auth.openai.com/codex/device" })
+        assert waits.busy && waits.code == "K7QF-3MXPA" && waits.act == ""
+        assert annex_row(row_of, codex, SignedIn { id: "chatgpt", state: "missing", doing: "Downloading 1 of 2 MB" }).note.contains("Downloading 1 of 2 MB")
+        assert annex_row(PlanRow { act: "use", ..row_of.clone() }, codex, SignedIn { id: "chatgpt", state: "ready", version: "1" }).act == "use" && annex_row(row_of, codex, SignedIn { id: "chatgpt", state: "away" }).note.contains("does not answer")
+        // Only Bloody starts itself, with the model and the words, and no program by name.
+        let ask = Asking { maker: claude, choice: Choice { provider: "claude-plan" }, model: "opus", as_it_is: false, system: "Be kind", tools: [], history: [], message: genai.Message { role: .User, text: "" }, said: "" }
+        let start = new_start(home, ask, "s/", "s/#1")?
+        assert start.args[0] == "reach-agents" && start.args[1] == "run" && start.args[2] == "claude" && start.args[3] == "opus" && std.sys.Fs.read_text(start.args[4])? == "Be kind" && start.files == [start.args[4].clone()]
+    }
+}

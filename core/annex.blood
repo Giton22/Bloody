@@ -1,0 +1,466 @@
+/// Claude Code and Codex for a Bloody on a server. They live in a second container, the annex, that has nothing else: the
+/// programs, what they signed in with, and this file, which starts them. It has no files, keys or sessions of Bloody, and it
+/// does nothing but the four things in `AnnexAsk`. The two meet at a socket in a folder that both containers have, so no port
+/// is open for it.
+///
+/// Bloody starts itself once more for each talk (`serve_reach`) and speaks with that as if it were the program. So
+/// speech.blood, and every check in there of what the program may do, is the same as on a computer.
+namespace bloody
+
+/// The first word after the name of the program, for the three ways to start it that belong to this file.
+priv const ANNEX_WORD: str = "agents"
+priv const REACH_WORD: str = "reach-agents"
+priv const SIGN_WORD: str = "sign-in"
+
+/// The first line from Bloody. `wants` is "look", "add", "sign-in" or "run". Nothing in it is a command.
+@derive(std.Json, Eq)
+priv struct AnnexAsk { wants: str = "", id: str = "", model: str = "", words: str = "" }
+
+/// How many talks and questions there are at once.
+priv const ANNEX_SEATS: u64 = 16
+priv const ANNEX_GONE: str = "The container of Claude Code and Codex does not answer"
+
+// ---------- What both know
+
+/// The folder where the two meet, or "".
+priv fn annex_folder() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("BLOODY_AGENTS") ?? "" }
+priv fn annex_door(folder: str) -> str { "$folder/agents.sock" }
+
+/// Whether this server can have the plans of the makers.
+pub fn Home.has_annex(home: Home) -> bool needs { std.sys.Env } { home.server && !annex_folder().is_empty() }
+
+/// The programs that can work there. One that stays itself needs the folders of the person, so it is not among them.
+priv fn annex_makers() -> Vec<Maker> { [maker.clone() for maker in makers() if !maker.itself] }
+
+/// What a person types in the other container to sign in.
+fn annex_words(maker: Maker) -> str { "bloody-gateway $SIGN_WORD ${maker.file}" }
+
+/// The rest of a command line, if this Bloody was started for something here.
+pub fn annex_asked() -> bool needs { std.sys.Env } {
+    let args = std.os.args()
+    !args.is_empty() && (args[0] == ANNEX_WORD || args[0] == REACH_WORD || args[0] == SIGN_WORD)
+}
+
+pub fn serve_annex() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Poll, std.tasks.Tasks } {
+    let args = std.os.args()
+    if args[0] == REACH_WORD { return reach_through(args) }
+    if args[0] == SIGN_WORD { return sign_in_here(if args.len() > 1 { args[1].clone() } else { "" }) }
+    keep_annex()
+}
+
+// ---------- The side of Bloody
+
+/// The start of a talk with a program in the other container.
+priv fn annex_start(home: Home, ask: Asking, key: str, id: str) -> TalkStart needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let words = "${talks_dir(home)}/${std.enc.hex_32(std.hash.blake3(std.bytes.of_str(id)))[0..16]}.md"
+    std.sys.Fs.make_dir_all(talks_dir(home))?
+    std.sys.write_text(words, ask.system)?
+    TalkStart { id: id.clone(), key: key.clone(), program: std.sys.Process.self_path() ?? "", args: [REACH_WORD.clone(), "run", ask.maker.id.clone(), ask.model.clone(), words.clone()], cwd: home.root.clone(), files: [words] }
+}
+
+/// Asks the other container for something that it answers at once, and how the program stands after that.
+fn ask_annex(home: Home, id: str, wants: str) -> SignedIn needs { std.sys.Process } {
+    let away = SignedIn { id: id.clone(), state: "away" }
+    let cmd = std.sys.command(std.sys.Process.self_path() ?? "")
+    cmd.args = [REACH_WORD.clone(), wants.clone(), id.clone()]
+    cmd.cwd = home.root.clone()
+    cmd.timeout_ns = 25000000000
+    let done = std.sys.run_bytes(cmd, 100000) catch { std.sys.IoError { .. } => return away }
+    std.json.decode<SignedIn>(std.text.from_utf8_lossy(done.stdout).trim()) ?? away
+}
+
+/// Adds a program there or brings it up to date, or begins to sign in. Returns one sentence if that does not work.
+pub fn tend_annex(home: Home, id: str, wants: str) -> str needs { std.sys.Env, std.sys.Process, Board } {
+    if !home.has_annex() || !annex_makers().any({ maker => maker.id == id }) { return NOT_SERVED }
+    let now = ask_annex(home, id, wants)
+    Board.set_signed_in(now)
+    Board.touch()
+    if now.state == "away" { ANNEX_GONE } else { "" }
+}
+
+/// Carries between Bloody, on its input and output, and the other container. In the lines from there the first letter says
+/// what they are: "o" is for the output, "e" is for the last words.
+priv fn reach_through(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    if args.len() < 3 { return 2 }
+    let ask = AnnexAsk { wants: args[1].clone(), id: args[2].clone(), model: if args.len() > 3 { args[3].clone() } else { "" }, words: if args.len() > 4 { read_or_empty(args[4]) ?? "" } else { "" } }
+    let line = std.sys.Unix.connect(annex_door(annex_folder())) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("$ANNEX_GONE"); return 1 } }
+    defer std.sys.Net.close_quiet(move line)
+    let failed = false
+    try { failed = carry_both(line, ask)? } catch { std.sys.IoError { .. } => { failed = true } }
+    if failed { 1 } else { 0 }
+}
+
+/// Returns whether the other side said that something went wrong.
+priv fn carry_both(line: std.os.Fd, ask: AnnexAsk) -> bool needs { std.sys.Stdio, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Net.send(line, std.bytes.of_str("${std.json.encode(ask)}\n"))?
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let (from_there, from_here) = (std.sys.Token { raw: 1 }, std.sys.Token { raw: 2 })
+    std.sys.Poll.register_fd(mut poll, line.borrow(), from_there, std.sys.Interest.of(.Readable))?
+    // Only a talk goes on from here.
+    if ask.wants == "run" { std.sys.Poll.register(mut poll, 0i32, from_here, std.sys.Interest.of(.Readable))? }
+    let events: Vec<std.sys.PollEvent> = []
+    let heard = std.bytes.Bytes.new()
+    let said = std.bytes.Bytes.new()
+    let failed = false
+    loop {
+        let _ = std.sys.Poll.wait(mut poll, mut events, .None)?
+        for event in events {
+            if event.token == from_here {
+                said.clear()
+                if std.sys.Stdio.read_in(mut said)? == 0 { std.sys.Poll.deregister(mut poll, 0i32)?; std.sys.Net.shutdown_write(line)? } else { std.sys.Net.send(line, said.view_of())? }
+            } else {
+                if std.sys.Net.recv(line, mut heard)? == 0 { return failed }
+                while take_line(mut heard) is .Some(whole) {
+                    if whole.starts_with("o") { std.sys.Stdio.write_out("${whole[1..whole.len()]}\n")? }
+                    if whole.starts_with("e") { failed = true; std.sys.Stdio.eprintln(whole[1..whole.len()].clone()) }
+                }
+            }
+        }
+    }
+}
+
+/// The row of a program in the other container: what it says of itself there, and what a person can do next.
+fn annex_row(row: PlanRow, maker: Maker, now: SignedIn) -> PlanRow {
+    let runs = "Runs ${maker.runs}"
+    let out = PlanRow { busy: !now.doing.is_empty() || !now.code.is_empty(), version: now.version.clone(), ..row.clone() }
+    if now.state == "away" { return PlanRow { note: "$ANNEX_GONE. Is it running?", act: "", button: "", ..out } }
+    if !now.doing.is_empty() { return PlanRow { note: "$runs. ${now.doing}", act: "", button: "", ..out } }
+    if !now.code.is_empty() { return PlanRow { note: "$runs. It waits for you", act: "", button: "", link: now.link.clone(), code: now.code.clone(), code_ends_ms: now.code_ends_ms, ..out } }
+    let out = PlanRow { trouble: now.trouble.clone(), ..out }
+    match now.state {
+        "missing" => PlanRow { note: "$runs, which is not on this server yet", act: "add", button: "Add ${maker.runs}", ..out },
+        "out" | "other" | "wrong" => PlanRow {
+            note: if now.state == "other" { "$runs, which is signed in, but not with a plan" } else { "$runs. Nobody is signed in yet" }
+            // A code from Codex works on every device. Claude Code wants one typed back, and that is not for Bloody to see.
+            act: if maker.engine is .Codex { "sign-in" } else { "how" }, button: "Sign in", command: annex_words(maker), ..out
+        },
+        _ => out,
+    }
+}
+
+// ---------- The side of the programs
+
+/// What happens there right now, by the ID of a program.
+shareable service Annex {
+    fn now(id: str) -> SignedIn
+    fn set(now: SignedIn)
+    /// Something that takes a while. False if there is something already.
+    fn want(id: str, what: str) -> bool
+    fn take(id: str) -> str
+    /// How it stood a moment ago, or nothing if that is too long ago or something happened since.
+    fn lately(id: str) -> Option<SignedIn>
+    fn saw(now: SignedIn)
+}
+
+/// A page that waits for a sign-in asks every second, and a look at one of these programs is a start of it.
+priv const LATELY_NS: i64 = 4000000000
+
+priv struct AnnexNow { now: Map<str, SignedIn> = Map.new(), wants: Map<str, str> = Map.new(), seen: Map<str, (i64, SignedIn)> = Map.new() }
+
+layer Annex.Memory: Annex needs { std.sys.Clock } {
+    let state: std.sync.Mutex<AnnexNow> = std.sync.Mutex.new(AnnexNow {})
+    fn now(id: str) -> SignedIn { state.with { s => s.now.lookup(id) ?? SignedIn { id: id.clone() } } }
+    fn set(now: SignedIn) { state.with { mut s => s.seen.remove(now.id); s.now.insert(now.id.clone(), now.clone()) } }
+    fn want(id: str, what: str) -> bool {
+        state.with { mut s =>
+            let known = s.now.lookup(id) ?? SignedIn { id: id.clone() }
+            if !known.doing.is_empty() || !known.code.is_empty() || !(s.wants.lookup(id) ?? "").is_empty() { return false }
+            s.wants.insert(id.clone(), what.clone())
+            s.seen.remove(id)
+            s.now.insert(id.clone(), SignedIn { doing: if what == "add" { "Looking for the newest one" } else { "Asking for a code" }, trouble: "", ..known })
+            true
+        }
+    }
+    fn take(id: str) -> str { state.with { mut s => s.wants.remove(id) ?? "" } }
+    fn lately(id: str) -> Option<SignedIn> {
+        let now = std.sys.Clock.wall().ns
+        state.with { s => if s.seen.lookup(id) is .Some((at, one)) && now - at < LATELY_NS && now >= at { Option.Some(one.clone()) } else { Option<SignedIn>.None } }
+    }
+    fn saw(now: SignedIn) { let at = std.sys.Clock.wall().ns; state.with { mut s => s.seen.insert(now.id.clone(), (at, now.clone())) } }
+}
+
+/// What a program there sees around it: where its own things are, and nothing that could change who pays.
+priv fn annex_env(root: str, maker: Maker) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["HOME=$root", "PATH=$root/bin:/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", "DISABLE_AUTOUPDATER=1", "${maker.keeps}=$root/${maker.file}"]
+    for name in ["TERM", "TZ", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR"] { if std.sys.Env.var_non_empty(name) is .Some(value) { env.push("$name=$value") } }
+    env
+}
+
+priv fn annex_command(root: str, maker: Maker, args: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command("$root/bin/${maker.file}")
+    cmd.args = args.clone()
+    cmd.env = .Some(annex_env(root, maker))
+    cmd.cwd = "$root/work"
+    cmd
+}
+
+/// The folder of the other container. It is made ready here, because a person may sign in before Bloody asks for anything.
+priv fn annex_root() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let root = std.sys.Env.var_non_empty("BLOODY_HOME") ?? ""
+    if root.is_empty() { return "" }
+    for name in ["bin", "work", "talks"] { std.sys.Fs.make_dir_all("$root/$name")? }
+    for maker in annex_makers() { std.sys.Fs.make_dir_all("$root/${maker.file}")? }
+    root
+}
+
+/// Signs in with the program itself, in the terminal of the person. What is typed there goes to nobody else.
+priv fn sign_in_here(name: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let root = annex_root() ?? ""
+    for maker in annex_makers() {
+        if maker.file != name { continue }
+        if root.is_empty() || !(std.sys.Fs.exists("$root/bin/$name") ?? false) { std.sys.Stdio.eprintln("${maker.runs} is not here. Add it in Bloody first, under Settings, Models. If it is there already, this is the wrong container: take the one named bloody-agents."); return 1 }
+        let cmd = annex_command(root, maker, if maker.engine is .Codex { ["login", "--device-auth"] } else { maker.sign_in.clone() })
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, ..std.sys.SpawnOptions.piped() }) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("${maker.runs} did not start."); return 1 } }
+        return match child.wait() ?? .Unknown { .Code { code } => code, _ => 1 }
+    }
+    std.sys.Stdio.eprintln("Usage: bloody-gateway sign-in claude\n       bloody-gateway sign-in codex")
+    2
+}
+
+/// Runs in the other container and does what Bloody asks for, until the container stops.
+priv fn keep_annex() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Poll, std.tasks.Tasks } {
+    let folder = annex_folder()
+    let root = annex_root() catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Could not write to $path. The folder that this container keeps belongs to somebody else."); return 1 } }
+    if folder.is_empty() || root.is_empty() { std.sys.Stdio.eprintln("Set BLOODY_HOME to a folder for the programs, and BLOODY_AGENTS to the one where Bloody finds them."); return 1 }
+    for one in std.sys.Fs.list("$root/talks") ?? [] { let _ = try std.sys.Fs.remove("$root/talks/${one.name}") }
+    // The one of the last start.
+    let _ = try std.sys.Fs.remove(annex_door(folder))
+    let listener = std.sys.Unix.listen_with_mode(annex_door(folder), 32, 432) catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Could not open $path. The folder where the two containers meet has to belong to the user of this one."); return 1 } }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("Ready for Bloody. Add Claude Code or Codex there, under Settings, Models.")
+    let all = annex_makers()
+    provide { Annex.Memory } {
+        scope {
+            let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0..all.len() { workers.push_linear(fork { do_annex(root, all[i]) }) }
+            for seat in 0..ANNEX_SEATS { workers.push_linear(fork { hear_bloody(root, listener, seat) }) }
+            workers.drain_with { move worker => worker.join_ok() }
+        }
+    }
+    0
+}
+
+priv fn say_there(line: std.os.Fd, kind: str, text: str) needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.send(line, std.bytes.of_str("$kind$text\n"))? }
+
+/// Answers one after another.
+priv fn hear_bloody(root: str, listener: std.os.Fd, seat: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, Annex } {
+    while true {
+        let line = std.sys.Unix.accept(listener) catch { std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(200)); continue } }
+        let _ = try answer_bloody(root, line, seat)
+        std.sys.Net.close_quiet(move line)
+    }
+}
+
+priv fn answer_bloody(root: str, line: std.os.Fd, seat: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, Annex } fails { std.sys.IoError } {
+    let heard = std.bytes.Bytes.new()
+    let first: Option<str> = .None
+    while first is .None { if std.sys.Net.recv(line, mut heard)? == 0 || heard.len() > LONGEST_LINE { return }; first = take_line(mut heard) }
+    let ask = std.json.decode<AnnexAsk>(first ?? "") ?? AnnexAsk {}
+    let found = [maker.clone() for maker in annex_makers() if maker.id == ask.id]
+    if found.is_empty() { say_there(line, "e", "There is no such program here")?; return }
+    match ask.wants {
+        "add" | "sign-in" => { let _ = Annex.want(ask.id, ask.wants) },
+        "look" => {},
+        "run" => { annex_talk(root, found[0], ask, line, mut heard, seat)?; return },
+        _ => return,
+    }
+    say_there(line, "o", std.json.encode(annex_look(root, found[0])))?
+}
+
+/// How a program stands.
+priv fn annex_look(root: str, maker: Maker) -> SignedIn needs { std.sys.Fs, std.sys.Env, std.sys.Process, Annex } {
+    let now = Annex.now(maker.id)
+    if !(std.sys.Fs.exists("$root/bin/${maker.file}") ?? false) { return SignedIn { state: "missing", ..now } }
+    let version = (read_or_empty("$root/bin/${maker.file}.txt") ?? "").trim()
+    // It works on something and says itself how that goes.
+    if !now.doing.is_empty() || !now.code.is_empty() { return SignedIn { state: "out", version, ..now } }
+    if Annex.lately(maker.id) is .Some(one) { return one.clone() }
+    let cmd = annex_command(root, maker, maker.check)
+    cmd.timeout_ns = 20000000000
+    let done = std.sys.run_bytes(cmd, 100000) catch { std.sys.IoError { .. } => return SignedIn { state: "wrong", version, ..now } }
+    let said = "${std.text.from_utf8_lossy(done.stdout)}\n${std.text.from_utf8_lossy(done.stderr)}"
+    let (state, plan) = if maker.engine is .Claude { claude_says(said) } else { codex_says(said) }
+    let trouble = if state == "ready" && now.trouble == SIGN_FAILED { "" } else { now.trouble.clone() }
+    let one = SignedIn { state, plan, version, trouble, ..now.clone() }
+    // Nothing is kept if something began in between.
+    if Annex.now(maker.id) == now { Annex.saw(one) }
+    one
+}
+
+/// Runs the program and carries lines until one side ends. What it gets to start with is put together here, so that Bloody
+/// can only choose the model and the words.
+priv fn annex_talk(root: str, maker: Maker, ask: AnnexAsk, line: std.os.Fd, mut heard: std.bytes.Bytes, seat: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let (words, tools) = ("$root/talks/$seat.md", "$root/talks/tools.json")
+    let args = codex_args()
+    if maker.engine is .Claude {
+        std.sys.write_text(words, ask.words)?
+        if !(std.sys.Fs.exists(tools) ?? false) { std.sys.write_text(tools, CLAUDE_TOOLS)? }
+        args = claude_args(ask.model, words, tools)
+    }
+    defer { let _ = try std.sys.Fs.remove(words) }
+    let child = std.sys.spawn_io(annex_command(root, maker, args), std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => { say_there(line, "e", "It did not start")?; return } }
+    let pipe = Piped { child: move child, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), current: "", why: "", changed: false, ended: false }
+    let why = carry_talk(line, mut heard, mut pipe) catch { std.sys.IoError { .. } => "" }
+    let Piped { child, .. } = move pipe
+    child.close_stdin()
+    let _ = child.wait_within(1500000000) catch { std.sys.IoError { .. } => .None }
+    child.abort()
+    if !why.is_empty() { say_there(line, "e", why)? }
+}
+
+/// Returns the last words of the program, or "" if Bloody went away.
+priv fn carry_talk(line: std.os.Fd, mut heard: std.bytes.Bytes, mut pipe: Piped) -> str needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, line.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        while std.sys.Poll.wait(mut poll, mut events, .Some(0))? > 0 { if std.sys.Net.recv(line, mut heard)? == 0 || heard.len() > LONGEST_LINE { return "" } }
+        while take_line(mut heard) is .Some(whole) { let _ = try tell_child(mut pipe, whole) }
+        let busy = false
+        for _ in 0..200 { if read_line(mut pipe, 15) is .Some(whole) { busy = true; say_there(line, "o", whole)? } else { break } }
+        if pipe.ended && !busy { let said = last_words(pipe.err); return if said.is_empty() { "It stopped" } else { said } }
+    }
+}
+
+// ---------- What takes a while
+
+/// Adds one program and signs in to it, one after the other.
+priv fn do_annex(root: str, maker: Maker) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Annex } {
+    while true {
+        let what = Annex.take(maker.id)
+        if what.is_empty() { std.sys.Clock.sleep(std.time.millis(150)); continue }
+        let trouble = if what == "add" { add_there(root, maker) catch { Refused { why } => why, std.sys.IoError { .. } => "Could not write it. Is the disk full?" } } else { sign_in_there(root, maker) }
+        Annex.set(SignedIn { doing: "", link: "", code: "", trouble, ..Annex.now(maker.id) })
+    }
+}
+
+/// Where the newest program is, and what it has to be.
+@derive(Eq)
+priv struct Official { version: str, url: str, sum: str, size: u64, packed: bool = false }
+
+priv const CLAUDE_FROM: str = "https://downloads.claude.ai/claude-code-releases"
+priv const CODEX_FROM: str = "https://github.com/openai/codex/releases/download"
+priv const CODEX_NEWEST: str = "https://api.github.com/repos/openai/codex/releases/latest"
+
+/// A version is a part of an address, so it has to look like one.
+priv fn is_version(text: str) -> bool { !text.is_empty() && text.len() < 40 && !text.contains("..") && plain_name(text, ".-") }
+priv fn is_sum(text: str) -> bool { text.len() == 64 && std.bytes.of_str(text).all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }) }
+
+priv fn official_claude(version: str, manifest: str, arm: bool) -> Option<Official> {
+    let one = deep(std.json.Value.parse(manifest) ?? .Null, "platforms").get(if arm { "linux-arm64" } else { "linux-x64" }) ?? .Null
+    let sum = text_of(one, "checksum")
+    if !is_version(version) || !is_sum(sum) { return .None }
+    .Some(Official { version: version.clone(), url: "$CLAUDE_FROM/$version/linux-${if arm { "arm64" } else { "x64" }}/claude", sum, size: count_at(one, "size") })
+}
+
+priv fn codex_name(arm: bool) -> str { "codex-${if arm { "aarch64" } else { "x86_64" }}-unknown-linux-musl" }
+
+priv fn official_codex(release: str, arm: bool) -> Option<Official> {
+    let all = std.json.Value.parse(release) ?? .Null
+    let tag = text_of(all, "tag_name")
+    for one in rows_of(all, "assets") {
+        if text_of(one, "name") != "${codex_name(arm)}.tar.gz" { continue }
+        let sum = text_of(one, "digest").replace("sha256:", "")
+        if !is_version(tag) || !is_sum(sum) { return .None }
+        return .Some(Official { version: tag.replace("rust-v", ""), url: "$CODEX_FROM/$tag/${codex_name(arm)}.tar.gz", sum, size: count_at(one, "size"), packed: true })
+    }
+    .None
+}
+
+priv fn curl_there(args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("curl")
+    cmd.args = ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5", "--connect-timeout", "20", "-A", "Mozilla/5.0 (compatible; reader)"]
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd
+}
+
+priv fn went_well(exit: std.sys.Exit) -> bool { match exit { .Code { code: 0 } => true, _ => false } }
+
+priv fn curl_trouble(maker: Maker, exit: std.sys.Exit) -> str {
+    match exit { .Code { code: 23 } => "Could not write it. Is the disk full?", .Code { code: 22 } => "The page of ${maker.runs} does not have it right now. Try again later", _ => "The page of ${maker.runs} does not answer. Does this container get into the internet?" }
+}
+
+priv fn read_there(maker: Maker, url: str) -> str needs { std.sys.Process } fails { Refused } {
+    let cmd = curl_there(["--max-time", "60", url.clone()])
+    let done = std.sys.run_bytes(cmd, 4000000) catch { std.sys.IoError { .. } => fail Refused { why: "There is no curl in this container" } }
+    if !went_well(done.status) { fail Refused { why: curl_trouble(maker, done.status) } }
+    std.text.from_utf8_lossy(done.stdout)
+}
+
+/// Runs something that says nothing worth keeping.
+priv fn did(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let done = std.sys.run_bytes(cmd, 100000) catch { std.sys.IoError { .. } => return false }
+    went_well(done.status)
+}
+
+priv fn megabytes(bytes: u64) -> u64 { bytes / 1000000 }
+
+/// Gets the newest program from its maker, checks that it is the right file and that it runs here, and only then takes it in
+/// place of the old one. Returns "" or a sentence.
+priv fn add_there(root: str, maker: Maker) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Annex } fails { Refused, std.sys.IoError } {
+    let arm = std.os.uname_arch() == .Some(std.os.CpuArch.Aarch64)
+    let found = if maker.engine is .Claude { let version = read_there(maker, "$CLAUDE_FROM/latest")?.trim(); if is_version(version) { official_claude(version, read_there(maker, "$CLAUDE_FROM/$version/manifest.json")?, arm) } else { Option<Official>.None } } else { official_codex(read_there(maker, CODEX_NEWEST)?, arm) }
+    let .Some(new) = found else { return "The page of ${maker.runs} says nothing that Bloody understands" }
+    let (path, note) = ("$root/bin/${maker.file}", "$root/bin/${maker.file}.txt")
+    if (read_or_empty(note)?).trim() == new.version && std.sys.Fs.exists(path)? { return "" }
+    let part = "$root/bin/${maker.file}.part"
+    let (folder, file) = ("$part-${new.version}", "$part-${new.version}/${if new.packed { codex_name(arm) } else { maker.file }}")
+    defer { let _ = try std.sys.Fs.remove(part); let _ = try std.sys.Fs.remove_tree(folder) }
+    let child = std.sys.spawn_io(curl_there(["--max-time", "3600", "-o", part.clone(), new.url.clone()]), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }) catch { std.sys.IoError { .. } => return "There is no curl in this container" }
+    let ended: Option<std.sys.Exit> = .None
+    while ended is .None {
+        let have = if (try std.sys.Fs.stat(part)) is .Ok(stat) { stat.len } else { 0 }
+        Annex.set(SignedIn { doing: "Downloading ${megabytes(have)} of ${megabytes(new.size)} MB", ..Annex.now(maker.id) })
+        ended = child.wait_within(500000000) catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+    }
+    child.abort()
+    if !went_well(ended ?? .Unknown) { return curl_trouble(maker, ended ?? .Unknown) }
+    Annex.set(SignedIn { doing: "Checking that it is the right one", ..Annex.now(maker.id) })
+    if !did("sh", ["-c", "echo \"$$1  $$2\" | sha256sum -c -", "sh", new.sum.clone(), part.clone()]) { return "What came is not the file that its maker describes, so it was thrown away" }
+    std.sys.Fs.make_dir_all(folder)?
+    if new.packed { if !did("tar", ["-xzf", part.clone(), "-C", folder.clone(), codex_name(arm)]) { return "Could not unpack it. Is the disk full?" } } else { std.sys.Fs.rename(part, file)? }
+    if !did("chmod", ["755", file.clone()]) || !did(file, ["--version"]) { return "${maker.runs} does not run on this server. Its processor may be too old for it" }
+    std.sys.Fs.rename(file, path)?
+    std.sys.write_text(note, new.version)?
+    ""
+}
+
+priv const SIGN_FAILED: str = "The code was not used in time. Try again"
+
+/// The address and the code in what Codex says, or two times "". Only a page of its maker counts.
+priv fn code_in(text: str) -> (str, str) {
+    let (link, code) = ("", "")
+    for word in without_marks(text).replace("\n", " ").split(" ") {
+        let word = word.trim()
+        if word.starts_with("https://auth.openai.com/") || word.starts_with("https://chatgpt.com/") { link = word.clone() }
+        let halves = word.split("-")
+        if halves.len() == 2 && halves.all({ half => half.len() >= 3 && half.len() <= 8 && std.bytes.of_str(half).all({ b => (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }) }) { code = word.clone() }
+    }
+    if link.is_empty() || code.is_empty() { ("", "") } else { (link, code) }
+}
+
+/// Signs in to Codex with a code that the person types on another device. Returns "" or a sentence.
+priv fn sign_in_there(root: str, maker: Maker) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock, Annex } {
+    if !(maker.engine is .Codex) { return "" }
+    let child = std.sys.spawn_io(annex_command(root, maker, ["login", "--device-auth"]), std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() }) catch { std.sys.IoError { .. } => return "${maker.runs} did not start" }
+    let (out, err) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let until = std.sys.Clock.wall().ns / 1000000 + 960000
+    let ended: Option<std.sys.Exit> = .None
+    let shown = false
+    while ended is .None && std.sys.Clock.wall().ns / 1000000 < until {
+        let _ = try child.read_stdout_within(mut out, 200000000)
+        let _ = try child.read_stderr_within(mut err, 50000000)
+        let (link, code) = code_in("${std.text.from_utf8_lossy(out.view_of())}\n${std.text.from_utf8_lossy(err.view_of())}")
+        if !code.is_empty() && !shown { shown = true; Annex.set(SignedIn { doing: "", link, code, code_ends_ms: std.sys.Clock.wall().ns / 1000000 + 900000, ..Annex.now(maker.id) }) }
+        ended = child.wait_within(300000000) catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+    }
+    child.abort()
+    if went_well(ended ?? .Unknown) { return "" }
+    let said = std.text.ascii_lower_str("${std.text.from_utf8_lossy(out.view_of())} ${std.text.from_utf8_lossy(err.view_of())}")
+    if said.contains("not enabled") { return "ChatGPT has no codes switched on. Allow them in its settings under Security, then try again" }
+    if shown { SIGN_FAILED } else { "ChatGPT gave no code. Does this container get into the internet?" }
+}

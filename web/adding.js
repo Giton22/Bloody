@@ -1,6 +1,6 @@
 // The plugins that a person added, and the page that says what one brings before it is added. Bloody made that page from the files.
 import { button, h, icon, seen, small, toggle } from "/kit.js";
-import { S, bots, call, complain, goSettings, loadHome, loadSettings, phone, render, tell } from "/app.js";
+import { S, bots, call, complain, goSettings, loadHome, loadSettings, phone, render, tell, thatPlace } from "/app.js";
 import { openShare, shareCard } from "/making.js";
 import { openMenu } from "/menus.js";
 import { mini, wear } from "/pages.js";
@@ -152,8 +152,8 @@ export function addedCards(label) {
   return [all.rows.length > 0 && [label("Added by you", !all.plain && button({ class: "word", onclick: () => change({ what: all.off ? "all-on" : "all-off" }) }, all.off ? "Switch them on again" : "Switch all off")), h("div.card.added", {}, all.rows.map(added)), all.plain && h("p.hint", {}, "Bloody was started without plugins, so they all rest")],
     label("Add a plugin"),
     at.page && !at.page.update ? offer(at.page) : at.picks.length ? picks(at.picks) : h("form.card.add-plugin", { key: "add-plugin", onsubmit: (event) => { event.preventDefault(); look(at.text); } },
-      h("div.typed", {}, h("input.field", { value: at.text, placeholder: "github.com/somebody/something", "aria-label": "Address on GitHub, or a folder on that computer", inputmode: "url", autocomplete: "off", autocapitalize: "off", spellcheck: "false", oninput: (event) => { at.text = event.target.value; at.problem = ""; render(); } }), button({ class: "connect", type: "submit", disabled: looks || !at.text.trim() }, looks ? "Looking" : "Look at it")),
-      at.problem && h("p.bad", { role: "alert", key: at.problem, ref: seen }, `${at.problem}.`), h("p.under", {}, "You see what it brings before anything is added. A folder on that computer works too. Or ask a bot to make one, such as “Add Kagi as a search”")),
+      h("div.typed", {}, h("input.field", { value: at.text, placeholder: "github.com/somebody/something", "aria-label": `Address on GitHub, or a folder on ${thatPlace()}`, inputmode: "url", autocomplete: "off", autocapitalize: "off", spellcheck: "false", oninput: (event) => { at.text = event.target.value; at.problem = ""; render(); } }), button({ class: "connect", type: "submit", disabled: looks || !at.text.trim() }, looks ? "Looking" : "Look at it")),
+      at.problem && h("p.bad", { role: "alert", key: at.problem, ref: seen }, `${at.problem}.`), h("p.under", {}, `You see what it brings before anything is added. A folder on ${thatPlace()} works too. Or ask a bot to make one, such as “Add Kagi as a search”`)),
     !offers() && listed(label),
     shareCard(label)];
 }

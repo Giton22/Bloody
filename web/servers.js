@@ -1,6 +1,6 @@
 // The programs that give the bots more tools: what a person pastes, what starts, and what each bot may do with it.
 import { agoWords, area, button, focused, h, icon, small } from "/kit.js";
-import { S, act, bots, call, goSettings, loadHome, mate, render, tell } from "/app.js";
+import { S, act, bots, call, goSettings, loadHome, mate, render, tell, thatPlace } from "/app.js";
 import { openMenu } from "/menus.js";
 
 /** Like `choice_title` and `choice_note` in the core. */
@@ -90,7 +90,7 @@ function resting(server) {
   const at = page(), waits = server.env.some((one) => !one.ready && !(at.values[`${server.id} ${one.name}`] ?? "").trim());
   return h("section.card.reach.server", { key: server.id, "aria-label": server.name },
     h("div.setting.place", {}, icon("link", 18), h("div.about", {}, h("b", {}, server.name), h("span", { class: server.problem ? "plain" : "" }, server.problem || (server.rests ? "Its plugin is switched off" : `Switched off${origin(server)}`))), server.plugin ? small("Its plugin", () => goSettings("plugins")) : button({ class: "small", onclick: () => remove(server) }, S.sure === `server-${server.id}` ? "Really?" : "Remove"), !server.rests && button({ class: "small main", disabled: waits, onclick: () => switchOn(server) }, "Switch on")),
-    h("div.runs", {}, h("p", {}, "This starts on that computer"), h("pre", {}, server.line), server.folder && h("p.where", {}, "In ", h("code", {}, server.folder)), server.env.length > 0 && h("div.values", {}, server.env.map((one) => value(server, one))),
+    h("div.runs", {}, h("p", {}, `This starts on ${thatPlace()}`), h("pre", {}, server.line), server.folder && h("p.where", {}, "In ", h("code", {}, server.folder)), server.env.length > 0 && h("div.values", {}, server.env.map((one) => value(server, one))),
       // Whoever switched it on before has read this.
       !server.checked_ms && h("p.rights", {}, "It is a program like any other and can do everything that you can. Only switch on what you trust")));
 }
@@ -148,5 +148,5 @@ export function serverCards() {
   return [h("div.group-label.whose", {}, h("h2", {}, "Programs with more tools"), on && button({ class: "picker", "aria-label": "Whose choices", onclick: (event) => openMenu(event, { kind: "whose" }) }, h("span.cut", {}, bot ? `For ${bot.name}` : "For every bot"), icon("down", 13))),
     all.filter((one) => fits(one, at.whose)).map((one) => (one.on ? running(one) : resting(one))),
     h("form.card.add-server", { key: "add-server", onsubmit: add }, icon("plus", 18), area({ value: at.paste, placeholder: "Paste a command or a config, such as npx some-mcp-server", "aria-label": "Command or config of an MCP server", autocapitalize: "off", autocomplete: "off", spellcheck: "false", oninput: (event) => { at.paste = event.target.value; at.problem = ""; render(); }, onkeydown: (event) => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) add(event); } }), button({ class: "small main", type: "submit", disabled: !at.paste.trim() || Boolean(at.busy) }, "Add")),
-    at.problem ? h("p.hint.bad", { role: "alert" }, at.problem) : h("p.hint", {}, "Any MCP server that runs on that computer. It stays off until you have seen what it starts")];
+    at.problem ? h("p.hint.bad", { role: "alert" }, at.problem) : h("p.hint", {}, `Any MCP server that runs on ${thatPlace()}. It stays off until you have seen what it starts`)];
 }

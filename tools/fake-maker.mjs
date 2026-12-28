@@ -51,6 +51,13 @@ if (args[0] === "auth" && args[1] === "status") {
   console.log(JSON.stringify(how ?? { loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty", email: "anna@example.com", subscriptionType: "max" }, null, 2));
   process.exit(how && !how.loggedIn ? 1 : 0);
 }
+if (args[0] === "--version") { console.log(`${who} 9.9.9`); process.exit(); }
+// Signs in once somebody writes "ready" into codex.txt.
+if (who === "codex" && args.includes("--device-auth")) {
+  console.log("Follow these steps:\n\n1. Open this link\n   \x1b[94mhttps://auth.openai.com/codex/device\x1b[0m\n\n2. Enter this one-time code \x1b[90m(expires in 15 minutes)\x1b[0m\n   \x1b[94mFAKE-2MXPA\x1b[0m\n");
+  while (mode() !== "ready") await pause(300);
+  process.exit();
+}
 if (who === "agy" && args[0] === "login" && args[1] === "--status") {
   console.log({ out: "Not signed in.", key: "Signed in as anna@example.com (Gemini API key)." }[mode()] ?? "Signed in as anna@example.com (Google OAuth).");
   process.exit(mode() === "out" ? 1 : 0);

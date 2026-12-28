@@ -1,6 +1,6 @@
 // The mail accounts of the person on the page of the connections, and what each bot may do with them.
 import { agoWords, button, focused, h, icon } from "/kit.js";
-import { S, bots, call, loadHome, render, tell } from "/app.js";
+import { S, bots, call, loadHome, render, tell, thatPlace } from "/app.js";
 import { openMenu } from "/menus.js";
 
 const page = () => (S.mail ??= { open: false, address: "", key: "", server: "", asks: false, problem: "", busy: "" });
@@ -47,7 +47,7 @@ export function mailCard() {
       !closed && h("div.typed", {}, typed("key", host?.page ? "App password" : "Password", { type: "password" }), h("button.connect", { type: "submit", disabled: !ready }, mail.busy === "add" ? "Asking" : "Connect")),
       mail.key.trim() && !whole && h("p.bad", { key: "whole" }, "The address is not complete. It looks like anna@example.com"),
       host?.hint && h("p.rights", {}, `${host.hint}.`),
-      h("div.form-foot", {}, h("span.grow", {}, closed ? "" : S.settings?.windows_keeps ? "Windows keeps it on that computer" : "Stays on that computer"), host?.page && h("a", { href: host.page, target: "_blank", rel: "noopener noreferrer" }, host.word), button({ class: "word", onclick: () => { S.mail = undefined; render(); } }, "Cancel"))),
+      h("div.form-foot", {}, h("span.grow", {}, closed ? "" : S.settings?.windows_keeps ? "Windows keeps it on that computer" : `Stays on ${thatPlace()}`), host?.page && h("a", { href: host.page, target: "_blank", rel: "noopener noreferrer" }, host.word), button({ class: "word", onclick: () => { S.mail = undefined; render(); } }, "Cancel"))),
     mail.problem && h("p.bad", { role: "alert" }, `${mail.problem}.`));
 }
 

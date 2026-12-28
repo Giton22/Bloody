@@ -7,10 +7,10 @@ Your bots run on a computer that is always on, and you reach them from your phon
 ## What to know before
 
 - The server is a Bloody of its own, with its own bots, memory, sessions, jobs and keys. It shares nothing with the Bloody on your PC.
-- The bots read and write only in the folders that you name. They run no commands and start no programs, so there are no local MCP servers and no Claude or ChatGPT plans on a server either. A model comes over a key or from a server of your own, such as Ollama.
+- The bots read and write only in the folders that you name. They run no commands and start no programs, so there are no local MCP servers on a server either. A model comes over a key, from a server of your own such as Ollama, or with [your plan at Claude or ChatGPT](#claude-code-and-codex).
 - What a bot reads goes to the provider of its model. Name only folders for which that is fine.
 - Bloody never opens a port in your router, and you should not open one for it. Your devices come in through [Tailscale](https://tailscale.com), or through a proxy with https that you run already.
-- It needs little: about 5 MB of memory when it rests, and 150 MB on the disk. The first build takes 10 to 30 minutes and 2 GB of memory.
+- It needs little: about 5 MB of memory when it rests, and 150 MB on the disk. Claude Code and Codex need more, if you add them: about 330 MB on the disk each, and 100 MB of memory for each session that is going on. The first build takes 10 to 30 minutes and 2 GB of memory.
 
 There are two files to begin with:
 
@@ -32,7 +32,7 @@ Names of machines with https stand in a public list of certificates, so do not p
 ## A server with Docker and Tailscale
 
 1. Copy `server/compose.yml` into an empty folder and go through the lines that begin with "Change". `BLOODY_HOSTS` is the name of the server in your tailnet, such as `server.tail1234.ts.net`.
-2. Make the folders and give them to the user from the file: `mkdir data work && sudo chown 1000:1000 data work`
+2. Make the folders and give them to the user from the file: `mkdir data work agents && sudo chown 1000:1000 data work agents`
 3. Build and start it: `docker compose up -d`
 4. Let Tailscale hand it out over https: `sudo tailscale serve --bg 7717`. This stays after a restart of the server.
 5. Go on with [the first device](#the-first-device).
@@ -51,7 +51,7 @@ Keep that name inside your home network or your VPN. If the proxy runs in a cont
 
 This is for the versions that run apps with Docker. The names of the buttons are those of 25.10.
 
-1. **Datasets.** Under Datasets, Add Dataset, make `bloody` with the preset Apps, and in it `data`, `work` and `tailscale`, also with that preset. The preset lets the group 568 change things, and 568 is the user of apps in the file. For a dataset that you have already and that the bots shall read, choose Edit at Permissions, Add Item, User `apps`, Read. The user also needs Traverse on the datasets above it.
+1. **Datasets.** Under Datasets, Add Dataset, make `bloody` with the preset Apps, and in it `data`, `work`, `agents` and `tailscale`, also with that preset. The preset lets the group 568 change things, and 568 is the user of apps in the file. For a dataset that you have already and that the bots shall read, choose Edit at Permissions, Add Item, User `apps`, Read. The user also needs Traverse on the datasets above it.
 2. **Build.** Open System, Shell and run this. TrueNAS ends the installation of an app after 20 minutes, which a small processor can need for the build alone:
 
    ```sh
@@ -81,11 +81,25 @@ Then connect a model under Settings, Models. For an Ollama on the same server, t
 
 When a bot waits for you, Bloody can send a push to your phone: Settings, Permissions, Reach my phone.
 
+## Claude Code and Codex
+
+If you have a plan at Claude or ChatGPT, the bots on your server can use it. That goes through the program of its maker, Claude Code or Codex, and these run in a container of their own, `bloody-agents`. It has none of your folders, keys and sessions. It has only the program, its sign-in, and a small part of Bloody that starts it. The program gets the tools of the bot and no others, and if it does not confirm that, Bloody stops it.
+
+1. Under Settings, Models, "Use a plan you already have", choose Add. The container gets the program from its maker, checks its sum and tries whether it runs. Bloody never brings it along, and a newer one comes only when you press "Look for a newer one".
+2. Sign in:
+   - **Codex:** press Sign in. You see a page and a short code for any device. If ChatGPT says that codes are off, allow them in its settings under Security first.
+   - **Claude Code:** open the shell of `bloody-agents` and type `bloody-gateway sign-in claude`. With Docker it is `docker compose exec agents bloody-gateway sign-in claude`. It shows an address. Sign in there and paste the code that you get back into that shell, never into Bloody.
+3. Press "Use it", then pick one of its models for a bot.
+
+What each plan costs beyond its limits and which work may use it is the same as on your PC, and a job on a plan asks you once. The folder `agents` holds the sign-ins, so treat it like a password. To sign out, delete `agents/claude` or `agents/codex` and end the session on the page of Claude or ChatGPT.
+
+Without this container: take the part `agents` and the lines with `meet` out of the file.
+
 ## Later
 
 **Update.** Read what changed, then build the version that you want and start it. In a Docker folder, change what follows `#` in the file and run `docker compose up -d --build`. On TrueNAS, run the `docker build` line again with the new version after `#`, then stop and start the app. If the new version keeps its files in another way, it first puts a copy of yours into `data/copies`.
 
-**Back up.** Everything is in the `data` folder, also the keys, so treat the copy like a password. A snapshot of the dataset is enough. Settings, Copies makes a copy without keys.
+**Back up.** Everything but the sign-ins of Claude Code and Codex is in the `data` folder, also the keys, so treat the copy like a password. A snapshot of the dataset is enough. Settings, Copies makes a copy without keys.
 
 **Take a device away.** Settings, Web access. "Remove all devices" ends every device at once, and `bloody-gateway pair` lets you in again.
 
@@ -101,6 +115,8 @@ When a bot waits for you, Bloody can send a push to your phone: Settings, Permis
 | The browser finds the name but warns or does not connect | HTTPS certificates are off in the admin console, or the first certificate is still on its way. Wait a minute. |
 | `bloody-tailscale` asks to sign in again | Its folder is not kept or belongs to nobody it can use. It has to be owned by root. |
 | Nothing answers after `bloody-tailscale` alone was started again | Start both: `docker compose up -d --force-recreate`, or stop and start the app. |
+| "The container of Claude Code and Codex does not answer" | Look into the logs of `bloody-agents`. Most often the folder `agents` belongs to somebody else. Give it to the user in the file, like `data`. |
+| "does not run on this server" after adding one | Its maker builds it for newer processors than yours. A key works all the same. |
 | Jobs run at the wrong hour | Set `TZ`, such as `Europe/Budapest`. The page of a bot says so when the clock of the server differs from yours. |
 
-Tried so far: both files with Docker Compose on x86-64 in front of Podman, the container as another user with a read-only disk, and the build for old and for arm64 processors in an emulator. Not tried yet: a real TrueNAS, a real arm64 board, and a whole way in through Tailscale.
+Tried so far: both files with Docker Compose on x86-64 in front of Podman, the containers as another user with a read-only disk, and the build for old and for arm64 processors in an emulator. Claude Code and Codex were downloaded, updated and started that way, and everything after a sign-in was tried with stand-ins for them. Not tried yet: a real TrueNAS, a real arm64 board, a whole way in through Tailscale, and a real sign-in at Claude or ChatGPT on a server.

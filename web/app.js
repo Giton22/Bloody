@@ -363,19 +363,39 @@ export async function loadSettings(only = false) {
     if (!S.account) { const { model, provider, base_url } = S.home?.config ?? {}; showProvider(model && !S.settings.providers.find((one) => one.id === provider)?.runs ? { provider: provider === "openai" ? "responses" : provider, base_url: provider === "compatible" ? base_url : "" } : { provider: "opencode-go" }); }
     if (!only) for (const one of S.settings.providers) if (one.asks) wantModels({ provider: one.id, base_url: one.base_url });
     if (S.settings.plans.some((one) => one.state === "asking")) checkPlans();
+    watchPlans();
     render();
   } catch (problem) { complain(problem.message); }
 }
 /** Asks the programs of the makers how they are signed in. The page hears of it by itself once they said so. */
 export const checkPlans = (choice = "look") => call("/api/do/plan", { choice }).catch(() => {});
+/** Where Bloody runs, for sentences that a person reads on another device. */
+export const thatPlace = () => (S.home?.server ? "your server" : "that computer");
+const planOf = (id) => S.settings?.plans.find((one) => one.id === id);
+let watching;
+/** Looks again as long as the other container of a server does something. */
+function watchPlans() {
+  clearTimeout(watching);
+  if ((S.route.page === "settings" || !hasModel()) && S.settings.plans.some((one) => one.busy)) watching = setTimeout(() => checkPlans().then(() => loadSettings(true)), 1500);
+}
 /** Does what the button of a plan says. */
 export async function tendPlan(plan, what = plan.act) {
   if (what === "key") { showProvider(plan.choice, true); return; }
+  if (what === "pick") { showProvider(plan.choice, true); wantModels(plan.choice); return; }
+  // What the other container of a server needs from the person stands in the row.
+  if (what === "how") { S.how = S.how === plan.id ? "" : plan.id; render(); for (let i = 0; i < 200 && S.how === plan.id && (S.route.page === "settings" || !hasModel()) && planOf(plan.id)?.state !== "ready"; i++) { await new Promise((done) => setTimeout(done, 3000)); await checkPlans(); } return; }
   const done = await act("plan", { text: plan.id, choice: what });
   if (!done) return;
   if (what === "chat") { await loadHome(); goBot(done.id); return; }
   await loadSettings();
   if (what === "know") return;
+  if (S.home.server && ["add", "sign-in"].includes(what)) {
+    if (what !== "add" || !plan.version) return;
+    while (planOf(plan.id)?.busy) await new Promise((done) => setTimeout(done, 500));
+    const now = planOf(plan.id);
+    if (now?.version && !now.trouble) tell(now.version === plan.version ? `${plan.runs} ${now.version} is the newest one` : `${plan.runs} is ${now.version} now`);
+    return;
+  }
   if (what === "sign-in") {
     tell(phone() ? `${plan.runs} opened on ${yours()}. Sign in there` : `Sign in where ${plan.runs} opened`);
     for (let i = 0; i < 40 && S.settings.plans.find((one) => one.id === plan.id)?.state !== "ready"; i++) { await new Promise((done) => setTimeout(done, 3000)); await checkPlans(); }
@@ -901,7 +921,7 @@ export async function goOnLater(bot, session, halt, on = true) {
 export async function signIn(id) {
   if (!S.settings) await loadSettings();
   const plan = S.settings?.plans.find((one) => one.id === id);
-  if (plan) tendPlan(plan, "sign-in");
+  if (plan?.act === "how") { goSettings("models"); if (S.how !== id) tendPlan(plan, "how"); } else if (plan) { if (S.home.server) goSettings("models"); tendPlan(plan, "sign-in"); }
 }
 export const seeMatter = (one) => work(one, "seen", {});
 export async function seeAll() { S.home.matters = S.home.matters.filter((one) => one.kind !== "done"); render(); await act("seen"); loadHome().catch(() => {}); }
