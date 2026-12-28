@@ -68,7 +68,18 @@ Leave out `.exe` on macOS and Linux. The requests to a model go through `curl`, 
 
 ## Bring a model
 
-The first start asks for a provider and a key. In a terminal, run `bloody setup`. Later, the settings change both, and every bot can use a model of its own.
+The first start asks for a plan or a key. In a terminal, `bloody setup` asks for a key. Later, the settings change both, and every bot can use a model of its own.
+
+### With a plan you already have
+
+| Plan | Program it runs |
+| --- | --- |
+| Claude | [Claude Code](https://code.claude.com/docs/en/setup) |
+| ChatGPT | [Codex](https://developers.openai.com/codex/cli) |
+
+Bloody starts the maker's own program and talks to it. You sign in there, in the program, and Bloody never sees, copies or keeps that sign-in. The program gets the tools of Bloody and none of its own, so your permissions, the list of changes and Undo work like with any other model. Before the first message Bloody checks that it is really your plan that pays. If the program would use an API key instead, or has a tool that Bloody did not give it, nothing is sent and Bloody says why. "Use it as it is set up" is there for people who want the program to pay in another way.
+
+### With a key
 
 | Provider | Variable that can hold the key |
 | --- | --- |

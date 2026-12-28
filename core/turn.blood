@@ -100,7 +100,13 @@ pub struct Answer {
 }
 
 /// A model call that the provider or the network ended, in one sentence for the person.
-pub struct CallFailed { pub why: str }
+pub struct CallFailed {
+    pub why: str,
+    /// "limit" if the plan has nothing left, "sign-in" if its program wants one, or "".
+    pub kind: str = "",
+    /// When the plan has something again, or 0 if nobody said.
+    pub back_ms: i64 = 0,
+}
 
 /// What went wrong according to the library's report. With `stream_retries` set it returns a
 /// failed call as a finished run, and this report is the only sign of it.
@@ -128,13 +134,17 @@ priv fn check_run(run: genai.AgentRun) fails { CallFailed } {
 }
 
 /// What the bot said in the end, like `take_answer`.
-priv fn answer_in(run: genai.AgentRun) -> str {
-    if run.steps.is_empty() { return "" }
-    let at = run.steps.len() - 1
-    let answer = run.steps[at].text.clone()
-    while at > 0 && run.steps[at - 1].calls.all({ call => only_notes(call.name) }) {
+priv fn answer_in(run: genai.AgentRun) -> str { last_said([(step.text.clone(), step.calls.all({ call => only_notes(call.name) })) for step in run.steps]) }
+priv fn answer_from(messages: Vec<genai.Message>) -> str { last_said([(one.text.clone(), one.calls.all({ call => only_notes(call.name) })) for one in messages if one.role == .Assistant]) }
+
+/// The last of these texts, with the ones before it that belong to it. Behind each stands whether only notes came of it.
+priv fn last_said(steps: Vec<(str, bool)>) -> str {
+    if steps.is_empty() { return "" }
+    let at = steps.len() - 1
+    let answer = steps[at].0.clone()
+    while at > 0 && steps[at - 1].1 {
         at -= 1
-        if belongs(run.steps[at].text, answer) { answer = join_answer(run.steps[at].text, answer) }
+        if belongs(steps[at].0, answer) { answer = join_answer(steps[at].0, answer) }
     }
     answer
 }
@@ -277,10 +287,33 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
     if run is .Some(job) { history[history.len() - 1].text = "${history[history.len() - 1].text}\n\n(${cheaper_words(job).trim()})" }
     if turn.allowed is .Some(yes) { history[history.len() - 1].text = "The person says yes now to what you asked before Bloody closed. Do exactly that first, with the same words, and then go on: ${one_line("${yes.title} ${yes.detail}", 2000)}" }
     let others = [other.clone() for other in list_bots(home) if other.id != bot.id]
-    let system = sift_all(desk, "${system_prompt(home, bot, turn.workspace, local_now(), others, desk.terms)?}${goal_words(goal, asked.at_ms, zone_ms())}${more_tools(home, desk.linked)}${trial_words(tries)}", "your notes and instructions", false)
     if Front.cancelled("") { fail .Cancelled }
     // A turn that ends in between leaves no pages behind.
     defer drop_drawn(desk.base, Front.to_show(desk.branch))
+    if config.this().maker() is .Some(maker) {
+        // The goal changes with every step, so it stands before the message. The instructions stay the same for as long as they can.
+        let first = goal_words(goal, asked.at_ms, zone_ms()).trim()
+        let last = history[history.len() - 1].clone()
+        if !first.is_empty() { if last.parts.is_empty() { last.text = "$first\n\n${last.text}" } else {
+            let parts: Vec<genai.Part> = [.Text { text: first }]
+            for part in last.parts { parts.push(part.clone()) }
+            last.parts = move parts
+        } }
+        let words = sift_all(desk, "${system_prompt(home, bot, turn.workspace, local_now(), others, desk.terms)?}${trial_words(tries)}", "your notes and instructions", false)
+        let ask = Asking {
+            maker: maker.clone(), choice: config.choice(), model: config.model.clone(), as_it_is: config.this().as_it_is, system: words, tools: desk_tools(desk, true)
+            history: history.slice(0, history.len() - 1), message: last, said: said_mark(whole.slice(0, whole.len() - 1))
+        }
+        let made = provide { DeskTools(desk) } { talk_through(desk, ask)? }
+        append_entries(home, turn.session, from_messages(made.messages, 0, std.sys.Clock.wall().ns / 1000000, Front.all_told()))?
+        // What it noted down itself is nothing new to it.
+        if made.messages.any({ one => one.calls.any({ call => only_notes(call.name) }) }) {
+            ask.system = sift_all(desk, "${system_prompt(home, bot, turn.workspace, local_now(), others, desk.terms)?}${trial_words(tries)}", "your notes and instructions", false)
+        }
+        Others.talk_rest(made.id, TalkMemo { mark: ask.mark(), said: said_mark(load_entries(home, turn.session)?), thread: made.thread })
+        return Answer { text: answer_from(made.messages) }
+    }
+    let system = sift_all(desk, "${system_prompt(home, bot, turn.workspace, local_now(), others, desk.terms)?}${goal_words(goal, asked.at_ms, zone_ms())}${more_tools(home, desk.linked)}${trial_words(tries)}", "your notes and instructions", false)
     let run = provide { DeskTools(desk), Watch(desk.clone(), config.clone()) } { genai.stream_agent(model, history, agent_options(home, config, turn.session, system, true, desk))? }
     check_run(run)?
     append_entries(home, turn.session, from_messages(run.history, history.len(), std.sys.Clock.wall().ns / 1000000, Front.all_told()))?
@@ -302,6 +335,19 @@ priv layer BoardOthers(home: Home): Others needs { std.sys.Clock, Board } {
         Board.sit_down(false)
         answers
     }
+    fn talk_open(start: TalkStart) { Board.open_talk(start) }
+    fn talk_again(key: str, mark: str, said: str) -> str { Board.again_talk(key, mark, said) }
+    fn talk_memo(id: str) -> TalkMemo { Board.talk_memo(id) }
+    fn talk_say(id: str, line: str) { Board.say_talk(id, line) }
+    fn talk_hear(id: str) -> Option<str> { Board.hear_talk(id) }
+    fn talk_over(id: str) -> str { Board.talk_over(id) }
+    fn talk_rest(id: str, memo: TalkMemo) { Board.rest_talk(id, memo, std.sys.Clock.wall().ns / 1000000) }
+    fn talk_end(id: str) { Board.end_talk(id) }
+    fn hold_login(login: str, who: str, take: bool) -> bool { Board.hold_login(login, who, take) }
+    fn plan_used(choice: Choice, usage: Vec<UsageBar>) {
+        let known = Board.catalog(choice) ?? Catalog { choice: choice.clone() }
+        Board.set_catalog(Catalog { usage: usage.clone(), ..known })
+    }
 }
 
 /// The answer to an errand. After a stop the helpers get a few seconds to end.
@@ -318,7 +364,7 @@ priv fn help_out() needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process
     while !Board.closing() {
         if Board.take_handed() is .Some(next) {
             take_seat(true, next.desk.session)
-            let answer = provide { BoardFront(next.home.clone(), next.desk.session) } { help_once(next.home, next.desk, next.id, next.errand) }
+            let answer = provide { BoardFront(next.home.clone(), next.desk.session), BoardOthers(next.home.clone()) } { help_once(next.home, next.desk, next.id, next.errand) }
             Board.rise(true)
             Board.hand_back(next.id, answer)
         } else { std.sys.Clock.sleep(std.time.millis(60)) }
@@ -328,7 +374,7 @@ priv fn help_out() needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process
 /// One bot works for another one, in the same folder, but with its own instructions, memory and model. It may
 /// do no more without a question than the bot that asks.
 priv fn help_once(home: Home, desk: Desk, id: str, errand: Errand) -> str
-    needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Front, Vault }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Front, Others, Vault }
 {
     let start = std.sys.Clock.wall().ns / 1000000
     let step = Step { id: id.clone(), name: HELP.clone(), label: errand_label(errand.task, desk.workspace), at_ms: start }
@@ -341,21 +387,28 @@ priv fn help_once(home: Home, desk: Desk, id: str, errand: Errand) -> str
         let config = bot_config(own) catch { e => fail CallFailed { why: e.explain() } }
         let bot = config.fitted(bot)
         let model = config.model(own) catch { e => fail CallFailed { why: e.explain() } }
-        let system = "${system_prompt(own, bot, desk.workspace, local_now(), [], desk.terms)?}\n\nAnother bot asks you for help with a task for the person. It gets your last message, so put the whole result in there.${more_tools(own, linked_for(own, bot))}"
+        let system = "${system_prompt(own, bot, desk.workspace, local_now(), [], desk.terms)?}\n\nAnother bot asks you for help with a task for the person. It gets your last message, so put the whole result in there."
         let inner = Desk {
             home: own, workspace: desk.workspace.clone(), mode: if desk.trial.is_empty() { stricter(desk.mode, config.approvals) } else { "auto" }, given: desk.given.clone(), hub: hub_for(own, bot), post: postman_for(own, bot), linked: linked_for(own, bot), browser: browser_for(bot), forgets: bot.forgets || desk.terms.brief, no_web: bot.no_web, blind: Front.blind(config.choice(), config.model), sees: Front.sees(config.choice(), config.model), finder: finder_for(own, config)
             session: desk.session.clone(), base: desk.base.clone(), turn: desk.turn, branch: id.clone(), helper: bot.id.clone(), trial: desk.trial.clone(), bin: desk.bin.clone()
             to: leaves_for(config), secrets: own_keys(own, config), alone: desk.alone, terms: desk.terms.clone(), reins: desk.reins.clone(), named: desk.named.clone(), unclear: desk.unclear
         }
         let ask: Vec<genai.Message> = [genai.Message { role: .User, text: sift_all(inner, errand.task, "the task for ${bot.name}", true) }]
-        let options = agent_options(home, config, desk.session, sift_all(inner, system, "your notes and instructions", false), false, inner)
         defer drop_drawn(inner.base, Front.to_show(inner.branch))
-        let (from, to) = config.this().road()
-        let run = provide { Relay(id.clone()), NoOthers } { provide { genai.StreamCurl } { provide { Road(from, to) } { provide { DeskTools(inner), Watch(inner.clone(), config.clone()) } { genai.stream_agent(model, ask, options)? } } } }
-        check_run(run)?
-        answer_in(run)
+        if config.this().maker() is .Some(maker) {
+            let asking = Asking { maker: maker.clone(), choice: config.choice(), model: config.model.clone(), as_it_is: config.this().as_it_is, system: sift_all(inner, system, "your notes and instructions", false), tools: desk_tools(inner, false), history: [], message: ask[0].clone(), said: "" }
+            let made = provide { OnlyTalks } { provide { DeskTools(inner) } { talk_through(inner, asking)? } }
+            Others.talk_end(made.id)
+            answer_from(made.messages)
+        } else {
+            let options = agent_options(home, config, desk.session, sift_all(inner, "$system${more_tools(inner.home, inner.linked)}", "your notes and instructions", false), false, inner)
+            let (from, to) = config.this().road()
+            let run = provide { Relay(id.clone()), NoOthers } { provide { genai.StreamCurl } { provide { Road(from, to) } { provide { DeskTools(inner), Watch(inner.clone(), config.clone()) } { genai.stream_agent(model, ask, options)? } } } }
+            check_run(run)?
+            answer_in(run)
+        }
     } catch {
-        CallFailed { why } => { step.failed = true; why },
+        CallFailed { why, .. } => { step.failed = true; why },
         std.sys.IoError { path, .. } => { step.failed = true; "Could not use $path." },
         e => { step.failed = true; explain_error(e) },
     }
@@ -379,13 +432,13 @@ priv fn small_config(config: Config) -> Option<Config> {
 }
 
 /// Asks a small model for the name of a session. "" if it does not work out.
-pub fn think_title(home: Home, asked: str, answered: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Vault } {
+priv fn think_title(home: Home, asked: str, answered: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Others, Vault } {
     let .Some(config) = small_config(Config.load(home) ?? Config {}) else { return "" }
     let own = own_keys(home, config)
     let prompt = "Name this conversation in 2 to 6 plain words, like the subject of a mail. Answer with the name only, without quotes or a period, in the language of the person.\n\nPerson: ${one_line(cover(asked, own), 1500)}\n\nAnswer: ${one_line(cover(answered, own), 1500)}"
     let said = try {
         let model = config.model(home)?
-        ask_once(config.this(), model, [genai.Message { role: .User, text: prompt }], 2000)?
+        ask_model(home, config.this(), model, [genai.Message { role: .User, text: prompt }], 2000)?
     } catch { _ => "" }
     let name = one_line(plain(said), 60)
     if name.starts_with("\"") && name.ends_with("\"") && name.len() > 2 { name[1..name.len() - 1].clone() } else { name }

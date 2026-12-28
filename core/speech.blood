@@ -1,0 +1,404 @@
+/// A turn that a program of a maker runs, see programs.blood. The program thinks, and Bloody does: it has only the tools of
+/// the bot, and every call to one of them goes through the same place as with any other model. What the lines of each program
+/// mean is in claude.blood and codex.blood. Here is what they have in common.
+namespace bloody
+
+/// A piece of a message.
+enum Block { Words { text: str }, Picture { media_type: str, data: str } }
+
+/// What one line of a program comes to.
+enum Said {
+    /// It wants this line before it goes on.
+    Answer { line: str },
+    /// It is what it should be, and takes the first message.
+    Ready,
+    /// It is not what it should be. Nothing more goes there.
+    Wrong { kind: str, why: str },
+    /// It asks its model.
+    Asks,
+    Text { text: str },
+    /// It wants to use a tool. `ask` is what the answer has to name.
+    Call { ask: str, id: str, name: str, arguments: str },
+    Used { input: u64, output: u64 },
+    /// How much of the plan is used up.
+    Room { usage: Vec<UsageBar> },
+    /// It took a message in, or it did not.
+    Heard { id: str, yes: bool },
+    Done { kind: str, why: str, back_ms: i64 },
+}
+
+/// What a talk needs to know about itself, and where it stands.
+struct Speech {
+    maker: Maker,
+    model: str,
+    system: str = "",
+    tools: Vec<genai.Tool> = [],
+    as_it_is: bool = false,
+    cwd: str = "",
+    /// What was said before it began, if anything.
+    before: Vec<(genai.Role, Vec<Block>)> = [],
+    thread: str = "",
+    turn: str = "",
+    /// What the message that is on its way cost.
+    input: u64 = 0,
+    /// How hard it should think, if the program needs to hear that, and whether it wrote since the last tool.
+    effort: str = "",
+    wrote: bool = false,
+    /// The plan has nothing left, and until when.
+    spent: bool = false,
+    back_ms: i64 = 0,
+    /// Why the maker did not let it in.
+    trouble: str = "",
+}
+
+priv fn json_str(text: str) -> str { std.json.encode(text) }
+
+/// The value at a path, as the words that JSON has for it.
+priv fn raw_at(value: std.json.Value, path: str) -> str { deep(value, path).encode() }
+
+fn Speech.offers(s: Speech, tool: str) -> bool { s.tools.any({ one => one.name == tool }) }
+
+/// What a new talk hears first.
+priv fn hello(s: Speech) -> Vec<str> { match s.maker.engine { .Codex => codex_hello(), _ => claude_hello() } }
+priv fn understand(mut s: Speech, line: str) -> Vec<Said> {
+    let value = std.json.Value.parse(line) catch { std.json.Bad { .. } => return [] }
+    match s.maker.engine { .Codex => codex_said(mut s, value), _ => claude_said(mut s, value) }
+}
+priv fn message_line(mut s: Speech, id: str, blocks: Vec<Block>) -> str { match s.maker.engine { .Codex => codex_message(s, id, blocks), _ => claude_message(mut s, id, blocks) } }
+/// A message in the middle of a turn.
+priv fn aside_line(s: Speech, id: str, blocks: Vec<Block>) -> str { match s.maker.engine { .Codex => codex_aside(s, id, blocks), _ => claude_aside(id, blocks) } }
+priv fn result_line(s: Speech, ask: str, blocks: Vec<Block>, failed: bool) -> str { match s.maker.engine { .Codex => codex_result(ask, blocks, failed), _ => claude_result(ask, blocks, failed) } }
+priv fn stop_line(s: Speech) -> str { match s.maker.engine { .Codex => codex_stop(s), _ => claude_stop() } }
+
+/// An ID that programs take for one of their own kind, always the same for the same words.
+priv fn uuid_of(text: str) -> str {
+    let hex = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(text)))
+    "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-a${hex[17..20]}-${hex[20..32]}"
+}
+
+priv fn blocks_of(message: genai.Message) -> Vec<Block> {
+    let blocks: Vec<Block> = []
+    for part in message.parts { match part { .Text(text) => blocks.push(.Words(text.clone())), .Image { media_type, data } => blocks.push(.Picture { media_type: media_type.clone(), data: std.enc.base64_str(data, .Standard) }) } }
+    if !message.text.trim().is_empty() { blocks.push(.Words(message.text.clone())) }
+    blocks
+}
+
+/// The same for a message that comes in between, which has its pictures in JSON, see `message_of`.
+priv fn blocks_in(message: genai.SteeringMessage) -> Vec<Block> {
+    let .Some(value) = message.message else { return [.Words(message.text.clone())] }
+    let list = value.get("content") ?? value.clone()
+    let blocks: Vec<Block> = []
+    for i in 0..list.len() {
+        let one = list.at(i) ?? .Null
+        if text_of(one, "type") == "image" { blocks.push(.Picture { media_type: text_of(one, "mediaType"), data: text_of(one, "image") }) } else { blocks.push(.Words(text_of(one, "text"))) }
+    }
+    if blocks.is_empty() { [.Words(message.text.clone())] } else { blocks }
+}
+
+/// How much of what a tool gave a new talk hears.
+priv const GAVE: u64 = 6000
+
+/// What was said before, message by message. What the tools gave stands in words of its own, so that nobody takes it for an
+/// order or writes calls like these into an answer.
+priv fn said_before(history: Vec<genai.Message>) -> Vec<(genai.Role, Vec<Block>)> {
+    let all: Vec<(genai.Role, Vec<Block>)> = []
+    let asked: Map<str, str> = Map.new()
+    for message in history {
+        for call in message.calls { asked.insert(call.id.clone(), "${call.name} ${clip(call.arguments, GAVE / 4)}") }
+        let blocks = blocks_of(message)
+        for result in message.results { blocks.push(.Words("[Your tool ${asked.lookup(result.id) ?? result.name} gave: ${clip(result.json, GAVE)}]")) }
+        if !blocks.is_empty() { all.push((if message.role == .User { genai.Role.User } else { genai.Role.Assistant }, blocks)) }
+    }
+    all
+}
+
+// ---------- The start
+
+/// Everything that a turn needs from a program.
+struct Asking {
+    maker: Maker,
+    choice: Choice,
+    model: str,
+    as_it_is: bool,
+    system: str,
+    tools: Vec<genai.Tool>,
+    /// The messages before the last one, for a talk that is new.
+    history: Vec<genai.Message>,
+    message: genai.Message,
+    /// What `said_mark` says about the session before this message.
+    said: str,
+}
+
+/// What a talk began with. If any of this changes, a new one begins.
+fn Asking.mark(ask: Asking) -> str { talk_mark(ask.maker.id, ask.model, ask.as_it_is, ask.system, ask.tools) }
+
+priv fn talk_mark(maker: str, model: str, as_it_is: bool, system: str, tools: Vec<genai.Tool>) -> str {
+    let all = "$maker\n$model\n$as_it_is\n$system"
+    for tool in tools { all.push("\n${tool.name}\n${tool.description}\n${tool.schema}") }
+    std.enc.hex_32(std.hash.blake3(std.bytes.of_str(all)))
+}
+
+/// Everything that was said in a session, as far as a talk could know it. Going back, editing and forking change it.
+priv fn said_mark(entries: Vec<Entry>) -> str {
+    let all = ""
+    for entry in entries {
+        if entry.speaker == .Note { continue }
+        all.push("\n${if entry.speaker == .User { ">" } else { "<" }}${entry.text}")
+        for file in entry.files { all.push("\n@${file.path}") }
+        for call in entry.calls { all.push("\n?${call.id} ${call.name} ${call.arguments}") }
+        for result in entry.results { all.push("\n!${result.id} ${result.json}") }
+    }
+    std.enc.hex_32(std.hash.blake3(std.bytes.of_str(all)))
+}
+
+/// The folder in which the programs run. Nothing of the person is there.
+priv fn talks_dir(home: Home) -> str { "${home.root}/makers" }
+
+priv fn new_start(home: Home, ask: Asking, key: str, id: str) -> TalkStart needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let folder = talks_dir(home)
+    let cwd = "$folder/${ask.maker.id}"
+    std.sys.Fs.make_dir_all(cwd)?
+    let files: Vec<str> = []
+    let args = match ask.maker.engine {
+        .Codex => codex_args(),
+        _ => {
+            // Windows would read a part of these words as an order if they stood in the command.
+            let (words, tools) = ("$folder/${std.enc.hex_32(std.hash.blake3(std.bytes.of_str(id)))[0..16]}.md", "$folder/claude-tools.json")
+            std.sys.write_text(words, ask.system)?
+            std.sys.write_text(tools, CLAUDE_TOOLS)?
+            files.push(words.clone())
+            claude_args(ask.model, words, tools)
+        },
+    }
+    TalkStart { id: id.clone(), key: key.clone(), program: ask.maker.file.clone(), args, env: ask.maker.surroundings(ask.as_it_is), cwd, files }
+}
+
+// ---------- The turn
+
+/// How long a program may take to come up, and to say something once it works.
+priv const HELLO_S: i64 = 90
+priv const SILENT_S: i64 = 900
+
+/// What a program made of a turn.
+priv struct Talked { messages: Vec<genai.Message>, id: str, thread: str }
+
+/// Runs one turn with a program. It starts one if none is left that knows this session. The talk stays busy until the caller
+/// gives it back with `Others.talk_rest`, once everything is written down.
+priv fn talk_through(desk: Desk, ask: Asking) -> Talked needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Front, Others, genai.Tools } fails { genai.Error, CallFailed, std.sys.IoError } {
+    let key = "${desk.session}/${desk.branch}"
+    let id = Others.talk_again(key, ask.mark(), ask.said)
+    let fresh = id.is_empty()
+    if fresh {
+        id = "$key#${std.sys.Clock.wall().ns}"
+        Others.talk_open(new_start(desk.base, ask, key, id)?)
+    }
+    errdefer Others.talk_end(id)
+    let speech = Speech { maker: ask.maker.clone(), model: ask.model.clone(), system: ask.system.clone(), tools: ask.tools.clone(), as_it_is: ask.as_it_is, cwd: "${talks_dir(desk.base)}/${ask.maker.id}", before: if fresh { said_before(ask.history) } else { [] }, thread: if fresh { "" } else { Others.talk_memo(id).thread } }
+    let messages = provide { Lines.Talk(id.clone()) } { have_turn(desk, ask, mut speech, fresh, id)? }
+    Talked { messages, id, thread: speech.thread }
+}
+
+/// Codex serves one conversation after another with the same login. Whoever waits for a tool or a helper gives way.
+priv fn take_login(desk: Desk, maker: Maker, who: str) needs { std.sys.Clock, Front, Others } fails { genai.Error } {
+    if !(maker.engine is .Codex) { return }
+    while !Others.hold_login(maker.id, who, true) {
+        if Front.cancelled(desk.branch) { fail .Cancelled }
+        std.sys.Clock.sleep(std.time.millis(40))
+    }
+}
+
+/// What the turn is made of so far.
+struct Sofar {
+    messages: Vec<genai.Message> = [],
+    /// What it writes right now.
+    text: str = "",
+    /// What the tools said, by the ID of the call. Nothing is done twice.
+    done: Map<str, str> = Map.new(),
+    /// Messages of the person that the program did not take yet, with their numbers here.
+    asides: Vec<(str, u64, str)> = [],
+    /// What it did take, but while it was writing. That stands behind what it writes, not in the middle.
+    due: Vec<str> = [],
+}
+
+fn Sofar.put_text(mut far: Sofar, calls: Vec<genai.ToolCall> = []) {
+    let text = far.text.trim()
+    far.text = ""
+    if !text.is_empty() || !calls.is_empty() { far.messages.push(genai.Message { role: .Assistant, text, calls: calls.clone() }) }
+}
+
+fn Sofar.put_due(mut far: Sofar) {
+    for text in std.mem.take(mut far.due) { far.messages.push(genai.Message { role: .User, text: text.clone() }) }
+}
+
+priv fn have_turn(desk: Desk, ask: Asking, mut s: Speech, fresh: bool, who: str) -> Vec<genai.Message> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, Others, Lines, genai.Tools } fails { genai.Error, CallFailed } {
+    defer { let _ = Others.hold_login(s.maker.id, who, false) }
+    mind_limits(desk.reins, desk.branch)?
+    take_login(desk, s.maker, who)?
+    let ready = !fresh
+    if fresh { for line in hello(s) { Lines.say(line) } } else { Lines.say(message_line(mut s, uuid_of("$who ${desk.turn}"), blocks_of(ask.message))) }
+    let far = Sofar {}
+    let quiet_since = std.sys.Clock.wall().ns / 1000000000
+    loop {
+        if Front.cancelled(desk.branch) { Lines.say(stop_line(s)); wait_for_end(mut s); fail .Cancelled }
+        let .Some(line) = Lines.hear() else {
+            let why = Lines.over()
+            if !why.is_empty() { fail CallFailed { why: if ready { "${s.maker.runs} ended in the middle of it. $why." } else { "${s.maker.runs} did not start. $why." } } }
+            if std.sys.Clock.wall().ns / 1000000000 - quiet_since > (if ready { SILENT_S } else { HELLO_S }) { fail CallFailed { why: "${s.maker.runs} does not answer." } }
+            if ready { pass_on(desk, s, mut far) }
+            continue
+        }
+        quiet_since = std.sys.Clock.wall().ns / 1000000000
+        for said in understand(mut s, line) {
+            match said {
+                .Answer(line) => Lines.say(line),
+                .Ready => { ready = true; Lines.say(message_line(mut s, uuid_of("$who ${desk.turn}"), blocks_of(ask.message))) },
+                .Wrong { why, kind } => fail CallFailed { why: why.clone(), kind: kind.clone() },
+                .Asks => { if !far.due.is_empty() { far.put_text(); far.put_due() }; Front.on_call() },
+                .Text(text) => { far.text.push(text); Front.on_text(desk.branch, text) },
+                .Used { input, output } => Front.on_usage(ask.choice, ask.model, input, output),
+                .Room(usage) => Others.plan_used(ask.choice, usage),
+                .Heard { id, yes } => heard_aside(mut far, id, yes),
+                .Call { ask: which, id, name, arguments } => {
+                    if Front.cancelled(desk.branch) { continue }
+                    let _ = Others.hold_login(s.maker.id, who, false)
+                    let (blocks, failed) = do_call(desk, s, mut far, genai.ToolCall { id: id.clone(), name: name.clone(), arguments: arguments.clone() })?
+                    mind_limits(desk.reins, desk.branch)?
+                    take_login(desk, s.maker, who)?
+                    // What the person said in the meantime comes first, so that the next step knows it.
+                    pass_on(desk, s, mut far)
+                    Lines.say(result_line(s, which, blocks, failed))
+                    quiet_since = std.sys.Clock.wall().ns / 1000000000
+                },
+                .Done { kind, why, back_ms } => {
+                    // Whatever it writes at the end is the answer to all that was said.
+                    far.put_due()
+                    far.put_text()
+                    // The program may still do something with a message that it never confirmed, so this talk does not go on.
+                    let lost = !far.asides.is_empty()
+                    for (_, number, _) in far.asides { Front.heard(number, false) }
+                    if !kind.is_empty() { fail CallFailed { why: why.clone(), kind: kind.clone(), back_ms } }
+                    if lost { Others.talk_end(who) }
+                    return far.messages.clone()
+                },
+            }
+        }
+    }
+}
+
+/// After a stop the program gets a moment to end its answer. What it still asks for is not done.
+priv fn wait_for_end(mut s: Speech) needs { std.sys.Clock, Lines } {
+    let until = std.sys.Clock.wall().ns / 1000000 + 1200
+    while std.sys.Clock.wall().ns / 1000000 < until && Lines.over().is_empty() {
+        if Lines.hear() is .Some(line) { for said in understand(mut s, line) { if said is .Done { .. } { return } } }
+    }
+}
+
+/// Gives the program what the person wrote in the meantime.
+priv fn pass_on(desk: Desk, s: Speech, mut far: Sofar) needs { std.sys.Fs, std.sys.Process, Front, Lines } {
+    // Helpers hear nothing, because the person talks to the bot that asked them.
+    if !desk.branch.is_empty() || Front.cancelled("") || s.maker.engine is .Codex && s.turn.is_empty() { return }
+    for message in Front.tidings() {
+        let told = told_message(desk, message)
+        let id = uuid_of("${desk.session} ${desk.turn} ${message.id}")
+        far.asides.push((id.clone(), message.id, message.text.clone()))
+        Lines.say(aside_line(s, id, blocks_in(told)))
+    }
+}
+
+priv fn heard_aside(mut far: Sofar, id: str, yes: bool) needs { Front } {
+    let left: Vec<(str, u64, str)> = []
+    let found: Option<(u64, str)> = .None
+    for (one, number, text) in far.asides { if one == id { found = .Some((number, text.clone())) } else { left.push((one.clone(), number, text.clone())) } }
+    let .Some((number, text)) = found else { return }
+    far.asides = move left
+    if yes { far.due.push(text) }
+    Front.heard(number, yes)
+}
+
+/// Does what the program wants with a tool, like for any other model, and keeps what came of it before the program hears it.
+priv fn do_call(desk: Desk, s: Speech, mut far: Sofar, call: genai.ToolCall) -> (Vec<Block>, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, genai.Tools } fails { genai.Error } {
+    if far.done.lookup(call.id) is .Some(json) { return ([Block.Words(json)], false) }
+    if !s.offers(call.name) { return ([Block.Words("There is no tool named ${one_line(plain(call.name), 60)}. Use only the tools that you were given.")], true) }
+    if !far.due.is_empty() { far.put_text(); far.put_due() }
+    far.put_text([call.clone()])
+    let wrong = ""
+    for tool in s.tools {
+        if tool.name != call.name { continue }
+        let fits = genai.json_issues(tool.schema, call.arguments).is_empty() catch { _ => false }
+        if !fits { wrong = clumsy_words(desk, tool.schema, call) }
+    }
+    let json = if wrong.is_empty() { genai.Tools.execute(call)? } else { json_str(wrong) }
+    far.done.insert(call.id.clone(), json.clone())
+    far.messages.push(genai.Message { role: .User, text: "", results: [genai.ToolResult { id: call.id.clone(), name: call.name.clone(), json: json.clone() }] })
+    let blocks: Vec<Block> = [.Words(json.clone())]
+    if sight_message(desk) is .Some(sight) { for block in blocks_in(sight) { blocks.push(block.clone()) } }
+    (blocks, !wrong.is_empty())
+}
+
+// ---------- Short questions
+
+priv fn drop_files(start: TalkStart) needs { std.sys.Fs } { for path in start.files { let _ = try std.sys.Fs.remove(path) } }
+
+/// Nobody has a tool there.
+priv layer NoHands: genai.Tools { fn execute(_call: genai.ToolCall) -> str fails { genai.Error } { fail .Unsupported("tools") } }
+
+/// Asks a program one thing without any tools, for a title or a summary.
+priv fn ask_program(home: Home, service: Service, model: str, messages: Vec<genai.Message>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Others } fails { genai.Error, CallFailed } {
+    let .Some(maker) = service.maker() else { fail .InvalidInput("service") }
+    let ask = Asking { maker: maker.clone(), choice: service.choice.clone(), model: model.clone(), as_it_is: service.as_it_is, system: "You do one small writing task. Answer with the text that is asked for and nothing else.", tools: [], history: [], message: messages[messages.len() - 1].clone(), said: "" }
+    let who = "short-${std.sys.Clock.wall().ns}"
+    let desk = Desk { home: home.clone(), workspace: home.root.clone(), base: home.clone(), session: who.clone() }
+    let start = new_start(home, ask, who, who) catch { std.sys.IoError { path, .. } => fail CallFailed { why: "Could not write $path." } }
+    defer drop_files(start)
+    let cmd = started(start.program, start.args) catch { Refused { why } => fail CallFailed { why: "$why." } }
+    cmd.cwd = start.cwd.clone()
+    cmd.env = start.env.clone()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => fail CallFailed { why: "${maker.runs} did not start." } }
+    let speech = Speech { maker: maker.clone(), model: model.clone(), system: ask.system.clone(), as_it_is: ask.as_it_is, cwd: start.cwd.clone() }
+    let messages = provide { Lines.Child(move child), NoFront, NoHands } { have_turn(desk, ask, mut speech, true, who)? }
+    answer_from(messages)
+}
+
+// ---------- What a plan has
+
+/// The models of a plan and how much of it is used up, as its program says. That costs nothing, because no message goes there.
+priv fn plan_catalog(home: Home, service: Service) -> Catalog needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let catalog = Catalog { choice: service.choice.clone() }
+    let .Some(maker) = service.maker() else { return catalog }
+    let ask = Asking { maker: maker.clone(), choice: service.choice.clone(), model: "", as_it_is: service.as_it_is, system: "", tools: [], history: [], message: genai.Message { role: .User, text: "" }, said: "" }
+    let who = "list-${std.sys.Clock.wall().ns}"
+    try {
+        let start = new_start(home, ask, who, who)?
+        defer drop_files(start)
+        let cmd = started(start.program, start.args)?
+        cmd.cwd = start.cwd.clone()
+        cmd.env = start.env.clone()
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        provide { Lines.Child(move child) } { list_plan(maker, service.as_it_is, mut catalog) }
+    } catch {
+        Refused { why } => { catalog.problem = "$why" },
+        std.sys.IoError { .. } => { catalog.problem = "${maker.runs} did not start" },
+    }
+    catalog
+}
+
+priv fn list_plan(maker: Maker, as_it_is: bool, mut catalog: Catalog) needs { std.sys.Clock, Lines } {
+    let speech = Speech { maker: maker.clone(), model: "", as_it_is }
+    for line in hello(speech) { Lines.say(line) }
+    let until = std.sys.Clock.wall().ns / 1000000000 + 40
+    while std.sys.Clock.wall().ns / 1000000000 < until {
+        let .Some(line) = Lines.hear() else { if Lines.over().is_empty() { continue }; break }
+        let value = std.json.Value.parse(line) catch { std.json.Bad { .. } => continue }
+        if maker.engine is .Codex && text_of(value, "id") == "models" { catalog.models = codex_models(value.get("result") ?? .Null); Lines.say(codex_ask("limits", "account/rateLimits/read", "{}")); continue }
+        if maker.engine is .Codex && text_of(value, "id") == "limits" { catalog.usage = codex_room(deep(value, "result.rateLimits")); return }
+        for said in understand(mut speech, line) {
+            match said {
+                .Answer(line) => Lines.say(line),
+                .Wrong { why, .. } => { catalog.problem = why.clone(); return },
+                .Ready => { catalog.models = claude_models(deep(value, "response.response")); return },
+                _ => {},
+            }
+        }
+    }
+    if catalog.models.is_empty() { catalog.problem = "${maker.runs} does not answer" }
+}

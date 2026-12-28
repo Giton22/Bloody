@@ -112,7 +112,7 @@ export function configOf(bot) {
 }
 export const sameChoice = (a, b) => a.provider === b.provider && (a.provider !== "compatible" || a.base_url === b.base_url);
 /** The name and the place of a service, which the page has from the start. */
-export const serviceName = (choice) => S.home?.services.find((one) => sameChoice(one.choice, choice)) ?? { name: choice.provider, here: false };
+export const serviceName = (choice) => S.home?.services.find((one) => sameChoice(one.choice, choice)) ?? { name: choice.provider, title: choice.provider, here: false };
 export function modelName(choice, id) {
   for (const catalog of S.home?.catalogs ?? []) if (sameChoice(catalog.choice, choice)) for (const model of catalog.models) if (model.id === id) return model.name;
   return (id ?? "").split("/").pop();
@@ -321,10 +321,27 @@ export async function loadBot() { const { bot } = S.route; try { const page = aw
 export async function loadSettings() {
   try {
     S.settings = await call("/api/settings");
-    if (!S.account) { const { model, provider, base_url } = S.home?.config ?? {}; showProvider(model ? { provider: provider === "openai" ? "responses" : provider, base_url: provider === "compatible" ? base_url : "" } : { provider: "opencode-go" }); }
+    if (!S.account) { const { model, provider, base_url } = S.home?.config ?? {}; showProvider(model && !S.settings.providers.find((one) => one.id === provider)?.runs ? { provider: provider === "openai" ? "responses" : provider, base_url: provider === "compatible" ? base_url : "" } : { provider: "opencode-go" }); }
     for (const one of S.settings.providers) if (one.asks) wantModels({ provider: one.id, base_url: one.base_url });
+    if (S.settings.plans.some((one) => one.state === "asking")) checkPlans();
     render();
   } catch (problem) { complain(problem.message); }
+}
+/** Asks the programs of the makers how they are signed in. The page hears of it by itself once they said so. */
+export const checkPlans = (choice = "look") => call("/api/do/plan", { choice }).catch(() => {});
+/** Does what the button of a plan says. */
+export async function tendPlan(plan, what = plan.act) {
+  if (what === "key") { showProvider(plan.choice, true); return; }
+  if (!(await act("plan", { text: plan.id, choice: what }))) return;
+  await loadSettings();
+  if (what === "sign-in") {
+    tell(phone() ? `${plan.runs} opened on your computer. Sign in there` : `Sign in where ${plan.runs} opened`);
+    for (let i = 0; i < 40 && S.settings.plans.find((one) => one.id === plan.id)?.state !== "ready"; i++) { await new Promise((done) => setTimeout(done, 3000)); await checkPlans(); }
+    return;
+  }
+  if (what === "drop") { tell(`Bots no longer use your ${plan.name} plan`, () => tendPlan(plan, plan.as_it_is ? "use-as-it-is" : "use")); await loadHome(); return; }
+  if (!hasModel()) showProvider(plan.choice, true); else tell(`Bots can use ${plan.name} now. Pick one of its models above`);
+  wantModels(plan.choice, true);
 }
 export const catalogOf = (choice) => S.home?.catalogs.find((one) => sameChoice(one.choice, choice)) ?? { choice, models: [], usage: [], problem: "", loading: false };
 

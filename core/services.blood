@@ -87,12 +87,20 @@ pub struct Provider {
     pub thoughts: bool = false,
     /// The search that it has itself, as a rule names it, or "".
     pub search: str = "",
+    /// The program of its maker that runs the turn, see programs.blood, or "". Only what comes with Bloody may name one.
+    pub runs: str = "",
+    /// The key belongs to a subscription, so nothing is paid by use.
+    pub plan: bool = false,
     /// It is there for older files and no list shows it.
     pub hidden: bool = false,
 }
 
-priv const DESCRIBED: [str; 9] = [
-    r#"{"id":"opencode-go","name":"OpenCode Go","note":"One subscription for DeepSeek, GLM, Kimi, Qwen and more.","brief":"One subscription, many models",
+priv const DESCRIBED: [str; 11] = [
+    r#"{"id":"claude-plan","name":"Claude","note":"The Claude plan that you have, through Claude Code.","brief":"Your Claude plan",
+        "speaks":"program","runs":"claude","address":"https://claude.ai","free":true,"small":"haiku","models":{"sees":true}}"#
+    r#"{"id":"chatgpt-plan","name":"ChatGPT","note":"The ChatGPT plan that you have, through Codex.","brief":"Your ChatGPT plan",
+        "speaks":"program","runs":"chatgpt","address":"https://chatgpt.com","free":true}"#
+    r#"{"id":"opencode-go","name":"OpenCode Go","note":"One subscription for DeepSeek, GLM, Kimi, Qwen and more.","brief":"One subscription, many models","plan":true,
         "speaks":"chat","address":"https://opencode.ai/inference/go/openai/v1","thoughts":true,"small":"deepseek-v4.1-flash",
         "keys_page":"https://opencode.ai/console/go","keys_words":"Subscribe or get a key","variable":"OPENCODE_API_KEY",
         "headers":[{"name":"user-agent","value":"bloody/0.1.0"},{"name":"x-opencode-session","value":"$session"}],
@@ -175,6 +183,8 @@ pub struct Service {
     pub about: Provider = Provider {},
     /// The person added it, so it can be renamed and removed.
     pub added: bool = false,
+    /// Its program may pay however it is set up, because the person said so.
+    pub as_it_is: bool = false,
 }
 
 /// What this choice means. The answer for a service that is not there any more has no description.
@@ -189,7 +199,7 @@ pub fn Config.service(config: Config, choice: Choice) -> Service {
         return Service { choice: Choice { provider: server.id.clone() }, name: server.name.clone(), address, about, added: true }
     }
     let .Some(about) = find_provider(choice.provider) else { return Service { choice: choice.clone(), name: if choice.provider.starts_with(ADDED) { "A server that is gone" } else { choice.provider.clone() } } }
-    if !about.yours { return Service { choice: Choice { provider: choice.provider.clone() }, name: about.name.clone(), address: about.address.clone(), about } }
+    if !about.yours { return Service { choice: Choice { provider: choice.provider.clone() }, name: about.name.clone(), address: about.address.clone(), as_it_is: config.as_it_is.contains(about.runs), about } }
     let address = trim_slash(choice.base_url)
     Service { choice: choice.clone(), name: if address.is_empty() { about.name.clone() } else { host_in(address) }, address, about }
 }
@@ -198,7 +208,7 @@ pub fn Config.this(config: Config) -> Service { config.service(config.choice()) 
 
 /// The services that a person can take a model from or connect with one key, their own ones after those that everybody has.
 pub fn Config.services(config: Config) -> Vec<Service> {
-    let all = [config.service(Choice { provider: one.id.clone() }) for one in providers() if !one.yours]
+    let all = [config.service(Choice { provider: one.id.clone() }) for one in providers() if !one.yours && (one.runs.is_empty() || config.plans.contains(one.runs))]
     for server in config.own_services { let one = config.service(Choice { provider: server.id.clone() }); if one.known() { all.push(move one) } }
     // Older versions had one server with nothing but an address.
     let older = config.service(Choice { provider: "compatible", base_url: config.base_url.clone() })
@@ -360,7 +370,7 @@ pub fn users_of(config: Config, bots: Vec<Bot>, choice: Choice) -> str {
 /// Whether Bloody may ask a service for its models by itself: the person saved a key for it, gave its address, or uses it.
 /// A key that only lies around in the environment is no reason to call anybody.
 pub fn asks_itself(config: Config, bots: Vec<Bot>, service: Service, keys: KeyState) -> bool {
-    keys.saved || service.can_go() && service.about.free || keys.present() && !users_of(config, bots, service.choice).is_empty()
+    keys.saved || !service.about.runs.is_empty() && config.plans.contains(service.about.runs) || service.can_go() && service.about.free || keys.present() && !users_of(config, bots, service.choice).is_empty()
 }
 
 /// One sentence if a service cannot go because somebody needs it, else "".
@@ -429,6 +439,8 @@ fn Service.wire(service: Service) -> (genai.Provider, str) {
         "responses" => (.Responses, RESPONSES.clone()),
         "anthropic" => (.Anthropic, ANTHROPIC.clone()),
         "gemini" => (.Gemini, GEMINI.clone()),
+        // Only the program itself talks to its maker.
+        "program" => (.Compatible(NOWHERE.clone()), NOWHERE.clone()),
         _ => {
             // The library itself speaks without https to these two names only.
             let host = host_in(service.address).split(":")[0].clone()
@@ -467,7 +479,11 @@ priv layer Road(from: str, to: str): genai.StreamTransport needs { genai.StreamT
     fn offset_seconds() -> i64 { genai.StreamTransport.offset_seconds() }
 }
 
-/// Asks a service once, for a title or a summary.
+/// Asks a service or the program of a plan once, for a title or a summary.
+priv fn ask_model(home: Home, service: Service, model: genai.Model, messages: Vec<genai.Message>, max_tokens: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Others } fails { genai.Error, CallFailed } {
+    if service.engine() is .Own { ask_once(service, model, messages, max_tokens)? } else { ask_program(home, service, model.id, messages)? }
+}
+
 priv fn ask_once(service: Service, model: genai.Model, messages: Vec<genai.Message>, max_tokens: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { genai.Error } {
     let (from, to) = service.road()
     provide { genai.Curl } { provide { Lane(from, to) } { genai.chat(model, messages, genai.Options { max_tokens, headers: service.headers("titles") })?.text } }

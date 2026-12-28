@@ -1,0 +1,203 @@
+namespace bloody
+
+// Plays the programs of the makers without starting one. `kind` says what is wrong with it, or "".
+priv struct Played { out: Vec<str> = [], heard: Vec<str> = [], over: str = "", step: u64 = 0 }
+
+priv service Listened { fn heard() -> str }
+
+priv layer Program(kind: str): Lines, Listened {
+    let state: std.sync.Mutex<Played> = std.sync.Mutex.new(Played {})
+    fn hear() -> Option<str> { state.with { mut s => if s.out.is_empty() { .None } else { let line = s.out[0].clone(); s.out = s.out.slice(1, s.out.len()); .Some(line) } } }
+    fn over() -> str { state.with { s => if s.out.is_empty() { s.over.clone() } else { "" } } }
+    fn heard() -> str { state.with { s => std.text.join(s.heard, "\n") } }
+    fn say(line: str) {
+        state.with { mut s =>
+            s.heard.push(line.clone())
+            let codex = line.contains("\"method\":") && !line.contains("\"control_re")
+            for answer in if codex || line.contains("\"contentItems\"") { play_codex(mut s, kind, line) } else { play_claude(mut s, kind, line) } { s.out.push(answer.clone()) }
+        }
+    }
+}
+
+priv const LOOKS: str = r#"{"path":"a.txt"}"#
+
+priv fn play_claude(mut s: Played, kind: str, line: str) -> Vec<str> {
+    if line.contains("\"initialize\"") {
+        let account = match kind { "out" => "{}", "key" => r#"{"apiProvider":"firstParty","apiKeySource":"ANTHROPIC_API_KEY"}"#, _ => r#"{"subscriptionType":"Claude Pro","apiProvider":"firstParty","email":"anna@example.com"}"# }
+        return ["{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"hello\",\"response\":{\"models\":[],\"account\":$account}}}"]
+    }
+    if line.contains("\"type\":\"user\"") {
+        let uuid = text_of(std.json.Value.parse(line) ?? .Null, "uuid")
+        let tools = if kind == "extra" { r#""mcp__app__read_file","Bash""# } else if kind == "fewer" { "" } else { r#""mcp__app__read_file""# }
+        let begin: Vec<str> = [
+            "{\"type\":\"system\",\"subtype\":\"init\",\"apiKeySource\":\"${if kind == "pays" { "ANTHROPIC_API_KEY" } else { "none" }}\",\"tools\":[$tools]}"
+            "{\"type\":\"user\",\"uuid\":\"$uuid\",\"isReplay\":true}"
+        ]
+        if kind == "limit" {
+            begin.push(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":2000,"unifiedWindows":{"five_hour":{"utilization":1,"resetsAt":2000}}}}"#)
+            begin.push(r#"{"type":"result","subtype":"success","is_error":true,"result":"You've hit your limit"}"#)
+            return begin
+        }
+        if kind == "crash" { s.over = "It stopped"; return begin }
+        begin.push(r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":5}}}}"#)
+        begin.push(r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"I look. "}}}"#)
+        begin.push(r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_delta","usage":{"output_tokens":7}}}"#)
+        begin.push(r#"{"type":"control_request","request_id":"c1","request":{"subtype":"can_use_tool","tool_name":"mcp__app__read_file","input":{"path":"a.txt"}}}"#)
+        begin.push(claude_call("r1"))
+        return begin
+    }
+    if line.contains("mcp_response") {
+        s.step += 1
+        // It asks twice for the same call, as after an answer that got lost.
+        if s.step == 1 { return [claude_call("r2")] }
+        return [
+            r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"usage":{"input_tokens":20}}}}"#
+            r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"It is short."}}}"#
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"It is short."}"#
+        ]
+    }
+    []
+}
+
+priv fn claude_call(request: str) -> str { "{\"type\":\"control_request\",\"request_id\":\"$request\",\"request\":{\"subtype\":\"mcp_message\",\"message\":{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"read_file\",\"arguments\":$LOOKS,\"_meta\":{\"claudecode/toolUseId\":\"toolu_1\"}}}}}" }
+
+priv fn play_codex(mut s: Played, kind: str, line: str) -> Vec<str> {
+    let ask = std.json.Value.parse(line) ?? .Null
+    match text_of(ask, "method") {
+        "initialize" => [r#"{"id":"hello","result":{}}"#],
+        "account/read" => [match kind { "out" => r#"{"id":"account","result":{"account":null}}"#, "key" => r#"{"id":"account","result":{"account":{"type":"apiKey"}}}"#, _ => r#"{"id":"account","result":{"account":{"type":"chatgpt"}}}"# }.clone()],
+        "model/list" => [r#"{"id":"models","result":{"data":[{"id":"m","defaultReasoningEffort":"low"}]}}"#],
+        "thread/start" => [match kind { "extra" => r#"{"id":"thread","result":{"thread":{"id":"t"},"instructionSources":[]}}"#, "files" => r#"{"id":"thread","result":{"thread":{"id":"t"},"isolatedDynamicTools":true,"instructionSources":["AGENTS.md"]}}"#, _ => r#"{"id":"thread","result":{"thread":{"id":"t"},"isolatedDynamicTools":true,"instructionSources":[]}}"# }.clone()],
+        "thread/inject_items" => [r#"{"id":"before","result":{}}"#],
+        "turn/start" => match kind {
+            "limit" => [
+                r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":2000}}}}"#
+                r#"{"method":"turn/completed","params":{"turn":{"id":"u","status":"failed","error":{"message":"No more","codexErrorInfo":"usageLimitExceeded"}}}}"#
+            ],
+            "crash" => { s.over = "It stopped"; [] },
+            "pays" => [r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"x"}}}"#],
+            "fewer" => [r#"{"id":9,"method":"item/commandExecution/requestApproval","params":{}}"#],
+            _ => [
+                r#"{"id":"turn","result":{"turn":{"id":"u"}}}"#
+                r#"{"method":"item/started","params":{"item":{"type":"agentMessage","id":"a"}}}"#
+                r#"{"method":"item/agentMessage/delta","params":{"delta":"I look. "}}"#
+                r#"{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"inputTokens":15,"outputTokens":7}}}}"#
+                r#"{"id":1,"method":"item/tool/call","params":{"threadId":"t","turnId":"u","callId":"call_1","tool":"read_file","arguments":{"path":"a.txt"}}}"#
+            ],
+        },
+        _ => {
+            if !line.contains("contentItems") { return [] }
+            s.step += 1
+            if s.step == 1 { return [r#"{"id":2,"method":"item/tool/call","params":{"threadId":"t","turnId":"u","callId":"call_1","tool":"read_file","arguments":{"path":"a.txt"}}}"#] }
+            [r#"{"method":"item/agentMessage/delta","params":{"delta":"It is short."}}"#, r#"{"method":"turn/completed","params":{"turn":{"id":"u","status":"completed"}}}"#]
+        },
+    }
+}
+
+/// Counts how often a tool really ran.
+priv service HowOften { fn times() -> u64 }
+priv layer Counting: genai.Tools, HowOften {
+    let ran: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn execute(call: genai.ToolCall) -> str fails { genai.Error } { ran.with { mut n => n += 1 }; "{\"text\":\"short\",\"of\":${call.arguments}}" }
+    fn times() -> u64 { ran.with { n => n } }
+}
+
+priv fn plan_ask(maker: str, history: Vec<genai.Message> = [], as_it_is: bool = false) -> Asking fails { std.NotFound } {
+    let tool = genai.Tool { name: "read_file", description: "Reads", schema: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}"# }
+    Asking { maker: find_maker(maker) ?? (fail std.NotFound {}), choice: Choice { provider: maker.clone() }, model: "m", as_it_is, system: "You are Bloody.", tools: [tool], history: history.clone(), message: genai.Message { role: .User, text: "How long is it?" }, said: "" }
+}
+
+/// One turn with a program that has just started: what became of it, how often the tool ran, and all that the program heard.
+priv fn play(maker: str, kind: str, history: Vec<genai.Message> = [], as_it_is: bool = false) -> (str, u64, str) fails { std.NotFound } {
+    let ask = plan_ask(maker, history, as_it_is)?
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, NoOthers, TestFront(true), Program(kind), Counting } {
+        let desk = Desk { home: test_home(), base: test_home(), workspace: "/work", session: "s", turn: 1 }
+        let speech = Speech { maker: ask.maker.clone(), model: "m", system: ask.system.clone(), tools: ask.tools.clone(), as_it_is, before: said_before(history) }
+        let end = try {
+            let made = have_turn(desk, ask, mut speech, true, "s#1")?
+            std.text.join(["${if one.role == .User { ">" } else { "<" }}${one.text}${std.text.join([" ${call.name}" for call in one.calls], "")}${std.text.join([" ${result.json}" for result in one.results], "")}" for one in made], "|")
+        } catch { CallFailed { why, kind: which, back_ms } => "$which: $why $back_ms", e => explain_error(e) }
+        (end, HowOften.times(), Listened.heard())
+    }
+}
+
+test "a turn with a program of a maker has only the tools of the bot, and nothing is done twice" {
+    for maker in ["claude", "chatgpt"] {
+        let (end, times, heard) = play(maker, "")?
+        assert end == "<I look. read_file|> {\"text\":\"short\",\"of\":{\"path\":\"a.txt\"}}|<It is short." || end == "<I look. read_file|> {\"text\":\"short\",\"of\":$LOOKS}|<It is short."
+        assert times == 1
+        // The second time it hears the same again.
+        assert heard.split("short").len() == 3
+        assert !heard.contains("anna@")
+    }
+}
+
+test "nothing goes to a program that is not signed in with the plan or that has more than our tools" {
+    for maker in ["claude", "chatgpt"] {
+        for kind in ["out", "key", "extra"] {
+            let (end, times, heard) = play(maker, kind)?
+            assert times == 0 && !end.contains("short") && (end.starts_with("sign-in: ") || kind == "extra" && end.starts_with("failed: "))
+            // Claude Code only says what it has once it heard the first message.
+            assert !heard.contains("How long") || maker == "claude" && kind == "extra"
+        }
+        for kind in ["fewer", "pays"] { let (end, times, _) = play(maker, kind)?; assert times == 0 && end.contains("stopped it") }
+        assert play(maker, "crash")?.0.contains("in the middle of it")
+        let limit = play(maker, "limit")?.0
+        assert limit == "limit: Usage limit reached. 2000000"
+        assert play(maker, "key", [], true)?.1 == 1
+    }
+    assert play("chatgpt", "files")?.0.contains("instructions from files")
+}
+
+test "a new talk hears what was said before, with what the tools gave as words" {
+    let call = genai.ToolCall { id: "c", name: "read_file", arguments: LOOKS.clone() }
+    let before: Vec<genai.Message> = [
+        genai.Message { role: .User, text: "Read a.txt" }
+        genai.Message { role: .Assistant, text: "", calls: [call] }
+        genai.Message { role: .User, text: "", results: [genai.ToolResult { id: "c", name: "read_file", json: "\"old words\"" }] }
+        genai.Message { role: .Assistant, text: "Done" }
+    ]
+    for maker in ["claude", "chatgpt"] {
+        let (_, _, heard) = play(maker, "", before)?
+        assert heard.contains("Read a.txt") && heard.contains("old words") && heard.contains("Your tool read_file")
+        assert (heard.find("old words") ?? 0) < (heard.find("How long") ?? 0)
+        assert heard.split("How long").len() == 2
+    }
+}
+
+priv fn let_rest(mut talks: Map<str, Talk>) { talk_change(mut talks, "1") { mut talk => { talk.busy = false; talk.memo = TalkMemo { mark: "m", said: "x" }; talk.used_ms = 1000 } } }
+
+test "what changes the past or the bot ends a talk" {
+    let one = Entry { speaker: .User, text: "a", at_ms: 5 }
+    let two = Entry { speaker: .Agent, text: "b", at_ms: 6 }
+    let mark = said_mark([one.clone(), two.clone()])
+    assert mark == said_mark([one.clone(), two.clone(), Entry { speaker: .Note, text: "", title: "A name" }])
+    assert mark != said_mark([one.clone()]) && mark != said_mark([Entry { text: "c", ..one.clone() }, two.clone()])
+    let ask = plan_ask("claude")?
+    let next = Asking { model: "other", ..ask.clone() }
+    assert ask.mark() != next.mark() && ask.mark() != (Asking { system: "Else", ..ask.clone() }).mark() && ask.mark() != (Asking { tools: [], ..ask.clone() }).mark() && ask.mark() != (Asking { as_it_is: true, ..ask.clone() }).mark()
+
+    let talks: Map<str, Talk> = Map.new()
+    talk_open(mut talks, TalkStart { id: "1", key: "s/", program: "claude" })
+    assert talk_take(mut talks) is .Some(_) && talk_take(mut talks) is .None
+    // It is busy until its turn is written down.
+    assert talk_again(mut talks, "s/", "m", "x") == ""
+    let_rest(mut talks)
+    assert talk_again(mut talks, "s/", "m", "x") == "1"
+    let_rest(mut talks)
+    assert !talk_quits(talks, "1", 2000) && talk_quits(talks, "1", 1000 + TALK_IDLE_MS + 1)
+    // Another one that waits gets its seat, but not at once.
+    talk_open(mut talks, TalkStart { id: "2", key: "t/", program: "claude" })
+    assert !talk_quits(talks, "1", 1500) && talk_quits(talks, "1", 4000)
+    assert talk_again(mut talks, "s/", "m", "changed") == "" && talk_quits(talks, "1", 1500)
+}
+
+test "one login serves one after another" {
+    provide { std.sys.Clock.Fixed, Board.Memory } {
+        assert Board.hold_login("chatgpt", "a", true) && !Board.hold_login("chatgpt", "b", true) && Board.hold_login("chatgpt", "a", true)
+        let _ = Board.hold_login("chatgpt", "b", false)
+        assert !Board.hold_login("chatgpt", "b", true)
+        let _ = Board.hold_login("chatgpt", "a", false)
+        assert Board.hold_login("chatgpt", "b", true)
+    }
+}

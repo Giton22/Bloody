@@ -1,0 +1,77 @@
+/// The plans that a person pays for anyway, on the page of the models and at the first start.
+namespace bloody.desktop
+
+/// What the page knows about the plans.
+pub struct PlanForm {
+    pub rows: Vec<bloody.PlanRow> = [],
+    /// The plan that somebody signs in to in a window of its program, and until when Bloody looks whether they did.
+    pub signing: str = "",
+    pub until_ms: i64 = 0,
+    /// When Bloody asked the programs last.
+    pub asked_ms: i64 = 0,
+}
+
+fn PlanForm.row(form: PlanForm, id: str) -> Option<bloody.PlanRow> {
+    for row in form.rows { if row.id == id { return .Some(row.clone()) } }
+    .None
+}
+
+fn load_plans(mut s: State) needs { std.sys.Fs, std.sys.Env, bloody.Board, bloody.Vault } { s.plans.rows = bloody.plan_rows(s.home, s.config, s.all_bots()) }
+
+/// Asks the programs when somebody is about to see the answer, and goes on asking while they sign in.
+fn mind_plans(mut s: State, looks: std.sync.Channel<bloody.Look>) needs { std.sys.Fs, std.sys.Env, bloody.Board, bloody.Vault } {
+    let shows = s.page == .Settings && s.tab == .Models || !s.has_model()
+    if !shows { return }
+    if s.plans.rows.is_empty() { load_plans(mut s) }
+    if !s.plans.signing.is_empty() { if s.now_ms > s.plans.until_ms || s.plans.row(s.plans.signing) is .Some(row) && row.state == "ready" { s.plans.signing = "" } }
+    let again = !s.plans.signing.is_empty() && s.now_ms - s.plans.asked_ms > 3000
+    let first = s.plans.asked_ms == 0 && s.plans.rows.any({ one => one.state == "asking" })
+    if again || first { s.plans.asked_ms = s.now_ms; bloody.want_plans(looks) }
+}
+
+/// Does what the button of a plan says, see `PlanRow.act`.
+fn tend_plan(mut s: State, id: str, what: str, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>) needs { std.sys.Fs, std.sys.Env, bloody.Board, bloody.Vault } {
+    if what == "check" { s.plans.asked_ms = s.now_ms; bloody.want_plans(looks, true); load_plans(mut s); return }
+    let .Some(row) = s.plans.row(id) else { return }
+    match what {
+        "get" => { s.wants.push(.Visit(row.page.clone())); return },
+        "key" => { show_provider(mut s, row.choice, queue, looks); return },
+        "sign-in" => { s.wants.push(.SignIn(id.clone())); s.plans.signing = id.clone(); s.plans.until_ms = s.now_ms + 240000; tell(mut s, "Sign in where ${row.runs} opened"); return },
+        _ => {},
+    }
+    let wrong = try { bloody.use_plan(s.home, id, what != "drop", what == "use-as-it-is")? } catch { std.sys.IoError { path, .. } => "Could not write $path.", e => e.explain() }
+    if !wrong.is_empty() { complain(mut s, wrong); return }
+    if (try bloody.Config.load(s.home)) is .Ok(config) { s.config = config.clone() }
+    if what == "drop" { tell(mut s, "Bots no longer use your ${row.name} plan", .Payer { id: id.clone(), how: if row.as_it_is { "use-as-it-is" } else { "use" } }) }
+    else {
+        want_models(mut s, row.choice, true, queue, looks)
+        if s.has_model() { tell(mut s, "Bots can use ${row.name} now. Pick one of its models above") } else { show_provider(mut s, row.choice, queue, looks) }
+    }
+    load_plans(mut s)
+    touch(mut s)
+}
+
+/// Their section, with its title.
+fn draw_plans(mut v: ui.View<Msg>, s: State, t: Ink, room: f32) {
+    v.row("plans-label", ui.Box { h: .Fixed(58.0), align: .Center, pad: around(0.0, 28.0, 0.0, 10.0) }) { mut v =>
+        v.text("text", "Use a plan you already have", v.style(words(14.0, SEMIBOLD, t.ink)))
+        v.space()
+        v.row("again", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, style: v.style(press(t, .None, t.raise, 8.0, 8.0)) }) { mut v => v.on_click(.TendPlan { id: "", what: "check" }); v.text("label", "Check again", v.style(words(13.5, REGULAR, t.second))) }
+    }
+    v.col("plans", ui.Box { style: v.style(card(t, 14.0, sides(0.0))) }) { mut v =>
+        for i in 0..s.plans.rows.len() {
+            let row = s.plans.rows[i]
+            let side = if row.act.is_empty() { 90.0 } else { v.measure_text(row.button, font(13.5, MEDIUM)) + 34.0 }
+            setting_row(mut v, row.id, row.name, row.note, t, room, i == 0, side, 66.0) { mut v =>
+                if !row.act.is_empty() { small_button(mut v, "act", row.button, t, row.act == "use" || row.act == "sign-in", .TendPlan { id: row.id.clone(), what: row.act.clone() }) }
+                else if row.used { v.text("on", "Connected", v.style(words(13.5, REGULAR, t.muted))); v.spacer("edge", .Fixed(8.0), .Fixed(1.0)) }
+            }
+            if row.used && !row.usage.is_empty() {
+                v.row("${row.id}-usage", ui.Box { gap: 28.0, pad: around(20.0, 2.0, 20.0, 18.0) }) { mut v =>
+                    let each = (room - 42.0 - 28.0 * (row.usage.len() - 1).to_f32()) / row.usage.len().to_f32()
+                    for k in 0..row.usage.len() { usage_bar(mut v, k, row.usage[k], t, each, row.usage[k].resets(s.now_ms, s.zone_ms)) }
+                }
+            }
+        }
+    }
+}

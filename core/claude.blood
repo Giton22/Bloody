@@ -1,0 +1,175 @@
+/// What Claude Code says and wants to hear when it runs with its input and output as lines of JSON. It gets the tools of the
+/// bot over the same pipe, none of its own, and none of the person's settings.
+namespace bloody
+
+/// The one place where it finds tools: us.
+priv const CLAUDE_TOOLS: str = "{\"mcpServers\":{\"app\":{\"type\":\"sdk\",\"name\":\"app\"}}}"
+priv const CLAUDE_NAME: str = "mcp__app__"
+
+priv fn claude_args(model: str, words: str, tools: str) -> Vec<str> {
+    let args: Vec<str> = [
+        "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--replay-user-messages", "--tools", ""
+        "--strict-mcp-config", "--mcp-config", tools.clone(), "--setting-sources", "", "--system-prompt-file", words.clone(), "--permission-prompt-tool", "stdio", "--no-session-persistence"
+    ]
+    if !model.is_empty() { args.push("--model"); args.push(model.clone()) }
+    args
+}
+
+priv fn claude_hello() -> Vec<str> { ["{\"type\":\"control_request\",\"request_id\":\"hello\",\"request\":{\"subtype\":\"initialize\",\"sdkMcpServers\":[\"app\"]}}"] }
+priv fn claude_stop() -> str { "{\"type\":\"control_request\",\"request_id\":\"stop\",\"request\":{\"subtype\":\"interrupt\"}}" }
+
+priv fn claude_blocks(blocks: Vec<Block>) -> str {
+    let all: Vec<str> = []
+    for block in blocks {
+        match block {
+            .Words(text) => all.push("{\"type\":\"text\",\"text\":${json_str(text)}}"),
+            .Picture { media_type, data } => all.push("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":${json_str(media_type)},\"data\":${json_str(data)}}}"),
+        }
+    }
+    "[${std.text.join(all, ",")}]"
+}
+
+priv fn claude_line(id: str, blocks: Vec<Block>, more: str) -> str { "{\"type\":\"user\",\"uuid\":${json_str(id)},\"message\":{\"role\":\"user\",\"content\":${claude_blocks(blocks)}},\"parent_tool_use_id\":null,\"session_id\":\"\"$more}" }
+
+/// The first message brings along what was said before, because this program has no other place for it.
+priv fn claude_message(mut s: Speech, id: str, blocks: Vec<Block>) -> str {
+    if s.before.is_empty() { return claude_line(id, blocks, "") }
+    let all: Vec<Block> = [.Words("# This conversation until now\nYou had it with the person already. Go on from there, and do nothing of it again.")]
+    for (role, said) in s.before {
+        all.push(.Words(if role == .User { "## The person, or your tools" } else { "## You" }))
+        for block in said { all.push(block.clone()) }
+    }
+    all.push(.Words("# The new message of the person"))
+    for block in blocks { all.push(block.clone()) }
+    s.before = []
+    claude_line(id, all, "")
+}
+
+priv fn claude_aside(id: str, blocks: Vec<Block>) -> str { claude_line(id, blocks, ",\"priority\":\"next\"") }
+
+/// `ask` has the ID of its request and the one of the call in it.
+priv fn claude_result(ask: str, blocks: Vec<Block>, failed: bool) -> str {
+    let ids = std.json.Value.parse(ask) ?? .Null
+    let all: Vec<str> = []
+    for block in blocks {
+        match block {
+            .Words(text) => all.push("{\"type\":\"text\",\"text\":${json_str(text)}}"),
+            .Picture { media_type, data } => all.push("{\"type\":\"image\",\"data\":${json_str(data)},\"mimeType\":${json_str(media_type)}}"),
+        }
+    }
+    claude_reply(raw_at(ids, "request"), "{\"mcp_response\":{\"jsonrpc\":\"2.0\",\"id\":${raw_at(ids, "call")},\"result\":{\"content\":[${std.text.join(all, ",")}],\"isError\":$failed}}}")
+}
+
+priv fn claude_reply(request: str, response: str) -> str { "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":$request,\"response\":$response}}" }
+
+priv fn claude_said(mut s: Speech, line: std.json.Value) -> Vec<Said> {
+    match text_of(line, "type") {
+        "control_response" => if deep(line, "response.request_id").as_str() == .Some("hello") { claude_signed(s, deep(line, "response")) } else { [] },
+        "control_request" => claude_wants(s, raw_at(line, "request_id"), line.get("request") ?? .Null),
+        "system" => if text_of(line, "subtype") == "init" { claude_begins(s, line) } else { [] },
+        "stream_event" => if (line.get("parent_tool_use_id") ?? .Null).is_null() { claude_writes(mut s, line.get("event") ?? .Null) } else { [] },
+        // Its own error in the place of an answer.
+        "assistant" => { let trouble = text_of(line, "error"); if !trouble.is_empty() { s.trouble = trouble }; [] },
+        "user" => if (line.get("isReplay") ?? .Null).as_bool() == .Some(true) { [.Heard { id: text_of(line, "uuid"), yes: true }] } else { [] },
+        "rate_limit_event" => claude_room(mut s, line.get("rate_limit_info") ?? .Null),
+        "result" => claude_ends(s, line),
+        _ => [],
+    }
+}
+
+/// Before the first message: whose plan is it? The answer has a mail address in it too, which nobody looks at.
+priv fn claude_signed(s: Speech, reply: std.json.Value) -> Vec<Said> {
+    if text_of(reply, "subtype") != "success" { return [.Wrong { kind: "failed", why: "Claude Code did not take the greeting. It may be too old. Update it, then try again." }] }
+    if s.as_it_is { return [.Ready] }
+    let account = deep(reply, "response.account")
+    let source = text_of(account, "apiKeySource")
+    if account.is_null() || account.len() == 0 && text_of(account, "apiProvider").is_empty() && text_of(account, "subscriptionType").is_empty() { return [.Wrong { kind: "sign-in", why: "Nobody is signed in to Claude Code. Sign in under Settings, Models." }] }
+    let plan = text_of(account, "subscriptionType")
+    if plan.is_empty() || text_of(account, "apiProvider") != "firstParty" || !(source.is_empty() || source == "none") { return [.Wrong { kind: "sign-in", why: "Claude Code is not signed in with a plan, so nothing was sent. Sign in under Settings, Models, or use it as it is set up." }] }
+    [.Ready]
+}
+
+/// It says what it has. That has to be what we gave it, and nothing that costs in another way.
+priv fn claude_begins(s: Speech, line: std.json.Value) -> Vec<Said> {
+    let has = [(one.as_str() ?? "") for one in rows_of(line, "tools")]
+    for name in has { if !(name.starts_with(CLAUDE_NAME) && s.offers(name[CLAUDE_NAME.len()..name.len()].clone())) { return [.Wrong { kind: "failed", why: "Claude Code has a tool that Bloody did not give it: ${one_line(plain(name), 60)}. So Bloody stopped it." }] } }
+    if has.len() != s.tools.len() { return [.Wrong { kind: "failed", why: "Claude Code did not take all the tools of the bot, so Bloody stopped it. Update it, then try again." }] }
+    let source = text_of(line, "apiKeySource")
+    if !s.as_it_is && !source.is_empty() && source != "none" { return [.Wrong { kind: "sign-in", why: "Claude Code wants to pay with an API key and not with your plan, so Bloody stopped it." }] }
+    []
+}
+
+priv fn claude_wants(s: Speech, request: str, ask: std.json.Value) -> Vec<Said> {
+    match text_of(ask, "subtype") {
+        "can_use_tool" => {
+            let name = text_of(ask, "tool_name")
+            // Whether the person has to say yes is decided where the tool runs.
+            if name.starts_with(CLAUDE_NAME) && s.offers(name[CLAUDE_NAME.len()..name.len()].clone()) { [.Answer(claude_reply(request, "{\"behavior\":\"allow\",\"updatedInput\":${raw_at(ask, "input")}}"))] }
+            else { [.Answer(claude_reply(request, "{\"behavior\":\"deny\",\"message\":\"There is no such tool here.\"}"))] }
+        },
+        "mcp_message" => {
+            let message = ask.get("message") ?? .Null
+            let id = if message.get_view("id") is .Some(one) { one.encode() } else { "0" }
+            let result = match text_of(message, "method") {
+                "initialize" => "{\"protocolVersion\":${raw_at(message, "params.protocolVersion")},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"app\",\"version\":\"1\"}}",
+                "tools/list" => "{\"tools\":[${std.text.join(["{\"name\":${json_str(tool.name)},\"description\":${json_str(tool.description)},\"inputSchema\":${tool.schema}}" for tool in s.tools], ",")}]}",
+                "tools/call" => {
+                    let used = deep(message, "params._meta.claudecode/toolUseId").as_str() ?? ""
+                    let input = deep(message, "params.arguments")
+                    return [.Call { ask: "{\"request\":$request,\"call\":$id}", id: if used.is_empty() { "call-${request.replace("\"", "")}" } else { used }, name: deep(message, "params.name").as_str() ?? "", arguments: if input.is_null() { "{}" } else { input.encode() } }]
+                },
+                _ => "{}",
+            }
+            [.Answer(claude_reply(request, "{\"mcp_response\":{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}}"))]
+        },
+        _ => [.Answer("{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":$request,\"error\":\"Not supported\"}}")],
+    }
+}
+
+/// The pieces of an answer as they come.
+priv fn claude_writes(mut s: Speech, event: std.json.Value) -> Vec<Said> {
+    match text_of(event, "type") {
+        "message_start" => { s.input = count_at(event, "message.usage.input_tokens") + count_at(event, "message.usage.cache_creation_input_tokens") + count_at(event, "message.usage.cache_read_input_tokens"); [.Asks] },
+        "content_block_delta" => if deep(event, "delta.type").as_str() == .Some("text_delta") { [.Text(deep(event, "delta.text").as_str() ?? "")] } else { [] },
+        "message_delta" => { let input = s.input; s.input = 0; [.Used { input, output: count_at(event, "usage.output_tokens") }] },
+        _ => [],
+    }
+}
+
+/// What is used up of the plan. The shares are between 0 and 1, and the times are in seconds.
+priv fn claude_room(mut s: Speech, info: std.json.Value) -> Vec<Said> {
+    let usage: Vec<UsageBar> = []
+    for (key, label) in [("five_hour", "Last 5 hours"), ("seven_day", "This week")] {
+        let one = deep(info, "unifiedWindows.$key")
+        if deep(one, "utilization").as_f64() is .Some(share) { usage.push(UsageBar { label: label.clone(), percent: std.num.clamp(share * 100.0 + 0.5, 0.0, 100.0).to_u64(), resets_ms: seconds_at(one, "resetsAt") }) }
+    }
+    s.spent = text_of(info, "status") == "rejected"
+    if s.spent { s.back_ms = seconds_at(info, "resetsAt") }
+    if usage.is_empty() { [] } else { [.Room(usage)] }
+}
+
+/// A time in seconds as one in milliseconds, or 0.
+priv fn seconds_at(value: std.json.Value, path: str) -> i64 { (deep(value, path).as_u64() ?? 0).to_i64() * 1000 }
+
+priv fn claude_ends(s: Speech, line: std.json.Value) -> Vec<Said> {
+    let bad = (line.get("is_error") ?? .Null).as_bool() ?? false
+    if text_of(line, "subtype") == "success" && !bad { return [.Done { kind: "", why: "", back_ms: 0 }] }
+    let words = text_of(line, "result")
+    if words.is_empty() { for one in rows_of(line, "errors") { if words.is_empty() { words = one.as_str() ?? "" } } }
+    let words = one_line(plain(words), 240)
+    if s.spent || s.trouble == "rate_limit" && !s.as_it_is { return [.Done { kind: "limit", why: "Usage limit reached.", back_ms: s.back_ms }] }
+    if s.trouble == "authentication_failed" || s.trouble == "oauth_org_not_allowed" { return [.Done { kind: "sign-in", why: "Your sign-in to Claude Code ran out.", back_ms: 0 }] }
+    [.Done { kind: "failed", why: if words.is_empty() { "Claude Code ended with an error." } else { "Claude Code says: $words" }, back_ms: 0 }]
+}
+
+/// Its models, from what it says to the greeting.
+priv fn claude_models(reply: std.json.Value) -> Vec<ModelInfo> {
+    let found: Vec<ModelInfo> = []
+    for row in rows_of(reply, "models") {
+        let (id, name) = (text_of(row, "value"), text_of(row, "displayName"))
+        // The first one is whatever the person has as the usual one there.
+        if id.is_empty() || id == "default" { continue }
+        found.push(ModelInfo { name: if name.is_empty() { id.clone() } else { name }, id, sees: true })
+    }
+    found
+}

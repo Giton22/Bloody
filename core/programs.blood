@@ -1,0 +1,232 @@
+/// The programs with which a person can use a plan that they already pay for. Each one comes from the maker of the models,
+/// has a sign-in of its own and talks to the maker by itself. Bloody starts it and gives it the tools of the bot. It never
+/// reads, copies or keeps what the program signed in with, and never changes who pays without being told to.
+namespace bloody
+
+/// What runs the steps of a turn: the loop of Bloody, or a program with a loop of its own.
+@derive(Eq)
+pub enum Engine { Own, Claude, Codex }
+
+/// How a call to a model is paid.
+@derive(Eq)
+pub enum Pay {
+    /// By use, with a key.
+    Key,
+    /// With a plan that the person has anyway.
+    Plan,
+    /// However the program is set up. The person said that this is fine.
+    AsItIs,
+    /// Not at all, because the model runs here or on a server of the person's own.
+    Nothing,
+}
+
+pub fn Pay.words(pay: Pay) -> str { match pay { .Key => "API key", .Plan => "your plan", .AsItIs => "as it is set up", .Nothing => "" } }
+
+/// A program of a maker, and what there is to know about it.
+pub struct Maker {
+    pub id: str,
+    /// Whose plan it is, and what the program is called.
+    pub name: str,
+    pub runs: str,
+    /// The file that `PATH` leads to.
+    pub file: str,
+    /// The ID of its description in services.blood.
+    pub provider: str,
+    pub engine: Engine,
+    /// Where a person gets it, and what to write behind its name to sign in.
+    pub page: str,
+    pub sign_in: Vec<str>,
+    pub check: Vec<str>,
+    /// Variables that begin like this could change who pays, so the program never sees them while it uses the plan.
+    pub ours: Vec<str>,
+    /// Only this one stays, because it says where the program keeps its own things.
+    pub keeps: str,
+}
+
+pub fn makers() -> Vec<Maker> {
+    [
+        Maker { id: "claude", name: "Claude", runs: "Claude Code", file: "claude", provider: "claude-plan", engine: .Claude, page: "https://code.claude.com/docs/en/setup", sign_in: ["auth", "login"], check: ["auth", "status"], ours: ["ANTHROPIC", "CLAUDE"], keeps: "CLAUDE_CONFIG_DIR" }
+        Maker { id: "chatgpt", name: "ChatGPT", runs: "Codex", file: "codex", provider: "chatgpt-plan", engine: .Codex, page: "https://developers.openai.com/codex/cli", sign_in: ["login"], check: ["login", "status"], ours: ["OPENAI", "CODEX"], keeps: "CODEX_HOME" }
+    ]
+}
+
+pub fn find_maker(id: str) -> Option<Maker> { for one in makers() { if one.id == id { return .Some(one.clone()) } }; .None }
+
+/// What a service needs to run, or `.None` if the loop of Bloody does it.
+pub fn Service.maker(service: Service) -> Option<Maker> { if service.about.runs.is_empty() { .None } else { find_maker(service.about.runs) } }
+pub fn Service.engine(service: Service) -> Engine { if service.maker() is .Some(maker) { maker.engine } else { .Own } }
+
+pub fn Config.pay(config: Config, service: Service) -> Pay {
+    if service.maker() is .Some(maker) { return if config.as_it_is.contains(maker.id) { .AsItIs } else { .Plan } }
+    if service.about.plan { return .Plan }
+    if service.about.yours || service.is_here() { .Nothing } else { .Key }
+}
+
+/// Whether and how a program is signed in, as it says itself.
+@derive(std.Json, Eq)
+pub struct SignedIn {
+    pub id: str,
+    /// "ready" with a plan, "out" if nobody signed in, "other" if somebody did in another way, "missing" without the
+    /// program, "wrong" if it does not say, or "" as long as nobody asked.
+    pub state: str = "",
+    /// Which plan, such as "Pro".
+    pub plan: str = "",
+    /// Bloody asks it once more right now.
+    pub asking: bool = false,
+}
+
+/// Where a program lies, or "".
+fn find_program(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.os.target() is .Windows { return on_path(name) }
+    for folder in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if folder.starts_with("/") { let path = std.path.join(folder, name); if std.sys.Fs.exists(path) ?? false { return path } }
+    }
+    ""
+}
+
+/// What a program of a maker sees around it. With the plan, nothing that could make it pay in another way.
+fn Maker.surroundings(maker: Maker, as_it_is: bool) -> Option<Vec<str>> needs { std.sys.Env } {
+    if as_it_is { return .None }
+    let env: Vec<str> = []
+    for line in quiet_env([]) {
+        let name = std.text.ascii_upper_str(line.split("=")[0])
+        if name == maker.keeps || !maker.ours.any({ word => name.starts_with(word) }) { env.push(line.clone()) }
+    }
+    .Some(env)
+}
+
+/// Asks a program how it is signed in. That reaches nobody and costs nothing.
+pub fn look_at_maker(home: Home, maker: Maker, as_it_is: bool) -> SignedIn needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if find_program(maker.file).is_empty() { return SignedIn { id: maker.id.clone(), state: "missing" } }
+    let cmd = started(maker.file, maker.check) catch { Refused { .. } => return SignedIn { id: maker.id.clone(), state: "wrong" } }
+    cmd.cwd = home.root.clone()
+    cmd.env = maker.surroundings(as_it_is)
+    cmd.timeout_ns = 20000000000
+    let done = std.sys.run_bytes(cmd, 100000) catch { std.sys.IoError { .. } => return SignedIn { id: maker.id.clone(), state: "wrong" } }
+    let said = "${std.text.from_utf8_lossy(done.stdout)}\n${std.text.from_utf8_lossy(done.stderr)}"
+    let (state, plan) = match maker.engine { .Claude => claude_says(said), _ => codex_says(said) }
+    SignedIn { id: maker.id.clone(), state, plan }
+}
+
+/// The plan behind "max", "Claude Pro" or "pro_plus".
+fn plan_name(text: str) -> str {
+    let words = [capital(word) for word in one_line(plain(text), 40).replace("_", " ").split(" ") if !word.is_empty() && std.text.ascii_lower_str(word) != "claude" && std.text.ascii_lower_str(word) != "chatgpt"]
+    std.text.join(words, " ")
+}
+
+/// It answers with JSON that also has the mail address and the organization. Only the way and the plan are read.
+priv fn claude_says(text: str) -> (str, str) {
+    let from = text.find("{") ?? text.len()
+    let to = text.rfind("}") ?? 0
+    if to <= from { return if std.text.ascii_lower_str(text).contains("not logged in") { ("out", "") } else { ("wrong", "") } }
+    let said = std.json.Value.parse(text[from..to + 1]) ?? .Null
+    let Option.Some(on) = (said.get("loggedIn") ?? .Null).as_bool() else { return ("wrong", "") }
+    if !on { return ("out", "") }
+    let plan = text_of(said, "subscriptionType")
+    if text_of(said, "authMethod") == "claude.ai" && text_of(said, "apiProvider") == "firstParty" && !plan.is_empty() { ("ready", plan_name(plan)) } else { ("other", "") }
+}
+
+/// Codex answers with a sentence. Behind an API key stands a piece of it, so nothing of the sentence is kept.
+priv fn codex_says(text: str) -> (str, str) {
+    let low = std.text.ascii_lower_str(text)
+    if low.contains("not logged in") { ("out", "") } else if low.contains("logged in using chatgpt") { ("ready", "") } else if low.contains("logged in") { ("other", "") } else { ("wrong", "") }
+}
+
+/// The name of a service with how it is paid, for lists of models.
+pub fn Config.with_pay(config: Config, service: Service) -> str { let pay = config.pay(service).words(); if pay.is_empty() { service.name.clone() } else { "${service.name} · $pay" } }
+
+/// When something of a plan is there again, such as "Resets at 15:40", or "".
+pub fn UsageBar.resets(bar: UsageBar, now_ms: i64, zone: i64) -> str { if bar.resets_ms <= now_ms { "" } else { "Resets ${moment_words(bar.resets_ms, now_ms, zone)}" } }
+
+/// "at 15:40" for today, or "on Friday at 15:40".
+priv fn moment_words(at_ms: i64, now_ms: i64, zone: i64) -> str {
+    let (day, minutes) = ((at_ms + zone) / 86400000, (at_ms + zone) % 86400000 / 60000)
+    let clock = "at ${minutes / 600}${minutes / 60 % 10}:${minutes % 60 / 10}${minutes % 10}"
+    if day == (now_ms + zone) / 86400000 { clock } else { "on ${std.time.weekday_long(std.time.weekday(std.time.civil_from_days(day)))} $clock" }
+}
+
+/// A plan as a page shows it.
+@derive(std.Json, Eq)
+pub struct PlanRow {
+    pub id: str, pub name: str, pub runs: str
+    pub choice: Choice = Choice {},
+    /// Like the one of `SignedIn`, or "asking".
+    pub state: str = "",
+    pub asking: bool = false,
+    pub note: str = "",
+    /// What the button does: "get", "sign-in", "use", "use-as-it-is", "key", "drop" or "" if there is nothing to do, and what
+    /// it says.
+    pub act: str = "",
+    pub button: str = "",
+    /// Bots can have its models.
+    pub used: bool = false,
+    pub as_it_is: bool = false,
+    pub page: str = "",
+    pub usage: Vec<UsageBar> = [],
+    pub needed: str = "",
+}
+
+/// The plans that Bloody can use, with how they are right now.
+pub fn plan_rows(home: Home, config: Config, bots: Vec<Bot>) -> Vec<PlanRow> needs { std.sys.Fs, std.sys.Env, Board, Vault } {
+    let rows: Vec<PlanRow> = []
+    for maker in makers() {
+        let known = Board.signed_in(maker.id) ?? SignedIn { id: maker.id.clone(), state: "asking" }
+        let choice = Choice { provider: maker.provider.clone() }
+        let used = config.plans.contains(maker.id)
+        let as_it_is = used && config.as_it_is.contains(maker.id)
+        let row = PlanRow { id: maker.id.clone(), name: maker.name.clone(), runs: maker.runs.clone(), state: known.state.clone(), asking: known.asking || known.state == "asking", used, as_it_is, page: maker.page.clone(), needed: if used { needed_by(config, bots, choice) } else { "" }, choice }
+        let runs = "Runs ${maker.runs}"
+        let (note, act, button) = match known.state {
+            "asking" | "" => ("$runs. Checking how it is signed in", "", ""),
+            "missing" => ("$runs, which is not on this computer", "get", "Get ${maker.runs}"),
+            "out" => ("$runs. Nobody is signed in there", "sign-in", "Sign in"),
+            "ready" => (if known.plan.is_empty() { "$runs with your plan" } else { "$runs with your ${known.plan} plan" }, if used { "drop" } else { "use" }, if used { "Stop using it" } else { "Use it" }),
+            "other" => if as_it_is { ("$runs as it is set up there", "drop", "Stop using it") } else { ("$runs, which is signed in, but not with a plan", "use-as-it-is", "Use it as it is set up") },
+            _ => ("$runs, which does not say how it is signed in", "sign-in", "Sign in"),
+        }
+        row.note = if known.asking { "$runs. Checking again" } else { note }; row.act = act; row.button = button
+        if used { if Board.catalog(row.choice) is .Some(catalog) { row.usage = catalog.usage.clone(); if catalog.loading && catalog.models.is_empty() { row.note = "$runs. Asking for its models" }; if !catalog.problem.is_empty() && known.state == "ready" && !known.asking { row.note = catalog.problem.clone() } } }
+        rows.push(row)
+    }
+    // The ones that come with a key.
+    for one in providers() {
+        if !one.plan { continue }
+        let choice = Choice { provider: one.id.clone() }
+        let used = (key_state(home, config, choice) ?? KeyState {}).saved
+        let row = PlanRow { id: one.id.clone(), name: one.name.clone(), runs: "", used, state: "key", note: one.brief.clone(), act: if used { "" } else { "key" }, button: if used { "" } else { "Paste its key" }, choice }
+        if used { if Board.catalog(row.choice) is .Some(catalog) { row.usage = catalog.usage.clone(); if !catalog.problem.is_empty() { row.note = catalog.problem.clone() } } }
+        rows.push(row)
+    }
+    rows
+}
+
+/// Lets bots use a plan, or takes it away again. `as_it_is` is the person's word that the program may pay however it is set
+/// up. Returns one sentence if that does not work.
+pub fn use_plan(home: Home, id: str, on: bool, as_it_is: bool = false) -> str needs { std.sys.Fs } fails { ConfigError, std.sys.IoError } {
+    let .Some(maker) = find_maker(id) else { return "There is no such plan" }
+    let config = Config.load(home)?
+    if !on { let needed = needed_by(config, list_bots(home), Choice { provider: maker.provider.clone() }); if !needed.is_empty() { return needed } }
+    config.plans = [one.clone() for one in config.plans if one != id]
+    config.as_it_is = [one.clone() for one in config.as_it_is if one != id]
+    if on { config.plans.push(id.clone()); if as_it_is { config.as_it_is.push(id.clone()) } }
+    config.save(home)?
+    ""
+}
+
+/// Opens the sign-in of a program in a window of its own, where only the program and the person see what is typed.
+/// Returns one sentence if that does not work.
+pub fn open_sign_in(home: Home, id: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(maker) = find_maker(id) else { return "There is no such plan" }
+    let path = find_program(maker.file)
+    if path.is_empty() { return "${maker.runs} is not on this computer" }
+    if !(std.os.target() is .Windows) { return "Type this in a terminal: ${maker.file} ${std.text.join(maker.sign_in, " ")}" }
+    let cmd = std.sys.command("cmd.exe")
+    cmd.cwd = home.root.clone()
+    cmd.env = maker.surroundings(false)
+    // `start` gives it a console of its own. It closes once the person is signed in, and stays if that did not work. The
+    // command after it stands in quotes, so its path does not, as far as the first `cmd` can tell.
+    cmd.raw_win_args = .Some(" /d /s /c \"start \"${maker.runs}\" ${if std.sys.Env.var("BLOODY_BROWSER_WINDOW") == .Some("none") { "/b " } else { "" }}cmd /d /s /c \"\"${path.replace("/", "\\").replace("&", "^&")}\" ${std.text.join(maker.sign_in, " ")} || pause\"\"")
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, detached: true, ..std.sys.SpawnOptions.piped() }) catch { std.sys.IoError { .. } => return "${maker.runs} did not start" }
+    let _ = try child.close()
+    ""
+}

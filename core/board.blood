@@ -198,6 +198,10 @@ priv struct BoardState {
     paused: i64 = 0,
     touches: u64 = 0,
     catalogs: Vec<Catalog> = [],
+    signed: Vec<SignedIn> = [],
+    talks: Map<str, Talk> = Map.new(),
+    /// Who uses each login that serves one after another.
+    logins: Map<str, str> = Map.new(),
     found: Found = Found {},
     news: Vec<News> = [],
     /// The lock that this program holds, see `own_up`.
@@ -297,6 +301,25 @@ pub shareable service Board {
     fn set_catalog(next: Catalog)
     fn found() -> Found
     fn set_found(next: Found)
+    /// How a program of a maker is signed in, once somebody asked it.
+    fn signed_in(maker: str) -> Option<SignedIn>
+    fn set_signed_in(one: SignedIn)
+    /// The talks with these programs, see talks.blood. The first ones are for turns, like the ones of `Others`.
+    fn open_talk(start: TalkStart)
+    fn again_talk(key: str, mark: str, said: str) -> str
+    fn talk_memo(id: str) -> TalkMemo
+    fn say_talk(id: str, line: str)
+    fn hear_talk(id: str) -> Option<str>
+    fn talk_over(id: str) -> str
+    fn rest_talk(id: str, memo: TalkMemo, now_ms: i64)
+    fn end_talk(id: str)
+    fn hold_login(login: str, who: str, take: bool) -> bool
+    /// These are for the worker that looks after a program.
+    fn take_talk() -> Option<TalkStart>
+    fn talk_out(id: str) -> Vec<str>
+    fn talk_in(id: str, line: str)
+    fn talk_quits(id: str, now_ms: i64) -> bool
+    fn end_talk_run(id: str, why: str)
     /// Takes a seat to work, if one is free. Helpers have seats of their own.
     fn sit(helper: bool) -> bool
     /// Takes a seat in any case, to go on after a question.
@@ -748,6 +771,33 @@ pub layer Board.Memory: Board {
     }
     fn found() -> Found { state.with { s => s.found.clone() } }
     fn set_found(next: Found) { state.with { mut s => if next.loading || s.found.query == next.query { s.found = next.clone() } } }
+    fn signed_in(maker: str) -> Option<SignedIn> { state.with { s => for one in s.signed { if one.id == maker { return .Some(one.clone()) } }; .None } }
+    fn set_signed_in(one: SignedIn) { state.with { mut s => { s.signed = [old.clone() for old in s.signed if old.id != one.id]; s.signed.push(one.clone()) } } }
+    fn open_talk(start: TalkStart) { state.with { mut s => talk_open(mut s.talks, start) } }
+    fn again_talk(key: str, mark: str, said: str) -> str { state.with { mut s => talk_again(mut s.talks, key, mark, said) } }
+    fn talk_memo(id: str) -> TalkMemo { state.with { s => if s.talks.get_view(id) is .Some(talk) { talk.memo.clone() } else { TalkMemo {} } } }
+    fn say_talk(id: str, line: str) { state.with { mut s => talk_change(mut s.talks, id) { mut talk => talk.out.push(line.clone()) } } }
+    fn hear_talk(id: str) -> Option<str> {
+        state.with { mut s =>
+            let line: Option<str> = .None
+            talk_change(mut s.talks, id) { mut talk => if !talk.heard.is_empty() { line = .Some(talk.heard[0].clone()); talk.heard = [talk.heard[i].clone() for i in 1..talk.heard.len()] } }
+            line
+        }
+    }
+    fn talk_over(id: str) -> str { state.with { s => if s.talks.get_view(id) is .Some(talk) { if talk.state == "over" && talk.heard.is_empty() { talk.why.clone() } else { "" } } else { STOPPED.clone() } } }
+    fn rest_talk(id: str, memo: TalkMemo, now_ms: i64) { state.with { mut s => talk_change(mut s.talks, id) { mut talk => { talk.memo = memo.clone(); talk.busy = false; talk.used_ms = now_ms; if talk.state == "over" { talk.quits = true } } } } }
+    fn end_talk(id: str) { state.with { mut s => { talk_change(mut s.talks, id) { mut talk => { talk.busy = false; talk.quits = true } }; if s.talks.get_view(id) is .Some(talk) { if talk.state == "over" { let _ = s.talks.remove(id) } } } } }
+    fn hold_login(login: str, who: str, take: bool) -> bool {
+        state.with { mut s =>
+            let holder = s.logins.lookup(login) ?? ""
+            if take { if holder.is_empty() || holder == who { s.logins.insert(login.clone(), who.clone()); true } else { false } } else { if holder == who { let _ = s.logins.remove(login) }; true }
+        }
+    }
+    fn take_talk() -> Option<TalkStart> { state.with { mut s => talk_take(mut s.talks) } }
+    fn talk_out(id: str) -> Vec<str> { state.with { mut s => { let lines: Vec<str> = []; talk_change(mut s.talks, id) { mut talk => { lines = talk.out.clone(); talk.out = [] } }; lines } } }
+    fn talk_in(id: str, line: str) { state.with { mut s => talk_change(mut s.talks, id) { mut talk => talk.heard.push(line.clone()) } } }
+    fn talk_quits(id: str, now_ms: i64) -> bool { state.with { s => talk_quits(s.talks, id, now_ms) } }
+    fn end_talk_run(id: str, why: str) { state.with { mut s => talk_ended(mut s.talks, id, why) } }
     fn sit(helper: bool) -> bool {
         state.with { mut s =>
             if (if helper { s.helpers } else { s.turns }) >= SEATS { false } else {
@@ -1029,7 +1079,7 @@ pub fn run_claimed(home: Home, first: Turn)
         } catch {
             std.sys.IoError { path, .. } => "Could not use $path.",
             genai.Error.Cancelled => { state = "stopped"; "" },
-            CallFailed { why } => why,
+            CallFailed { why, .. } => why,
             e => explain_error(e),
         }
         // Whoever closes Bloody can break the connection a moment before the board knows about it.
@@ -1087,7 +1137,7 @@ priv fn name_session(home: Home, turn: Turn, answered: str) needs { std.sys.Fs, 
         if !entry.title.is_empty() { return }
     }
     if prompts != 1 { return }
-    let title = think_title(home, turn.text, answered)
+    let title = provide { BoardOthers(home.clone()) } { think_title(home, turn.text, answered) }
     if title.is_empty() { return }
     let _ = try rename_session(home, turn.session, capital(title))
     Board.tell(home.bot_id(), turn.session, "named", title, false, false, 0)
@@ -1108,12 +1158,14 @@ pub fn work(queue: std.sync.Channel<Turn>, home: Home)
 {
     let lock = own_up(home)
     recover(home)
+    sweep_talks(home)
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let others = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..OPEN_TURNS { workers.push_linear(fork { do_turns(queue, home) }) }
         for _ in 0..OPEN_TURNS { others.push_linear(fork { help_out() }) }
         for _ in 0..PIPES { others.push_linear(fork { mind_servers(home) }) }
+        for _ in 0..TALKS { others.push_linear(fork { keep_talks() }) }
         others.push_linear(fork { mind_pause(home) })
         workers.drain_with { move worker => worker.join_ok() }
         // The others only work for turns, and without this they would wait for one forever.

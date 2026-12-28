@@ -77,6 +77,16 @@
 - OpenCode Go refuses a request without `x-opencode-session`. Its description has it. `free_header` keeps a description from setting the header of the key, the host or the connection.
 - `stream_retries` in `core/turn.blood` is set because genai-blood keeps a model's thoughts only then. DeepSeek and others refuse a conversation whose thoughts are missing.
 
+## Plans that run through a maker's program
+
+- A provider with `runs` in its description has no address to call. `core/programs.blood` knows the programs: where they are, how somebody is signed in, and what the page says about it. `Service.engine()` says what runs a turn, `Config.pay` how it is paid.
+- `core/speech.blood` is what all of them have in common, `core/claude.blood` and `core/codex.blood` are the lines that each one speaks, and `core/talks.blood` keeps their processes. A program gets our tools and nothing else, and each call goes through `genai.Tools.execute` like that of any other model.
+- The session is the truth. A process that knows it already is a shortcut, for as long as `Asking.mark` and `said_mark` still fit. After a rewind, an edit, another model or a restart a new one begins and hears the history as words.
+- Nothing is sent before the program has said how it pays and which tools it has. If either is wrong or missing, stop and say so. Never read, copy or change what a program knows about a sign-in, and never fall back to another way of paying.
+- A result is kept before the program hears it, and a call ID that is done already gives the same result again. What was running when Bloody ended may or may not be done, and the history says that.
+- Codex takes one turn at a time for each login. A turn that waits for a helper gives its place away.
+- Never try this with your own plan. `node tools/fake-maker.mjs install FOLDER` writes stand-ins, FOLDER goes first on the `PATH`, and its first lines say how to make them fail. `window.ps1` and `smoke.mjs` do that by themselves.
+
 ## The window
 
 - `state.blood` holds the state and the messages, `actions.blood` answers them, and the other files only draw. Slow things go through `chores.blood`.

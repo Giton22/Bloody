@@ -1,6 +1,6 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, settleCheaper, disconnect, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, takeOffer, saveFold, tell, tendHub, tryCommand, turnOf, turnPage, unlock } from "/app.js";
+import { checkPlans, tendPlan, pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, settleCheaper, disconnect, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, takeOffer, saveFold, tell, tendHub, tryCommand, turnOf, turnPage, unlock } from "/app.js";
 import { inbox, inboxRow } from "/inbox.js";
 import { DAYS, HUB, TABS, askFolder, browserOf, chosen, countModels, dayAfter, folderDialog, callsOf, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { goTools, serverCards, sourceCard, toolsLine } from "/servers.js";
@@ -189,18 +189,28 @@ function beside(one) {
   return one.is_new ? [one.brief, "plus"] : models.length ? ["Connected", "right"] : one.yours || one.added ? [problem ? "It does not answer" : "Asking", "right"] : [one.key.variable ? "A key is on that computer" : one.brief, "plus"];
 }
 
+/** What people pay for anyway, through the programs of the makers. */
+function plansCard() {
+  return h("div.card", {}, S.settings.plans.map((one) => h("div.payer", { key: one.id },
+    h("div.setting", {}, h("div.about", {}, h("b", {}, one.name), h("span", {}, one.note)),
+      one.act === "get" ? h("a.small", { href: one.page, target: "_blank", rel: "noopener noreferrer" }, one.button) : one.act ? small(one.button, () => tendPlan(one), ["use", "sign-in"].includes(one.act)) : one.used && h("span.side", {}, "Connected")),
+    one.used && one.usage.length > 0 && h("div.usage", {}, one.usage.map(usageBar)))));
+}
+const plansLabel = () => label("Use a plan you already have", word("Check again", undefined, () => checkPlans("check")));
+
 function models() {
-  const a = S.account, one = serviceOf(a) ?? S.settings.providers[0], { key } = one, choice = { provider: one.id, base_url: one.base_url }, config = S.home.config;
+  const a = S.account, own = S.settings.providers.filter((p) => !p.runs), one = own.find((p) => p === serviceOf(a)) ?? own[0], { key } = one, choice = { provider: one.id, base_url: one.base_url }, config = S.home.config;
   const catalog = catalogOf(choice), has = !a.another && (key.saved || (Boolean(key.variable) && (one.asks || catalog.models.length > 0)) || (one.free && !one.is_new && catalog.models.length > 0)), opened = a.change || a.another, [small1, small2] = chosen("small");
   const where = one.yours && one.added ? `At ${one.address.replace(/^https?:\/\//, "")}.` : "";
   const said = [where, key.saved ? (key.hint ? `Key ends in ${key.hint}.` : "Key saved.") : key.variable ? `Uses the key in ${key.variable}.` : "", catalog.loading ? "Asking for the models" : catalog.problem ? "It does not work." : catalog.models.length ? `It works${one.yours && !key.saved ? " without a key" : ""}, with ${count(catalog.models.length, "model")}.` : ""].filter(Boolean).join(" ");
-  const others = S.settings.providers.filter((p) => p !== one || a.another).map((p) => [p, ...beside(p)]), line = (list) => list.map(([p, side, sign]) => button({ key: p.id + p.base_url, class: "choice provider", onclick: () => showProvider({ provider: p.id, base_url: p.base_url }, true) }, h("b.grow.cut", {}, p.name), h("span.side", {}, side), icon(sign, 15)));
-  return [title("Models"), h("div.card.account", {}, h("div.line-1", {}, h("div.about", {}, h("b", {}, a.another ? `Another ${one.kind} account` : one.name), h("span", { class: has && catalog.problem ? "bad" : "" }, has ? said : where || one.note)),
+  const others = own.filter((p) => (p !== one || a.another) && !(p.plan && !p.added)).map((p) => [p, ...beside(p)]), line = (list) => list.map(([p, side, sign]) => button({ key: p.id + p.base_url, class: "choice provider", onclick: () => showProvider({ provider: p.id, base_url: p.base_url }, true) }, h("b.grow.cut", {}, p.name), h("span.side", {}, side), icon(sign, 15)));
+  return [title("Models"), 
+    (countModels() > 0 || hasModel()) && h("div.card.uses", {}, row("New bots use", "Every bot can have its own model", picker(config.model ? modelName(config, config.model) : "Pick a model", (event) => openMenu(event, { kind: "model", whose: "every" }))), row("Short jobs use", "Names of sessions. A small model is enough", picker(small2 ? modelName(small1, small2) : "None", (event) => openMenu(event, { kind: "model", whose: "small" })))),
+    plansLabel(), plansCard(), label("With an API key"), h("div.card.account", {}, h("div.line-1", {}, h("div.about", {}, h("b", {}, a.another ? `Another ${one.kind} account` : one.name), h("span", { class: has && catalog.problem ? "bad" : "" }, has ? said : where || one.note)),
       opened ? small("Cancel", () => showProvider(choice)) : has && small(one.added ? "Change" : key.saved ? "Change key" : "Use another key", () => { a.change = true; a.problem = ""; render(); }), !opened && (one.can_go || (has && key.saved)) && small(S.sure === "key" ? "Really?" : one.can_go ? "Remove" : "Disconnect", disconnect)),
     !has || opened ? keyForm(one) : catalog.problem && h("p.trouble-line", {}, catalog.problem), key.trouble && !opened && h("p.trouble-line", {}, key.trouble), has && catalog.usage.length > 0 && h("div.usage", {}, catalog.usage.map(usageBar)),
     has && !opened && !one.yours && h("div.another", {}, word("Another account", "plus", () => showProvider({ provider: one.like }, true, true)))),
-    (countModels() > 0 || hasModel()) && h("div.card.uses", {}, row("New bots use", "Every bot can have its own model", picker(config.model ? modelName(config, config.model) : "Pick a model", (event) => openMenu(event, { kind: "model", whose: "every" }))), row("Short jobs use", "Names of sessions. A small model is enough", picker(small2 ? modelName(small1, small2) : "None", (event) => openMenu(event, { kind: "model", whose: "small" })))),
-    label("Other providers"), h("div.card", {}, line(others.filter(([, , sign]) => sign === "right")), line(others.filter(([p, , sign]) => sign !== "right" && !p.is_new)), line(others.filter(([p]) => p.is_new)))];
+    h("div.card.rest", {}, line(others.filter(([, , sign]) => sign === "right")), line(others.filter(([p, , sign]) => sign !== "right" && !p.is_new)), line(others.filter(([p]) => p.is_new)))];
 }
 
 async function notify() {
@@ -302,7 +312,7 @@ function setup() {
   return h("div.setup", { key: "setup" }, drips(phone() ? S.wide : wide, deep, phone() ? sleepy.slice(12, 25) : sleepy, { shape: "drop", mood: choose ? "idle" : "sleep", size: 88, key: "drips" }), h("div.inner", { style: `padding-top: ${deep + 66}px` },
     h("h1", {}, choose ? "Pick a model" : "Bring a model"), h("p", {}, choose ? "Bloody is awake. This is what every new bot thinks with, and you can change it at any time." : "Bloody lives on your computer and sleeps until it has a model to think with. Every bot you add later can have its own."),
     choose ? [h("div.card.pad", {}, h("label.find", {}, icon("search", 16), h("input", { value: a.find ?? "", placeholder: `Search ${catalog.models.length} models`, "aria-label": "Search models", ref: phone() ? undefined : focused, oninput: (event) => { a.find = event.target.value; render(); }, onkeydown: (event) => { if (event.key === "Enter" && a.find?.trim()) { event.preventDefault(); chooseModel("every", catalog.choice, found[0]?.id ?? a.find.trim()); } } })), h("div.list", {}, found.map((one, i) => button({ key: one.id, class: `item strong ${i === 0 && a.find?.trim() ? "lit" : ""}`, onclick: () => chooseModel("every", catalog.choice, one.id) }, h("span.title.cut", {}, one.name), h("span.grow"), h("span.side", {}, one.context))), !found.length && button({ class: "item strong", onclick: () => chooseModel("every", catalog.choice, a.find.trim()) }, `Use the model ID “${a.find.trim()}”`))), word("Another provider or key", "undo", () => { a.change = true; render(); })]
-      : h("div.card.pad", {}, S.settings.providers.map((one) => one === serviceOf(a) ? h("div.opened", { key: one.id }, h("div.line-1", {}, h("b.grow", {}, one.name), h("span", {}, a.busy ? "Asking for the models" : one.brief)), keyForm(one)) : button({ key: one.id, class: "choice", onclick: () => showProvider({ provider: one.id, base_url: one.base_url }, true) }, h("b.grow", {}, one.name), h("span.side", {}, one.brief), icon("right", 14))))));
+      : [plansLabel(), plansCard(), label("Or with an API key"), h("div.card.pad", {}, S.settings.providers.filter((one) => !one.runs).map((one) => one === serviceOf(a) ? h("div.opened", { key: one.id }, h("div.line-1", {}, h("b.grow", {}, one.name), h("span", {}, a.busy ? "Asking for the models" : one.brief)), keyForm(one)) : button({ key: one.id, class: "choice", onclick: () => showProvider({ provider: one.id, base_url: one.base_url }, true) }, h("b.grow", {}, one.name), h("span.side", {}, one.brief), icon("right", 14))))]));
 }
 
 function locked() {

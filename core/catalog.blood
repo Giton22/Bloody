@@ -32,6 +32,8 @@ pub struct Catalog {
 pub struct UsageBar {
     pub label: str,
     pub percent: u64,
+    /// When it is empty again, or 0 if nobody says.
+    pub resets_ms: i64 = 0,
 }
 
 /// What a million tokens cost, to the model and back.
@@ -168,6 +170,19 @@ pub enum Look {
     /// Tries a key, and saves it if it works.
     Try { choice: Choice, key: str },
     Search { query: str },
+    /// Asks the programs of the makers how they are signed in.
+    Plans,
+}
+
+/// Asks the programs of the makers how they are signed in. `shown` lets the page say so, because a person asked for it.
+pub fn want_plans(looks: std.sync.Channel<Look>, shown: bool = false) needs { Board } {
+    // The answer can be there at once, so this comes first.
+    if shown { mark_asking(true) }
+    if !(looks.try_send(.Plans) is .Ok(_)) && shown { mark_asking(false) }
+}
+
+priv fn mark_asking(asking: bool) needs { Board } {
+    for maker in makers() { if Board.signed_in(maker.id) is .Some(known) { Board.set_signed_in(SignedIn { asking, ..known }) } }
 }
 
 pub fn want_catalog(looks: std.sync.Channel<Look>, choice: Choice) needs { Board } {
@@ -203,6 +218,14 @@ pub fn look_up(looks: std.sync.Channel<Look>, home: Home)
         match look {
             .Models(choice) => {
                 let config = Config.load(home) ?? Config {}
+                if config.service(choice).maker() is .Some(maker) {
+                    let catalog = plan_catalog(home, config.service(choice))
+                    // Somebody may have signed out there since Bloody asked last.
+                    if !catalog.problem.is_empty() { Board.set_signed_in(look_at_maker(home, maker, config.as_it_is.contains(maker.id))) }
+                    Board.set_catalog(catalog)
+                    Board.touch()
+                    continue
+                }
                 let key = find_key(home, config, choice) ?? ""
                 Board.set_catalog(provide { genai.Curl } { read_catalog(config.service(choice), key) })
             },
@@ -216,6 +239,20 @@ pub fn look_up(looks: std.sync.Channel<Look>, home: Home)
                     let known = Board.catalog(choice) ?? Catalog { choice: choice.clone() }
                     Board.set_catalog(Catalog { loading: false, refused: next.refused.clone(), ..known })
                 }
+            },
+            .Plans => {
+                let config = Config.load(home) ?? Config {}
+                for maker in makers() {
+                    let now = look_at_maker(home, maker, config.as_it_is.contains(maker.id))
+                    Board.set_signed_in(now)
+                    // What went wrong before somebody signed in says nothing any more.
+                    let choice = Choice { provider: maker.provider.clone() }
+                    if now.state == "ready" && config.plans.contains(maker.id) && Board.catalog(choice) is .Some(old) && !old.problem.is_empty() {
+                        Board.touch()
+                        Board.set_catalog(plan_catalog(home, config.service(choice)))
+                    }
+                }
+                Board.touch()
             },
             .Search(query) => {
                 // Somebody who types on wants the newer words only.

@@ -1,9 +1,9 @@
 // Runs the built gateway against the fake model, in throwaway folders.
 // Usage: node tools/smoke.mjs dist/bloody-gateway.exe
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import assert from "node:assert/strict";
 
 const [program] = process.argv.slice(2).map((p) => resolve(p));
@@ -17,6 +17,11 @@ writeFileSync(join(home, "config.json"), JSON.stringify({ port }));
 const model = spawn(process.execPath, [join(root, "tools/fake-model.mjs"), String(port + 1)], { stdio: "ignore" });
 // Keys that lie around on this computer belong to somebody.
 for (const name of Object.keys(process.env)) if (/_API_KEY$/.test(name)) delete process.env[name];
+// So does the sign-in to Claude Code and Codex, which is why others with these names come first.
+const makers = join(home, "programs");
+assert.equal(spawnSync(process.execPath, [join(root, "tools/fake-maker.mjs"), "install", makers]).status, 0);
+const paths = Object.keys(process.env).find((name) => /^path$/i.test(name)) ?? "PATH";
+process.env[paths] = `${makers}${delimiter}${process.env[paths] ?? ""}`;
 let gateway, printed;
 function begin() {
   printed = "";
@@ -189,6 +194,21 @@ try {
   await order("restore-bot", { bot, path: trash });
   assert.equal((await get("home")).bots.length, 2);
   console.log("ok  a bot is made, helps another one, is deleted and comes back");
+
+  await get("do/plan", { choice: "check" });
+  await until("the programs say how they are signed in", async () => (await get("settings")).plans.filter((one) => one.state === "ready").length === 2);
+  for (const [id, provider, model] of [["claude", "claude-plan", "opus"], ["chatgpt", "chatgpt-plan", "luna"]]) {
+    assert.deepEqual([last(await idle(await send("hi", { provider, model }))).state, readFileSync(join(makers, "log.txt"), "utf8").includes("hears")], ["failed", id !== "claude"], "nobody allowed that plan yet");
+    await order("plan", { text: id, choice: "use" });
+    const talked = await send('use: write_file {"path":"plan.txt","content":"from a plan"}', { provider, model });
+    assert.match(last(await idle(talked)).answer_text, /It says/);
+    assert.equal(readFileSync(join(work, "plan.txt"), "utf8"), "from a plan");
+    rmSync(join(work, "plan.txt"));
+    writeFileSync(join(makers, `${id === "claude" ? "claude" : "codex"}.txt`), "extra");
+    const refused = last(await idle(await send("hi", { provider, model })));
+    assert.deepEqual([refused.state, refused.answer_text], ["failed", ""], "a program with more tools than ours hears nothing");
+  }
+  console.log("ok  a plan answers through the program of its maker, with the tools of Bloody only");
 
   assert.equal((await call("/api/bots/bloody/sessions/no-such-session")).status, 404);
   // The HTTP library refuses an encoded slash before Bloody sees it.

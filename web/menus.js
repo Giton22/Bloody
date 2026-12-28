@@ -79,7 +79,7 @@ function modelItems({ whose, search: text }) {
   }
   let exact = false, all = [];
   for (const from of ready()) {
-    const group = serviceName(from.choice).name, here = from.models, mine = (one) => one.id === model && sameChoice(from.choice, choice);
+    const { title: group } = serviceName(from.choice), here = from.models, mine = (one) => one.id === model && sameChoice(from.choice, choice);
     exact ||= here.some((one) => one.id === query);
     // The one in use comes first, so that it is easy to find.
     for (const one of [...here.filter(mine), ...here.filter((other) => !mine(other))]) all.push({ found: `${one.name} ${one.id}`, group, title: one.name, side: one.context, on: mine(one), act: () => chooseModel(whose, from.choice, one.id) });
@@ -253,7 +253,9 @@ export function menu() {
       usage.length > 0 && h("div.usage", {}, usage.map(usageBar))));
 }
 
-export const usageBar = (bar) => h("div.usage-bar", {}, h("div", {}, h("span.grow.cut", {}, bar.label), h("b", {}, `${bar.percent}%`)), h("span.track", {}, h("i", { class: bar.percent >= 90 ? "full" : "", style: `width: ${Math.max(Math.min(bar.percent, 100), 2)}%` })), bar.resets && h("small", {}, bar.resets));
+export const usageBar = (bar) => h("div.usage-bar", {}, h("div", {}, h("span.grow.cut", {}, bar.label), h("b", {}, `${bar.percent}%`)), h("span.track", {}, h("i", { class: bar.percent >= 90 ? "full" : "", style: `width: ${Math.max(Math.min(bar.percent, 100), 2)}%` })), bar.resets_ms > Date.now() && h("small", {}, `Resets ${momentWords(bar.resets_ms)}`));
+/** "at 15:40" for today, or "on Friday at 15:40". */
+export const momentWords = (ms) => { const at = new Date(ms), clock = `at ${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`; return at.toDateString() === new Date().toDateString() ? clock : `on ${at.toLocaleDateString("en", { weekday: "long" })} ${clock}`; };
 
 // ---------- The search over everything
 

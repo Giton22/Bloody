@@ -1,0 +1,189 @@
+/// Keeps the programs of the makers running for as long as somebody talks to them. The session in Bloody is the truth, and
+/// such a talk is only a shortcut: it knows what was said already, so that not everything goes there again. Whoever goes
+/// back, edits, forks or takes another model gets a new one, which hears the history first.
+///
+/// A worker looks after each program and only carries lines. What they mean is up to the turn, which speaks over `Lines`.
+namespace bloody
+
+/// How to start a program, and what its talk is about.
+@derive(Eq)
+pub struct TalkStart {
+    /// Unlike any other one.
+    pub id: str,
+    /// The session, and behind a slash the step of the bot that helps in it.
+    pub key: str,
+    pub program: str,
+    pub args: Vec<str> = [],
+    pub env: Option<Vec<str>> = .None,
+    pub cwd: str = "",
+    /// Files that only this talk needs. They go when it ends.
+    pub files: Vec<str> = [],
+}
+
+/// What a talk remembers from one turn to the next.
+@derive(std.Json, Eq)
+pub struct TalkMemo {
+    /// The model, the instructions, the tools and the rights that it began with.
+    pub mark: str = "",
+    /// Everything that was said in the session when its last turn ended.
+    pub said: str = "",
+    /// What the program needs to hear again, such as the ID of its thread.
+    pub thread: str = "",
+}
+
+priv struct Talk {
+    start: TalkStart,
+    /// "waits" for a worker, "runs" or "over".
+    state: str = "waits",
+    memo: TalkMemo = TalkMemo {},
+    out: Vec<str> = [],
+    heard: Vec<str> = [],
+    /// Why it ended, in one sentence without its end.
+    why: str = "",
+    busy: bool = true,
+    quits: bool = false,
+    used_ms: i64 = 0,
+}
+
+/// How many of these programs run at once, how long one waits for the next message, and how long it stays in any case.
+priv const TALKS: u64 = 6
+priv const TALK_IDLE_MS: i64 = 600000
+priv const TALK_LEAST_MS: i64 = 2000
+
+// ---------- What the board does with them
+
+priv fn talk_open(mut all: Map<str, Talk>, start: TalkStart) { all.insert(start.id.clone(), Talk { start: start.clone() }) }
+
+/// The talk that goes on here, or "". Any other one of the same session is out of date and ends.
+priv fn talk_again(mut all: Map<str, Talk>, key: str, mark: str, said: str) -> str {
+    let found = ""
+    let ids = [id.clone() for id in all.keys_view()]
+    for id in ids {
+        let .Some(talk) = all.lookup(id) else { continue }
+        if talk.start.key != key || talk.busy { continue }
+        if found.is_empty() && talk.state == "runs" && !talk.quits && talk.memo.mark == mark && talk.memo.said == said { talk.busy = true; found = id.clone() } else { talk.quits = true }
+        all.insert(id.clone(), move talk)
+    }
+    found
+}
+
+/// The next one that nobody looks after yet.
+priv fn talk_take(mut all: Map<str, Talk>) -> Option<TalkStart> {
+    let ids = [id.clone() for id in all.keys_view()]
+    for id in ids {
+        let .Some(talk) = all.lookup(id) else { continue }
+        if talk.state != "waits" { continue }
+        if talk.quits { let _ = all.remove(id); continue }
+        talk.state = "runs"
+        let start = talk.start.clone()
+        all.insert(id.clone(), move talk)
+        return .Some(start)
+    }
+    .None
+}
+
+priv fn talk_change(mut all: Map<str, Talk>, id: str, change: |mut Talk| -> ()) { if all.lookup(id) is .Some(talk) { change(mut talk); all.insert(id.clone(), move talk) } }
+
+/// Whether the program has to end now: somebody said so, or it had nothing to do for long. If others wait, the one that did
+/// nothing for the longest time makes room.
+priv fn talk_quits(all: Map<str, Talk>, id: str, now_ms: i64) -> bool {
+    let .Some(talk) = all.get_view(id) else { return true }
+    if talk.quits { return true }
+    if talk.busy { return false }
+    let idle = now_ms - talk.used_ms
+    if idle > TALK_IDLE_MS { return true }
+    if idle < TALK_LEAST_MS { return false }
+    let waits = false
+    let longest = true
+    for other in all.keys_view() {
+        let .Some(one) = all.get_view(other) else { continue }
+        if one.state == "waits" && !one.quits { waits = true }
+        if other != id && one.state == "runs" && !one.busy && !one.quits && one.used_ms < talk.used_ms { longest = false }
+    }
+    waits && longest
+}
+
+priv fn talk_ended(mut all: Map<str, Talk>, id: str, why: str) {
+    let .Some(talk) = all.lookup(id) else { return }
+    // Nobody reads the rest of it.
+    if !talk.busy { let _ = all.remove(id); return }
+    talk.state = "over"
+    talk.why = why.clone()
+    all.insert(id.clone(), move talk)
+}
+
+// ---------- The line to one of them
+
+/// The line to a program: it says one JSON object in each line, and so do we.
+service Lines {
+    fn say(line: str)
+    /// The next line of it, or `.None` after a moment without one.
+    fn hear() -> Option<str>
+    /// Why there will be no more lines, or "" as long as there may be some.
+    fn over() -> str
+}
+
+/// Over the board, to a program that stays.
+layer Lines.Talk(id: str): Lines needs { Others, std.sys.Clock } {
+    fn say(line: str) { Others.talk_say(id, line) }
+    fn hear() -> Option<str> { if Others.talk_hear(id) is .Some(line) { return .Some(line.clone()) }; std.sys.Clock.sleep(std.time.millis(15)); .None }
+    fn over() -> str { Others.talk_over(id) }
+}
+
+/// To a program that only does one thing.
+layer Lines.Child(move child: std.sys.IoChild): Lines needs { std.sys.Process } {
+    let state: std.sync.Mutex<Piped> = hold_pipe(move child)
+    defer end_pipe(move state)
+
+    fn say(line: str) { state.with { mut s => let _ = try tell_child(mut s, line) } }
+    fn hear() -> Option<str> { state.with { mut s => read_line(mut s, 40) } }
+    fn over() -> str { state.with { mut s => if s.ended && s.out.is_empty() { how_it_ended(s) } else { "" } } }
+}
+
+/// The next line of a program, whatever is in it.
+priv fn read_line(mut s: Piped, wait_ms: u64) -> Option<str> {
+    if take_line(mut s.out) is .Some(line) { return .Some(line.clone()) }
+    if s.ended { s.out.clear(); return .None }
+    draw(mut s, wait_ms)
+    take_line(mut s.out)
+}
+
+priv fn how_it_ended(s: Piped) -> str {
+    let said = last_words(s.err)
+    if said.is_empty() { "It stopped" } else { "It stopped. Its last words: $said" }
+}
+
+// ---------- The workers
+
+/// What is left of talks that nobody could end. It has the instructions and the notes of a bot in it.
+fn sweep_talks(home: Home) needs { std.sys.Fs } {
+    let folder = "${home.root}/makers"
+    for one in std.sys.Fs.list(folder) ?? [] { if one.name.ends_with(".md") { let _ = try std.sys.Fs.remove("$folder/${one.name}") } }
+}
+
+/// Looks after one program after another until the board closes.
+priv fn keep_talks() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Board } {
+    while !Board.closing() {
+        if Board.take_talk() is .Some(start) { tend_talk(start) } else { std.sys.Clock.sleep(std.time.millis(40)) }
+    }
+}
+
+/// Starts a program and carries lines until it ends or has to. Ending it ends everything that it started.
+priv fn tend_talk(start: TalkStart) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Board } {
+    defer { for path in start.files { let _ = try std.sys.Fs.remove(path) } }
+    let cmd = started(start.program, start.args) catch { Refused { why } => { Board.end_talk_run(start.id, why); return } }
+    cmd.cwd = start.cwd.clone()
+    cmd.env = start.env.clone()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => { Board.end_talk_run(start.id, "It did not start"); return } }
+    let pipe = Piped { child: move child, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), current: "", why: "", changed: false, ended: false }
+    while !Board.closing() && !Board.talk_quits(start.id, std.sys.Clock.wall().ns / 1000000) {
+        for line in Board.talk_out(start.id) { let _ = try tell_child(mut pipe, line) }
+        let busy = false
+        for _ in 0..200 { if read_line(mut pipe, 15) is .Some(line) { busy = true; Board.talk_in(start.id, line) } else { break } }
+        if pipe.ended && !busy { break }
+    }
+    let why = if pipe.ended { how_it_ended(pipe) } else { STOPPED.clone() }
+    let Piped { child, .. } = move pipe
+    child.abort()
+    Board.end_talk_run(start.id, why)
+}

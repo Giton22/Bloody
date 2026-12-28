@@ -1,0 +1,173 @@
+/// What Codex says and wants to hear when it runs as a server for one program. It speaks JSON-RPC, one object in a line. A
+/// thread there has only the tools of the bot, and it has to say so itself before it hears anything.
+namespace bloody
+
+priv fn codex_args() -> Vec<str> { ["app-server"] }
+
+priv fn codex_ask(id: str, method: str, params: str) -> str { "{\"id\":${json_str(id)},\"method\":${json_str(method)},\"params\":$params}" }
+
+priv fn codex_hello() -> Vec<str> { [codex_ask("hello", "initialize", "{\"clientInfo\":{\"name\":\"bloody\",\"title\":\"Bloody\",\"version\":\"1\"},\"capabilities\":{\"experimentalApi\":true}}")] }
+
+/// The start of a thread: no folder, no command line, no settings of the person, and only our tools.
+priv fn codex_thread(s: Speech) -> str {
+    let tools = ["{\"type\":\"function\",\"name\":${json_str(tool.name)},\"description\":${json_str(tool.description)},\"inputSchema\":${tool.schema}}" for tool in s.tools]
+    codex_ask("thread", "thread/start", "{\"model\":${json_str(s.model)},\"cwd\":${json_str(s.cwd)},\"ephemeral\":true,\"isolatedDynamicTools\":true,\"environments\":[],\"approvalPolicy\":\"untrusted\",\"sandbox\":\"read-only\",\"baseInstructions\":${json_str(s.system)},\"developerInstructions\":\"\",\"dynamicTools\":[${std.text.join(tools, ",")}]}")
+}
+
+/// What was said before, as messages of the thread. Its answers can only be words there.
+priv fn codex_history(s: Speech) -> str {
+    let items: Vec<str> = []
+    for (role, blocks) in s.before {
+        let mine = role == .User
+        let parts: Vec<str> = []
+        for block in blocks {
+            match block {
+                .Words(text) => parts.push("{\"type\":\"${if mine { "input_text" } else { "output_text" }}\",\"text\":${json_str(text)}}"),
+                .Picture { media_type, data } => if mine { parts.push("{\"type\":\"input_image\",\"image_url\":${json_str("data:$media_type;base64,$data")}}") },
+            }
+        }
+        if !parts.is_empty() { items.push("{\"type\":\"message\",\"role\":\"${if mine { "user" } else { "assistant" }}\",\"content\":[${std.text.join(parts, ",")}]}") }
+    }
+    codex_ask("before", "thread/inject_items", "{\"threadId\":${json_str(s.thread)},\"items\":[${std.text.join(items, ",")}]}")
+}
+
+priv fn codex_input(blocks: Vec<Block>) -> str {
+    let all: Vec<str> = []
+    for block in blocks {
+        match block {
+            .Words(text) => all.push("{\"type\":\"text\",\"text\":${json_str(text)}}"),
+            .Picture { media_type, data } => all.push("{\"type\":\"image\",\"url\":${json_str("data:$media_type;base64,$data")}}"),
+        }
+    }
+    "[${std.text.join(all, ",")}]"
+}
+
+/// It would think as hard as the person set it up for other work, so it hears what is usual for the model.
+priv fn codex_message(s: Speech, _id: str, blocks: Vec<Block>) -> str {
+    let effort = if s.effort.is_empty() { "" } else { ",\"effort\":${json_str(s.effort)}" }
+    codex_ask("turn", "turn/start", "{\"threadId\":${json_str(s.thread)},\"input\":${codex_input(blocks)}$effort}")
+}
+
+priv fn codex_aside(s: Speech, id: str, blocks: Vec<Block>) -> str { codex_ask("aside $id", "turn/steer", "{\"threadId\":${json_str(s.thread)},\"expectedTurnId\":${json_str(s.turn)},\"input\":${codex_input(blocks)}}") }
+priv fn codex_stop(s: Speech) -> str { codex_ask("stop", "turn/interrupt", "{\"threadId\":${json_str(s.thread)},\"turnId\":${json_str(s.turn)}}") }
+
+priv fn codex_result(ask: str, blocks: Vec<Block>, failed: bool) -> str {
+    let all: Vec<str> = []
+    for block in blocks {
+        match block {
+            .Words(text) => all.push("{\"type\":\"inputText\",\"text\":${json_str(text)}}"),
+            .Picture { media_type, data } => all.push("{\"type\":\"inputImage\",\"imageUrl\":${json_str("data:$media_type;base64,$data")}}"),
+        }
+    }
+    "{\"id\":$ask,\"result\":{\"contentItems\":[${std.text.join(all, ",")}],\"success\":${!failed}}}"
+}
+
+priv fn codex_said(mut s: Speech, line: std.json.Value) -> Vec<Said> {
+    let method = text_of(line, "method")
+    let params = line.get("params") ?? .Null
+    if !method.is_empty() { return if line.get_view("id") is .Some(id) { codex_wants(mut s, id.encode(), method, params) } else { codex_tells(mut s, method, params) } }
+    let id = text_of(line, "id")
+    let trouble = deep(line, "error.message").as_str() ?? (if line.get_view("error") is .Some(_) { "It gave no reason" } else { "" })
+    codex_answers(mut s, id, line.get("result") ?? .Null, one_line(plain(trouble), 240))
+}
+
+/// Its answers to us. One leads to the next, until it is what it should be.
+priv fn codex_answers(mut s: Speech, id: str, result: std.json.Value, trouble: str) -> Vec<Said> {
+    if id.starts_with("aside ") { return [.Heard { id: id[6..id.len()].clone(), yes: trouble.is_empty() }] }
+    match id {
+        "hello" => if trouble.is_empty() { [.Answer("{\"method\":\"initialized\"}"), .Answer(codex_ask("account", "account/read", "{\"refreshToken\":false}"))] } else { [.Wrong { kind: "failed", why: "Codex did not take the greeting. It may be too old. Update it, then try again." }] },
+        "account" => {
+            let way = deep(result, "account.type").as_str() ?? ""
+            if way.is_empty() && !s.as_it_is { [.Wrong { kind: "sign-in", why: "Nobody is signed in to Codex. Sign in under Settings, Models." }] }
+            else if way != "chatgpt" && !s.as_it_is { [.Wrong { kind: "sign-in", why: "Codex is not signed in with a plan, so nothing was sent. Sign in under Settings, Models, or use it as it is set up." }] }
+            else { [.Answer(codex_ask("models", "model/list", "{\"limit\":100}"))] }
+        },
+        "models" => {
+            for row in rows_of(result, "data") { if text_of(row, "id") == s.model || text_of(row, "model") == s.model { s.effort = text_of(row, "defaultReasoningEffort") } }
+            [.Answer(codex_thread(s))]
+        },
+        "thread" => {
+            if !trouble.is_empty() { return [.Wrong { kind: "failed", why: "Codex could not begin. It says: $trouble" }] }
+            // Without this word it could have tools of its own, and nobody here would be asked about them.
+            if deep(result, "isolatedDynamicTools").as_bool() != .Some(true) { return [.Wrong { kind: "failed", why: "Codex does not say that it has only the tools of the bot, so nothing was sent. Update it, then try again." }] }
+            if deep(result, "instructionSources").len() > 0 { return [.Wrong { kind: "failed", why: "Codex takes instructions from files that are not the ones of the bot, so nothing was sent." }] }
+            s.thread = deep(result, "thread.id").as_str() ?? ""
+            if s.before.is_empty() { [.Ready] } else { let line = codex_history(s); s.before = []; [.Answer(line)] }
+        },
+        "before" => if trouble.is_empty() { [.Ready] } else { [.Wrong { kind: "failed", why: "Codex did not take what was said before. It says: $trouble" }] },
+        "turn" => if trouble.is_empty() { s.turn = deep(result, "turn.id").as_str() ?? s.turn; [] } else { [.Done { kind: "failed", why: "Codex says: $trouble", back_ms: 0 }] },
+        _ => [],
+    }
+}
+
+/// It asks us. Only our tools are answered, and anything else ends it.
+priv fn codex_wants(mut s: Speech, id: str, method: str, params: std.json.Value) -> Vec<Said> {
+    if method != "item/tool/call" { return [.Answer("{\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Not supported\"}}"), .Wrong { kind: "failed", why: "Codex wanted to do something without a tool of the bot, so Bloody stopped it." }] }
+    if text_of(params, "threadId") != s.thread { return [.Answer("{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"Unknown thread\"}}")] }
+    s.wrote = false
+    let input = params.get("arguments") ?? .Null
+    [.Call { ask: id.clone(), id: text_of(params, "callId"), name: text_of(params, "tool"), arguments: if input.is_null() { "{}" } else if input.as_str() is .Some(words) { words.clone() } else { input.encode() } }]
+}
+
+/// Its own kinds of steps. None of them should come up.
+priv const CODEX_OWN: [str; 6] = ["commandExecution", "fileChange", "mcpToolCall", "webSearch", "imageGeneration", "collabAgentToolCall"]
+
+priv fn codex_tells(mut s: Speech, method: str, params: std.json.Value) -> Vec<Said> {
+    match method {
+        "turn/started" => { s.turn = deep(params, "turn.id").as_str() ?? s.turn; [] },
+        "item/started" => {
+            let kind = deep(params, "item.type").as_str() ?? ""
+            if one_of(CODEX_OWN[..], kind) { return [.Wrong { kind: "failed", why: "Codex began to do something without a tool of the bot, so Bloody stopped it." }] }
+            // Two texts without a tool between them are two paragraphs.
+            if kind == "agentMessage" && s.wrote { [.Text("\n\n")] } else { [] }
+        },
+        "item/agentMessage/delta" => { s.wrote = true; [.Text(text_of(params, "delta"))] },
+        "thread/tokenUsage/updated" => [.Asks, .Used { input: count_at(params, "tokenUsage.last.inputTokens"), output: count_at(params, "tokenUsage.last.outputTokens") }],
+        "account/rateLimits/updated" => { let usage = codex_room(params.get("rateLimits") ?? .Null); if usage.is_empty() { [] } else { s.back_ms = back_at(usage); [.Room(usage)] } },
+        "turn/completed" => codex_ends(s, params.get("turn") ?? .Null),
+        _ => [],
+    }
+}
+
+/// What is used up of the plan, in shares of 100.
+priv fn codex_room(limits: std.json.Value) -> Vec<UsageBar> {
+    let usage: Vec<UsageBar> = []
+    for key in ["primary", "secondary"] {
+        let one = limits.get(key) ?? .Null
+        if (one.get("usedPercent") ?? .Null).as_f64() is .Some(share) { usage.push(UsageBar { label: span_words(count_at(one, "windowDurationMins")), percent: std.num.clamp(share + 0.5, 0.0, 100.0).to_u64(), resets_ms: seconds_at(one, "resetsAt") }) }
+    }
+    usage
+}
+
+priv fn span_words(minutes: u64) -> str {
+    if minutes == 0 { "Used" } else if minutes == 10080 { "This week" } else if minutes >= 2880 { "Last ${minutes / 1440} days" } else if minutes >= 60 { "Last ${count_of(minutes / 60, "hour", "hours")}" } else { "Last $minutes minutes" }
+}
+
+/// When there is something left again, or 0: the latest time among the ones that are used up.
+priv fn back_at(usage: Vec<UsageBar>) -> i64 {
+    let back: i64 = 0
+    for bar in usage { if bar.percent >= 100 { back = std.num.max(back, bar.resets_ms) } }
+    back
+}
+
+priv fn codex_ends(s: Speech, turn: std.json.Value) -> Vec<Said> {
+    if text_of(turn, "status") == "completed" { return [.Done { kind: "", why: "", back_ms: 0 }] }
+    let info = deep(turn, "error.codexErrorInfo")
+    let kind = info.as_str() ?? info.encode()
+    if kind.contains("usageLimitExceeded") { return [.Done { kind: "limit", why: "Usage limit reached.", back_ms: s.back_ms }] }
+    if kind.contains("unauthorized") { return [.Done { kind: "sign-in", why: "Your sign-in to Codex ran out.", back_ms: 0 }] }
+    let words = one_line(plain(deep(turn, "error.message").as_str() ?? ""), 240)
+    [.Done { kind: "failed", why: if words.is_empty() { "Codex ended without an answer." } else { "Codex says: $words" }, back_ms: 0 }]
+}
+
+priv fn codex_models(reply: std.json.Value) -> Vec<ModelInfo> {
+    let found: Vec<ModelInfo> = []
+    for row in rows_of(reply, "data") {
+        let id = text_of(row, "id")
+        if id.is_empty() || (row.get("hidden") ?? .Null).as_bool() == .Some(true) { continue }
+        let sees = rows_of(row, "inputModalities").any({ one => one.as_str() == .Some("image") })
+        let name = text_of(row, "displayName")
+        found.push(ModelInfo { name: if name.is_empty() { id.clone() } else { name }, id, sees, blind: !sees && !rows_of(row, "inputModalities").is_empty() })
+    }
+    found
+}

@@ -78,6 +78,9 @@ if ($Verb -in 'start', 'empty', 'again') {
   }
   if ($Verb -eq 'empty') { $bhome = Join-Path $Trial 'empty'; if (Test-Path $bhome) { Remove-Item -Recurse -Force $bhome }; [void](New-Item -ItemType Directory $bhome) }
   $model = Start-Process node -ArgumentList "`"$repo/tools/fake-model.mjs`"", $port -PassThru -WindowStyle Hidden
+  # The real programs of the makers have the plans of a person.
+  node "$repo/tools/fake-maker.mjs" install (Join-Path $Trial 'makers')
+  $env:PATH = "$(Join-Path $Trial 'makers');$env:PATH"
   $env:BLOODY_HOME = $bhome
   # A trial leaves nothing in the Credential Manager.
   $env:BLOODY_KEYS = 'file'
@@ -161,7 +164,7 @@ foreach ($action in $Actions) {
       if (!$held.Count -and $last -in 'Enter', 'Tab', 'Back', 'Escape') { [void][W]::PostMessageW($h, 0x102, [IntPtr]$code, 1) }
       [W]::Held($h, [int[]]$held, 0x101, [IntPtr]$code, [IntPtr]0xC0000001L); Start-Sleep -m 200
     }
-    default { "unknown action: $action" }
+    default { throw "unknown action: $action. The rest was not done." }
   }
   if ($app.HasExited) { "the window closed after: $action"; Get-Content "$Trial/window.err"; exit 1 }
 }
