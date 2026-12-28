@@ -1,4 +1,5 @@
 // The parts that every page is made of: a small way to draw, the icons, the bots and the drips.
+import { run } from "/bleed.js";
 
 /** A piece of the page: h("div.card.big", { onclick }, "text", [more]). `null`, `false` and "" draw nothing. */
 export function h(name, props, ...kids) {
@@ -136,40 +137,8 @@ export function drips(wide, high, days, { shape, mood, size, solid = 0, bar = 0,
     h("div.land", { style: `left: ${n(x)}px; top: ${n(ends[at] - size * 0.24 - 6)}px` }, face(shape, size, mood, "bloody")));
 }
 
-// For each letter of "Thinks": where its stem ends, when its turn begins, and how far its drip hangs.
-const STEMS = [0.5, 0.85, 0.5, 0.17, 0.16, 0.5], TURNS = [0, 0.5, 0.17, 0.68, 0.34, 0.86], HANGS = [15, 8, 12, 18, 9, 13];
-const BLEED = 3400, soft = (x) => { const y = Math.min(1, Math.max(0, x)); return y * y * (3 - 2 * y); };
-
-/** The word at one moment: red runs down through each letter, hangs from its foot and falls. The window does the same in desktop/parts.blood. */
-function bleed(g, word, base, size, now, red) {
-  const top = base - size * 0.72 - 3, deep = base - top + 0.5, d = size * 0.13;
-  for (let i = 0; i < word.length; i++) {
-    const x = g.measureText(word.slice(0, i)).width, wide = g.measureText(word.slice(0, i + 1)).width - x, u = (now / BLEED + 1 - TURNS[i]) % 1;
-    const from = top + deep * soft((u - 0.62) / 0.3), to = top + deep * soft(u / 0.3);
-    g.fillStyle = red;
-    if (to > from) { g.save(); g.beginPath(); g.rect(x, from, wide, to - from); g.clip(); g.fillText(word, 0, base); g.restore(); }
-    const foot = x + wide * STEMS[i], long = HANGS[i] * size / 18;
-    if (u > 0.27 && u < 0.82) { g.beginPath(); g.roundRect(foot - d / 2, base - d, d, d + long * Math.min(1, (u - 0.27) / 0.34) ** 1.5 * (1 - soft((u - 0.62) / 0.2)), d / 2); g.fill(); }
-    if (u > 0.61 && u < 0.9) { const k = (u - 0.61) / 0.29, r = d * 0.62 * (1 - k ** 3); g.beginPath(); g.arc(foot, base + long + size * k * k - r, r, 0, 7); g.fill(); }
-  }
-}
-
 /** The word that bleeds for as long as it is there. Without motion it is just the word. */
-export const bleeding = (word) => h("span.bleeds", { key: "bleeds" }, h("b", {}, word), h("canvas", { "aria-hidden": "true", ref: (node, fresh) => { if (fresh) requestAnimationFrame(() => run(node, word)); } }));
-
-function run(node, word) {
-  const g = node.getContext("2d"), look = getComputedStyle(node), size = parseFloat(look.fontSize), still = matchMedia("(prefers-reduced-motion: reduce)");
-  const step = (now) => {
-    if (!node.isConnected) return;
-    const moves = document.documentElement.dataset.motion === "on" && !still.matches, sharp = devicePixelRatio || 1, wide = Math.round(node.clientWidth * sharp), high = Math.round(node.clientHeight * sharp);
-    if (node.width !== wide || node.height !== high) { node.width = wide; node.height = high; }
-    g.setTransform(sharp, 0, 0, sharp, 0, 0);
-    g.clearRect(0, 0, node.clientWidth, node.clientHeight);
-    if (moves) { g.font = `${look.fontWeight} ${look.fontSize} ${look.fontFamily}`; const m = g.measureText(word); bleed(g, word, 16 + (m.fontBoundingBoxAscent - m.fontBoundingBoxDescent) / 2, size, now, look.color); }
-    requestAnimationFrame(step);
-  };
-  step(performance.now());
-}
+export const bleeding = (word) => h("span.bleeds", { key: "bleeds" }, h("b", {}, word), h("canvas", { "aria-hidden": "true", ref: (node, fresh) => { if (fresh) run(node, word); } }));
 
 export const button = (props, ...kids) => h("button", { type: "button", ...props }, ...kids);
 export const small = (label, act, main) => button({ class: `small ${main ? "main" : ""}`, onclick: act }, label);
