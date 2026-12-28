@@ -52,4 +52,9 @@ foreach ($file in Get-ChildItem -Recurse -File $web) {
   if ((Test-Path $there) -and (Get-FileHash $there).Hash -eq (Get-FileHash $file.FullName).Hash) { continue }
   [void](New-Item -ItemType Directory -Force (Split-Path $there)); Copy-Item -Force $file.FullName $there
 }
+# A Windows without other programs of this kind does not have the runtime of Visual C++.
+$runtime = Get-Item "$env:ProgramFiles*/Microsoft Visual Studio/*/*/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT/vcruntime140.dll" -ErrorAction Ignore | Sort-Object { $_.VersionInfo.FileVersionRaw } | Select-Object -Last 1
+$there = Join-Path $To 'vcruntime140.dll'
+if (!$runtime) { "No vcruntime140.dll of Visual Studio found. This folder may not start on another computer" } elseif (!(Test-Path $there)) { Copy-Item $runtime.FullName $there }
+foreach ($file in 'LICENSE', 'docs/licences.txt') { Copy-Item -Force (Join-Path $repo $file) (Join-Path $To ((Split-Path -Leaf $file) -replace '^LICENSE$', 'licence.txt')) }
 "$To is ready"
