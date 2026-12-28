@@ -20,10 +20,10 @@ start "$TRY/home" "$TRY/bloody"; shot window 8
 swiftc -O tools/mac/click.swift -o "$TRY/click"
 "$TRY/click" 194 52; shot search 2; press 'key code 53'
 "$TRY/click" 100 236 right; shot menu 2; press 'key code 53'
-"$TRY/click" 100 236; press 'keystroke "tour"'; press 'key code 36'; shot asks 6
+"$TRY/click" 100 236; press 'keystroke "tour"'; press 'key code 36'; shot works 6
 press 'keystroke "b" using command down'; shot aside 2; press 'keystroke "b" using command down'
 press 'keystroke "," using command down'; shot settings 2
-press 'key code 53'; press 'keystroke "n" using command down'; press 'keystroke "use: open_page {\\"address\\":\\"https://example.com\\"}"'; press 'key code 36'; shot page 8
+press 'key code 53'; press 'keystroke "n" using command down'; press 'keystroke "use: open_page {\"address\":\"https://example.com\"}"'; press 'key code 36'; shot page 8
 press 'key code 36 using command down'; shot opened 12
 pkill -x Bloody; sleep 2; mkdir -p "$TRY/empty" "$TRY/work"
 start "$TRY/empty" "$TRY/work"; shot first 8
