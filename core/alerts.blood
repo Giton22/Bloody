@@ -1,0 +1,160 @@
+/// A push to the phone of the person when a bot waits and nobody comes, through a topic of ntfy or a web hook. It says
+/// "Bloody needs you." and nothing about the work, because it goes over a service of somebody else.
+namespace bloody
+
+/// The address is kept like a key, because whoever knows it can read along or write there too.
+priv const ALERT_KEY: str = "alert"
+
+/// How long somebody has to answer before the phone rings, and how long the phone then stays silent.
+priv const PATIENCE_MS: i64 = 30000
+priv const REST_MS: i64 = 60000
+
+@derive(std.Json, Eq)
+pub struct AlertState {
+    /// The host that it goes over, such as "ntfy.sh", or "" without one.
+    pub over: str = "",
+    /// Whether it says which bot.
+    pub names: bool = false,
+    /// One sentence without its full stop if the last order did not work.
+    pub problem: str = "",
+    /// With "make", a topic that nobody can guess.
+    pub address: str = "",
+}
+
+/// What is wrong with an address, or "".
+fn alert_problem(address: str) -> str {
+    if address.contains("@") { return "Leave out the name and the password before the @" }
+    let url = http.parse_url(address) catch { http.BadUrl { .. } => return "That is no address. It looks like https://ntfy.sh/your-topic" }
+    if !address.starts_with("https:") && near_of(address) is .Out { return "Take the address that begins with https" }
+    let after = address.split("/")
+    if after.len() < 4 || std.text.join(after.slice(3, after.len()), "").trim().is_empty() || url.host.is_empty() { return "That is only the server. The name of your topic belongs behind it, as in https://ntfy.sh/your-topic" }
+    ""
+}
+
+/// The kind of the message and the message, the way this address takes it.
+fn alert_message(address: str, words: str) -> (str, str) {
+    let host = std.text.ascii_lower_str(host_in(address))
+    let name = if host == "discord.com" || host == "discordapp.com" { "content" } else if host == "hooks.slack.com" { "text" } else { return ("text/plain; charset=utf-8", words.clone()) }
+    let body = std.json.object()
+    body.push(name, text_value(words))
+    ("application/json", body.finish().encode())
+}
+
+fn alert_words(names: bool, bot: str) -> str { if names && !bot.is_empty() { "$bot needs you." } else { "Bloody needs you." } }
+
+/// The address and the message stand only on the input of curl, where no other program reads them.
+priv fn send_alert(address: str, words: str) -> str needs { Runner } {
+    let (kind, body) = alert_message(address, words)
+    let cmd = std.sys.command("curl")
+    cmd.args = ["-q", "--silent", "--globoff", "--proto", if near_of(address) is .Out { "=https" } else { "=http,https" }, "--max-redirs", "0", "--connect-timeout", "8", "--max-time", "20", "--max-filesize", "100000", "--user-agent", "Mozilla/5.0 (compatible; reader)", "--write-out", "\\n%{http_code}", "--config", "-"]
+    let ran = Runner.run(cmd, "${quoted_line("url", address)}${quoted_line("header", "Content-Type: $kind")}${quoted_line("data-raw", body)}") catch { std.sys.IoError { .. } => return "curl did not start" }
+    let lines = std.text.from_utf8_lossy(ran.stdout).trim().lines()
+    let status = if lines.is_empty() { 0 } else { std.num.parse_u64(lines[lines.len() - 1]) ?? 0 }
+    let host = host_in(address)
+    if status >= 200 && status < 300 { "" }
+    else if status >= 300 && status < 400 { "$host sends you to another address. Take the one where it ends" }
+    else if status == 401 || status == 403 { "$host does not let you write there" }
+    else if status == 404 { "$host does not know this address" }
+    else if status == 429 { "$host wants a rest. Try it again later" }
+    else if status != 0 { "$host answered with an error, $status" }
+    else { "$host does not answer" }
+}
+
+priv fn alert_address(home: Home) -> str needs { std.sys.Fs, Vault } { get_key(home, ALERT_KEY) ?? "" }
+
+pub fn alert_state(home: Home) -> AlertState needs { std.sys.Fs, Vault } {
+    let config = Config.load(home) ?? Config {}
+    let address = alert_address(home)
+    AlertState { over: if address.is_empty() { "" } else { host_in(address) }, names: config.alert_names }
+}
+
+/// A topic with 60 bits that nobody can guess and that can still be typed on a phone, such as "bloody-k7mf-2xqp-9dra".
+fn topic_of(bytes: [u8]) -> str {
+    let signs = "abcdefghjkmnpqrstuvwxyz234567892"
+    let topic = "bloody"
+    for i in 0..bytes.len() {
+        if i % 4 == 0 { topic.push("-") }
+        let at = (bytes[i] & 31).to_u64()
+        topic.push(signs[at..at + 1])
+    }
+    topic
+}
+
+/// Does what the person wants: "save" an address after a test went through, "test", "make" a topic, "names" and "no-names", or "drop".
+pub fn tend_alert(home: Home, what: str, address: str) -> AlertState needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, Vault } {
+    provide { NoFront } { provide { Runner.Real("") } { change_alert(home, what, address) } }
+}
+
+priv fn change_alert(home: Home, what: str, address: str) -> AlertState needs { std.sys.Fs, std.sys.Random, Vault, Runner } {
+    let problem = ""
+    let made = ""
+    let done: Option<()> = try {
+        match what {
+            "save" => {
+                let clean = address.trim()
+                problem = alert_problem(clean)
+                if problem.is_empty() { problem = send_alert(clean, "Bloody can reach you now.") }
+                if problem.is_empty() { put_key(home, ALERT_KEY, clean)? }
+            },
+            "test" => problem = send_alert(alert_address(home), alert_words(false, "")),
+            "make" => made = "https://ntfy.sh/${topic_of(std.sys.Random.bytes(12)?)}",
+            "drop" => problem = drop_key(home, ALERT_KEY)?,
+            "names" | "no-names" => { let config = Config.load(home)?; config.alert_names = what == "names"; config.save(home)? },
+            _ => problem = "There is no such order",
+        }
+    }
+    if done is .None && problem.is_empty() { problem = "Could not save that" }
+    AlertState { problem, address: made, ..alert_state(home) }
+}
+
+/// A turn that began to wait, and since when.
+priv struct Unheard { session: str, bot: str, since_ms: i64 }
+
+/// Whether it still waits for the person: with an open question, or with an end that nobody has seen.
+priv fn still_waits(home: Home, one: Unheard, ended: Vec<Ended>) -> bool needs { Board } {
+    if !Board.view(one.session).asks.is_empty() { return true }
+    ended.any({ end => end.session == one.session && (end.kind != "done" || is_urgent(end.text)) })
+}
+
+/// Which of them the phone rings for now. The rest is for later or was heard.
+priv fn next_alert(home: Home, mut all: Vec<Unheard>, now_ms: i64, hushed: bool) -> str needs { std.sys.Fs, Board } {
+    if all.is_empty() || hushed || !all.any({ one => now_ms - one.since_ms >= PATIENCE_MS }) { return "" }
+    let ended = list_ended(home)
+    let bot = ""
+    let rest: Vec<Unheard> = []
+    for one in all {
+        if now_ms - one.since_ms < PATIENCE_MS { rest.push(one.clone()); continue }
+        if bot.is_empty() && still_waits(home, one, ended) { bot = one.bot.clone() }
+    }
+    all = move rest
+    bot
+}
+
+/// Rings the phone until the board closes. Whatever waits at the same time makes one push.
+pub fn keep_alerts(home: Home) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Board, Vault } {
+    let seen: u64 = 0
+    for item in Board.news(0) { seen = std.num.max(seen, item.id) }
+    let all: Vec<Unheard> = []
+    let last_ms: i64 = 0
+    loop {
+        if Board.closing() { return }
+        let now_ms = std.sys.Clock.wall().ns / 1000000
+        for item in news_for(home, seen) {
+            seen = std.num.max(seen, item.id)
+            if item.rings == "no" { continue }
+            all = [one.clone() for one in all if one.session != item.session]
+            all.push(Unheard { session: item.session.clone(), bot: item.bot.clone(), since_ms: now_ms })
+        }
+        if !all.is_empty() && now_ms - last_ms >= REST_MS {
+            let config = Config.load(home) ?? Config {}
+            let bot = next_alert(home, mut all, now_ms, is_quiet(config, now_ms, zone_ms()))
+            let address = if bot.is_empty() { "" } else { alert_address(home) }
+            if !address.is_empty() {
+                last_ms = now_ms
+                let name = (load_bot(home.of(bot)) ?? Bot {}).name.clone()
+                provide { NoFront } { provide { Runner.Real("") } { let _ = send_alert(address, alert_words(config.alert_names, name)) } }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}

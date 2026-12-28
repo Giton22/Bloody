@@ -8,6 +8,7 @@ import { copiesPage, moverLine } from "/copies.js";
 import { skillPage } from "/trials.js";
 import { actionCards, actionDialog, shareDialog } from "/making.js";
 import { OFF, asleep, isOff, offRow, plugins } from "/plugins.js";
+import { alertRows } from "/alerts.js";
 import { boxes, mailCard, mailLevel, mailRest } from "/mail.js";
 import { shownDialog } from "/shown.js";
 import { approvalsName, approvalsNote, chip, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
@@ -277,7 +278,7 @@ function permissions() {
     S.home.server ? [label("Commands"), h("div.card", {}, h("p.none", {}, "Bots run no commands on a server yet"))] : [label("Commands", small("Add a rule", () => add(""))), listed("", "The words a command starts with, such as git push", "Command", "None. “Always allow” in a question makes one too"),
     h("div.card.try", {}, h("input.plain.mono", { value: S.trial?.text ?? "", placeholder: "Try a command to see what happens", "aria-label": "Try a command", autocapitalize: "off", autocomplete: "off", spellcheck: "false", oninput: (event) => tryCommand(event.target.value) }), S.trial?.action && h("p", { role: "status" }, h("b", {}, S.trial.action), S.trial.because))],
     label("Websites", small("Add a site", () => add("site"))), listed("site", "docs.rs, or * for every site", "Site", "None. A bot asks before it reads a site for the first time"),
-    h("div.card.alone", {}, row("Limits for one task", limitsOf(S.home.config.limits).note, picker(limitsOf(S.home.config.limits).title, (event) => openMenu(event, { kind: "limits", whose: "every" }))), row("Tell me when a bot waits or is done", globalThis.Notification ? "A notification, if this page is not in front" : "This browser only allows it over https", toggle("Notifications", S.home.config.notify && globalThis.Notification?.permission === "granted", notify)), quietHours())];
+    h("div.card.alone", {}, row("Limits for one task", limitsOf(S.home.config.limits).note, picker(limitsOf(S.home.config.limits).title, (event) => openMenu(event, { kind: "limits", whose: "every" }))), row("Tell me when a bot waits or is done", globalThis.Notification ? "A notification, if this page is not in front" : "This browser only allows it over https", toggle("Notifications", S.home.config.notify && globalThis.Notification?.permission === "granted", notify)), alertRows(row, toggle), quietHours())];
 }
 
 function memory() {

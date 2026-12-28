@@ -1,0 +1,60 @@
+namespace bloody
+
+/// Answers in the place of curl, and keeps what it was given.
+priv layer Hook(status: str): Runner {
+    fn run(command: std.sys.Command, input: str) -> Ran fails { std.sys.IoError } {
+        let out = std.bytes.Bytes.new()
+        let plain = command.args[0] == "-q" && !std.text.join(command.args, " ").contains("ntfy") && input.contains("url = ")
+        let safe = command.args.contains("0") && command.args.contains(if input.contains("url = \"https") { "=https" } else { "=http,https" })
+        out.push_str(if plain && safe { "ok\n$status" } else { "\n000" })
+        Ran { code: .Some(0), stdout: move out, stderr: std.bytes.Bytes.new() }
+    }
+}
+
+test "a push goes only to an address that can be one" {
+    for good in ["https://ntfy.sh/bloody-1f2e", "https://push.example.com/me?auth=x", "http://192.168.1.5:8080/bloody", "http://nas/bloody", "https://discord.com/api/webhooks/1/x"] { assert alert_problem(good) == "" }
+    for (odd, why) in [("", "https"), ("ntfy.sh/bloody", "https"), ("http://ntfy.sh/bloody", "https"), ("https://ntfy.sh/", "only the server"), ("https://ntfy.sh", "only the server"), ("https://me:pass@ntfy.sh/bloody", "before the @"), ("ftp://ntfy.sh/bloody", "")] {
+        assert !alert_problem(odd).is_empty() && alert_problem(odd).contains(why)
+    }
+}
+
+test "a push says that somebody is needed and no more" {
+    assert alert_words(false, "Patch") == "Bloody needs you." && alert_words(true, "Patch") == "Patch needs you." && alert_words(true, "") == "Bloody needs you."
+    assert alert_message("https://ntfy.sh/x", "Hello") == ("text/plain; charset=utf-8", "Hello")
+    assert alert_message("https://discord.com/api/webhooks/1/x", "Hello").1 == "{\"content\":\"Hello\"}" && alert_message("https://hooks.slack.com/services/x", "Hello").1 == "{\"text\":\"Hello\"}"
+    assert !alert_message("https://discord.com.evil.example/x", "Hello").1.contains("content")
+}
+
+test "an address is kept with the keys, and only after a push went through" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed, Vault.File } {
+        let home = test_home()
+        home.prepare() ?? ()
+        let address = "https://ntfy.sh/bloody-secret"
+        provide { Hook("403") } { assert change_alert(home, "save", address).problem == "ntfy.sh does not let you write there" && alert_state(home).over == "" }
+        provide { Hook("302") } { assert change_alert(home, "save", address).problem.contains("another address") }
+        provide { Hook("200") } {
+            assert change_alert(home, "save", " $address ") == AlertState { over: "ntfy.sh" }
+            assert change_alert(home, "test", "") == AlertState { over: "ntfy.sh" } && change_alert(home, "names", "").names && !change_alert(home, "no-names", "").names
+            assert change_alert(home, "make", "").address.starts_with("https://ntfy.sh/bloody-")
+            assert topic_of([0, 1, 33, 31, 8]) == "bloody-abb2-j"
+            assert !(std.sys.Fs.read_text(home.config_path()) ?? "").contains("secret")
+            assert change_alert(home, "drop", "") == AlertState {} && alert_address(home) == ""
+        }
+    }
+}
+
+test "the phone rings once for what still waits, and not in the quiet hours" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Board.Memory } {
+        let home = test_home()
+        home.prepare() ?? ()
+        for id in ["a1", "b2"] {
+            append_entries(home, id, [Entry { speaker: .User, text: "Hello" }]) ?? ()
+            keep_ended(home, Ended { bot: FIRST_BOT, session: id.clone(), at_ms: 5, kind: if id == "a1" { "done" } else { "question" } })
+        }
+        let all: Vec<Unheard> = [Unheard { session: "a1", bot: "patch", since_ms: 0 }, Unheard { session: "b2", bot: "bloody", since_ms: 0 }, Unheard { session: "c3", bot: "scout", since_ms: 20000 }]
+        assert next_alert(home, mut all, PATIENCE_MS - 1, false) == "" && next_alert(home, mut all, PATIENCE_MS, true) == "" && all.len() == 3
+        // Good news can wait, and what somebody saw in the meantime is over.
+        assert next_alert(home, mut all, PATIENCE_MS, false) == "bloody" && all.len() == 1
+        assert next_alert(home, mut all, PATIENCE_MS * 2, false) == "" && all.is_empty()
+    }
+}
