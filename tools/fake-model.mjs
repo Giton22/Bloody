@@ -243,11 +243,19 @@ const papers = (results) => {
   ];
 };
 
+// Something happened on GitHub, and the task is one of those that Bloody proposes.
+const onGitHub = (messages, text) => {
+  const spot = /the (?:pull request|issue) (\S+#\d+)/.exec(JSON.stringify(messages))?.[1], write = (action, words, notes) => call("github_write", { action, text: words, ...(notes ? { notes } : {}) });
+  if (!spot) return [{ say: "Two of them fix the same thing, so one can go. The third one needs you: it changes who may log in." }];
+  if (/^Review it/.test(text)) return [{ say: "", calls: [call("github_read", { what: spot, view: "changes" })] }, { say: "", calls: [write("review", "It stops the pump when the tank is empty, as #139 asks for. A float switch that is stuck still reads as full, and there is no test for that.", [{ path: "pump/run.go", line: 11, text: "Write to the log why it stopped, otherwise nobody finds out." }])] }, { say: "It does what the issue asks for. One case has no test, and I say so there." }];
+  return [{ say: "", calls: [call("github_read", { what: spot })] }, { say: "", calls: [write("comment", /^Help/.test(text) ? "The float switch opens at two centimetres. Below that the pump stops within a second." : "This comes from `run.go`: nobody looks at the float switch once the pump runs. Which version was it?")] }, { say: "I found the place in the code, and I ask for the version." }];
+};
+
 // The next step for a conversation: { say, calls }.
 const plan = (messages) => {
   const at = messages.findLastIndex((m) => m.role === "user");
   const content = messages[at]?.content;
-  const text = (typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join(" ")).trim().replace(/^\((?:‹)?(?:Asked|Answer)[^\n]*\)\n\n‹([\s\S]*)›$/, "$1").replace(/^\[The older part[\s\S]*?\]\n\n/, "").replace(/^It is \d\d:\d\d, and [\s\S]*?\n\n/, "");
+  const text = (typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join(" ")).trim().replace(/^\((?:‹)?(?:Asked|Answer)[^\n]*\)\n\n‹([\s\S]*)›$/, "$1").replace(/^\[The older part[\s\S]*?\]\n\n/, "").replace(/^It is \d\d:\d\d, and [\s\S]*?\n\n/, "").replace(/^\(This happened on GitHub[^\n]*\)\n\n/, "");
   const done = messages.slice(at + 1).filter((m) => m.role === "assistant").length;
   const results = messages.slice(at + 1).filter((m) => m.role === "tool").map((m) => String(m.content));
   if (text.startsWith("Here is the older part")) return /ask: fail/.test(text) ? { say: "" } : { say: `The person asked about ${(text.match(/^Person: /gm) ?? []).length} things.\n\n- The first was: ${/Person: (.*)/.exec(text)?.[1] ?? "nothing"}\n- Nothing is open` };
@@ -256,6 +264,7 @@ const plan = (messages) => {
     return { say: asked.replace(/^(\w+): /, "$1 ").split(/\s+/).slice(0, 5).join(" ").slice(0, 40).replace(/[.,:]$/, "") };
   }
   const script = /^fix /i.test(text) ? fixing : /^free up/i.test(text) ? freeing : /^name my receipts/i.test(text) ? naming : /^put the December receipts/i.test(text) ? tabling : /^compare the prices/i.test(text) ? (/Bloody looked by itself/.test(text) ? [{ say: `One price changed since last week.\n\n${/- (.+)/.exec(text)?.[1]}\n\nThe others are the same.` }] : comparing) : /^@Scout find out/.test(text) ? together : /read the release notes/.test(text) ? notes : /make the app build$/.test(text) ? building : null;
+  if (/\(This happened on GitHub/.test(JSON.stringify(content)) && /^(Review it|Look into it|Help with what)/.test(text)) { const steps = onGitHub(messages, text); return steps[Math.min(done, steps.length - 1)]; }
   if (script) return script[Math.min(done, script.length - 1)];
   if (/by when\b/i.test(text)) return papers(results)[Math.min(done, 2)];
   if (text === "stuck" && !results.some((one) => /The person (says|wants)/.test(one))) return { say: done ? "" : "I look up the price in the list of the supplier.", calls: [call("read_file", { path: "prices/supplier.csv" })] };

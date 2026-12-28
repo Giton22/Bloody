@@ -2,6 +2,7 @@
 import { ends, slide } from "/slide.js";
 import { ago, agoWords, area, bleeding, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
 import { asker } from "/far.js";
+import { eventInTalk } from "/events.js";
 import { tell, ownReply, refuse, agentOf, askAgentFolder, goOnLater, signIn, toBook, go, settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
@@ -343,7 +344,7 @@ function mine(turn) {
   const free = !busy(), tool = (name, text, does) => button({ class: "tool", onclick: () => { S.tapped = ""; does(turn); } }, icon(name, 14), text);
   // A mouse finds these by moving over the message, a finger by a tap on it.
   const tools = turn.at_ms > 0 && (free || !S.sent) && h("div.tools-of", { role: "group", "aria-label": "This message" }, free && tool("pen", "Edit", edit), free && tool("undo", "Rewind to here", (one) => rewind(one)), tool("fork", "Fork from here", fork));
-  return h("div.mine", { class: S.tapped === turn.id ? "tapped" : "", onclick: (event) => { if (matchMedia("(hover: none)").matches && !event.target.closest("button, a")) { S.tapped = S.tapped === turn.id ? "" : turn.id; render(); } } }, turn.by_itself && h("small", {}, "Did this by itself"), turn.asked_by && h("small", {}, `Asked by ${mate(turn.asked_by).bot.name}`), turn.far && h("small.from-far", {}, icon("home", 12), turn.far), sentShots(turn.files.filter(isShown)), fileChips(turn.files.filter((file) => !isShown(file))), h("div.bubble", {}, h("div", { class: long && !open ? "folded" : "" }, turn.said?.length ? spans(turn.said) : named(turn.text)), long && !open && button({ class: "word", onclick: () => unfold(turn.id) }, "Show all of it")), tools);
+  return h("div.mine", { class: S.tapped === turn.id ? "tapped" : "", onclick: (event) => { if (matchMedia("(hover: none)").matches && !event.target.closest("button, a")) { S.tapped = S.tapped === turn.id ? "" : turn.id; render(); } } }, turn.by_itself && !turn.event && h("small", {}, "Did this by itself"), turn.asked_by && h("small", {}, `Asked by ${mate(turn.asked_by).bot.name}`), turn.far && h("small.from-far", {}, icon("home", 12), turn.far), turn.event && h("small.from-far", {}, icon("branch", 12), turn.event), sentShots(turn.files.filter(isShown)), fileChips(turn.files.filter((file) => !isShown(file))), h("div.bubble", {}, h("div", { class: long && !open ? "folded" : "" }, turn.said?.length ? spans(turn.said) : named(turn.text)), long && !open && button({ class: "word", onclick: () => unfold(turn.id) }, "Show all of it")), tools);
 }
 
 /** The way back from what one turn changed, if it changed something. */
@@ -626,6 +627,7 @@ export function session() {
     h("div.main", {}, head(),
       h("div.log", { id: "log", key: "log", class: ask ? "asked" : "", tabindex: "-1", onscroll: (event) => scrolled(event.target) }, h("div.column", {},
         talk?.from > 0 && h("div.earlier", {}, small(`Show ${Math.min(talk.from, 30)} earlier messages`, earlier)), turns.map((turn, i) => turnView(turn, i === turns.length - 1)), talk && !busy() && (writes ? goalForm() : goal && goal.goal.state !== "offered" && goalCard(goal, turns.at(-1)?.ended_ms ?? 0)),
+        !busy() && eventInTalk(talk?.event),
         !busy() && (talk?.far ?? []).map((line, i) => h("p.far-wait", { key: `far-${i}`, role: "status" }, icon("home", 14), line)))),
       findBar(),
       h("div.foot", { key: "foot" }, !S.atEnd && button({ key: "latest", class: "latest", onclick: () => { S.follow = true; render(); } }, busy() ? "Follow along" : "Latest", icon("down", 13)), ask ? [askCard(ask), !phone() && [queue(), S.typing && !talk.trial && composer()]] : talk?.trial ? trialBar(talk) : [queue(), composer()])),

@@ -3,6 +3,7 @@ import { ends, slide } from "/slide.js";
 import { ago, button, count, face, folderName, h, icon, iconButton, small } from "/kit.js";
 import { showSide, docked, S, answerMatter, bots, dropHeld, goSession, goSettings, mate, matters, modelName, ownReply, phone, render, replyTo, retry, runMissed, seeAll, seeMatter, sendHeld, skipMissed } from "/app.js";
 import { answerFar, asker, farNote, open as canAnswer } from "/far.js";
+import { eventMatter } from "/events.js";
 import { answers, diffView, haltActs, itemList } from "/talk.js";
 
 const word = (text, act, title) => button({ class: "word", onclick: act, title }, text);
@@ -75,7 +76,7 @@ const missed = (one) => row(one, icon("clock", 22), matterTitle(one), one.title,
 
 const done = (one) => row(one, one.by_itself ? icon("clock", 22) : face(mate(one.bot).bot.shape, 30, "done"), one.title, one.by_itself ? `${mate(one.bot).bot.name}, by itself` : mate(one.bot).bot.name, one.text && h("p", {}, one.text), h("div.acts", {}, small("Open", () => goSession(one.owner, one.session)), word("Mark seen", () => seeMatter(one))));
 
-const KINDS = { approval, question, failed, paused, cut: paused, held, missed, done };
+const KINDS = { approval, question, failed, paused, cut: paused, held, missed, done, event: eventMatter };
 
 export function summary() {
   const all = matters(), mine = all.filter((one) => one.kind !== "done").length, over = all.length - mine;

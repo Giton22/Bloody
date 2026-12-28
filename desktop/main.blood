@@ -167,6 +167,7 @@ priv fn open_form(s: State) -> (ui.Id, ui.Id) {
         let page = ui.key("root").child("source").child("place").child("box").child("page-${source.page}")
         for i in 0..source.passages.len() { if holds_mark(source.passages[i]) { return (page.child(passage_key(source.passages[i])).index(i), page) } }
     }
+    if event_form(s) is .Some(found) { return found.clone() }
     if s.page == .Bot {
         let about = panel_id().child("bot").child("page").child("about")
         if s.job is .Some(_) { return (about.child("jobs").child("edit"), about) }
@@ -207,10 +208,10 @@ priv fn reveal(mut scene: ui.Scene<Msg>, s: State, last: (ui.Id, f32)) -> (ui.Id
 
 /// A page begins at its top, however far down the one before was. Returns which one is open now.
 priv fn from_top(mut scene: ui.Scene<Msg>, s: State, last: (Page, Tab, str)) -> (Page, Tab, str) {
-    let now = (s.page, s.tab, s.bot.clone())
+    let now = (s.page, s.tab, if s.on_events() { "${s.bot}/events/${s.events.rule is .Some(_)}" } else { s.bot.clone() })
     let page = match s.page {
         .Settings => panel_id().child("settings").child("page").child("inner"),
-        .Bot => panel_id().child("bot").child("page").child("about"),
+        .Bot => panel_id().child("bot").child("page").child(if s.on_events() { "events" } else { "about" }),
         _ => return now,
     }
     if now.0 == last.0 && (if now.0 == .Bot { now.2 == last.2 } else { now.1 == last.1 }) { return now }
@@ -259,6 +260,8 @@ priv fn area_ids(s: State) -> Vec<(Spot, ui.Id, f32)> {
     if s.page == .Bot && s.soul is .Some(_) { ids.push((.Soul, panel_id().child("bot").child("page").child("about").child("soul").child("area"), 14.5)) }
     if s.page == .Bot && s.job is .Some(_) { ids.push((.Errand, job_id(), 14.5)) }
     if s.page == .Settings && s.tab == .Connections { ids.push((.Paste, paste_id(), 14.5)) }
+    if s.on_events() { if s.events.rule is .Some(_) { ids.push((.Task, task_id(), 15.0)) } }
+    if s.events.words is .Some(_) && s.page != .Settings { ids.push((.Reword, reword_id(s), 14.5)) }
     if s.draft is .Some(_) { ids.push((.Draft, ui.key("root").child("dialog").child("place").child("box").child("soul").child("area"), 15.0)) }
     if s.skill is .Some(_) { ids.push((.Skill, ui.key("root").child("skill").child("place").child("box").child("body").child("area"), 14.5)) }
     ids
@@ -394,6 +397,7 @@ priv fn serve(mut s: State, mut sh: ui.Window, scene: ui.Scene<Msg>, window: u64
             .Open(path) => if !show_folder(path) { complain(mut s, "Could not open $path.") },
             .Check(files) => { let _ = chores.try_send(.Check { home: s.own(), files: files.clone() }) },
             .Hub { what, token } => if chores.try_send(.Hub { home: s.home.clone(), what: what.clone(), token: token.clone() }) is .Err(_) { s.hub.busy = "" },
+            .Event(ask) => if chores.try_send(.Events { home: s.home.clone(), ask: ask.clone() }) is .Err(_) { s.events.busy = ""; s.events.door_busy = ""; s.events.posts = "" },
             .Phone { what, address } => if chores.try_send(.Phone { home: s.home.clone(), what: what.clone(), address: address.clone() }) is .Err(_) { s.phone.busy = "" },
             .Tie { what, text, code } => if chores.try_send(.Tie { home: s.home.clone(), what: what.clone(), text: text.clone(), code: code.clone() }) is .Err(_) { s.tie.busy = "" },
             .Mail { what, address, key, server } => if chores.try_send(.Mail { home: s.home.clone(), what: what.clone(), address: address.clone(), key: key.clone(), server: server.clone() }) is .Err(_) { s.post.busy = "" },
@@ -460,7 +464,7 @@ priv fn keep_download(mut s: State, name: str, bytes: Vec<u8>, opens: bool) need
 
 priv fn size_of(s: State, spot: Spot) -> f32 { if spot == .Quick { return 17.0 }; for (one, _, size) in area_ids(s) { if one == spot { return size } }; 16.0 }
 
-priv const ROWS: [(Spot, u64); 7] = [(.Composer, 9), (.Soul, 18), (.Draft, 6), (.Errand, 6), (.Skill, 12), (.Quick, 6), (.Paste, 10)]
+priv const ROWS: [(Spot, u64); 9] = [(.Composer, 9), (.Soul, 18), (.Draft, 6), (.Errand, 6), (.Skill, 12), (.Quick, 6), (.Paste, 10), (.Task, 12), (.Reword, 16)]
 
 /// Tells the fields how wide they are and keeps their carets in view. Returns true if something changed.
 priv fn settle(mut s: State, mut sh: ui.Window, scene: ui.Scene<Msg>, ids: Vec<(Spot, ui.Id, f32)>) -> bool needs { ui.WindowHost } {
@@ -564,6 +568,7 @@ priv fn run_window(move first: State, assets: str, queue: std.sync.Channel<blood
                     if !problem.is_empty() { complain(mut state, problem) }
                 },
                 .Hub { state: next, problem } => got_hub(mut state, next, problem),
+                .Events { ask, page } => got_events(mut state, ask, page),
                 .Mail { what, state: next } => got_mail(mut state, what, next),
                 .Phone { what, state: next } => got_alert(mut state, what, next),
                 .Tie { what, state: next } => got_tie(mut state, what, next),
@@ -689,6 +694,7 @@ priv fn run_window(move first: State, assets: str, queue: std.sync.Channel<blood
 
 pub fn main() -> u8 {
     provide { std.sys.Host } { if bloody.bridge_asked() is .Some(folder) { return bloody.serve_bridge(folder) } }
+    provide { std.sys.Host, std.tasks.PoolTasks } { if bloody.gateway.door_asked() { return bloody.gateway.serve_door() } }
     provide { std.sys.Host, bloody.WinCredSys, bloody.WinSignSys, std.tasks.PoolTasks, bloody.Board.Memory, ui.WindowHost, WinFrame, WinPicture, bloody.gateway.Porch.Memory } {
         // The workers read the environment too, so it has to be a copy that cannot change.
         provide { std.sys.Env.Snapshot, bloody.Vault.Windows(bloody.wants_vault()) } { run() }
@@ -728,6 +734,8 @@ priv fn run() -> u8
         let goals = fork { bloody.keep_goals(home) }
         let alerts = fork { bloody.keep_alerts(home) }
         let server = fork { bloody.keep_server(home) }
+        let events = fork { bloody.keep_events(queue, home, folder) }
+        let door = fork { bloody.gateway.keep_events_door(home) }
         let work = fork { bloody.work(queue, home) }
         let four = fork { bloody.look_up(looks, home) }
         let porch = fork { bloody.gateway.keep_porch(home, folder, queue, looks) }
@@ -753,6 +761,8 @@ priv fn run() -> u8
         goals.join_ok()
         alerts.join_ok()
         server.join_ok()
+        events.join_ok()
+        door.join_ok()
     }
     std.sync.Channel.release(move queue)
     std.sync.Channel.release(move looks)

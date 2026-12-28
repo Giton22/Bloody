@@ -45,12 +45,13 @@ pub fn touch(mut s: State) needs { bloody.Board } {
     if up_to_date { s.touches = bloody.Board.touches() }
 }
 
-priv fn drop_forms(mut s: State) { s.soul = .None; s.skill = .None; s.share = .None; s.source = .None; s.gallery = .None; s.rewind = 0; s.note = .None; s.aim = .None; s.job = .None; s.new_rule = .None; s.renames = ""; s.sought = "" }
+priv fn drop_forms(mut s: State) { s.soul = .None; s.skill = .None; s.share = .None; s.source = .None; s.gallery = .None; s.rewind = 0; s.note = .None; s.aim = .None; s.job = .None; s.new_rule = .None; s.renames = ""; s.sought = ""; s.events.open = false; s.events.rule = .None }
 
 priv const SHOWN: u64 = 30
 
 /// Reads the open session again.
 pub fn load_session(mut s: State) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
+    s.event = bloody.event_in(s.home, s.session)
     if s.session.is_empty() { s.tries = ""; s.turns = []; s.cheap = .None; s.before = 0; s.changes = []; s.show_changes = false; return }
     let file = bloody.session_stamp(s.own(), s.session)
     let entries = bloody.load_entries(s.own(), s.session) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not read $path."); return } }
@@ -141,13 +142,14 @@ priv fn free_words(mut s: State) {
 }
 
 /// Reads what the page of the open bot shows.
-pub fn load_bot_page(mut s: State) needs { std.sys.Fs, bloody.Board } {
+pub fn load_bot_page(mut s: State) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
     s.notes = bloody.list_notes(s.own(), .Own) ?? []
     s.rules = bloody.load_rules(s.home) ?? []
     s.jobs = bloody.load_jobs(s.own()) ?? []
     s.payer = bloody.payer_of(s.own())
     s.job_runs = [bloody.last_run(s.own(), job) for job in s.jobs]
     let bot = s.open_bot()
+    s.event_rules = bloody.rule_rows(s.home, bot.id)
     s.hub.state.link = bloody.load_connections(s.home).github
     s.post.boxes = bloody.load_connections(s.home).mail
     load_servers(mut s)
@@ -371,7 +373,7 @@ priv fn leave_job(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Rando
     if s.job is .Some(left) { let why = left.problem.clone(); s.job = .None; complain(mut s, "The job was not saved. $why") } else { tell(mut s, "Job saved") }
 }
 
-priv fn save_soul(mut s: State, text: str) -> bool needs { std.sys.Fs, bloody.Board } {
+priv fn save_soul(mut s: State, text: str) -> bool needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
     try { bloody.save_soul(s.own(), text.trim())? } catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return false } }
     s.soul = .None
     load_bot_page(mut s)
@@ -541,7 +543,7 @@ fn chat_with(mut s: State, id: str, queue: std.sync.Channel<bloody.Turn>, looks:
     go_talk(mut s, bot.id, "", mut cmds)
 }
 
-pub fn pick_folder(mut s: State, path: str, whose: Works) needs { std.sys.Fs, bloody.Board } {
+pub fn pick_folder(mut s: State, path: str, whose: Works) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
     if s.open_bot().itself() is .Some(maker) && (whose == .Here || whose == .Bot && !path.is_empty()) {
         if path == s.started_in { let _ = try std.sys.Fs.make_dir_all(path) }
         let wrong = bloody.agent_folder_problem(s.home, path, maker.runs)
@@ -568,13 +570,13 @@ priv fn change_bot(mut s: State, change: |mut bloody.Bot| -> ()) needs { std.sys
 }
 
 /// Gives a bot a place, or says what it may do there.
-priv fn set_place(mut s: State, bot: str, place: bloody.Place) needs { std.sys.Fs, bloody.Board } {
+priv fn set_place(mut s: State, bot: str, place: bloody.Place) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
     try { bloody.add_place(s.home, bot, place.folder, place.change)? } catch { e => { complain(mut s, e.explain()); return } }
     load_mates(mut s)
     load_bot_page(mut s)
 }
 
-priv fn drop_place(mut s: State, bot: str, folder: str) needs { std.sys.Fs, bloody.Board } {
+priv fn drop_place(mut s: State, bot: str, folder: str) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
     try { bloody.drop_place(s.home, bot, folder)? } catch { e => { complain(mut s, e.explain()); return } }
     load_mates(mut s)
     load_bot_page(mut s)
@@ -729,6 +731,8 @@ priv fn edit(mut s: State, spot: Spot, event: AreaEvent, mut cmds: ui.Cmds<Msg>)
         .Draft => if s.draft is .Some(open) { let draft = open.clone(); let need = draft.soul.take(event, now); s.draft = .Some(move draft); need } else { Need.Nothing },
         .Skill => if s.skill is .Some(open) { let edit = open.clone(); edit.problem = ""; let need = edit.body.take(event, now); s.skill = .Some(move edit); need } else { Need.Nothing },
         .Paste => set_paste(mut s, event, now),
+        .Task => s.events.task.take(event, now),
+        .Reword => if s.events.words is .Some(open) { let words = open.clone(); let need = words.text.take(event, now); s.events.words = .Some(move words); need } else { Need.Nothing },
         .Errand => if s.job is .Some(open) { let job = open.clone(); let need = job.text.take(event, now); s.job = .Some(move job); need } else { Need.Nothing },
     }
     if event is .Point { x, y, clicks, extend } { s.wants.push(.Point { spot, x, y, clicks, extend }) }
@@ -758,6 +762,8 @@ pub fn State.area(s: State, spot: Spot) -> Area {
         .Soul => s.soul.clone() ?? Area {},
         .Draft => if s.draft is .Some(draft) { draft.soul.clone() } else { Area {} },
         .Paste => s.reach.paste.clone(),
+        .Task => s.events.task.clone(),
+        .Reword => if s.events.words is .Some(open) { open.text.clone() } else { Area {} },
         .Errand => if s.job is .Some(job) { job.text.clone() } else { Area {} },
         .Skill => if s.skill is .Some(edit) { edit.body.clone() } else { Area {} },
     }
@@ -770,6 +776,8 @@ pub fn State.with_area(mut s: State, spot: Spot, change: |mut Area| -> ()) {
         .Soul => if s.soul is .Some(open) { let area = open.clone(); change(mut area); s.soul = .Some(move area) },
         .Draft => if s.draft is .Some(open) { let draft = open.clone(); change(mut draft.soul); s.draft = .Some(move draft) },
         .Paste => change(mut s.reach.paste),
+        .Task => change(mut s.events.task),
+        .Reword => if s.events.words is .Some(open) { let words = open.clone(); change(mut words.text); s.events.words = .Some(move words) },
         .Errand => if s.job is .Some(open) { let job = open.clone(); change(mut job.text); s.job = .Some(move job) },
         .Skill => if s.skill is .Some(open) { let edit = open.clone(); change(mut edit.body); s.skill = .Some(move edit) },
     }
@@ -839,6 +847,7 @@ priv fn take_back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.
         .Nothing => {},
         .Left { bot, id } => { let _ = try bloody.return_session(s.home.of(bot), id); load_mates(mut s); go_talk(mut s, bot, id, mut cmds) },
         .Later { session, on, when } => { go_later(mut s, session, on, when); if session == s.session { load_session(mut s) } },
+        .Event(ask) => s.wants.push(.Event(ask)),
         .Payer { id, how } => cmds.send(.TendPlan { id, what: how }),
         .Version(plugin) => cmds.send(.Plug(.Back { id: plugin })),
         .Finish(plugin) => { cmds.send(.GoSettings(.Plugins)); cmds.send(.Plug(.Finish { id: plugin })) },
@@ -929,12 +938,15 @@ priv fn back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.C
     else if s.aim is .Some(_) { s.aim = .None; cmds.focus(composer_id(s)) }
     else if s.new_rule is .Some(_) { s.new_rule = .None }
     else if s.job is .Some(_) { s.job = .None }
+    else if s.page != .Settings && s.events.words is .Some(_) { s.events.words = .None }
+    else if s.on_events() { if s.events.rule is .Some(_) && !s.events.page.rules.is_empty() { cmds.send(.Event(.Shut)) } else { s.events.open = false; load_bot_page(mut s) } }
     else if s.soul is .Some(_) { s.soul = .None }
     else if s.account.change || s.account.another { s.account.change = false; s.account.another = false; s.account.key = ""; s.account.problem = ""; s.account.keys = bloody.key_state(s.home, s.config, s.account.choice) ?? bloody.KeyState {} }
     else if s.page == .Settings && s.tab == .Plugins && !s.seek.open.is_empty() { cmds.send(.Seek(.Close)) }
     else if s.page == .Settings && s.tab == .Plugins && (s.plug.state.page is .Some(_) || !s.plug.state.picks.is_empty()) { cmds.send(.Plug(.Later)) }
     else if s.page == .Settings && s.tab == .Permissions && s.phone.open { cmds.send(.Alert(.Close)) }
     else if s.page == .Settings && s.tab == .Connections && s.post.open { cmds.send(.Post(.Close)) }
+    else if s.page == .Settings && s.tab == .Connections && s.events.door_open { cmds.send(.Event(.Door)) }
     else if s.page == .Settings && s.tab == .Connections && !s.hub.open.is_empty() { cmds.send(.Hub(.Show(s.hub.open.clone()))) }
     else if s.page == .Talk && s.wants_first() && (if s.first is .Some(open) { !open.id.is_empty() } else { false }) { first_back(mut s) }
     else if s.page != .Talk { s.page = .Talk; cmds.focus(composer_id(s)) }
@@ -1031,6 +1043,7 @@ priv fn tick(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
     let touches = bloody.Board.touches()
     if touches != s.touches { s.touches = touches; fresh = true; read_again(mut s); if !s.has_model() { load_plans(mut s) }; load_matters(mut s) }
     mind_plans(mut s, looks)
+    mind_events(mut s)
     if next != s.live {
         let was = s.live.asks.len()
         if words_in(next) != words_in(s.live) { s.wrote_ms = s.now_ms }
@@ -1140,7 +1153,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             if s.tie.busy.is_empty() { s.tie = TieForm { state: bloody.link_state(s.home) } }
             if tab == .Server && s.tie.state.server.is_empty() { cmds.focus(tie_id()) }
             if tab == .Plugins && s.plug.busy.is_empty() { s.plug.busy = "read"; s.wants.push(.Plug(bloody.PluginOrder {})) }
-            if tab == .Connections { s.hub.state.link = bloody.load_connections(s.home).github; s.hub = HubForm { state: s.hub.state.clone(), team: s.hub.team, org: s.hub.org.clone() }; tend_hub(mut s, "check"); s.post = MailForm { boxes: bloody.load_connections(s.home).mail }; if !s.post.boxes.is_empty() { s.wants.push(.Mail { what: "check", address: "", key: "", server: "" }) }; s.wants.push(.Sources { what: "", one: .None }) }
+            if tab == .Connections { s.events = EventsForm { door: bloody.door_state(s.home, bloody.door_port(s.config)) }; s.hub.state.link = bloody.load_connections(s.home).github; s.hub = HubForm { state: s.hub.state.clone(), team: s.hub.team, org: s.hub.org.clone() }; tend_hub(mut s, "check"); s.post = MailForm { boxes: bloody.load_connections(s.home).mail }; if !s.post.boxes.is_empty() { s.wants.push(.Mail { what: "check", address: "", key: "", server: "" }) }; s.wants.push(.Sources { what: "", one: .None }) }
         },
         .GoWaiting => {
             close_menu(mut s)
@@ -1191,9 +1204,11 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
                 if !fits.is_empty() { id = fits[0].id.clone() }
                 cmds.send(.PickModel { whose: .Every, choice: catalog.choice.clone(), id })
             }
+            else if s.on_events() { enter_events(s, mut cmds) }
             else if s.page == .Waiting { if !s.reply_at.is_empty() { let to = s.reply_at.clone(); let _ = send_there(mut s, to, s.reply_of(to), [], "", queue) } }
             else if s.page == .Settings && s.tab == .Connections {
                 if s.reach.paste.focused { cmds.send(.Reach(.Add)) }
+                else if s.events.door_open && !s.events.address.trim().is_empty() { cmds.send(.Event(.Tend("tell"))) }
                 else if !s.just_filled().is_empty() { cmds.send(.Reach(.On(s.just_filled()))) }
                 else if s.post.open && s.post.ready() { cmds.send(.Post(.Connect)) }
                 else if s.hub.open == "token" && !s.hub.token.trim().is_empty() { cmds.send(.Hub(.Tend("token"))) }
@@ -1760,6 +1775,8 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             }
         },
         .Hub(what) => on_hub(mut s, what, sure, mut cmds),
+        .Event(what) => change_events(mut s, what, mut cmds),
+        .GoEvents(bot) => { cmds.send(.EditBot(bot)); cmds.send(.Event(.Go(""))) },
         .Reach(what) => change_reach(mut s, what, sure),
         .GoTools(bot) => { s.reach.whose = bot; cmds.send(.GoSettings(.Connections)) },
         .Post(what) => change_post(mut s, what, sure, mut cmds),

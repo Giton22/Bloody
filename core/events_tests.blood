@@ -1,0 +1,322 @@
+/// Tests of events: what gets in, who may start something, and what a bot can do then.
+namespace bloody
+
+/// GitHub for people who write in mona/pump. With "renamed", lisa is called lisa-b now and a stranger took the old name.
+/// With "breaks", nobody hears whether something arrived, and with "arrived" it did.
+priv layer EventHub(way: str): Runner, Wire {
+    let past: std.sync.Mutex<Vec<Sent>> = std.sync.Mutex.new([])
+    fn sent() -> Vec<Sent> { past.with { s => s.clone() } }
+    fn rename(_who: str) {}
+    fn run(command: std.sys.Command, input: str) -> Ran fails { std.sys.IoError } {
+        past.with { mut s => s.push(Sent { command: command.args.clone(), input: input.clone() }) }
+        let ran = Ran { code: .Some(0), stdout: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new() }
+        if command.program == "sh" { ran.stdout.push_str("signed"); return ran }
+        let path = command.args[command.args.len() - 1].replace("https://api.github.com", "")
+        let posts = command.args.contains("POST")
+        if posts && path.starts_with("/repos/") && one_of(["breaks", "arrived"][..], way) { ran.code = .Some(56); return ran }
+        let text = if path.ends_with("/access_tokens") { hub_answer(201, r#"{"token":"a-pass"}"#) }
+            else if path.ends_with("/lisa/permission") { hub_answer(200, if way == "renamed" { r#"{"permission":"admin","user":{"id":99}}"# } else { r#"{"permission":"write","user":{"id":7}}"# }) }
+            else if path.ends_with("/lisa-b/permission") { hub_answer(200, r#"{"permission":"write","user":{"id":7}}"#) }
+            else if path.ends_with("/permission") { hub_answer(200, r#"{"permission":"read","user":{"id":9}}"#) }
+            else if path == "/user/7" { hub_answer(200, r#"{"login":"lisa-b","id":7}"#) }
+            else if path.ends_with("/files?per_page=100") { hub_answer(200, r#"[{"filename":"a.go","patch":"@@ -1,3 +1,4 @@\n one\n-two\n+zwei\n+drei\n four"}]"#) }
+            else if path.contains("/comments?") { hub_answer(200, if way == "arrived" { r#"[{"user":{"login":"bloody-mona[bot]"},"body":"Looks fine","html_url":"https://github.com/there"}]"# } else { "[]" }) }
+            else if path.contains("/pulls/") && !posts { hub_answer(200, r#"{"number":142,"state":"open","title":"Fix","user":{"login":"lisa","id":7,"type":"User"},"head":{"sha":"abc","repo":{"id":1}},"base":{"repo":{"id":1,"private":false}}}"#) }
+            else if path.contains("/labels/bug") { hub_answer(200, "{}") }
+            else if posts { hub_answer(201, r#"{"html_url":"https://github.com/mona/pump/pull/142#c1"}"#) }
+            else { hub_answer(404, "{}") }
+        ran.stdout.push_str(text)
+        ran
+    }
+}
+
+priv const PUMP: HubRepo = HubRepo { id: 1, name: "mona/pump" }
+
+/// A home with the GitHub bot of mona, a bot called Patch, and one rule.
+priv fn event_home(rule: EventRule) -> Home needs { std.sys.Fs, Vault } fails { std.sys.IoError, BotError } {
+    let home = test_home()
+    home.prepare()?
+    let _ = make_bot(home, Bot { name: "Patch" }, "", 6)?
+    put_key(home, BOT_KEY, "a key")?
+    put_key(home, HOOK_KEY, "hush")?
+    keep_link(home, HubLink { way: "bot", account: "bloody-mona[bot]", bot: HubBot { id: 77, maker: "Iv23", slug: "bloody-mona", owner: "mona", owner_id: 5, installs: [HubInstall { id: 9, account: "mona", account_id: 5, repos: [PUMP.clone()] }] } })?
+    change_events(home) { mut book => book.door = EventDoor { on: true, id: "abcdef", ..EventDoor {} }; book.rules = [EventRule { id: "r1", bot: "patch", repo_id: 1, repo: "mona/pump", task: "Review it.", ..rule.clone() }] }?
+    home
+}
+
+priv fn pull_news(number: u64, sha: str, who: str, id: u64, action: str = "opened", kind: str = "User") -> std.json.Value {
+    std.json.Value.parse("{\"action\":\"$action\",\"installation\":{\"id\":9},\"repository\":{\"id\":1,\"full_name\":\"mona/pump\",\"private\":false},\"sender\":{\"login\":\"$who\",\"id\":$id,\"type\":\"$kind\"},\"pull_request\":{\"number\":$number,\"title\":\"Fix $number\",\"draft\":false,\"head\":{\"sha\":\"$sha\",\"repo\":{\"id\":1}}}}") ?? .Null
+}
+priv fn call_news(text: str, who: str, id: u64) -> std.json.Value {
+    std.json.Value.parse("{\"action\":\"created\",\"installation\":{\"id\":9},\"repository\":{\"id\":1,\"full_name\":\"mona/pump\",\"private\":false},\"sender\":{\"login\":\"$who\",\"id\":$id,\"type\":\"User\"},\"issue\":{\"number\":142,\"title\":\"Fix\",\"pull_request\":{}},\"comment\":{\"id\":55,\"body\":${json_str(text)}}}") ?? .Null
+}
+priv fn states(home: Home) -> str needs { std.sys.Fs } { std.text.join(["${one.number} ${one.state}" for one in load_arrivals(home)], ", ") }
+
+test "the door takes only what GitHub signed" {
+    // The example from GitHub's own page.
+    assert door_sign("It's a Secret to Everybody", std.bytes.of_str("Hello, World!")) == "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17"
+    let plan = DoorPlan { port: 1, id: "abcdef", secret: "hush", installs: [9], repos: [1], folder: "/m" }
+    let body = pull_news(142, "abc", "lisa", 7).encode()
+    let bytes = std.bytes.of_str(body)
+    let good = door_sign("hush", bytes)
+    let (status, name, text) = door_answer(plan, "abcdef", "pull_request", "d-1", good, bytes, 5000)
+    assert status == 202 && name == "00000000005000-d-1.json" && std.json.decode<Posted>(text)?.body == body
+    assert door_answer(plan, "abcdef", "pull_request", "d-1", door_sign("wrong", bytes), bytes, 0).0 == 401
+    assert door_answer(plan, "abcdef", "pull_request", "d-1", "", bytes, 0).0 == 401
+    assert door_answer(plan, "abcdef", "pull_request", "d-1", good, std.bytes.of_str("$body "), 0).0 == 401
+    assert door_answer(plan, "other", "pull_request", "d-1", good, bytes, 0).0 == 404
+    assert door_answer(DoorPlan { secret: "", ..plan.clone() }, "abcdef", "pull_request", "d-1", door_sign("", bytes), bytes, 0).0 == 401
+    // A name that leads out of the folder.
+    assert door_answer(plan, "abcdef", "pull_request", "../x", good, bytes, 0).0 == 400
+    // Another repository, another account, and something that nobody waits for.
+    assert door_answer(DoorPlan { repos: [2], ..plan.clone() }, "abcdef", "pull_request", "d-1", good, bytes, 0).1.is_empty()
+    assert door_answer(DoorPlan { installs: [8], ..plan.clone() }, "abcdef", "pull_request", "d-1", good, bytes, 0).1.is_empty()
+    assert door_answer(plan, "abcdef", "star", "d-1", good, bytes, 0) == (202, "", "")
+}
+
+test "the door is closed without a GitHub bot, and an address has to be one that GitHub can reach" {
+    provide { std.sys.MemFs, Vault.File } {
+        let home = event_home(EventRule {})?
+        assert door_plan(home, 7718, false) is .Some(plan) && plan.secret == "hush" && plan.repos == [1] && plan.folder == "/home/bloody/arrivals"
+        change_events(home) { mut book => book.door.on = false }?
+        assert door_plan(home, 7718, false) is .None
+        assert door_address("pc.tail.ts.net:8443/")? == "https://pc.tail.ts.net:8443" && door_address("https://e.example.com/x/hooks/github/abc")? == "https://e.example.com/x"
+        for bad in ["http://a.example.com", "localhost:7718", "192.168.1.5", "https://pc.local", "a b.com", "https://"] { let got: Option<str> = try door_address(bad); assert got is .None }
+    }
+}
+
+test "the same delivery counts once, and a newer push takes the place of the older one" {
+    provide { std.sys.MemFs, Vault.File } {
+        let home = event_home(EventRule { kind: "updated" })?
+        note_news(home, "pull_request", "d-1", pull_news(142, "abc", "lisa", 7), 1)?
+        note_news(home, "pull_request", "d-1", pull_news(142, "abc", "lisa", 7), 2)?
+        assert states(home) == "142 new"
+        note_news(home, "pull_request", "d-2", pull_news(143, "abc", "lisa", 7), 3)?
+        note_news(home, "pull_request", "d-3", pull_news(142, "def", "lisa", 7, "synchronize"), 4)?
+        assert states(home) == "142 replaced, 143 new, 142 new"
+        // Nothing has to be read any more.
+        note_news(home, "pull_request", "d-4", pull_news(143, "abc", "lisa", 7, "closed"), 5)?
+        assert states(home) == "142 replaced, 143 closed, 142 new"
+        switch_event_rule(home, "r1", false)?
+        note_news(home, "pull_request", "d-5", pull_news(144, "abc", "lisa", 7), 6)?
+        assert states(home) == "142 replaced, 143 closed, 142 left"
+    }
+}
+
+test "a call is a call only where somebody writes it themselves" {
+    assert call_in("@bloody-mona look at this", "bloody-mona") == .Some("look at this") && call_in("Hey @Bloody-Mona[bot] Patch, why?", "bloody-mona") is .Some(_)
+    for text in ["> @bloody-mona look", "`@bloody-mona look`", "```\n@bloody-mona look\n```", "    @bloody-mona look", "<!-- @bloody-mona look -->", "@bloody-monalisa look", "me@bloody-mona", "github.com/@bloody-mona/x"] { assert call_in(text, "bloody-mona") is .None }
+    assert bot_called("Patch, why?", [("patch", "Patch"), ("scout", "Scout")]) == "patch" && bot_called("Patches fail", [("patch", "Patch"), ("scout", "Scout")]) == "" && bot_called("why?", [("patch", "Patch")]) == "patch"
+    provide { std.sys.MemFs, Vault.File } {
+        let home = event_home(EventRule { kind: "call" })?
+        note_news(home, "issue_comment", "d-1", call_news("Nice work", "lisa", 7), 1)?
+        assert load_arrivals(home).is_empty()
+        note_news(home, "issue_comment", "d-2", call_news("@bloody-mona why?", "lisa", 7), 1)?
+        let one = load_arrivals(home)[0].clone()
+        assert one.said == "why?" && one.comment == 55 && one.words().contains("lisa wrote:\n> why?") && one.words().starts_with("Review it.")
+    }
+}
+
+/// What GitHub and the rule make of somebody.
+priv fn weighed(home: Home, who: str, id: u64, kind: str = "User") -> HubEvent needs { std.sys.Fs, std.sys.Clock, Front, Runner, Vault } fails { std.sys.IoError, HubTrouble } {
+    note_news(home, "pull_request", "d-$who", pull_news(142, "abc", who, id, "opened", kind), 1)?
+    let all = load_arrivals(home)
+    weigh_arrival(home, event_hub(home, "patch"), all[all.len() - 1])?
+}
+
+test "only people who can write start it, whatever they are called today" {
+    provide { std.sys.MemFs, Vault.File, std.sys.Clock.Fixed, std.sys.Random.Fixed, PassFront } {
+        provide { EventHub("") } {
+            let home = event_home(EventRule {})?
+            assert weighed(home, "lisa", 7)?.state == "waits"
+            // The owner of the bot needs nobody's word.
+            assert weighed(home, "mona", 5)?.state == "waits"
+            let stranger = weighed(home, "stranger", 9)?
+            assert stranger.state == "asks" && stranger.why == "Not somebody who can write to pump, so it waits for you" && stranger.question() == ("A stranger opened #142 Fix", "Review it")
+            assert weighed(home, "robot[bot]", 12, "Bot")?.state == "ignored"
+        }
+        provide { std.sys.MemFs, EventHub("renamed") } {
+            // The one with the old name can write, but is not lisa.
+            let home = event_home(EventRule {})?
+            let lisa = weighed(home, "lisa", 7)?
+            assert lisa.writes && lisa.state == "waits"
+            assert Wire.sent().any({ one => one.command[one.command.len() - 1].ends_with("/user/7") })
+        }
+    }
+}
+
+test "a plan pays only for people who can write, and only with the word of the person" {
+    let one = HubEvent { repo: "mona/pump", number: 12, who: HubPerson { id: 7, name: "lisa" }, writes: true, rule: EventRule { plans: ["claude"], who: "write", kind: "opened" } }
+    let (claude, codex) = (find_maker("claude"), find_maker("chatgpt"))
+    assert fate_of(one, claude, 0, 0) == .Runs && fate_of(one, codex, 0, 0) is .Asks { .. }
+    let both = HubEvent { rule: EventRule { plans: ["claude", "chatgpt"], ..one.rule.clone() }, ..one.clone() }
+    assert fate_of(both, codex, 0, 0) == .Runs && fate_of(HubEvent { open: true, ..both.clone() }, codex, 0, 0) is .Asks { .. } && fate_of(HubEvent { open: true, ..both.clone() }, claude, 0, 0) == .Runs
+    // "Anyone" never means the plan of the person.
+    let anyone = HubEvent { writes: false, rule: EventRule { who: "anyone", ..both.rule.clone() }, ..both.clone() }
+    assert fate_of(anyone, claude, 0, 0) is .Asks { .. } && fate_of(anyone, .None, 0, 0) == .Runs
+    // Changes from the repository of somebody else, and too many in a day.
+    assert fate_of(HubEvent { fork: true, ..one.clone() }, claude, 0, 0) is .Asks { .. } && fate_of(one, claude, 10, 0) is .Held { .. } && fate_of(one, claude, 5, 5) is .Held { .. } && fate_of(HubEvent { mine: true, ..one.clone() }, claude, 9, 9) == .Runs
+    let call = HubEvent { writes: false, rule: EventRule { kind: "call", ..one.rule.clone() }, ..one.clone() }
+    assert fate_of(call, claude, 0, 0) == .Ignored { why: "lisa may not start this" }
+}
+
+/// The desk of a session that an event began.
+priv fn event_place(home: Home, posts: bool = false) -> Desk needs { std.sys.Fs, Vault } fails { std.sys.IoError } {
+    let one = HubEvent { id: "e1", rule: load_events(home).rules[0].clone(), repo: "mona/pump", number: 142, pull: true, sha: "abc", writes: true, who: HubPerson { id: 7, name: "lisa" }, state: "runs" }
+    one.rule.posts = posts
+    change_arrivals(home) { mut all => all = [one.clone()] }?
+    Desk { home: home.of("patch"), workspace: "/work", mode: "auto", session: "s-1", hub: event_hub(home, "patch"), terms: Terms { event: one.scope() } }
+}
+priv fn writes_on(desk: Desk, input: str) -> str needs { std.sys.Fs, std.sys.Clock, Front, Runner } {
+    let value = try { event_write(desk, std.json.decode<EventWrite>(input) catch { std.json.Bad { .. } => fail Refused { why: "bad" } })? } catch { Refused { why } => .Str(why.clone()) }
+    value.encode()
+}
+
+test "a bot that an event began reads one repository and does nothing else" {
+    provide { std.sys.MemFs, Vault.File, std.sys.Clock.Fixed, std.sys.Process.Test, NoFront } {
+        let desk = event_place(event_home(EventRule {})?)?
+        assert [tool.name.clone() for tool in event_tools(desk)] == ["github_read", "github_write"]
+        for (name, input) in [("run_command", r#"{"command":"ls"}"#), ("fetch_page", r#"{"url":"https://example.com"}"#), ("github_search", r#"{"kind":"code","query":"x"}"#), ("github_read", r#"{"what":"mona/secret"}"#), ("read_file", r#"{"path":"/etc/passwd"}"#), ("remember", "{}")] {
+            let got: Result<Option<std.json.Value>, Refused> = try event_step(desk, genai.ToolCall { id: "c", name: name.clone(), arguments: input.clone() })
+            assert got is .Err(_)
+        }
+        let same: Result<Option<std.json.Value>, Refused> = try event_step(desk, genai.ToolCall { id: "c", name: "github_read", arguments: r#"{"what":"mona/pump#142"}"# })
+        assert same is .Ok(.None)
+        // For several at once there is nothing to write on.
+        assert event_tools(Desk { terms: Terms { event: EventScope { id: "e", repo: "mona/pump", many: [1, 2] } }, ..desk.clone() }).len() == 1
+    }
+}
+
+test "what a bot writes calls nobody, orders nothing, and waits for the person" {
+    provide { std.sys.MemFs, Vault.File, std.sys.Clock.Fixed, std.sys.Random.Fixed, PassFront, EventHub("") } {
+        let home = event_home(EventRule {})?
+        let desk = event_place(home)?
+        assert writes_on(desk, r#"{"action":"comment","text":"cc @octo/everyone"}"#).contains("would call somebody") && writes_on(desk, r#"{"action":"comment","text":"/merge"}"#).contains("order to another program")
+        assert writes_on(desk, r#"{"action":"approve","text":"x"}"#).contains("only write a comment")
+        assert writes_on(desk, r#"{"action":"review","text":"x","notes":[{"path":"a.go","line":9,"text":"y"}]}"#).contains("a.go line 9")
+        assert writes_on(desk, r#"{"action":"review","text":"@lisa see `@param`","notes":[{"path":"a.go","line":3,"text":"y"}]}"#).contains("Kept as a draft")
+        assert !Wire.sent().any({ one => one.command.contains("POST") && one.command[one.command.len() - 1].contains("/repos/") })
+        let _ = event_over(home, Turn { bot: "patch", session: "s-1", text: "", workspace: "", event: .Some(EventTurn { id: "e1", label: "", cause: .Person }) }, "done", "", Halt {}, false)
+        assert find_arrival(home, "e1") is .Some(one) && one.state == "draft" && one.posts.len() == 1
+        assert post_waiting(home, "e1") == "" && (find_arrival(home, "e1") ?? HubEvent {}).state == "posted"
+        let last = Wire.sent()[Wire.sent().len() - 1].clone()
+        assert last.command[last.command.len() - 1].ends_with("/repos/mona/pump/pulls/142/reviews") && last.input.contains(r#"\"event\":\"COMMENT\""#)
+        // Once more does nothing.
+        let before = Wire.sent().len()
+        assert post_waiting(home, "e1") == "" && Wire.sent().len() == before
+    }
+}
+
+test "a bot that posts by itself stops after ten in an hour" {
+    provide { std.sys.MemFs, Vault.File, std.sys.Clock.Fixed, std.sys.Random.Fixed, PassFront, EventHub("") } {
+        let home = event_home(EventRule {})?
+        let desk = event_place(home, true)?
+        assert desk.terms.event.posts && writes_on(desk, r#"{"action":"comment","text":"Looks fine"}"#).contains("Posted: https://github.com/mona/pump/pull/142#c1")
+        assert writes_on(desk, r#"{"action":"label","label":"bug"}"#).contains("only add these labels")
+        change_arrivals(home) { mut all => for i in 0..9 { all.push(HubEvent { id: "o$i", state: "posted", posts: [HubPost { action: "comment", state: "posted", by_itself: true, at_ms: 1 }] }) } }?
+        assert writes_on(desk, r#"{"action":"comment","text":"More"}"#).contains("Kept as a draft, because so much was posted")
+        // A stranger whom the person let in once still posts nothing by themselves.
+        assert !HubEvent { rule: EventRule { posts: true }, tapped: true }.scope().posts
+    }
+}
+
+test "nobody posts twice when the connection broke" {
+    provide { std.sys.MemFs, Vault.File, std.sys.Clock.Fixed, std.sys.Random.Fixed, PassFront } {
+        let home = event_home(EventRule {})?
+        let desk = event_place(home)?
+        provide { EventHub("breaks") } {
+            let _ = writes_on(desk, r#"{"action":"comment","text":"Looks fine"}"#)
+            change_arrival(home, "e1") { mut one => one.state = "draft" }?
+            assert post_waiting(home, "e1").contains("nobody knows") && (find_arrival(home, "e1") ?? HubEvent {}).posts[0].state == "unclear"
+        }
+        // It is there after all, so a second yes only finds it.
+        provide { EventHub("arrived") } {
+            assert post_waiting(home, "e1") == "" && (find_arrival(home, "e1") ?? HubEvent {}).state == "posted"
+            assert !Wire.sent().any({ one => one.command.contains("POST") && one.command[one.command.len() - 1].contains("/comments") })
+        }
+    }
+}
+
+test "thirty at once run one after another, and no more than the person allowed" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, Vault.File, std.sys.Clock.Fixed, std.sys.Random.Fixed, PassFront, EventHub(""), Board.Memory } {
+        let home = event_home(EventRule { a_day: 4 })?
+        for i in 1..=30 { note_news(home, "pull_request", "d-$i", pull_news(i, "abc", "mona", 5), i.to_i64())? }
+        assert weigh_new(home)
+        let queue = std.sync.Channel.new<Turn>(64)
+        let ran = 0u64
+        for _ in 0..40 {
+            if !start_next(queue, home, "/work") { break }
+            let on = [one.clone() for one in load_arrivals(home) if one.state == "runs"]
+            if on.is_empty() { continue }
+            assert on.len() == 1
+            // Nothing else begins beside it.
+            assert !start_next(queue, home, "/work")
+            ran += 1
+            let _ = event_over(home, Turn { bot: "patch", session: on[0].session.clone(), text: "", workspace: "", event: .Some(EventTurn { id: on[0].id.clone(), label: "", cause: .Person }) }, "done", "", Halt {}, true)
+            let _ = Board.finish(on[0].session, "", true, 0)
+        }
+        std.sync.Channel.release(move queue)
+        assert ran == 4
+        sum_up_events(home, "r1", "sum", 99)?
+        let all = load_arrivals(home)
+        assert all[all.len() - 1].many.len() == 26 && all[all.len() - 1].scope().number == 0
+    }
+}
+
+test "a run that was cut goes on later, and one without a plan waits for it" {
+    provide { std.sys.MemFs, Vault.File, std.sys.Clock.Fixed } {
+        let home = event_home(EventRule {})?
+        let turn = Turn { bot: "patch", session: "s-1", text: "", workspace: "", event: .Some(EventTurn { id: "e1", label: "", cause: .Person }) }
+        let _ = event_place(home)?
+        assert event_over(home, turn, "cut", "", Halt {}, false) && (find_arrival(home, "e1") ?? HubEvent {}).state == "waits"
+        let _ = event_place(home)?
+        assert event_over(home, turn, "failed", "x", Halt { kind: "limit", back_ms: 7200000 }, false)
+        let one = find_arrival(home, "e1") ?? HubEvent {}
+        assert one.state == "waits" && one.after_ms == 7200000 && one.why == "Your plan is used up"
+        let _ = event_place(home)?
+        assert !event_over(home, turn, "failed", "No answer", Halt {}, false) && (find_arrival(home, "e1") ?? HubEvent {}).why == "No answer"
+    }
+}
+
+test "what was left alone comes back as it was" {
+    provide { std.sys.MemFs, Vault.File, std.sys.Clock.Fixed } {
+        let home = event_home(EventRule {})?
+        let _ = event_place(home)?
+        change_arrival(home, "e1") { mut one => one.state = "asks"; one.why = "Not somebody who can write" }?
+        leave_event(home, "e1")?
+        assert states(home) == "142 left"
+        undo_leave(home, "e1")?
+        assert states(home) == "142 asks" && load_arrivals(home)[0].why == "Not somebody who can write"
+        // Nobody knows whether this one was posted, and that stays so.
+        change_arrival(home, "e1") { mut one => one.state = "draft"; one.posts = [HubPost { action: "comment", text: "a", state: "unclear" }, HubPost { action: "comment", text: "b", state: "posted" }] }?
+        leave_event(home, "e1")?
+        undo_leave(home, "e1")?
+        let one = load_arrivals(home)[0]
+        assert one.state == "draft" && one.posts[0].state == "unclear" && one.posts[1].state == "posted"
+    }
+}
+
+test "many that wait make one card, and leave together" {
+    provide { std.sys.MemFs, Vault.File, std.sys.Clock.Fixed } {
+        let home = event_home(EventRule {})?
+        let one = HubEvent { rule: load_events(home).rules[0].clone(), repo: "mona/pump", pull: true, state: "asks", why: "Not somebody who can write" }
+        change_arrivals(home) { mut all => all = [HubEvent { id: "e$i", number: i, ..one.clone() } for i in 1..=5] }?
+        let cards = event_matters(home, list_bots(home))
+        assert cards.len() == 1 && cards[0].title == "5 wait for you in pump"
+        leave_event(home, "e1")?
+        leave_crowd(home, "r1", "asks", 50)?
+        assert event_matters(home, list_bots(home)).is_empty()
+        // Only those that left together come back.
+        undo_crowd(home, "r1")?
+        assert states(home) == "1 left, 2 asks, 3 asks, 4 asks, 5 asks" && load_arrivals(home)[1].why == "Not somebody who can write"
+    }
+}
+
+test "two rules for the same thing do not stand there twice" {
+    provide { std.sys.MemFs, Vault.File, std.sys.Clock.Fixed } {
+        let home = event_home(EventRule {})?
+        let one = HubEvent { rule: load_events(home).rules[0].clone(), repo: "mona/pump", pull: true, state: "ignored", why: "lisa may not start this" }
+        change_arrivals(home) { mut all => all = [HubEvent { id: "a", delivery: "1", number: 1, ..one.clone() }, HubEvent { id: "b", delivery: "1", number: 1, ..one.clone() }, HubEvent { id: "c", delivery: "2", number: 2, ..one.clone() }, HubEvent { id: "d", delivery: "2", number: 2, state: "quiet", ..one.clone() }] }?
+        assert [row.id.clone() for row in events_page(home, EventRule { bot: "patch" }, "").last] == ["d", "b"]
+    }
+}

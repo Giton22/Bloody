@@ -1,0 +1,422 @@
+/// Moves events along: takes in what GitHub sent, asks GitHub who it was, starts one run after another, and fetches once
+/// what came while Bloody was away. It never asks GitHub over and over whether something happened.
+namespace bloody
+
+/// GitHub keeps for three days what it sent.
+priv const KEPT_BY_HUB: i64 = 259200000
+/// What GitHub said about somebody counts for this long.
+priv const RIGHTS_LAST: i64 = 600000
+/// Every few hours Bloody looks once whether something got lost on the way.
+priv const LOOK_AGAIN: i64 = 21600000
+
+/// Keeps passes while the line runs. There is nobody to ask here.
+priv layer LineFront: Front needs { Vault } {
+    let passes: std.sync.Mutex<Map<str, (str, i64)>> = std.sync.Mutex.new(Map.new())
+    fn approve(_question: Question) -> Verdict { Verdict { allow: false } }
+    fn pass(mark: str, now_ms: i64) -> str { let kept: Option<(str, i64)> = passes.with { all => all.lookup(mark) }; if kept is .Some((pass, until)) { if until > now_ms { pass.clone() } else { "" } } else { "" } }
+    fn keep_pass(mark: str, pass: str, until_ms: i64) { passes.with { mut all => all.insert(mark.clone(), (pass.clone(), until_ms)) } }
+    fn sign_out(pem: str, text: str) -> Option<Vec<u8>> { Vault.sign(pem, text) ?? .None }
+}
+
+// ---------- Taking it in
+
+/// What the door wrote down for one delivery. The body is as GitHub sent it.
+@derive(std.Json, Eq)
+pub struct Posted { pub event: str = "", pub delivery: str = "", pub at_ms: i64 = 0, pub body: str = "" }
+
+/// Makes arrivals of one event, one for each rule that waits for it. The same delivery counts once.
+priv fn note_news(root: Home, event: str, delivery: str, said: std.json.Value, at_ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(news) = read_news(event, said) else { return }
+    let link = load_connections(root).github
+    let install = [one.clone() for one in link.bot.installs if one.id == news.install && !one.paused]
+    if link.way != "bot" || !install.any({ one => one.all || one.repos.any({ repo => repo.id == news.repo_id }) }) { return }
+    if news.closed {
+        change_arrivals(root) { mut all => for i in 0..all.len() { if all[i].repo == news.repo && all[i].number == news.number && one_of(["new", "waits", "asks", "held"][..], all[i].state) && all[i].rule.kind != "call" { all[i].state = "closed"; all[i].why = "It was closed before its turn" } } }?
+        if news.kinds.is_empty() { return }
+    }
+    let rules = [rule.clone() for rule in load_events(root).rules if rule.waits_for(news)]
+    if rules.is_empty() { return }
+    let words = ""
+    let named = ""
+    let calls = news.kinds.contains("call")
+    if calls {
+        // What programs write calls nobody, and neither does the bot itself.
+        if news.program { return }
+        let .Some(text) = call_in(news.text, link.bot.slug) else { return }
+        words = clip(text, 4000)
+        named = bot_called(words, [(rule.bot.clone(), (load_bot(root.of(rule.bot)) ?? Bot {}).name.clone()) for rule in rules])
+    }
+    change_arrivals(root) { mut all =>
+        for rule in rules {
+            if calls && !named.is_empty() && rule.bot != named { continue }
+            if all.any({ old => old.rule.id == rule.id && old.delivery == delivery }) { continue }
+            // Several checks fail for the same commit, and one look is enough.
+            if rule.kind == "checks" && all.any({ old => old.rule.id == rule.id && old.number == news.number && old.sha == news.sha }) { continue }
+            let next = HubEvent {
+                id: hash_key("${rule.id} $delivery")[0..20].clone(), delivery: delivery.clone(), rule: rule.clone(), repo: news.repo.clone(), open: news.open, number: news.number, pull: news.pull, title: news.title.clone()
+                sha: news.sha.clone(), fork: news.fork, who: if news.ask_author { HubPerson {} } else { news.who.clone() }, program: news.program && !news.ask_author, mine: !news.ask_author && !link.bot.org && news.who.id == link.bot.owner_id
+                said: words.clone(), comment: news.comment, line: news.line, at_ms
+            }
+            if calls && named.is_empty() { next.state = "ignored"; next.why = "${next.who.name} named none of your bots" }
+            // A newer commit takes the place of the one that waits, and of what the bot wrote about the old one.
+            if !calls && rule.kind != "label" { for i in 0..all.len() { if all[i].rule.id == rule.id && all[i].number == news.number && one_of(["new", "waits", "asks", "draft"][..], all[i].state) { all[i].state = "replaced" } } }
+            all.push(next)
+        }
+    }?
+}
+
+/// Takes in what the door put into its folder.
+priv fn take_posted(root: Home) -> bool needs { std.sys.Fs, std.sys.Clock, Runner, Vault, Front } {
+    let folder = root.mailroom()
+    let files = [file.name.clone() for file in std.sys.Fs.list(folder) ?? [] if file.name.ends_with(".json")]
+    if files.is_empty() { return false }
+    files.sort()
+    for name in files {
+        let text = read_or_empty("$folder/$name") ?? ""
+        if (try std.json.decode<Posted>(text)) is .Ok(one) {
+            // Bloody only tried its own address. GitHub still has to find it.
+            if one.event == DOOR_CHECK { let _ = try std.sys.Fs.remove("$folder/$name"); continue }
+            let said = std.json.Value.parse(one.body) ?? .Null
+            if one.event.starts_with("installation") { refresh_installs(root, one.at_ms) }
+            // What cannot be written down stays in the folder.
+            if (try note_news(root, one.event, one.delivery, said, one.at_ms)) is .Err(_) { return true }
+            let _ = try change_events(root) { mut book => book.door.heard_ms = std.num.max(book.door.heard_ms, one.at_ms); book.door.problem = "" }
+        }
+        let _ = try std.sys.Fs.remove("$folder/$name")
+    }
+    true
+}
+
+/// The person chose other repositories on GitHub.
+priv fn refresh_installs(root: Home, now_ms: i64) needs { std.sys.Fs, Runner, Vault } {
+    let link = load_connections(root).github
+    if link.way != "bot" { return }
+    link.bot = look_at_bot(root, link.bot, now_ms) catch { HubTrouble { .. } => return }
+    link.account = link.bot.account()
+    let _ = try keep_link(root, link)
+}
+
+// ---------- Who it was
+
+/// Whether this person may write there now. GitHub says it by name, so the number has to fit too: a name can be somebody else's by now.
+priv fn writes_there(root: Home, hub: Hub, repo: str, who: HubPerson) -> bool needs { std.sys.Clock, Front, Runner } fails { HubTrouble } {
+    let names: Vec<str> = [who.name.clone()]
+    let at = 0u64
+    while at < names.len() {
+        if !valid_owner(names[at]) { return false }
+        let reply = send_as(root, hub, HubCall { path: "/repos/$repo/collaborators/${escaped(names[at])}/permission" })?
+        let said = std.json.Value.parse(reply.body) ?? .Null
+        if reply.status == 200 && count_at(said, "user.id") == who.id { return one_of(["admin", "write"][..], word_at(said, "permission")) }
+        if reply.status != 200 && reply.status != 404 { fail reply_trouble(reply, std.sys.Clock.wall().ns / 1000000) }
+        if at == 1 { return false }
+        let now = send_as(root, hub, HubCall { path: "/user/${who.id}" })?
+        if now.status != 200 { return false }
+        let name = word_at(std.json.Value.parse(now.body) ?? .Null, "login")
+        if name == names[0] { return false }
+        names.push(name)
+        at += 1
+    }
+    false
+}
+
+/// Asks GitHub what the arrival is about and who it was, and decides what becomes of it.
+priv fn weigh_arrival(root: Home, hub: Hub, was: HubEvent) -> HubEvent needs { std.sys.Fs, std.sys.Clock, Front, Runner } fails { HubTrouble } {
+    let one = was.clone()
+    let now_ms = std.sys.Clock.wall().ns / 1000000
+    if one.program { one.state = "ignored"; one.why = "Programs start nothing here"; return one }
+    if one.pull || one.rule.kind == "checks" {
+        let reply = send_as(root, hub, HubCall { path: "/repos/${one.repo}/pulls/${one.number}" })?
+        if reply.status == 404 { one.state = "closed"; one.why = "It is not there any more"; return one }
+        if reply.status != 200 { fail reply_trouble(reply, now_ms) }
+        let said = std.json.Value.parse(reply.body) ?? .Null
+        one.pull = true
+        one.title = one_line(word_at(said, "title"), 200)
+        one.fork = deep(said, "head.repo.id").as_u64() != deep(said, "base.repo.id").as_u64()
+        if one.rule.kind == "checks" {
+            if word_at(said, "head.sha") != one.sha { one.state = "closed"; one.why = "There are newer changes already"; return one }
+            one.who = person_at(said, "user")
+            one.program = word_at(said, "user.type") != "User"
+            let bot = load_connections(root).github.bot
+            one.mine = !bot.org && one.who.id == bot.owner_id
+            if one.program { one.state = "ignored"; one.why = "A program opened it"; return one }
+            if one.fork { one.state = "ignored"; one.why = "The changes come from a copy"; return one }
+        }
+        one.sha = word_at(said, "head.sha")
+        if word_at(said, "state") == "closed" && one.rule.kind != "call" { one.state = "closed"; one.why = "It was closed before its turn"; return one }
+    }
+    one.writes = one.mine || writes_there(root, hub, one.repo, one.who)?
+    one.asked_ms = now_ms
+    let (today_, theirs) = started_today(load_arrivals(root), one, today())
+    settled(root, one, today_, theirs)
+}
+
+/// The arrival with what becomes of it now.
+priv fn settled(root: Home, was: HubEvent, every: u64, theirs: u64) -> HubEvent needs { std.sys.Fs } {
+    let one = was.clone()
+    match fate_of(one, payer_for(root, one.rule), every, theirs) {
+        .Runs => { one.state = "waits"; one.why = "" },
+        .Asks { why } => { one.state = "asks"; one.why = why.clone() },
+        .Ignored { why } => { one.state = "ignored"; one.why = why.clone() },
+        .Held { why } => { one.state = "held"; one.why = why.clone() },
+    }
+    one
+}
+
+/// How often the rule of an arrival ran by itself on this day, for everybody and for the one who started this.
+priv fn started_today(all: Vec<HubEvent>, one: HubEvent, day: str) -> (u64, u64) {
+    let (every, theirs) = (0u64, 0u64)
+    for other in all { if other.id != one.id && other.rule.id == one.rule.id && other.day == day && !other.tapped && !other.trial { every += 1; if other.who.id == one.who.id { theirs += 1 } } }
+    (every, theirs)
+}
+
+/// Shows whoever called that the bot has seen it.
+priv fn show_seen(root: Home, hub: Hub, one: HubEvent) needs { std.sys.Clock, Front, Runner } {
+    if one.rule.kind != "call" || one.comment == 0 { return }
+    let _ = try send_as(root, hub, HubCall { method: "POST", path: "/repos/${one.repo}/${if one.line { "pulls" } else { "issues" }}/comments/${one.comment}/reactions", body: "{\"content\":\"eyes\"}" })
+}
+
+// ---------- The line
+
+/// Decides about everything that is new. What GitHub cannot say now is asked again later.
+priv fn weigh_new(root: Home) -> bool needs { std.sys.Fs, std.sys.Clock, Front, Runner, Vault, Board } {
+    let now_ms = std.sys.Clock.wall().ns / 1000000
+    let changed = false
+    for one in load_arrivals(root) {
+        if one.state != "new" || one.after_ms > now_ms { continue }
+        let hub = event_hub(root, one.rule.bot)
+        let next = if hub.way != "bot" { HubEvent { state: "ignored", why: "GitHub is not connected any more", ..one.clone() } } else {
+            weigh_arrival(root, hub, one) catch { HubTrouble { why, out } => if one.tries >= 8 || out { HubEvent { state: "asks", why: "$why, so nobody knows who this is", tries: 0, ..one.clone() } } else { HubEvent { tries: one.tries + 1, after_ms: now_ms + 15000 * (one.tries.to_i64() + 1) * (one.tries.to_i64() + 1), why, ..one.clone() } } }
+        }
+        if next.state != "new" { next.tries = 0; next.after_ms = 0 }
+        let _ = try change_arrival(root, one.id) { mut now => if now.state == "new" { now = next.clone() } }
+        if next.state == "waits" { show_seen(root, hub, next) }
+        if next.state == "asks" { Board.tell(one.rule.bot, event_mark(one.id), "asks", "${next.question().0}. ${next.question().1}?", true, false, now_ms) }
+        changed = true
+    }
+    changed
+}
+
+/// What a bot reads as its task: the words of the person, and as a quote what somebody asked for.
+fn HubEvent.words(one: HubEvent) -> str {
+    let task = one.rule.task.trim()
+    if !one.many.is_empty() { return "$task\n\nThese came at once, so look at all of them and sum them up in one answer: ${std.text.join(["${one.repo}#$n" for n in one.many], ", ")}" }
+    if one.said.is_empty() { task } else { "$task\n\n${one.who.name} wrote:\n${std.text.join(["> $line" for line in one.said.split("\n")], "\n")}" }
+}
+
+fn HubEvent.scope(one: HubEvent) -> EventScope {
+    EventScope { id: one.id.clone(), repo: one.repo.clone(), number: if one.many.is_empty() { one.number } else { 0 }, pull: one.pull, sha: one.sha.clone(), posts: one.rule.posts && !one.trial && (one.writes || one.mine), labels: one.rule.labels.clone(), many: one.many.clone(), caller: if one.said.is_empty() { "" } else { one.who.name.clone() } }
+}
+
+/// Starts the next one, if nothing runs. True if something changed.
+priv fn start_next(queue: std.sync.Channel<Turn>, root: Home, workspace: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Board, Front, Runner, Vault } {
+    if paused_since(root) != 0 { return false }
+    let now_ms = std.sys.Clock.wall().ns / 1000000
+    let all = load_arrivals(root)
+    for one in all {
+        if one.state != "runs" { continue }
+        if Board.view(one.session).busy || now_ms - one.began_ms < 5000 { return false }
+        // It ended without a word, for example when Bloody closed in the middle of it.
+        let _ = event_over(root, Turn { session: one.session.clone(), text: "", workspace: "", event: .Some(EventTurn { id: one.id.clone(), label: "", cause: .Nobody }) }, "cut", "", Halt {}, false)
+        drop_ended(root, one.session)
+        return true
+    }
+    for first in all {
+        if first.state != "waits" || first.after_ms > now_ms { continue }
+        let one = first.clone()
+        if !one.trial { for rule in load_events(root).rules { if rule.id == one.rule.id { one.rule = rule.clone() } } }
+        let own = root.of(one.rule.bot)
+        let .Some(bot) = load_bot(own) else { let _ = try change_arrival(root, one.id) { mut now => now.state = "ignored"; now.why = "Its bot is gone" }; return true }
+        let hub = event_hub(root, one.rule.bot)
+        // Somebody may have lost their rights while it waited, and the pull request may be another one by now.
+        if hub.way == "bot" && !one.tapped && one.many.is_empty() && now_ms - one.asked_ms > RIGHTS_LAST {
+            let next = weigh_arrival(root, hub, one) catch { HubTrouble { why, .. } => HubEvent { after_ms: now_ms + 60000, why, ..one.clone() } }
+            let _ = try change_arrival(root, one.id) { mut now => if now.state == "waits" { now = next.clone() } }
+            return true
+        }
+        let (every, theirs) = started_today(all, one, today())
+        // The others that came with it may have used up the day, and the person may have changed the rule.
+        if !one.tapped {
+            let next = settled(root, one, every, theirs)
+            if next.state != "waits" { let _ = try change_arrival(root, one.id) { mut now => if now.state == "waits" { now = next.clone() } }; return true }
+        }
+        let session = if has_session(own, one.session) { one.session.clone() } else { new_session_id() }
+        let again = session == one.session && (load_entries(own, session) ?? []).any({ entry => entry.speaker is .User })
+        let label = if one.many.is_empty() { one.question().0 } else { one.name() }
+        if !has_session(own, session) {
+            let made = try { set_terms(own, session, Terms { no_notes: true, event: one.scope() })?; rename_session(own, session, one.name())? }
+            if made is .Err(_) { return false }
+        }
+        let cause = if one.tapped || one.trial { Cause.Person } else { Cause.Guest { guest: guest_of(one), rule: guest_rule(one), today: every, theirs: if one.mine { 0 } else { theirs } } }
+        let turn = Turn { bot: one.rule.bot.clone(), session: session.clone(), text: one.words(), workspace: work_folder(root, bot, workspace), by_itself: true, again, once: one.rule.model.clone(), event: .Some(EventTurn { id: one.id.clone(), label, cause }) }
+        let kept = try change_arrival(root, one.id) { mut now => now.state = "runs"; now.rule = one.rule.clone(); now.why = ""; now.session = session.clone(); now.day = today(); now.began_ms = now_ms; now.tries += 1 }
+        if kept is .Err(_) { return false }
+        let wrong = send(queue, root, turn)
+        if !wrong.is_empty() { let _ = try change_arrival(root, one.id) { mut now => now.state = "waits"; now.why = wrong.clone(); now.tries = one.tries; now.day = one.day.clone(); now.after_ms = now_ms + 20000 } }
+        return true
+    }
+    false
+}
+
+/// Keeps what came of a run. True if the list of the person has a line of its own for it, or if it goes on later.
+fn event_over(root: Home, turn: Turn, state: str, error: str, halt: Halt, quiet: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(event) = turn.event else { return false }
+    let now_ms = std.sys.Clock.wall().ns / 1000000
+    let own_line = false
+    let rests = 0i64
+    let _ = try change_arrival(root, event.id) { mut one =>
+        if one.state != "runs" { return }
+        let wrote = !one.posts.is_empty()
+        if state == "failed" && halt.kind == "limit" && !wrote {
+            // Nothing is lost. The others that wait would end the same way.
+            rests = if halt.back_ms > now_ms { halt.back_ms } else { now_ms + 1800000 }
+            one.state = "waits"; one.after_ms = rests; one.tries = 0; one.why = "Your plan is used up"; own_line = true
+            return
+        }
+        if state == "cut" && !wrote && one.tries < 3 { one.state = "waits"; own_line = true; return }
+        one.state = match state { "done" => if quiet { "quiet" } else { "done" }, "stopped" => "left", _ => "failed" }
+        one.why = match state { "done" => "", "stopped" => "You stopped it", "cut" => "Bloody closed in the middle of it", _ => error.clone() }
+        if wrote { one.settle() }
+        own_line = one.state == "draft"
+    }
+    if rests > 0 { let _ = try change_arrivals(root) { mut all => for i in 0..all.len() { if all[i].state == "waits" && all[i].rule.bot == turn.bot { all[i].after_ms = std.num.max(all[i].after_ms, rests); all[i].why = "Your plan is used up" } } } }
+    own_line
+}
+
+/// What to call out when a run is over.
+fn event_news(root: Home, turn: Turn, said: str) -> str needs { std.sys.Fs } {
+    let .Some(event) = turn.event else { return said.clone() }
+    let .Some(one) = find_arrival(root, event.id) else { return said.clone() }
+    match one.state { "draft" => "Wrote something for ${one.name()}. Post it?", "posted" => "Posted on ${one.name()}", _ => said.clone() }
+}
+
+/// Starts it, because the person says so. Then it is their own doing, whoever opened it.
+pub fn run_event(root: Home, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    change_arrival(root, id) { mut one => if one_of(["asks", "held", "failed", "left", "ignored", "quiet", "closed"][..], one.state) || one.state == "waits" { one.state = "waits"; one.why = ""; one.tapped = true; one.after_ms = 0; one.tries = 0; one.posts = [] } }?
+}
+
+/// Puts everything that waits for a rule into one run that posts nothing.
+pub fn sum_up_events(root: Home, rule: str, id: str, now_ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    change_arrivals(root) { mut all =>
+        let numbers: Vec<u64> = []
+        let last: Option<HubEvent> = .None
+        for i in 0..all.len() {
+            if all[i].rule.id != rule || !one_of(["waits", "asks", "held"][..], all[i].state) || !all[i].many.is_empty() { continue }
+            if !numbers.contains(all[i].number) { numbers.push(all[i].number) }
+            all[i].state = "replaced"
+            last = .Some(all[i].clone())
+        }
+        if last is .Some(one) { all.push(HubEvent { id: id.clone(), delivery: "sum-$id", state: "waits", why: "", many: numbers, number: 0, title: "", tapped: true, at_ms: now_ms, session: "", posts: [], tries: 0, after_ms: 0, day: "", said: "", ..one.clone() }) }
+    }?
+}
+
+/// Tries a rule with the latest pull request or issue. Nothing is posted.
+priv fn try_with(root: Home, rule: EventRule, id: str) -> str needs { std.sys.Fs, std.sys.Clock, Front, Runner, Vault } {
+    let wrong = rule_problem(root, rule)
+    if !wrong.is_empty() { return wrong }
+    let hub = event_hub(root, rule.bot)
+    let repo = rule.repo.clone()
+    let hidden = false
+    for one in load_connections(root).github.bot.repos() { if one.id == rule.repo_id { repo = one.name.clone(); hidden = one.hidden } }
+    let pulls = one_of(["opened", "updated", "checks"][..], rule.kind)
+    let reply = send_as(root, hub, HubCall { path: "/repos/$repo/${if pulls { "pulls" } else { "issues" }}?state=all&sort=created&direction=desc&per_page=20" }) catch { HubTrouble { why, .. } => return why }
+    if reply.status != 200 { return reply_trouble(reply, std.sys.Clock.wall().ns / 1000000).why }
+    for one in all_of(std.json.Value.parse(reply.body) ?? .Null, 20) {
+        let pull = pulls || !(deep(one, "pull_request") is .Null)
+        if rule.kind == "issue" && pull { continue }
+        let next = HubEvent {
+            id: id.clone(), delivery: "try-$id", rule: EventRule { repo: repo.clone(), ..rule.clone() }, repo: repo.clone(), open: !hidden, number: count_at(one, "number"), pull, title: one_line(word_at(one, "title"), 200), sha: word_at(one, "head.sha"), who: person_at(one, "user")
+            at_ms: std.sys.Clock.wall().ns / 1000000, state: "waits", tapped: true, trial: true
+        }
+        return if (try change_arrivals(root) { mut all => all.push(next.clone()) }) is .Ok(_) { "" } else { "Could not save that" }
+    }
+    if pulls { "There is no pull request in $repo yet" } else { "There is no issue in $repo yet" }
+}
+
+pub fn try_event_rule(root: Home, rule: EventRule, id: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Vault } { provide { LineFront } { provide { Runner.Real("") } { try_with(root, rule, id) } } }
+
+// ---------- After a while away
+
+/// Fetches once what GitHub could not deliver since the last time.
+priv fn catch_up(root: Home) needs { std.sys.Fs, std.sys.Clock, Front, Runner, Vault } {
+    let door = load_events(root).door
+    let now_ms = std.sys.Clock.wall().ns / 1000000
+    let hub = event_hub(root, "")
+    if !door.on || hub.way != "bot" { return }
+    let since = door.caught_ms
+    if since > 0 {
+        let known = [one.delivery.clone() for one in load_arrivals(root)]
+        let arrived: Vec<str> = []
+        let lost: Vec<(u64, str, str, i64)> = []
+        let cursor = ""
+        for _ in 0..5 {
+            let reply = send_as(root, hub, HubCall { path: "/app/hook/deliveries?per_page=100${if cursor.is_empty() { "" } else { "&cursor=${escaped(cursor)}" }}" }) catch { HubTrouble { .. } => return }
+            if reply.status != 200 { return }
+            let page = all_of(std.json.Value.parse(reply.body) ?? .Null, 100)
+            let older = false
+            for one in page {
+                let at = (std.time.parse_rfc3339(word_at(one, "delivered_at")) ?? std.time.Timestamp { ns: 0 }).ns / 1000000
+                if at < since - 60000 { older = true; continue }
+                let code = count_at(one, "status_code")
+                let guid = word_at(one, "guid")
+                if code >= 200 && code < 400 { arrived.push(guid) } else { lost.push((count_at(one, "id"), guid, word_at(one, "event"), at)) }
+            }
+            cursor = reply.next.clone()
+            if older || cursor.is_empty() { break }
+        }
+        lost.sort_by { a, b => a.3.cmp(b.3) }
+        let done: Vec<str> = []
+        for (id, guid, event, at) in lost {
+            if arrived.contains(guid) || known.contains(guid) || done.contains(guid) || id == 0 { continue }
+            done.push(guid.clone())
+            let reply = send_as(root, hub, HubCall { path: "/app/hook/deliveries/$id" }) catch { HubTrouble { .. } => return }
+            if reply.status != 200 { continue }
+            let _ = try note_news(root, event, guid, deep(std.json.Value.parse(reply.body) ?? .Null, "request.payload"), at)
+        }
+        if now_ms - since > KEPT_BY_HUB { look_back(root, hub, since, now_ms) }
+    }
+    let _ = try change_events(root) { mut book => book.door.caught_ms = now_ms }
+}
+
+/// GitHub has forgotten what it sent by now, so what is still open there tells of it. The person decides about each.
+priv fn look_back(root: Home, hub: Hub, since: i64, now_ms: i64) needs { std.sys.Fs, std.sys.Clock, Front, Runner } {
+    for rule in load_events(root).rules {
+        if !rule.on || !one_of(["opened", "updated", "issue"][..], rule.kind) { continue }
+        let pulls = rule.kind != "issue"
+        let reply = send_as(root, hub, HubCall { path: "/repos/${rule.repo}/${if pulls { "pulls" } else { "issues" }}?state=open&sort=created&direction=desc&per_page=30" }) catch { HubTrouble { .. } => continue }
+        if reply.status != 200 { continue }
+        for one in all_of(std.json.Value.parse(reply.body) ?? .Null, 30) {
+            let at = (std.time.parse_rfc3339(word_at(one, "created_at")) ?? std.time.Timestamp { ns: 0 }).ns / 1000000
+            if at < since || at > now_ms - KEPT_BY_HUB || (!pulls && !(deep(one, "pull_request") is .Null)) { continue }
+            let next = HubEvent { id: hash_key("${rule.id} back ${count_at(one, "number")}")[0..20].clone(), delivery: "back-${count_at(one, "number")}", rule: rule.clone(), repo: rule.repo.clone(), open: is_true(one, "base.repo.private") == false, number: count_at(one, "number"), pull: pulls, title: one_line(word_at(one, "title"), 200), sha: word_at(one, "head.sha"), who: person_at(one, "user"), at_ms: at, state: "held", why: "It came while Bloody was away" }
+            let _ = try change_arrivals(root) { mut all => if !all.any({ old => old.rule.id == rule.id && old.number == next.number }) { all.push(next.clone()) } }
+        }
+    }
+    let _ = try change_events(root) { mut book => book.door.lost = "Bloody was away for longer than GitHub keeps events. What is still open from then is in the list, and calls from then are lost" }
+}
+
+/// Looks on GitHub for what went out when Bloody closed.
+priv fn settle_posts(root: Home) needs { std.sys.Fs, std.sys.Clock, Front, Runner, Vault } {
+    for one in load_arrivals(root) { for post in one.posts { if post.state == "sends" { keep_post(root, one.id, find_post(root, one, post, event_hub(root, one.rule.bot))) } } }
+}
+
+/// Looks after the events until the board closes. Start one.
+pub fn keep_events(queue: std.sync.Channel<Turn>, home: Home, workspace: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, Board, Vault } {
+    provide { LineFront } { provide { Runner.Real("") } {
+        let last: i64 = 0
+        let looked: i64 = 0
+        let mended: i64 = 0
+        settle_posts(home)
+        while !Board.closing() {
+            let now_ms = std.sys.Clock.wall().ns / 1000000
+            // After a start, after the computer slept, and now and then.
+            if now_ms - last > 180000 || now_ms - looked > LOOK_AGAIN { if last != 0 { std.sys.Clock.sleep(std.time.millis(3000)) }; catch_up(home); looked = now_ms }
+            last = now_ms
+            if now_ms - mended > 60000 { mended = now_ms; if mend_door(home) { Board.touch() } }
+            let changed = take_posted(home)
+            if weigh_new(home) { changed = true }
+            if start_next(queue, home, workspace) { changed = true }
+            if changed { Board.touch() }
+            std.sys.Clock.sleep(std.time.millis(400))
+        }
+    } }
+}

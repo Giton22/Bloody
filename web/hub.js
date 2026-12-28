@@ -94,7 +94,8 @@ function noteOf(when) {
   return `${account} · ${all.length < 3 ? all.map((one) => one.name).join(" and ") : count(all.length, "repository", "repositories")}`;
 }
 
-export function hubCard(label, row, picker, word) {
+/** `after` stands between the connection and what each bot may do with it. */
+export function hubCard(label, row, picker, word, after) {
   const hub = page(), { way, problem, checked_ms } = link(), bad = Boolean(way && problem), busy = Boolean(hub.busy), own = way === "bot", ready = hub.gh === "ready";
   const act = (text, run, main) => button({ class: `small ${main ? "main" : ""}`, disabled: busy, onclick: run }, text);
   const login = () => (ready ? tendHub("gh") : show("cli"));
@@ -107,5 +108,5 @@ export function hubCard(label, row, picker, word) {
       hub.left?.name && h("div.setting.way.hub-left", { key: "hub-left" }, h("div.about", {}, h("p", {}, h("b", {}, hub.left.name), " still is on GitHub. Only you can delete it there")), small("Done", () => tendHub("seen", true)), h("a.small", { href: hub.left.page, target: "_blank", rel: "noopener noreferrer" }, "Go to its page")),
       hub.problem && h("p.bad", { role: "alert" }, hub.problem)),
     !own && !hub.open && hub.gh && h("div.hub-other", { key: "hub-other" }, way ? word("Create my GitHub bot instead", undefined, () => show("make")) : [word("Use my GitHub login", undefined, login), word("Use a token", undefined, () => show("token")), h("span", {}, "Then your bots write as you")]),
-    way && [label("What each bot may do on GitHub"), h("div.card", {}, bots().map(({ bot }) => row(bot.name, HUB[bot.github || "look"][1], picker(HUB[bot.github || "look"][0], (event) => openMenu(event, { kind: "hub", id: bot.id })), "whole")))]];
+    after, way && [label("What each bot may do on GitHub"), h("div.card", {}, bots().map(({ bot }) => row(bot.name, HUB[bot.github || "look"][1], picker(HUB[bot.github || "look"][0], (event) => openMenu(event, { kind: "hub", id: bot.id })), "whole")))]];
 }

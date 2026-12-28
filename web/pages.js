@@ -2,6 +2,7 @@
 import { ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
 import { yours, shadesOf, skinFor, capOf, mayUse, checkPlans, tendPlan, pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, settleCheaper, disconnect, farTime, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, loadSettings, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, shutToast, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock, thatPlace } from "/app.js";
 import { hubCard } from "/hub.js";
+import { doorCard, eventsPage, openRule, ruleLines } from "/events.js";
 import { inbox, inboxRow } from "/inbox.js";
 import { DAYS, HUB, TABS, tabs, askFolder, browserOf, chosen, countModels, dayAfter, folderDialog, callsOf, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { goTools, serverCards, sourceCard, toolsLine } from "/servers.js";
@@ -110,6 +111,8 @@ function jobs() {
     (list.length > 0 || edit !== undefined) && farTime() && h("p.hint", {}, farTime())];
 }
 
+const events = () => h("div.card", { key: "events" }, S.bot.events.length ? ruleLines(S.bot.events, openRule) : h("p.none", {}, "Nothing. A pull request or an issue on GitHub can start it"));
+
 async function saveSoul() { const { bot } = S.route, { text } = S.edit; if (!(await act("save-soul", { bot, text }))) return; S.edit = undefined; await loadBot(); tell("Saved"); }
 function soul() {
   const edit = S.edit?.kind === "soul" ? S.edit : undefined, open = () => { S.edit = { kind: "soul", text: S.bot.soul, was: S.bot.soul }; render(); }, shut = () => { S.edit = undefined; render(); };
@@ -160,12 +163,13 @@ function botPage() {
   const all = mate(S.route.bot), { bot, agent } = all;
   if (agent) return agentPage(all);
   if (S.bot?.id !== bot.id) return h("div.wait");
+  if (S.route.part === "events") return eventsPage({ row, picker, segments, label });
   const text = soul(), own = notes("own", S.bot.notes, "Nothing yet. It notes what it learns while it works");
   if (phone()) return phoneBotPage(all, text, own);
   return h("div.bot-page", { key: `bot-${bot.id}` }, h("section.who-is", {}, h("div.big-face", {}, face(bot.shape, S.high < 640 ? 96 : 132, moodOf(all))), name(bot), whatFor(bot), stateOf(all), shapes(bot.shape, (shape) => saveBot(bot.id, { shape })), h("span.grow"), h("div.acts", {}, small("New session", fresh, true), moreAbout(bot))),
     h("div.scroll", {}, h("div.room", {}, label("Instructions", text.acts), text.card,
       h("div.card.choices", {}, choiceRows(choices(bot))),
-      label("Places", word("Add", "plus", addPlace)), places(), label("Its own memory", word("Add", "plus", () => own.open())), own.card, label("Does by itself", word("Add", "plus", () => editJob())), jobs())));
+      label("Places", word("Add", "plus", addPlace)), places(), label("Its own memory", word("Add", "plus", () => own.open())), own.card, label("Does by itself", word("Add", "plus", () => editJob())), jobs(), label("When something happens", word("Add", "plus", () => openRule())), events())));
 }
 
 /** What a person can choose for a bot that is a program of its own. Everything else is up to that program. */
@@ -193,7 +197,7 @@ function phoneBotPage(all, text, own) {
   if (part === "look") return subPage("Name and shape", undefined, h("div.look", {}, face(bot.shape, 108, "idle"), name(bot), whatFor(bot)), shapes(bot.shape, (shape) => saveBot(bot.id, { shape }), "eight"));
   return h("div.phone-bot", { key: `bot-${bot.id}` }, h("header.head", {}, iconButton("left", "Back", () => goBot(bot.id), 20), h("span.grow"), iconButton("dots", `Copy or delete ${bot.name}`, (event) => openMenu(event, { kind: "bot", id: bot.id }), 20)),
     h("div.scroll", {}, button({ class: "looks", "aria-label": "Change its name and shape", onclick: () => goPage(bot.id, "look") }, face(bot.shape, 108, moodOf(all)), h("h1", {}, h("span.cut", {}, bot.name), icon("pen", 16))), h("p.job", {}, bot.job || "Does anything you ask"),
-      h("div.card", {}, line("Instructions", S.bot.soul || "None yet", () => goPage(bot.id, "soul")), line("Places", S.bot.places.length ? S.bot.places.map((one) => folderName(one.folder)).join(", ") : "Only the folder of its session", () => goPage(bot.id, "places")), line("Its own memory", S.bot.notes.length ? count(S.bot.notes.length, "thing") : "Nothing yet", () => goPage(bot.id, "notes")), line("Does by itself", list.length ? `${list[0].job.text}, ${list[0].when.toLowerCase()}` : "Nothing yet", () => goPage(bot.id, "jobs"))),
+      h("div.card", {}, line("Instructions", S.bot.soul || "None yet", () => goPage(bot.id, "soul")), line("Places", S.bot.places.length ? S.bot.places.map((one) => folderName(one.folder)).join(", ") : "Only the folder of its session", () => goPage(bot.id, "places")), line("Its own memory", S.bot.notes.length ? count(S.bot.notes.length, "thing") : "Nothing yet", () => goPage(bot.id, "notes")), line("Does by itself", list.length ? `${list[0].job.text}, ${list[0].when.toLowerCase()}` : "Nothing yet", () => goPage(bot.id, "jobs")), line("When something happens", S.bot.events.length ? S.bot.events[0].title : "Nothing yet", () => goPage(bot.id, "events"))),
       h("div.card", {}, choiceLines(choices(bot)))),
     h("div.foot", {}, button({ class: "huge", onclick: fresh }, "New session")));
 }
@@ -340,7 +344,7 @@ const deleted = () => [title("Recently deleted", "Bots, sessions and skills stay
 
 /** What the bots can reach outside of that computer, and when they last could. */
 function connections() {
-  return [title("Connections", "What your bots can reach, and when they last could."), asleep(row), sourceCard(), mailCard(), mailRest(label, row, picker, word), hubCard(label, row, picker, word), serverCards(), h("div.known-links", { key: "known-links" }, word(S.known ? "Close" : "What each one can do", undefined, () => { S.known = !S.known; render(); }),
+  return [title("Connections", "What your bots can reach, and when they last could."), asleep(row), sourceCard(), mailCard(), mailRest(label, row, picker, word), hubCard(label, row, picker, word, doorCard()), serverCards(), h("div.known-links", { key: "known-links" }, word(S.known ? "Close" : "What each one can do", undefined, () => { S.known = !S.known; render(); }),
     S.known && h("div.card", {}, S.settings.known.map((one) => h("div.setting.known-link", { key: one.name }, h("b", {}, one.name), h("dl", {}, [["Reads", one.reads], ["Changes", one.changes], ["Events", one.events], ["Sign-in", one.signs]].map(([what, text]) => [h("dt", {}, what), h("dd", {}, text)]))))))];
 }
 

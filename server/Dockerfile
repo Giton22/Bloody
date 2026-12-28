@@ -25,7 +25,7 @@ COPY server/start.sh /app/bloody-gateway-start
 RUN chmod 755 /app/bloody-gateway-start && ln -s /app/bloody-gateway-start /usr/local/bin/bloody-gateway
 ENV BLOODY_HOME=/data BLOODY_KEYS=file BLOODY_WEB=/app/web BLOODY_FOLDERS=/work HOME=/tmp
 USER 1000:1000
-EXPOSE 7717
+EXPOSE 7717 7718
 VOLUME /data
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s CMD ["curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:7717/"]
 CMD ["bloody-gateway", "--server", "--network", "/work"]

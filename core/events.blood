@@ -1,0 +1,449 @@
+/// Events: when this happens on GitHub, a bot does that. A person writes the rules, GitHub sends what happened, and each
+/// of it that a rule waits for becomes an arrival. This file keeps both and says who may start what. What a bot may do
+/// then is in `eventdesk.blood`, and what moves the line along is in `eventline.blood`.
+namespace bloody
+
+/// Somebody on GitHub. The number stays when they change their name, and somebody else can take the old name then.
+@derive(std.Json, Eq)
+pub struct HubPerson { pub id: u64 = 0, pub name: str = "" }
+
+/// "When this happens there, ask this bot to do that."
+@derive(std.Json, Eq)
+pub struct EventRule {
+    pub id: str = "",
+    pub bot: str = "",
+    /// "opened" or "updated" for a pull request, "issue", "label", "checks" when they fail, or "call" when somebody writes
+    /// the name of the GitHub bot.
+    pub kind: str = "opened",
+    pub repo_id: u64 = 0,
+    pub repo: str = "",
+    /// Which label, for "label".
+    pub label: str = "",
+    /// What to do, in the words of the person. Nobody on GitHub can change it.
+    pub task: str = "",
+    /// Who may start it: "me", "write" for people who can write to the repository, "chosen" or "anyone".
+    pub who: str = "write",
+    pub chosen: Vec<HubPerson> = [],
+    /// It posts by itself. Otherwise the person reads what it wrote and decides.
+    pub posts: bool = false,
+    /// The labels that it may add.
+    pub labels: Vec<str> = [],
+    /// Another model than the one of the bot.
+    pub model: Option<Once> = .None,
+    /// The plans that may pay for what other people start, by the ID of their maker. The person said so.
+    pub plans: Vec<str> = [],
+    pub a_day: u64 = 10,
+    pub on: bool = true,
+}
+
+/// What a bot wants to write there, and what became of it.
+@derive(std.Json, Eq)
+pub struct HubPost {
+    /// "comment", "review" or "label".
+    pub action: str = "",
+    pub text: str = "",
+    pub notes: Vec<HubNote> = [],
+    pub label: str = "",
+    /// "waits", "sends", "posted", "left" if the person does not want it, "failed", or "unclear" if nobody knows whether GitHub got it.
+    pub state: str = "waits",
+    pub url: str = "",
+    pub why: str = "",
+    pub at_ms: i64 = 0,
+    /// Its state before the person left it, for "Undo".
+    pub was: str = "",
+    /// Nobody was asked.
+    pub by_itself: bool = false,
+}
+
+/// Something that happened and that a rule waits for.
+@derive(std.Json, Eq)
+pub struct HubEvent {
+    pub id: str = "",
+    /// What GitHub calls it. The same one can come twice.
+    pub delivery: str = "",
+    /// The rule as it was then.
+    pub rule: EventRule = EventRule {},
+    pub repo: str = "",
+    /// Everybody can read this repository.
+    pub open: bool = false,
+    pub number: u64 = 0,
+    pub pull: bool = false,
+    pub title: str = "",
+    /// The last commit of the pull request.
+    pub sha: str = "",
+    /// Its changes are in the repository of somebody else.
+    pub fork: bool = false,
+    pub who: HubPerson = HubPerson {},
+    pub program: bool = false,
+    /// It is the person themselves.
+    pub mine: bool = false,
+    /// They may write to the repository, as GitHub said at `asked_ms`.
+    pub writes: bool = false,
+    pub asked_ms: i64 = 0,
+    /// What they wrote to call the bot, and the comment it stands in. `line` if that is about a line of the changes.
+    pub said: str = "",
+    pub comment: u64 = 0,
+    pub line: bool = false,
+    pub at_ms: i64 = 0,
+    /// "new" until GitHub said who it was, "waits" for its turn, "asks" for the person, "runs", "draft", "posted", "done",
+    /// "quiet" if there was nothing to say, "failed", "left", "ignored", "held", "closed" or "replaced".
+    pub state: str = "new",
+    pub why: str = "",
+    /// It does not begin before this.
+    pub after_ms: i64 = 0,
+    pub tries: u64 = 0,
+    pub session: str = "",
+    /// The day it began, for the limit, and when.
+    pub day: str = "",
+    pub began_ms: i64 = 0,
+    /// The person started it with a tap.
+    pub tapped: bool = false,
+    /// Only a try, from the form.
+    pub trial: bool = false,
+    pub posts: Vec<HubPost> = [],
+    /// Several of them, to sum up in one answer for the person.
+    pub many: Vec<u64> = [],
+    /// Left alone together with others at this time, and what it was before.
+    pub left_ms: i64 = 0,
+    pub left_state: str = "",
+    pub left_why: str = "",
+}
+
+/// Where GitHub sends events to, and how that goes.
+@derive(std.Json, Eq)
+pub struct EventDoor {
+    pub on: bool = false,
+    /// The last part of the address. It is no secret, only hard to guess.
+    pub id: str = "",
+    pub address: str = "",
+    /// Bloody made the address with Tailscale, so it also takes it away.
+    pub made: bool = false,
+    /// When GitHub knew the address, and when something with the right signature came in.
+    pub told_ms: i64 = 0,
+    pub heard_ms: i64 = 0,
+    pub problem: str = "",
+    /// Why the door on this computer is closed, although it should be open.
+    pub shut: str = "",
+    /// Everything until then was looked after.
+    pub caught_ms: i64 = 0,
+    /// Something from before that is lost for good.
+    pub lost: str = "",
+}
+
+@derive(std.Json, Eq)
+pub struct EventBook { pub rules: Vec<EventRule> = [], pub door: EventDoor = EventDoor {} }
+
+/// How many arrivals stay, and how many of them on the page of a bot.
+priv const ARRIVALS_KEPT: u64 = 300
+priv const ARRIVALS_SHOWN: u64 = 20
+
+priv fn events_path(home: Home) -> str { "${home.root}/events.json" }
+priv fn arrivals_path(home: Home) -> str { "${home.root}/arrivals.json" }
+/// Where the door puts what came in.
+pub fn Home.mailroom(home: Home) -> str { "${home.root}/arrivals" }
+
+pub fn load_events(home: Home) -> EventBook needs { std.sys.Fs } { std.json.decode<EventBook>(read_or_empty(events_path(home)) ?? "") ?? EventBook {} }
+pub fn load_arrivals(home: Home) -> Vec<HubEvent> needs { std.sys.Fs } { std.json.decode<Vec<HubEvent>>(read_or_empty(arrivals_path(home)) ?? "") ?? [] }
+
+priv fn change_events(home: Home, change: |mut EventBook| -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.with_lock("${events_path(home)}.lock", .Exclusive) {
+        let book = load_events(home)
+        change(mut book)
+        save_json(events_path(home), book)?
+    }?
+}
+
+priv fn change_arrivals(home: Home, change: |mut Vec<HubEvent>| -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.with_lock("${arrivals_path(home)}.lock", .Exclusive) {
+        let all = load_arrivals(home)
+        change(mut all)
+        // The oldest go first, and nothing goes that still waits for something.
+        while all.len() > ARRIVALS_KEPT {
+            let at = 0u64
+            while at < all.len() && !all[at].is_over() { at += 1 }
+            if at == all.len() { at = 0 }
+            all = [all[i].clone() for i in 0..all.len() if i != at]
+        }
+        save_json(arrivals_path(home), all)?
+    }?
+}
+
+/// Changes one arrival, if it is still there.
+priv fn change_arrival(home: Home, id: str, change: |mut HubEvent| -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    change_arrivals(home) { mut all => for i in 0..all.len() { if all[i].id == id { let one = all[i].clone(); change(mut one); all[i] = one } } }?
+}
+
+pub fn find_arrival(home: Home, id: str) -> Option<HubEvent> needs { std.sys.Fs } { for one in load_arrivals(home) { if one.id == id { return .Some(one.clone()) } }; .None }
+
+priv fn HubEvent.is_over(one: HubEvent) -> bool { !one_of(["new", "waits", "asks", "runs", "draft"][..], one.state) }
+/// "#142 Faster session list", or how many it is about.
+pub fn HubEvent.name(one: HubEvent) -> str { if !one.many.is_empty() { "${one.many.len()} at once in ${one.repo}" } else { "#${one.number} ${one.title}" } }
+pub fn HubEvent.page(one: HubEvent) -> str { if one.number == 0 { "https://github.com/${one.repo}" } else { "https://github.com/${one.repo}/${if one.pull { "pull" } else { "issues" }}/${one.number}" } }
+
+// ---------- The words of a rule
+
+/// What can happen, with the words behind "When".
+pub fn event_kinds() -> Vec<(str, str)> { [("opened", "a pull request is opened"), ("updated", "a pull request is opened or updated"), ("issue", "an issue is opened"), ("label", "a label is added"), ("checks", "checks fail"), ("call", "somebody calls it")] }
+pub fn event_whos() -> Vec<(str, str)> { [("write", "People who can write"), ("me", "Only me"), ("chosen", "Chosen people"), ("anyone", "Anyone")] }
+
+priv fn words_for(all: Vec<(str, str)>, id: str) -> str { for (one, words) in all { if one == id { return words.clone() } }; "" }
+
+/// "When a pull request is opened in mona/pump".
+pub fn EventRule.when(rule: EventRule) -> str { "When ${if rule.kind == "label" { "the label “${rule.label}” is added" } else { words_for(event_kinds(), rule.kind) }} in ${rule.repo}" }
+
+/// A task to begin with.
+pub fn event_task(kind: str) -> str {
+    match kind {
+        "issue" => "Look into it. Say where in the code it comes from and what is missing in the report.",
+        "label" => "Look into it and say what to do next.",
+        "checks" => "Find out why the checks fail and say how to fix it.",
+        "call" => "Help with what they ask.",
+        _ => "Review it. Say what could break and what is missing.",
+    }
+}
+
+/// Who may start it, in one sentence, with what pays for it. `payer` is empty for a key or a model of the person's own.
+pub fn rule_terms(rule: EventRule, payer: Payer) -> str {
+    let place = if rule.repo.is_empty() { "the repository" } else { name_of(rule.repo) }
+    let who = match rule.who { "me" => "Only you", "chosen" => "Only the people you chose", "anyone" => "Everybody", _ => "People who can write to $place" }
+    let start = if payer.id.is_empty() { "$who may start this." } else { "$who may start this. It uses ${payer.words}." }
+    let else_ = if rule.who == "write" && rule.kind != "call" { " For everybody else you get a card first." } else if rule.who == "anyone" && !payer.id.is_empty() { " For people who can’t write to $place you get a card first." } else { "" }
+    "$start$else_"
+}
+
+/// One sentence if a rule cannot be used, else "".
+pub fn rule_problem(home: Home, rule: EventRule) -> str needs { std.sys.Fs } {
+    let link = load_connections(home).github
+    if link.way != "bot" { return "Make your own GitHub bot first, under Settings, Connections" }
+    let .Some(bot) = load_bot(home.of(rule.bot)) else { return "There is no such bot" }
+    if bot.itself() is .Some(_) { return "${bot.name} only works when you ask it yourself" }
+    if bot.github == "off" { return "${bot.name} may not look at GitHub. Allow it under Settings, Connections" }
+    if words_for(event_kinds(), rule.kind).is_empty() || words_for(event_whos(), rule.who).is_empty() { return "This is not possible" }
+    if !link.bot.repos().any({ repo => repo.id == rule.repo_id }) { return "Choose a repository" }
+    if rule.kind == "label" && rule.label.trim().is_empty() { return "Say which label" }
+    if rule.task.trim().is_empty() { return "Say what to do" }
+    if rule.task.len() > 4000 { return "Say it in fewer words" }
+    if rule.who == "me" && link.bot.org { return "Your GitHub bot belongs to an organization, so choose people instead" }
+    if rule.who == "chosen" && rule.chosen.is_empty() { return "Choose somebody" }
+    if rule.a_day == 0 || rule.a_day > 100 { return "It can run up to 100 times a day" }
+    if payer_for(home, rule) is .Some(maker) { if !maker.alone { return "${maker.runs} only works when you ask it yourself. Choose another model" } }
+    ""
+}
+
+/// The settings that a run of this rule has.
+priv fn rule_config(own: Home, rule: EventRule) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let config = bot_config(own)?
+    if rule.model is .Some(once) { config.for_bot(Bot { provider: once.choice.provider.clone(), base_url: once.choice.base_url.clone(), model: once.model.clone() }) } else { config }
+}
+
+/// The program that would pay for it, or `.None` with a key.
+priv fn payer_for(home: Home, rule: EventRule) -> Option<Maker> needs { std.sys.Fs } { let config = rule_config(home.of(rule.bot), rule) catch { _ => return .None }; config.this().maker() }
+
+/// The same in words, for the form.
+pub fn rule_payer(home: Home, rule: EventRule) -> Payer needs { std.sys.Fs } {
+    let config = rule_config(home.of(rule.bot), rule) catch { _ => return Payer {} }
+    if config.this().maker() is .Some(maker) { maker.payer(config.this().as_it_is) } else { Payer {} }
+}
+
+/// Keeps a rule, and with it the word of the person that this plan may pay. They were just told.
+pub fn save_event_rule(home: Home, rule: EventRule, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wrong = rule_problem(home, rule)
+    if !wrong.is_empty() { return wrong }
+    let next = EventRule { task: rule.task.trim(), label: rule.label.trim(), plans: if payer_for(home, rule) is .Some(maker) { [maker.id.clone()] } else { [] }, ..rule.clone() }
+    if next.id.is_empty() { next.id = id.clone() }
+    for repo in load_connections(home).github.bot.repos() { if repo.id == next.repo_id { next.repo = repo.name.clone() } }
+    change_events(home) { mut book =>
+        let known = false
+        for i in 0..book.rules.len() { if book.rules[i].id == next.id { book.rules[i] = next.clone(); known = true } }
+        if !known { book.rules.push(next.clone()) }
+    }?
+    ""
+}
+
+/// Holds a rule or lets it go on. What waits for it is dropped with a hold, so that nothing old begins later.
+pub fn switch_event_rule(home: Home, id: str, on: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    change_events(home) { mut book => for i in 0..book.rules.len() { if book.rules[i].id == id { book.rules[i].on = on } } }?
+    if !on { change_arrivals(home) { mut all => for i in 0..all.len() { if all[i].rule.id == id && one_of(["new", "waits"][..], all[i].state) { all[i].state = "left"; all[i].why = "You paused this" } } }? }
+}
+
+pub fn delete_event_rule(home: Home, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    switch_event_rule(home, id, false)?
+    change_events(home) { mut book => book.rules = [one.clone() for one in book.rules if one.id != id] }?
+}
+
+// ---------- What GitHub says
+
+/// One event, as far as it matters here.
+@derive(Eq)
+priv struct HubNews {
+    kinds: Vec<str> = [], install: u64 = 0, repo_id: u64 = 0, repo: str = "", open: bool = false, number: u64 = 0, pull: bool = false, title: str = "", sha: str = "", fork: bool = false
+    who: HubPerson = HubPerson {}, program: bool = false, label: str = "", text: str = "", comment: u64 = 0, line: bool = false
+    /// Nothing about it has to wait any more.
+    closed: bool = false
+    /// Who opened the pull request has to be looked up.
+    ask_author: bool = false
+}
+
+priv fn person_at(value: std.json.Value, path: str) -> HubPerson { HubPerson { id: count_at(value, "$path.id"), name: word_at(value, "$path.login") } }
+
+/// Reads what GitHub sent. `.None` for everything that no rule can wait for.
+priv fn read_news(event: str, said: std.json.Value) -> Option<HubNews> {
+    let action = word_at(said, "action")
+    let one = HubNews {
+        install: count_at(said, "installation.id"), repo_id: count_at(said, "repository.id"), repo: word_at(said, "repository.full_name"), open: deep(said, "repository.private") == .Bool(false)
+        who: person_at(said, "sender"), program: word_at(said, "sender.type") != "User"
+    }
+    if (try repo_of(one.repo)) is .Err(_) || one.repo_id == 0 { return .None }
+    let about = if event == "issues" || event == "issue_comment" { "issue" } else { "pull_request" }
+    one.number = count_at(said, "$about.number")
+    one.title = one_line(word_at(said, "$about.title"), 200)
+    one.pull = about == "pull_request" || !(deep(said, "issue.pull_request") is .Null)
+    one.sha = word_at(said, "pull_request.head.sha")
+    one.fork = about == "pull_request" && count_at(said, "pull_request.head.repo.id") != one.repo_id
+    match event {
+        "pull_request" => {
+            let draft = is_true(said, "pull_request.draft")
+            one.kinds = match action {
+                "opened" | "reopened" => if draft { [] } else { ["opened", "updated"] },
+                "ready_for_review" => ["opened", "updated"],
+                "synchronize" => if draft { [] } else { ["updated"] },
+                "labeled" => ["label"],
+                _ => [],
+            }
+            one.closed = action == "closed"
+        },
+        "issues" => { one.kinds = match action { "opened" => ["issue"], "labeled" => ["label"], _ => [] }; one.closed = one_of(["closed", "deleted", "transferred"][..], action) },
+        "check_suite" => {
+            if action != "completed" || !one_of(["failure", "timed_out"][..], word_at(said, "check_suite.conclusion")) { return .None }
+            // A change in the repository of somebody else has no pull request here, so it starts nothing.
+            let pulls = all_of(deep(said, "check_suite.pull_requests"), 1)
+            if pulls.is_empty() { return .None }
+            one.number = count_at(pulls[0], "number")
+            one.sha = word_at(said, "check_suite.head_sha")
+            one.fork = count_at(pulls[0], "head.repo.id") != one.repo_id
+            one.kinds = ["checks"]
+            one.ask_author = true
+        },
+        "issue_comment" | "pull_request_review_comment" => { if action != "created" { return .None }; one.kinds = ["call"]; one.text = word_at(said, "comment.body"); one.comment = count_at(said, "comment.id"); one.line = event == "pull_request_review_comment" },
+        "pull_request_review" => { if action != "submitted" { return .None }; one.kinds = ["call"]; one.text = word_at(said, "review.body") },
+        _ => return .None,
+    }
+    one.label = word_at(said, "label.name")
+    if one.number == 0 || (one.kinds.is_empty() && !one.closed) { .None } else { .Some(one) }
+}
+
+/// The words behind "@name" in a comment, or `.None` if nobody calls there. What somebody quotes or shows as code does not count.
+priv fn call_in(text: str, slug: str) -> Option<str> {
+    let fence = ""
+    let kept: Vec<str> = []
+    for line in without_notes(text.replace("\r\n", "\n")).split("\n") {
+        let bare = line.trim()
+        let mark = if bare.starts_with("```") { "```" } else if bare.starts_with("~~~") { "~~~" } else { "" }
+        if !fence.is_empty() { if mark == fence { fence = "" }; continue }
+        if !mark.is_empty() { fence = mark.clone(); continue }
+        if bare.starts_with(">") || line.starts_with("    ") || line.starts_with("\t") { continue }
+        kept.push(line.clone())
+    }
+    let clean = without_code(std.text.join(kept, "\n"))
+    let low = std.text.ascii_lower_str(clean)
+    let name = "@${std.text.ascii_lower_str(slug)}"
+    let from = 0u64
+    loop {
+        let at = low.find_from(name, from) catch { NotFound { .. } => return .None }
+        let end = at + name.len()
+        if low[end..low.len()].starts_with("[bot]") { end += 5 }
+        let before = at == 0 || !(is_word(low.byte(at - 1)) || low.byte(at - 1) == '/' || low.byte(at - 1) == '.')
+        let after = end == low.len() || !(is_word(low.byte(end)) || low.byte(end) == '/')
+        if before && after { return .Some("${clean[0..at]} ${clean[end..clean.len()]}".trim()) }
+        from = at + name.len()
+    }
+}
+
+/// Leaves out what a page never shows.
+priv fn without_notes(text: str) -> str {
+    let out = ""
+    let rest = text.clone()
+    loop {
+        let at = rest.find("<!--") catch { NotFound { .. } => { out.push(rest); return out } }
+        out.push(rest[0..at])
+        let end = rest.find_from("-->", at) catch { NotFound { .. } => return out }
+        rest = rest[end + 3..rest.len()].clone()
+    }
+}
+
+/// Leaves out what stands between backquotes in a line.
+priv fn without_code(text: str) -> str {
+    let out = ""
+    for line in text.split("\n") {
+        let parts = line.split("`")
+        for i in 0..parts.len() { if i % 2 == 0 || i + 1 == parts.len() { out.push(parts[i]) } else { out.push(" ") } }
+        out.push("\n")
+    }
+    out
+}
+
+/// The bot that a call names, from those that listen there. With only one of them no name is needed.
+priv fn bot_called(words: str, names: Vec<(str, str)>) -> str {
+    let first = std.text.ascii_lower_str(words.trim())
+    for (id, name) in names {
+        let low = std.text.ascii_lower_str(name)
+        if first.starts_with(low) && (first.len() == low.len() || !is_word(first.byte(low.len()))) { return id.clone() }
+    }
+    if names.len() == 1 { names[0].0.clone() } else { "" }
+}
+
+/// Whether a rule waits for this. Who may start it is another question.
+fn EventRule.waits_for(rule: EventRule, one: HubNews) -> bool {
+    rule.on && rule.repo_id == one.repo_id && one.kinds.contains(rule.kind) && (rule.kind != "label" || std.text.ascii_lower_str(rule.label) == std.text.ascii_lower_str(one.label))
+}
+
+// ---------- Who may start it
+
+/// What becomes of an arrival.
+@derive(Eq, std.Show)
+priv enum Fate {
+    Runs,
+    /// The person decides, because of this.
+    Asks { why: str },
+    Ignored { why: str },
+    /// It ran often enough.
+    Held { why: str },
+}
+
+/// What the rules about plans see of an arrival.
+priv fn guest_of(one: HubEvent) -> Guest {
+    Guest { place: "github", who: if one.who.name.is_empty() { "Somebody" } else { one.who.name.clone() }, what: "#${one.number}", writes: one.writes || one.mine, program: one.program, fork: one.fork && one_of(["opened", "updated", "checks"][..], one.rule.kind), open: one.open }
+}
+priv fn guest_rule(one: HubEvent) -> GuestRule { GuestRule { id: one.rule.id.clone(), task: one.rule.task.clone(), plans: one.rule.plans.clone(), a_day: one.rule.a_day, each: if one.mine { one.rule.a_day + 1 } else { (one.rule.a_day + 1) / 2 } } }
+
+/// `today` and `theirs` count what this rule started today already, for everybody and for this person.
+priv fn fate_of(one: HubEvent, maker: Option<Maker>, today: u64, theirs: u64) -> Fate {
+    let rule = one.rule
+    let who = if one.who.name.is_empty() { "Somebody" } else { one.who.name.clone() }
+    if one.program { return .Ignored { why: "Programs start nothing here" } }
+    let writes = one.writes || one.mine
+    // Whoever calls the bot asks for it, wherever the changes come from.
+    let fork = one.fork && one_of(["opened", "updated", "checks"][..], rule.kind)
+    let let_in = match rule.who { "me" => one.mine, "chosen" => one.mine || rule.chosen.any({ person => person.id == one.who.id }), "anyone" => true, _ => writes }
+    let place = name_of(one.repo)
+    if !let_in && (rule.who != "write" || rule.kind == "call") { return .Ignored { why: "$who may not start this" } }
+    match entrance(guest_rule(one), guest_of(one), maker.clone(), true, today, if one.mine { 0 } else { theirs }) {
+        .Stays { why } => .Held { why: why.clone() },
+        .Asks { .. } => .Asks { why: if !writes { "Not somebody who can write to $place, so it waits for you" } else if fork { "The changes come from a copy of $place, so it waits for you" } else if maker is .Some(program) { if rule.plans.contains(program.id) { "In a public repository ${program.runs} only starts with your word" } else { "You have not let your ${program.name} plan pay for this yet" } } else { "It waits for you" } },
+        .Goes => if !let_in { .Asks { why: "Not somebody who can write to $place, so it waits for you" } } else if fork && !writes && rule.who == "write" { .Asks { why: "The changes come from a copy of $place, so it waits for you" } } else { .Runs },
+    }
+}
+
+/// What a card asks, and the word for yes.
+pub fn HubEvent.question(one: HubEvent) -> (str, str) {
+    if one.trial { return ("Trial with ${one.name()}", "Try again") }
+    let who = if one.mine { "You" } else if one.writes { one.who.name.clone() } else { "A stranger" }
+    match one.rule.kind {
+        "opened" => ("$who opened ${one.name()}", "Review it"),
+        "updated" => ("$who opened or changed ${one.name()}", "Review it"),
+        "issue" => ("$who opened ${one.name()}", "Look into it"),
+        "label" => ("$who labelled ${one.name()}", "Look into it"),
+        "checks" => ("Checks fail in ${one.name()}", "Look into it"),
+        _ => ("$who calls on ${one.name()}", "Answer it"),
+    }
+}

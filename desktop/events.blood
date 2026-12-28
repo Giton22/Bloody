@@ -1,0 +1,689 @@
+/// Events: when this happens on GitHub, a bot does that. The page of a bot for it, its cards in the list of what waits and
+/// in a session, and the way that GitHub takes to this computer. See events.blood and eventpage.blood in the core.
+namespace bloody.desktop
+
+pub enum EventMove {
+    /// Opens the page of the open bot, with this rule in the form. "new" is an empty one, "" only the page.
+    Go { rule: str }, Shut, Kind { id: str }, Repo { id: u64 }, Who { id: str }, Label { text: str }, People { text: str }, Labels { text: str }
+    Posts { on: bool }, Model { at: u64 }, Day { n: u64 }, Try, Save, Drop, Flip { id: str },
+    Start { row: bloody.EventRow }, Leave { row: bloody.EventRow }, LeaveAll { row: bloody.EventRow }, Sum { row: bloody.EventRow }, Post { row: bloody.EventRow },
+    /// Opens the field with the words of a draft, and closes it again.
+    Change { row: bloody.EventRow }, Keep
+    /// The way to this computer.
+    Door, Address { text: str }, Tend { what: str },
+}
+
+/// What a list on this page is for.
+@derive(Copy, Eq)
+pub enum EventPick { Kind, Repo, Who, Model }
+
+/// A draft with other words than those of the bot.
+pub struct Reworded { pub id: str = "", pub at_ms: i64 = 0, pub text: Area = Area {} }
+
+pub struct EventsForm {
+    pub open: bool = false,
+    pub page: bloody.EventsPage = bloody.EventsPage {},
+    /// The rule in the form.
+    pub rule: Option<bloody.EventRule> = .None,
+    pub task: Area = Area {},
+    pub people: str = "",
+    pub labels: str = "",
+    /// The try that is on show.
+    pub trial: str = "",
+    /// What Bloody does about it right now, or "".
+    pub busy: str = "",
+    pub problem: str = "",
+    pub read_ms: i64 = 0,
+    pub words: Option<Reworded> = .None,
+    /// The draft that is on its way to GitHub.
+    pub posts: str = "",
+    /// How GitHub gets here, on the page of the connections.
+    pub door: bloody.DoorState = bloody.DoorState {},
+    pub door_open: bool = false,
+    pub address: str = "",
+    pub door_busy: str = "",
+    pub door_problem: str = "",
+    /// Where Tailscale wants to hear a yes first.
+    pub allow: str = "",
+}
+
+priv fn events_box() -> ui.Id { panel_id().child("bot").child("page").child("events") }
+priv fn event_form_id() -> ui.Id { events_box().child("form") }
+pub fn task_id() -> ui.Id { event_form_id().child("sentence").child("task").child("area") }
+priv fn trial_id() -> ui.Id { events_box().child("trial") }
+priv fn door_form_id() -> ui.Id { panel_id().child("settings").child("page").child("inner").child("door").child("form") }
+
+/// Where the words of a draft are changed, on the page that is open.
+pub fn reword_id(s: State) -> ui.Id {
+    let place = match s.page {
+        .Waiting => panel_id().child("inbox").child("list").child("matters").child("event-${if s.events.words is .Some(open) { open.id.clone() } else { "" }}").child("inside"),
+        .Bot => trial_id(),
+        _ => panel_id().child("talk").child("main").child("middle").child("log").child("turns").child("event-draft"),
+    }
+    place.child("wanted").child("change").child("area")
+}
+
+/// What is open on the page and has to be seen, and what scrolls around it.
+pub fn event_form(s: State) -> Option<(ui.Id, ui.Id)> {
+    if s.page == .Settings && s.tab == .Connections && s.events.door_open { return .Some((door_form_id(), panel_id().child("settings").child("page").child("inner"))) }
+    if s.page == .Bot && s.events.open && !s.events.trial.is_empty() { return .Some((trial_id(), events_box())) }
+    .None
+}
+
+/// Whether the page of the events of a bot is on show.
+pub fn State.on_events(s: State) -> bool { s.page == .Bot && s.events.open }
+
+/// The rule in the form, with everything that was typed.
+priv fn EventsForm.now(e: EventsForm) -> bloody.EventRule {
+    let .Some(rule) = e.rule else { return bloody.EventRule {} }
+    bloody.EventRule { task: e.task.text.trim(), labels: [one.trim() for one in e.labels.split(",") if !one.trim().is_empty()], ..rule.clone() }
+}
+
+/// Reads the page again. What is typed there stays.
+priv fn read_events(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    let rule = bloody.EventRule { bot: s.bot.clone(), ..s.events.now() }
+    let next = bloody.events_page(s.home, rule, s.events.trial)
+    s.events.read_ms = s.now_ms
+    show_events(mut s, next)
+}
+
+priv fn show_events(mut s: State, next: bloody.EventsPage) {
+    s.events.page = next.clone()
+    if s.events.rule is .Some(_) {
+        // A task that nobody touched follows what it is for.
+        if s.events.task.text.trim() != next.draft.task { let had = s.events.task.focused; s.events.task = Area.with(next.draft.task); s.events.task.focused = had }
+        s.events.rule = .Some(next.draft.clone())
+    }
+}
+
+/// While something happens there, the page follows.
+pub fn mind_events(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    if s.page == .Settings && s.tab == .Connections && s.hub.state.link.way == "bot" && s.events.door_busy.is_empty() && s.now_ms > s.events.read_ms + 1500 {
+        s.events.read_ms = s.now_ms
+        s.events.door = bloody.door_state(s.home, bloody.door_port(s.config))
+        return
+    }
+    if !s.on_events() || !s.events.busy.is_empty() || s.now_ms < s.events.read_ms + 1500 { return }
+    if s.events.rule is .Some(_) && s.events.trial.is_empty() { return }
+    read_events(mut s)
+}
+
+priv fn send_event(mut s: State, move ask: bloody.EventAsk) { s.wants.push(.Event(move ask)) }
+
+/// Asks for something about the rule in the form.
+priv fn tend_rule(mut s: State, act: str, id: str = "") {
+    if !s.events.busy.is_empty() { return }
+    s.events.busy = act.clone()
+    s.events.problem = ""
+    send_event(mut s, bloody.EventAsk { act: act.clone(), bot: s.bot.clone(), rule: s.events.now(), people: s.events.people.clone(), id: id.clone() })
+}
+
+priv fn edit_rule(mut s: State, rule: bloody.EventRule) needs { std.sys.Fs, std.sys.Clock } {
+    s.events.rule = .Some(rule.clone())
+    s.events.task = Area.with(rule.task)
+    s.events.people = std.text.join([one.name.clone() for one in rule.chosen], ", ")
+    s.events.labels = std.text.join(rule.labels, ", ")
+    s.events.trial = ""
+    s.events.problem = ""
+    read_events(mut s)
+}
+
+priv fn change_rule(mut s: State, change: |mut bloody.EventRule| -> ()) needs { std.sys.Fs, std.sys.Clock } {
+    if s.events.rule is .None { return }
+    let rule = s.events.now()
+    change(mut rule)
+    s.events.rule = .Some(move rule)
+    read_events(mut s)
+}
+
+/// Opens the page of the events of the open bot.
+priv fn go_events(mut s: State, rule: str) needs { std.sys.Fs, std.sys.Clock } {
+    s.events = EventsForm { open: true, door: s.events.door.clone() }
+    read_events(mut s)
+    let page = s.events.page.clone()
+    for one in page.rules { if one.rule.id == rule { edit_rule(mut s, one.rule); return } }
+    if page.ready && !page.repos.is_empty() && (rule == "new" || page.rules.is_empty()) { edit_rule(mut s, bloody.EventRule { bot: s.bot.clone() }) }
+}
+
+priv fn first_word(text: str) -> str { text.split(" ")[0].clone() }
+
+/// What became of an order.
+pub fn got_events(mut s: State, ask: bloody.EventAsk, next: bloody.EventsPage) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
+    let bot = s.mate(ask.bot).bot
+    let bad = !next.problem.is_empty()
+    if ask.act.starts_with("door-") {
+        s.events.door_busy = ""
+        s.events.door = next.door.clone()
+        s.events.door_problem = next.problem.clone()
+        s.events.allow = next.made.page.clone()
+        // A new address of Tailscale needs its time. The card says so, and there is nothing to type.
+        if ask.act == "door-funnel" && next.door.state == "tries" { s.events.door_open = false; s.events.door_problem = "" }
+        if !bad && (ask.act == "door-tell" || ask.act == "door-funnel") { s.events.door_open = false; s.events.address = ""; tell(mut s, "GitHub knows the way now") }
+        if !bad && ask.act == "door-close" { tell(mut s, "Events are off. Your rules stay") }
+        return
+    }
+    let form = ask.act == "save" || ask.act == "try" || ask.act == "delete" || ask.act == "on" || ask.act == "off"
+    // The person may be on another page by now.
+    let here = s.on_events() && s.bot == ask.bot
+    if form {
+        s.events.busy = ""
+        if here { show_events(mut s, bloody.EventsPage { draft: if s.events.rule is .Some(_) { next.draft.clone() } else { s.events.page.draft.clone() }, ..next.clone() }); s.events.problem = next.problem.clone() }
+        else if bad { complain(mut s, next.problem) }
+        if ask.act == "save" && !bad && here && s.events.rule is .Some(_) {
+            s.events.rule = .None
+            s.events.trial = ""
+            tell(mut s, if !ask.rule.id.is_empty() { "Saved" } else if next.door.state == "connected" { "${bot.name} waits for it now" } else { "Saved. GitHub still has to find this computer" })
+        }
+        if ask.act == "delete" && !bad { s.events.rule = .None; s.events.trial = ""; tell(mut s, "Deleted", .Event { ask: bloody.EventAsk { act: "save", bot: ask.bot.clone(), rule: ask.rule.clone(), people: ask.people.clone() } }) }
+        if ask.act == "try" && !bad { if next.trial is .Some(row) { s.events.trial = row.id.clone() } }
+    } else {
+        if ask.act == "post" { s.events.posts = "" }
+        if bad { complain(mut s, next.problem) } else { match ask.act {
+            "run" => tell(mut s, "${bot.name} looks at it. You see the draft before it is posted"),
+            "sum" => tell(mut s, "${bot.name} sums them up for you. Nothing is posted"),
+            "post" => { s.events.words = .None; tell(mut s, "Posted as ${next.account}") },
+            _ => {},
+        } }
+    }
+    load_matters(mut s)
+    if s.page == .Bot { load_bot_page(mut s); if s.events.open && !form { read_events(mut s) } }
+    s.event = bloody.event_in(s.home, s.session)
+    touch(mut s)
+}
+
+priv fn tend_way(mut s: State, what: str) {
+    if !s.events.door_busy.is_empty() { return }
+    s.events.door_busy = what.clone()
+    s.events.door_problem = ""
+    s.events.allow = ""
+    send_event(mut s, bloody.EventAsk { act: "door-$what", bot: s.bot.clone(), text: s.events.address.trim() })
+}
+
+pub fn change_events(mut s: State, step: EventMove, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    match step {
+        .Go(rule) => go_events(mut s, rule),
+        .Shut => { s.events.rule = .None; s.events.trial = ""; s.events.problem = "" },
+        .Kind(id) => { close_menu(mut s); change_rule(mut s) { mut rule => rule.kind = id.clone() } },
+        .Repo(id) => { close_menu(mut s); change_rule(mut s) { mut rule => rule.repo_id = id } },
+        .Who(id) => { close_menu(mut s); change_rule(mut s) { mut rule => rule.who = id.clone() }; if id == "chosen" { cmds.focus(event_form_id().child("people").child("field")) } },
+        .Model(at) => { close_menu(mut s); let all = s.events.page.models.clone(); if at < all.len() { change_rule(mut s) { mut rule => rule.model = all[at].once.clone() } } },
+        .Label(text) => if s.events.rule is .Some(open) { let rule = open.clone(); rule.label = text.clone(); s.events.rule = .Some(move rule) },
+        .People(text) => s.events.people = text.clone(),
+        .Labels(text) => s.events.labels = text.clone(),
+        .Posts(on) => change_rule(mut s) { mut rule => rule.posts = on },
+        .Day(n) => change_rule(mut s) { mut rule => rule.a_day = n },
+        .Try => { s.events.trial = ""; tend_rule(mut s, "try") },
+        .Save => tend_rule(mut s, "save"),
+        .Drop => tend_rule(mut s, "delete", s.events.now().id),
+        .Flip(id) => for one in if s.on_events() { s.events.page.rules.clone() } else { s.event_rules.clone() } { if one.rule.id == id { tend_rule(mut s, if one.rule.on { "off" } else { "on" }, id) } },
+        .Start(row) => send_event(mut s, bloody.EventAsk { act: "run", bot: row.bot.clone(), id: row.id.clone() }),
+        .Leave(row) => {
+            s.events.words = .None
+            send_event(mut s, bloody.EventAsk { act: "leave", bot: row.bot.clone(), id: row.id.clone() })
+            tell(mut s, if row.state == "draft" { "Not posted" } else { "Left alone" }, .Event { ask: bloody.EventAsk { act: "undo", bot: row.bot.clone(), id: row.id.clone() } })
+        },
+        .LeaveAll(row) => {
+            send_event(mut s, bloody.EventAsk { act: "leave-all", bot: row.bot.clone(), id: row.rule.clone(), text: row.state.clone() })
+            tell(mut s, "Left all ${row.many} alone", .Event { ask: bloody.EventAsk { act: "undo-all", bot: row.bot.clone(), id: row.rule.clone() } })
+        },
+        .Sum(row) => send_event(mut s, bloody.EventAsk { act: "sum", bot: row.bot.clone(), id: row.rule.clone() }),
+        .Post(row) => if s.events.posts.is_empty() {
+            s.events.posts = row.id.clone()
+            let mine = s.words_for(row.id)
+            send_event(mut s, if mine is .Some(words) { bloody.EventAsk { act: "post", bot: row.bot.clone(), id: row.id.clone(), text: words.text.text.trim(), at_ms: words.at_ms } } else { bloody.EventAsk { act: "post", bot: row.bot.clone(), id: row.id.clone() } })
+        },
+        .Change(row) => for one in row.posts {
+            if !waits_there(one) || one.action == "label" || one.text.is_empty() { continue }
+            s.events.words = .Some(Reworded { id: row.id.clone(), at_ms: one.at_ms, text: Area.with(one.text) })
+            cmds.focus(reword_id(s))
+            return
+        },
+        .Keep => s.events.words = .None,
+        .Door => { s.events.door_open = !s.events.door_open; s.events.door_problem = ""; s.events.allow = "" },
+        .Address(text) => { s.events.address = text.clone(); s.events.door_problem = "" },
+        .Tend(what) => if what != "tell" || !s.events.address.trim().is_empty() { tend_way(mut s, what) },
+    }
+}
+
+/// Enter in one of the lines of this page.
+pub fn enter_events(s: State, mut cmds: ui.Cmds<Msg>) { if s.events.rule is .Some(_) { cmds.send(.Event(.Save)) } }
+
+/// What can be chosen in a list of this page.
+pub fn event_items(s: State, pick: EventPick) -> Vec<Item> {
+    let (page, rule) = (s.events.page.clone(), s.events.now())
+    match pick {
+        .Kind => [Item { title: big_first(one.title), on: one.id == rule.kind, msg: .Event(.Kind(one.id.clone())) } for one in page.kinds],
+        .Repo => [Item { title: one.name.clone(), side: if one.hidden { "Private" } else { "" }, on: one.id == rule.repo_id, msg: .Event(.Repo(one.id)) } for one in page.repos],
+        .Who => [Item { title: one.title.clone(), on: one.id == rule.who, msg: .Event(.Who(one.id.clone())) } for one in page.whos],
+        .Model => [Item { title: page.models[i].title.clone(), note: page.models[i].note.clone(), on: page.models[i].once == rule.model, msg: .Event(.Model(i)) } for i in 0..page.models.len()],
+    }
+}
+
+priv fn big_first(text: str) -> str { if text.is_empty() { return "" }; let (first, rest) = (text[0..1].clone(), text[1..text.len()].clone()); "${std.text.ascii_upper_str(first)}$rest" }
+
+// ---------- What a bot wants to write there
+
+priv fn waits_there(one: bloody.HubPost) -> bool { one.state == "waits" || one.state == "failed" || one.state == "unclear" }
+priv fn State.words_for(s: State, id: str) -> Option<Reworded> { if s.events.words is .Some(open) { if open.id == id { return .Some(open.clone()) } }; .None }
+
+/// Words the way they will stand there, with a limit to how high they get.
+priv fn draw_said(mut v: ui.View<Msg>, key: str, text: str, t: Ink, wide: f32) {
+    let p = Prose { size: 14.5, pitch: 23.0, rgb: t.ink }
+    let flow = lay(mut v, [bloody.Span { text: text.clone() }], p, wide - 12.0)
+    let high = flow.high(p)
+    if high <= 420.0 { v.col(key, ui.Box { h: .Fixed(high) }) { mut v => v.describe(0, text); paint_flow(mut v, flow, p, t, 0.0, 0.0) }; return }
+    v.scroll(key, ui.Box { h: .Fixed(420.0) }) { mut v => v.col("text", ui.Box { h: .Fixed(high) }) { mut v => v.describe(0, text); paint_flow(mut v, flow, p, t, 0.0, 0.0) } }
+}
+
+priv fn draw_wish_there(mut v: ui.View<Msg>, s: State, row: bloody.EventRow, one: bloody.HubPost, among: bool, t: Ink, wide: f32) {
+    let small = words(13.5, REGULAR, t.muted)
+    v.spacer("gap", .Fill, .Fixed(12.0))
+    if one.action == "label" { v.text("what", "Adds the label", v.style(small)) }
+    else if one.action == "review" { v.text("what", "Review${if one.notes.is_empty() { "" } else { " with ${one.notes.len()} ${if one.notes.len() == 1 { "remark" } else { "remarks" }}" }}", v.style(small)) }
+    let mine: Option<Reworded> = .None
+    if s.words_for(row.id) is .Some(open) { if open.at_ms == one.at_ms { mine = .Some(open.clone()) } }
+    if one.action != "comment" { gap(mut v, "gap-what", 4.0) }
+    if one.action == "label" { draw_said(mut v, "text", one.label, t, wide) }
+    else if mine is .Some(open) {
+        v.col("change", ui.Box { style: v.style(ui.Style { bg: .Some(paint(t.panel)), radius: 10.0, border_w: 1.0, border: .Some(paint(t.muted)) }) }) { mut v => draw_area(mut v, "area", open.text, .Reword, "What it says", t, 14.5, wide - 28.0, 3, 16, s.now_ms) }
+    }
+    else if !one.text.is_empty() { draw_said(mut v, "text", one.text, t, wide) }
+    for i in 0..one.notes.len() {
+        gap(mut v, "gap-note-$i", 10.0)
+        v.col_at("note", i, ui.Box { gap: 4.0, style: v.style(ui.Style { bg: .Some(paint(t.panel)), radius: 10.0, border_w: t.edge(), border: .Some(paint(t.line)), pad: sides(14.0, 10.0) }) }) { mut v =>
+            line(mut v, "where", "${one.notes[i].path}, line ${one.notes[i].line}", words(12.5, MONO, t.muted), wide - 28.0)
+            draw_said(mut v, "text", one.notes[i].text, t, wide - 28.0)
+        }
+    }
+    // With nothing else open the title says it already.
+    if one.state == "posted" { if among { v.row("went", ui.Box { h: .Fixed(28.0), gap: 6.0, align: .End }) { mut v => v.col("mark", ui.Box { w: .Fixed(13.0), h: .Fixed(17.0) }) { mut v => sign(mut v, "icon", .Check, 13.0, t.muted) }; v.text("text", "Posted", v.style(small)) } } }
+    else if !one.why.is_empty() { gap(mut v, "gap-why", 8.0); v.text_box("why", one.why, .Fixed(wide), .Hug, v.style(words(13.5, REGULAR, t.del))) }
+}
+
+priv fn there(row: bloody.EventRow) -> str { for one in row.posts { if one.state == "posted" && !one.url.is_empty() { return one.url.clone() } }; row.page.clone() }
+
+/// A draft with its buttons. `more` stands at the right end of them.
+priv fn draw_draft_of(mut v: ui.View<Msg>, s: State, row: bloody.EventRow, t: Ink, wide: f32, more: |mut ui.View<Msg>| -> ()) {
+    let shown = [one.clone() for one in row.posts if one.state != "left"]
+    let open = [one.clone() for one in shown if waits_there(one)]
+    let mine = s.words_for(row.id)
+    for i in 0..shown.len() {
+        // The one that is being changed has a name, because its field has to be found.
+        let changes = if mine is .Some(words) { words.at_ms == shown[i].at_ms } else { false }
+        v.col(if changes { "wanted" } else { "wanted-$i" }, ui.Box {}) { mut v => draw_wish_there(mut v, s, row, shown[i], !open.is_empty(), t, wide) }
+    }
+    gap(mut v, "gap-acts", 14.0)
+    v.row("acts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        if !open.is_empty() {
+            let busy = s.events.posts == row.id
+            let empty = if mine is .Some(words) { words.text.is_blank() } else { false }
+            if busy || empty { small_button(mut v, "yes", if busy { "Posting" } else { "Post it" }, t, false, .Stay, false) }
+            else { yes_button(mut v, if open.any({ one => one.state != "waits" }) { "Try again" } else { "Post it" }, false, t, .Event(.Post(row.clone()))) }
+            small_button(mut v, "no", "Don’t", t, false, .Event(.Leave(row.clone())), !busy)
+            if mine is .Some(_) { plain_word(mut v, "keep", "Keep its words", t, .Event(.Keep)) }
+            else if open.any({ one => one.action != "label" && !one.text.is_empty() }) { plain_word(mut v, "change", "Change it", t, .Event(.Change(row.clone()))) }
+        }
+        v.space()
+        plain_word(mut v, "there", "On GitHub", t, .Visit(there(row)))
+        more(mut v)
+    }
+}
+
+/// The card in the list of what waits: a draft, somebody that a bot does not listen to by itself, or a crowd of them.
+pub fn draw_event_matter(mut v: ui.View<Msg>, s: State, row: bloody.EventRow, t: Ink, wide: f32) {
+    let bot = s.mate(row.bot).bot
+    let draft = row.state == "draft"
+    let crowd = row.many > 0
+    let inner = wide - 76.0
+    let title = if draft { "${bot.name} wrote something for ${row.name}" } else { row.title.clone() }
+    let about = "${row.repo} · ${bloody.ago(s.now_ms, row.at_ms, s.zone_ms)}"
+    let aside = std.num.min(v.measure_text(about, font(12.0)), inner * 0.4)
+    v.row("event-${row.id}", ui.Box { w: .Fixed(wide), gap: 14.0, style: v.style(card(t, 14.0, around(16.0, 15.0, 16.0, 14.0))) }) { mut v =>
+        face(mut v, "face", t, 30.0, bot.shape, if draft { .Done } else { .Asks })
+        v.col("inside", ui.Box { w: .Fixed(inner) }) { mut v =>
+            v.row("title", ui.Box { h: .Fixed(22.0), align: .Center }) { mut v =>
+                line(mut v, "text", title, words(15.0, SEMIBOLD, t.ink), inner - aside - 18.0)
+                v.space()
+                line(mut v, "about", about, words(12.0, REGULAR, t.muted), aside + 2.0)
+            }
+            if draft {
+                draw_draft_of(mut v, s, row, t, inner) { mut v => if !row.session.is_empty() { v.row("open", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center, style: v.style(press(t, .None, t.raise, 8.0, 8.0)) }) { mut v =>
+                    v.on_click(.GoSession { bot: row.bot.clone(), id: row.session.clone() })
+                    v.text("label", "Open", v.style(words(13.0, REGULAR, t.second)))
+                    sign(mut v, "more", .Right, 13.0, t.second)
+                } } }
+                return
+            }
+            if !row.note.is_empty() { said(mut v, "note", row.note, t.second) }
+            gap(mut v, "gap-acts", 12.0)
+            v.row("acts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                if crowd {
+                    small_button(mut v, "sum", "Sum them up", t, true, .Event(.Sum(row.clone())))
+                    small_button(mut v, "leave", "Leave them", t, false, .Event(.LeaveAll(row.clone())))
+                    v.space()
+                    plain_word(mut v, "each", "Look at each", t, .GoEvents(row.bot.clone()))
+                } else {
+                    yes_button(mut v, row.yes, false, t, .Event(.Start(row.clone())))
+                    small_button(mut v, "leave", "Leave it", t, false, .Event(.Leave(row.clone())))
+                    v.space()
+                    plain_word(mut v, "there", "On GitHub", t, .Visit(row.page.clone()))
+                }
+            }
+        }
+    }
+}
+
+/// Below the answer of a session that something on GitHub began.
+pub fn draw_event_draft(mut v: ui.View<Msg>, s: State, t: Ink, wide: f32) {
+    let .Some(row) = s.event else { return }
+    if row.posts.is_empty() { return }
+    let open = row.posts.any({ one => waits_there(one) })
+    v.col("event-draft", ui.Box { w: .Fixed(MARGIN + wide), pad: around(MARGIN, 0.0, 0.0, 14.0) }) { mut v =>
+        v.col("card", ui.Box { style: v.style(card(t, 14.0, sides(18.0, 14.0))) }) { mut v => draft_head(mut v, .None, draft_title(row), if open { "Nothing is posted yet" } else { "" }, t, wide - 36.0) { _ => {} }; draw_draft_of(mut v, s, row, t, wide - 36.0) { _ => {} } }
+    }
+}
+
+/// "Draft for #142", or what became of it.
+priv fn draft_title(row: bloody.EventRow) -> str {
+    let name = first_word(row.name)
+    if row.posts.any({ one => waits_there(one) }) { "Draft for $name" } else if row.posts.any({ one => one.state == "posted" }) { "Posted on $name" } else { "Not posted on $name" }
+}
+
+priv fn draft_head(mut v: ui.View<Msg>, who: Option<(str, Mood)>, title: str, note: str, t: Ink, wide: f32, more: |mut ui.View<Msg>| -> ()) {
+    v.row("head", ui.Box { h: .Fixed(26.0), gap: 10.0, align: .Center }) { mut v =>
+        if who is .Some((shape, mood)) { face(mut v, "face", t, 24.0, shape, mood) } else { sign(mut v, "icon", .Branch, 15.0, t.muted) }
+        let look = words(15.0, SEMIBOLD, t.ink)
+        let name = fit(mut v, title, look.font, wide * 0.6)
+        v.text("title", name, v.style(look))
+        line(mut v, "note", note, words(13.5, REGULAR, t.muted), wide - v.measure_text(name, look.font) - 120.0)
+        v.space()
+        more(mut v)
+    }
+}
+
+// ---------- The page
+
+/// The rules of a bot, on its own page and on the one for events.
+pub fn draw_rules_of(mut v: ui.View<Msg>, s: State, rules: Vec<bloody.RuleRow>, none: str, t: Ink, wide: f32) {
+    v.col("rules", ui.Box { style: v.style(card(t, 14.0, sides(0.0))) }) { mut v =>
+        if rules.is_empty() { v.row("none", ui.Box { h: .Fixed(46.0), align: .Center, pad: sides(20.0) }) { mut v => v.text("text", none, v.style(words(14.5, REGULAR, t.muted))) } }
+        for i in 0..rules.len() {
+            let row = rules[i]
+            if i > 0 { rule(mut v, "edge-$i", t) }
+            let bad = !row.problem.is_empty()
+            let note = if bad { row.problem.clone() } else { std.text.join([one.clone() for one in [row.note.clone(), if row.today > 0 { "${row.today} today" } else { "" }, if row.waits > 0 { "${row.waits} ${if row.waits == 1 { "waits" } else { "wait" }}" } else { "" }] if !one.is_empty()], " · ") }
+            let room = wide - 88.0
+            v.row_at("rule", i, ui.Box { h: .Fixed(60.0), align: .Center, pad: around(20.0, 0.0, 12.0, 0.0), style: v.style(ui.Style { hover_bg: .Some(paint(t.raise)), radius: 13.0 }) }) { mut v =>
+                v.on_click(.Event(.Go(row.rule.id.clone())))
+                v.col("about", ui.Box { w: .Fixed(room) }) { mut v =>
+                    line(mut v, "title", row.title, words(15.0, MEDIUM, if row.rule.on { t.ink } else { t.muted }), room)
+                    line(mut v, "note", note, words(13.5, REGULAR, if bad { t.del } else { t.muted }), room)
+                }
+                v.space()
+                switch(mut v, "on", if row.rule.on { "On" } else { "Off" }, t, row.rule.on, .Event(.Flip(row.rule.id.clone())))
+            }
+        }
+    }
+}
+
+/// A word of the sentence that can be changed.
+priv fn slot(mut v: ui.View<Msg>, key: str, text: str, t: Ink, room: f32, pick: EventPick) {
+    let at = v.scope_id().child(key)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(30.0), gap: 6.0, align: .Center, style: v.style(ui.Style { pad: around(11.0, 0.0, 9.0, 0.0), ..press(t, .Some(t.raise), t.line, 9.0) }) }) { mut v =>
+        v.on_click(.Open { menu: .Event(pick), at })
+        line(mut v, "text", text, words(16.0, REGULAR, t.ink), room - 39.0)
+        sign(mut v, "more", .Down, 13.0, t.muted)
+    }
+}
+
+priv fn draw_sentence(mut v: ui.View<Msg>, s: State, rule: bloody.EventRule, t: Ink, room: f32) {
+    let page = s.events.page.clone()
+    let plain = words(16.0, REGULAR, t.ink)
+    let kind = ""
+    for one in page.kinds { if one.id == rule.kind { kind = one.title.clone() } }
+    let repo = "a repository"
+    for one in page.repos { if one.id == rule.repo_id { repo = folder_name(one.name) } }
+    let labels = rule.kind == "label"
+    // The place goes into the next line when there is no room for it.
+    let used = v.measure_text("When  in ", plain.font) + v.measure_text(kind, plain.font) + v.measure_text(repo, plain.font) + 100.0 + (if labels { 200.0 } else { 0.0 })
+    let below = used > room - 40.0
+    v.col("sentence", ui.Box { pad: around(20.0, 14.0, 20.0, 18.0) }) { mut v =>
+        v.row("when", ui.Box { h: .Fixed(40.0), gap: 6.0, align: .Center }) { mut v =>
+            v.text("when", "When", v.style(plain))
+            slot(mut v, "kind", kind, t, room - 100.0, .Kind)
+            if labels {
+                v.text("called", "called", v.style(plain))
+                v.col("label", ui.Box { w: .Fixed(130.0) }) { mut v => entry(mut v, "field", "bug", rule.label, t, t.raise, 30.0, 15.0) { move text => Msg.Event(EventMove.Label(move text)) } }
+            }
+            if !below { v.text("in", "in", v.style(plain)); slot(mut v, "repo", repo, t, room - 60.0, .Repo) }
+        }
+        if below { v.row("where", ui.Box { h: .Fixed(40.0), gap: 6.0, align: .Center }) { mut v => v.text("in", "in", v.style(plain)); slot(mut v, "repo", repo, t, room - 60.0, .Repo) } }
+        v.row("ask", ui.Box { h: .Fixed(40.0), gap: 6.0, align: .Center }) { mut v => v.text("ask", "ask", v.style(plain)); v.text("name", s.open_bot().name, v.style(words(16.0, SEMIBOLD, t.ink))) }
+        gap(mut v, "gap", 6.0)
+        v.col("task", ui.Box { style: v.style(ui.Style { bg: .Some(paint(t.panel)), radius: 10.0, border_w: 1.0, border: .Some(paint(if s.events.task.focused { t.muted } else { t.line })) }) }) { mut v => draw_area(mut v, "area", s.events.task, .Task, "What should it do?", t, 15.0, room - 40.0 - 28.0, 2, 12, s.now_ms) }
+        if rule.kind == "call" { v.col("hint", ui.Box { pad: around(0.0, 10.0, 0.0, 0.0) }) { mut v => v.text_box("text", "People write “@${page.account.replace("[bot]", "")}” and what they want. What they quote does not count.", .Fixed(room - 40.0), .Hug, v.style(words(13.5, REGULAR, t.muted))) } }
+    }
+}
+
+priv fn pick_posts(at: u64) -> Msg { .Event(.Posts(at == 1)) }
+priv fn pick_day(at: u64) -> Msg { .Event(.Day([5u64, 10, 20][at])) }
+
+priv fn draw_event_form(mut v: ui.View<Msg>, s: State, rule: bloody.EventRule, t: Ink, room: f32) {
+    let page = s.events.page.clone()
+    let busy = !s.events.busy.is_empty()
+    let who = ""
+    for one in page.whos { if one.id == rule.who { who = one.title.clone() } }
+    let payer = ""
+    for one in page.models { if one.once == rule.model { payer = one.note.clone() } }
+    v.col("form", ui.Box { style: v.style(card(t, 14.0, sides(0.0))) }) { mut v =>
+        let at = v.scope_id()
+        draw_sentence(mut v, s, rule, t, room)
+        setting_row(mut v, "who", "Who may start it", page.terms, t, room, false, 220.0, 64.0) { mut v => picker(mut v, "pick", t, who, 160.0, .Open { menu: .Event(.Who), at: at.child("who").child("pick") }) }
+        if rule.who == "chosen" { v.row("people", ui.Box { h: .Fixed(48.0), pad: around(20.0, 0.0, 12.0, 12.0) }) { mut v => entry(mut v, "field", "Names on GitHub, with commas between them", s.events.people, t, t.panel, 36.0, 14.0) { move text => Msg.Event(EventMove.People(move text)) } } }
+        setting_row(mut v, "done", "When it is done", if rule.posts { "Up to 10 times an hour, only on that one. What a stranger began still asks you" } else { "You read it and decide, here or on your phone" }, t, room, false, 310.0, 64.0) { mut v => segments(mut v, "posts", t, ["Ask before posting", "Post by itself"], if rule.posts { 1 } else { 0 }) { at => pick_posts(at) } }
+        if rule.posts { v.row("labels", ui.Box { h: .Fixed(48.0), gap: 14.0, align: .Center, pad: around(20.0, 0.0, 12.0, 12.0) }) { mut v =>
+            v.text("name", "Labels that it may add", v.style(words(14.0, REGULAR, t.ink)))
+            entry(mut v, "field", "None", s.events.labels, t, t.panel, 36.0, 14.0) { move text => Msg.Event(EventMove.Labels(move text)) }
+        } }
+        setting_row(mut v, "runs", "Runs in", payer, t, room, false, 320.0, 64.0) { mut v => picker(mut v, "pick", t, page.runs, 260.0, .Open { menu: .Event(.Model), at: at.child("runs").child("pick") }) }
+        setting_row(mut v, "most", "At most", "For everybody together, and half of it for one person", t, room, false, 210.0, 64.0) { mut v => segments(mut v, "day", t, ["5 a day", "10", "20"], if rule.a_day <= 5 { 0 } else if rule.a_day <= 10 { 1 } else { 2 }) { at => pick_day(at) } }
+        rule_line(mut v, t)
+        v.row("acts", ui.Box { h: .Fixed(64.0), gap: 8.0, align: .Center, pad: around(20.0, 0.0, 12.0, 0.0) }) { mut v =>
+            let tried = !s.events.trial.is_empty()
+            small_button(mut v, "try", if s.events.busy == "try" { "Looking" } else if room < 480.0 { "Try it" } else if rule.kind == "issue" { "Try it with the latest issue" } else { "Try it with the latest" }, t, !tried, .Event(.Try), !busy)
+            small_button(mut v, "save", if rule.id.is_empty() { "Turn on" } else { "Save" }, t, tried, .Event(.Save), !busy)
+            v.space()
+            if !rule.id.is_empty() { plain_word(mut v, "delete", "Delete", t, .Event(.Drop)) }
+            if !page.rules.is_empty() { plain_word(mut v, "cancel", "Cancel", t, .Event(.Shut)) }
+        }
+        if !s.events.problem.is_empty() { v.col("problem", ui.Box { pad: around(20.0, 0.0, 20.0, 16.0) }) { mut v => v.text_box("text", s.events.problem, .Fixed(room - 40.0), .Hug, v.style(words(13.5, MEDIUM, t.del))) } }
+    }
+}
+
+priv fn rule_line(mut v: ui.View<Msg>, t: Ink) { rule(mut v, "edge-acts", t) }
+
+/// What a try wrote, or that the bot is still at it.
+priv fn draw_try(mut v: ui.View<Msg>, s: State, row: bloody.EventRow, t: Ink, room: f32) {
+    let bot = s.open_bot()
+    let wrote = !row.posts.is_empty()
+    let mood: Mood = match row.state { "runs" | "waits" => .Live, "draft" => .Done, _ => .Idle }
+    let note = if wrote { if row.posts.any({ one => waits_there(one) }) { "Nothing is posted" } else { "" } } else { match row.state { "waits" => "Begins in a moment", "runs" => "${bot.name} reads it. Nothing is posted", _ => row.note.clone() } }
+    v.col("trial", ui.Box { style: v.style(card(t, 14.0, sides(20.0, 16.0))) }) { mut v =>
+        draft_head(mut v, .Some((bot.shape.clone(), mood)), if wrote { draft_title(row) } else { row.name.clone() }, note, t, room - 40.0) { mut v => if !row.session.is_empty() { plain_word(mut v, "open", "Open", t, .GoSession { bot: row.bot.clone(), id: row.session.clone() }) } }
+        if wrote { draw_draft_of(mut v, s, row, t, room - 40.0) { _ => {} } }
+    }
+}
+
+/// What still has to be done before events can come: a sentence, a button and what it does.
+priv fn event_step(page: bloody.EventsPage) -> Option<(str, str)> {
+    let door = page.door
+    if !page.ready { return .Some(("Events need a GitHub bot of your own", "Create it")) }
+    if page.repos.is_empty() { return .Some(("Your GitHub bot sees no repositories yet", "Choose them")) }
+    if door.state == "off" || door.state == "address" { return .Some(("GitHub does not know yet where to tell you about events", "Set it up")) }
+    if door.state == "tries" || !door.door.shut.is_empty() { return .Some((if !door.door.shut.is_empty() { door.door.shut.clone() } else if !door.door.problem.is_empty() { door.door.problem.clone() } else { "GitHub cannot reach this computer yet" }, "Look at it")) }
+    .None
+}
+
+priv fn draw_step(mut v: ui.View<Msg>, page: bloody.EventsPage, t: Ink, room: f32) {
+    let .Some((text, name)) = event_step(page) else { return }
+    let rest = room - 36.0 - 18.0 - 3.0 * 14.0 - v.measure_text(name, font(13.5, MEDIUM)) - 30.0
+    v.row("step", ui.Box { h: .Fixed(60.0 + note_more(mut v, text, font(14.5), rest)), gap: 14.0, align: .Center, style: v.style(card(t, 14.0, around(20.0, 0.0, 16.0, 0.0))) }) { mut v =>
+        sign(mut v, "icon", .Branch, 18.0, t.muted)
+        v.text_box("text", text, .Fixed(rest), .Hug, v.style(words(14.5, REGULAR, t.ink)))
+        v.space()
+        small_button(mut v, "go", name, t, true, .GoSettings(.Connections))
+    }
+}
+
+priv fn draw_last_events(mut v: ui.View<Msg>, s: State, page: bloody.EventsPage, t: Ink, room: f32) {
+    let many: u64 = 0
+    let held: Option<bloody.EventRow> = .None
+    for one in page.last { if (one.state == "held" || one.state == "asks") && held is .None { held = .Some(one.clone()) } }
+    if held is .Some(one) { for row in page.rules { if row.rule.id == one.rule { many = row.waits } } }
+    label(mut v, "last-label", "Last events", t, room) { mut v => if held is .Some(one) { if many > 2 { plain_word(mut v, "sum", "Sum up the $many that wait", t, .Event(.Sum(one.clone()))) } } }
+    v.col("last", ui.Box { style: v.style(card(t, 14.0, sides(0.0))) }) { mut v =>
+        if page.last.is_empty() { v.row("none", ui.Box { h: .Fixed(46.0), align: .Center, pad: sides(20.0) }) { mut v => v.text("text", "Nothing yet. What happens there shows up here, also what is ignored", v.style(words(14.5, REGULAR, t.muted))) } }
+        for i in 0..page.last.len() {
+            let one = page.last[i]
+            if i > 0 { rule(mut v, "edge-$i", t) }
+            let can = (one.state == "asks" || one.state == "held" || one.state == "failed" || one.state == "left" || one.state == "closed") && !one.posts.any({ post => post.state == "posted" })
+            let act = if one.state == "draft" { "Read it" } else if !can { "" } else if one.state == "failed" { "Try again" } else if one.yes.is_empty() { "Run it" } else { one.yes.clone() }
+            let side = if act.is_empty() { 32.0 } else { v.measure_text(act, font(13.5, MEDIUM)) + 28.0 }
+            let rest = room - 20.0 - 12.0 - 12.0 - side
+            let note = "${one.note}${if one.note.is_empty() { "" } else { " · " }}${bloody.ago_words(s.now_ms, one.at_ms, s.zone_ms)}"
+            let small = words(13.5, REGULAR, t.muted)
+            let look = if one.session.is_empty() { ui.Style { radius: 13.0 } } else { ui.Style { hover_bg: .Some(paint(t.raise)), radius: 13.0 } }
+            v.row_at("event", i, ui.Box { h: .Fixed(60.0 + note_more(mut v, note, small.font, rest)), align: .Center, pad: around(20.0, 0.0, 12.0, 0.0), style: v.style(look) }) { mut v =>
+                if !one.session.is_empty() { v.on_click(.GoSession { bot: one.bot.clone(), id: one.session.clone() }) }
+                v.col("about", ui.Box { w: .Fixed(rest) }) { mut v =>
+                    line(mut v, "title", one.title, words(14.5, REGULAR, t.ink), rest)
+                    v.text_box("note", note, .Fixed(rest), .Hug, v.style(small))
+                }
+                v.space()
+                if act.is_empty() { icon_button(mut v, "there", "On GitHub", t, .Right, 15.0, ui.Size { w: 32.0, h: 32.0 }, t.muted, .Visit(there(one))) }
+                else { small_button(mut v, "act", act, t, false, if one.state == "draft" { .GoSession { bot: one.bot.clone(), id: one.session.clone() } } else { .Event(.Start(one.clone())) }) }
+            }
+        }
+    }
+}
+
+/// What is right of the open bot while its events are on show.
+pub fn draw_events(mut v: ui.View<Msg>, s: State, t: Ink, room: f32, after: f32) {
+    let page = s.events.page.clone()
+    v.row("events-back", ui.Box { h: .Fixed(36.0), align: .Center, pad: around(16.0, 0.0, 0.0, 0.0) }) { mut v => word_button(mut v, "back", s.open_bot().name, t, .Left, .Back) }
+    v.scroll("events", ui.Box { h: .Fill, pad: around(24.0, 10.0, after, 40.0) }) { mut v =>
+        let form = s.events.rule is .Some(_)
+        v.row("hero", ui.Box { h: .Fixed(54.0), align: .Start }) { mut v => v.text("text", if form { "When this happens" } else { "Events" }, v.style(words(30.0, TITLE, t.ink))); v.describe_heading() }
+        if event_step(page) is .Some(_) { draw_step(mut v, page, t, room); gap(mut v, "gap-step", 20.0) }
+        if !page.ready || page.repos.is_empty() {
+            v.text_box("what-for", "Then a pull request, an issue or somebody who calls it can start ${s.open_bot().name}, and you decide what is posted.", .Fixed(room), .Hug, v.style(words(14.0, REGULAR, t.muted)))
+            return
+        }
+        if s.events.rule is .Some(rule) {
+            draw_event_form(mut v, s, rule, t, room)
+            if !s.events.trial.is_empty() { if page.trial is .Some(row) { gap(mut v, "gap-trial", 12.0); draw_try(mut v, s, row, t, room) } }
+        } else {
+            label(mut v, "rules-label", "Rules", t, room) { mut v => add_button(mut v, "Add", t, .Plus, .Event(.Go("new"))) }
+            draw_rules_of(mut v, s, page.rules, "None yet", t, room)
+        }
+        gap(mut v, "gap-last", 20.0)
+        draw_last_events(mut v, s, page, t, room)
+    }
+}
+
+// ---------- The way to this computer, on the page of the connections
+
+priv fn door_note(s: State) -> str {
+    let one = s.events.door
+    if !one.door.shut.is_empty() { return one.door.shut.clone() }
+    match one.state {
+        "tries" => "${if one.door.problem.is_empty() { "Looks whether GitHub can get here" } else { one.door.problem.clone() }}. Bloody tries again by itself",
+        "waits" => "Waiting for the first word from GitHub · ${one.door.address.replace("https://", "")}",
+        "connected" => "Connected · last heard ${bloody.ago_words(s.now_ms, one.door.heard_ms, s.zone_ms)}",
+        _ => if one.rules > 0 { "Off, so your rules wait" } else { "GitHub tells your bots when something happens" },
+    }
+}
+
+/// Only with a GitHub bot of the person's own, because only that one can be told of events.
+pub fn draw_door(mut v: ui.View<Msg>, s: State, t: Ink, room: f32) {
+    let one = s.events.door.clone()
+    if s.hub.state.link.way != "bot" { return }
+    let on = one.state != "off" && one.state != "address"
+    let bad = one.state == "tries" || !one.door.shut.is_empty()
+    let busy = s.events.door_busy.clone()
+    gap(mut v, "gap-door", 12.0)
+    v.col("door", ui.Box { style: v.style(card(t, 14.0, sides(0.0))) }) { mut v =>
+        let acts: Vec<(str, str, bool, EventMove)> = []
+        if !s.events.door_open {
+            if !on { acts.push(("set", "Set it up", !s.hub.state.link.bot.repos().is_empty(), .Door)) } else {
+                acts.push(("close", if busy == "close" { "Turning off" } else { "Turn off" }, false, .Tend("close")))
+                acts.push(("change", "Change address", false, .Door))
+                if bad { acts.push(("check", if busy == "check" { "Trying" } else { "Try now" }, true, .Tend("check"))) }
+            }
+        }
+        let side: f32 = 0.0
+        for act in acts { side += v.measure_text(act.1, font(13.5, MEDIUM)) + 36.0 }
+        let rest = room - 96.0 - side
+        let note = door_note(s)
+        let look = words(13.5, REGULAR, if bad { t.ink } else { t.muted })
+        v.row("row", ui.Box { h: .Fixed(66.0 + note_more(mut v, note, look.font, rest)), gap: 14.0, align: .Center, pad: around(20.0, 0.0, 16.0, 0.0) }) { mut v =>
+            sign(mut v, "icon", .Clock, 18.0, t.second)
+            v.col("about", ui.Box { w: .Fixed(rest) }) { mut v =>
+                v.text("name", "Events", v.style(words(15.0, MEDIUM, t.ink)))
+                v.text_box("note", note, .Fixed(rest), .Hug, v.style(look))
+            }
+            v.space()
+            v.row("acts", ui.Box { w: .Hug, gap: 8.0 }) { mut v => for (key, name, main, move_to) in acts { small_button(mut v, key, name, t, main, .Event(move_to.clone()), busy.is_empty()) } }
+        }
+        if s.events.door_open { rule(mut v, "edge-form", t); draw_way(mut v, s, one, t, room) }
+        else if !s.events.door_problem.is_empty() && one.state != "tries" { v.col("problem", ui.Box { pad: around(20.0, 0.0, 20.0, 16.0) }) { mut v => v.text_box("text", s.events.door_problem, .Fixed(room - 40.0), .Hug, v.style(words(13.5, MEDIUM, t.del))) } }
+        if !one.door.lost.is_empty() {
+            rule(mut v, "edge-lost", t)
+            let wide = room - 150.0
+            v.row("lost", ui.Box { h: .Fixed(56.0 + note_more(mut v, one.door.lost, font(14.0), wide)), align: .Center, pad: around(20.0, 0.0, 16.0, 0.0) }) { mut v =>
+                v.text_box("text", one.door.lost, .Fixed(wide), .Hug, v.style(words(14.0, REGULAR, t.second)))
+                v.space()
+                small_button(mut v, "seen", "Got it", t, false, .Event(.Tend("seen")), busy.is_empty())
+            }
+        }
+    }
+}
+
+priv fn way_row(mut v: ui.View<Msg>, key: str, title: str, note: str, t: Ink, room: f32, side: f32, control: |mut ui.View<Msg>| -> ()) {
+    let rest = room - 36.0 - side - 14.0
+    v.row(key, ui.Box { h: .Fixed((if title.is_empty() { 44.0 } else { 56.0 }) + note_more(mut v, note, font(13.5), rest)), align: .Center }) { mut v =>
+        v.col("about", ui.Box { w: .Fixed(rest) }) { mut v =>
+            if !title.is_empty() { v.text("title", title, v.style(words(14.5, MEDIUM, t.ink))) }
+            v.text_box("note", note, .Fixed(rest), .Hug, v.style(words(13.5, REGULAR, if title.is_empty() { t.ink } else { t.muted })))
+        }
+        v.space()
+        control(mut v)
+    }
+}
+
+priv fn draw_way(mut v: ui.View<Msg>, s: State, one: bloody.DoorState, t: Ink, room: f32) {
+    let busy = s.events.door_busy.clone()
+    let ready = !s.events.address.trim().is_empty()
+    v.col("form", ui.Box { pad: around(20.0, 16.0, 16.0, 16.0) }) { mut v =>
+        v.text_box("says", "GitHub needs an address where it finds this computer. Behind it is only a small door that takes messages signed by GitHub. Bloody itself stays private.", .Fixed(room - 36.0), .Hug, v.style(words(14.0, REGULAR, t.second)))
+        gap(mut v, "gap-1", 12.0)
+        rule(mut v, "edge-1", t)
+        gap(mut v, "gap-2", 6.0)
+        way_row(mut v, "tail", "With Tailscale", "Makes an address on the internet for this computer. Nobody on the way can read along", t, room, 170.0) { mut v => small_button(mut v, "open", if busy == "funnel" { "Asking" } else { "Open an address" }, t, s.events.allow.is_empty(), .Event(.Tend("funnel")), busy.is_empty()) }
+        if !s.events.allow.is_empty() { way_row(mut v, "allow", "", "Say yes there once, then come back and press “Open an address” again", t, room, 150.0) { mut v => small_button(mut v, "go", "Go to Tailscale", t, true, .Visit(s.events.allow.clone())) } }
+        gap(mut v, "gap-3", 6.0)
+        rule(mut v, "edge-2", t)
+        gap(mut v, "gap-4", 6.0)
+        way_row(mut v, "own", "An address of your own", "It has to lead to port ${one.port} of this computer", t, room, 350.0) { mut v =>
+            v.row("typed", ui.Box { w: .Fixed(350.0), gap: 8.0, align: .Center }) { mut v =>
+                entry(mut v, "address", "https://events.example.com", s.events.address, t, t.panel, 34.0, 14.0) { move text => Msg.Event(EventMove.Address(move text)) }
+                small_button(mut v, "use", if busy == "tell" { "Trying" } else { "Use it" }, t, ready, .Event(.Tend("tell")), busy.is_empty() && ready)
+            }
+        }
+        gap(mut v, "gap-5", 6.0)
+        v.text_box("cloud", "A Cloudflare Tunnel works too. Then Cloudflare can read what GitHub sends.", .Fixed(room - 36.0), .Hug, v.style(words(13.5, REGULAR, t.muted)))
+        if !s.events.door_problem.is_empty() && s.events.allow.is_empty() { gap(mut v, "gap-6", 10.0); v.text_box("problem", s.events.door_problem, .Fixed(room - 36.0), .Hug, v.style(words(13.5, MEDIUM, t.del))) }
+        gap(mut v, "gap-7", 14.0)
+        v.row("acts", ui.Box {}) { mut v => small_button(mut v, "cancel", "Cancel", t, false, .Event(.Door)) }
+    }
+}

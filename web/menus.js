@@ -198,6 +198,7 @@ const ITEMS = {
     .concat({ group: " ", icon: "x", title: "Remove from the list", act: () => dropPlace(place) }),
   seek: () => S.bot.searches.map(({ name, title, note }) => ({ title, note, on: (openBot().search ?? "") === name, act: () => saveBot(S.route.bot, { search: name }) })),
   instead: () => S.settings.insteads.map(({ name, title, note }) => ({ title, note, on: S.settings.search.instead === name, act: () => settleSearch("instead", name) })),
+  list: ({ list }) => list(),
   mail: ({ id }) => S.home.mail_levels.map(({ name, title, note }) => ({ title, note, on: (mate(id).bot.mail || "draft") === name, act: () => saveBot(id, { mail: name }) })),
   hub: ({ id }) => Object.entries(HUB).map(([choice, [title, note]]) => ({ title, note, on: (mate(id).bot.github || "look") === choice, act: () => saveBot(id, { github: choice }) })),
   "rule-action": ({ index }) => {
@@ -210,7 +211,7 @@ const ITEMS = {
     return [{ title: "Every folder", on: !now, act: () => changeRule(index, { folder: "" }) }, ...folders().map((path) => ({ icon: "folder", title: folderName(path), side: path, on: path === now, act: () => changeRule(index, { folder: path }) }))];
   },
 };
-const WIDTH = { cap: 360, model: 340, goes: 420, mode: 456, limits: 456, calls: 480, browser: 420, folder: 420, always: 480, skills: 420, place: 380, hub: 360, mail: 400, seek: 360, instead: 400, tool: 380, whose: 260, "rule-action": 360, "rule-folder": 380, mention: 340, later: 300, keep: 340, letters: 460, days: 180, session: 190, bot: 190 };
+const WIDTH = { list: 340, cap: 360, model: 340, goes: 420, mode: 456, limits: 456, calls: 480, browser: 420, folder: 420, always: 480, skills: 420, place: 380, hub: 360, mail: 400, seek: 360, instead: 400, tool: 380, whose: 260, "rule-action": 360, "rule-folder": 380, mention: 340, later: 300, keep: 340, letters: 460, days: 180, session: 190, bot: 190 };
 const TITLE = { cap: "How often it may use the plan", model: "Model", goes: "Where this goes", mode: "Permissions", limits: "Limits", calls: "When it works by itself", browser: "What it may do in its browser", folder: "Works in", always: "Always allow", skills: "Skills", days: "When", later: "Come back to this", keep: "Keep for next time", made: "Who gets it", plug: "Who gets it", letters: "Which line looks right?", place: "What it may do there", hub: "What it may do on GitHub", mail: "What it may do with your mail", seek: "Looks things up with", instead: "If it does not answer", tool: "What a bot may do with it", whose: "Whose choices", "rule-action": "What happens", "rule-folder": "Where it counts" };
 const TALL = new Set(["calls", "browser", "mode", "limits", "goes", "skills", "place", "hub", "mail", "seek", "instead", "tool", "rule-action"]);
 
@@ -229,7 +230,7 @@ function itemList(list, at, query, tall, choose) {
   return list.map((item, i) => {
     const title = item.group && item.group !== group ? (item.group === " " ? h("hr", { key: "cut" }) : h("div.group", { key: `g-${item.group}` }, item.group)) : undefined;
     group = item.group ?? group;
-    const high = (tall && !item.icon) || (phone() && S.menu?.kind === "always" && item.side);
+    const high = (tall && !item.icon) || (S.menu?.kind === "list" && item.note) || (phone() && S.menu?.kind === "always" && item.side);
     return [title, h("button", { key: `${item.group ?? ""}-${item.id ?? item.title}-${item.side ?? ""}`, type: "button", class: `item ${i === at ? "lit" : ""} ${high ? "tall" : ""} ${item.group === " " ? "last" : ""} ${item.icon ? "" : "strong"} ${item.wide ? "wide" : ""} ${item.session ? "found" : ""}`, "aria-current": item.on ? "true" : undefined, tabindex: "-1", ref: i === at ? (node) => { if (node.wasLit !== at) { node.wasLit = at; node.scrollIntoView({ block: "nearest" }); } } : (node) => { node.wasLit = undefined; }, onpointermove: () => { const open = S.menu ?? S.palette; if (open && open.at !== i) { open.at = i; render(); } }, onmousedown: (event) => event.preventDefault(), onclick: () => choose(item) },
       item.shape ? face(item.shape, 22) : item.icon && icon(item.icon, 16),
       high ? h("span.both", {}, h("span.title", {}, item.title), h("span.note", {}, item.note ?? item.side)) : [h("span.title.cut", {}, item.spans ? ["“", item.spans.map((one) => (one.kind ? h("strong", {}, one.text) : one.text)), "”"] : marked(item.title, query)), item.note ? h("span.note.cut", {}, item.note) : h("span.grow"), item.side && h("span.side.cut", {}, item.side)],
@@ -265,8 +266,8 @@ export function menu() {
   const agent = S.menu.whose === "bot" && agentOf(), usage = kind !== "model" ? [] : agent ? agent.usage : catalogOf(configOf(openBot())).usage;
   return h("div.over-all", { key: "menu", class: `${sheet ? "sheet" : ""} ${kind === "mention" ? "through" : ""}` },
     kind !== "mention" && h("div.veil", { class: sheet ? "dim" : "", onclick: close, oncontextmenu: (event) => { event.preventDefault(); close(); } }),
-    h("div.menu", { key: `menu-${kind}`, role: "menu", "aria-label": TITLE[kind] ?? "Menu", ref: (node) => { place(node); requestAnimationFrame(() => { if (node.isConnected && S.menu) place(node); }); } },
-      sheet && h("div.grip", {}, h("b", {}, TITLE[kind] ?? (kind === "bot" ? bots().find((row) => row.bot.id === S.menu.id)?.bot.name : info(S.menu.id)?.title) ?? "")),
+    h("div.menu", { key: `menu-${kind}`, role: "menu", "aria-label": S.menu.title ?? TITLE[kind] ?? "Menu", ref: (node) => { place(node); requestAnimationFrame(() => { if (node.isConnected && S.menu) place(node); }); } },
+      sheet && h("div.grip", {}, h("b", {}, S.menu.title ?? TITLE[kind] ?? (kind === "bot" ? bots().find((row) => row.bot.id === S.menu.id)?.bot.name : info(S.menu.id)?.title) ?? "")),
       kind === "model" && h("label.find", {}, icon("search", 16), h("input", { value: S.menu.search, placeholder: `Search ${agent ? agent.models.length - 1 : countModels()} models`, "aria-label": "Search models", autocomplete: "off", ref: phone() ? undefined : focused, oninput: (event) => { S.menu.search = event.target.value; S.menu.at = event.target.value ? 0 : -1; render(); } })),
       kind === "goes" && !sheet && h("b.about", {}, TITLE.goes), kind === "goes" && goesLines(),
       h("div.list", {}, itemList(list, S.menu.at, kind === "model" ? S.menu.search.trim() : "", TALL.has(kind), take)),

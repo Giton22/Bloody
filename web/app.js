@@ -2,6 +2,7 @@
 import { draw, folderName } from "/kit.js";
 import { page } from "/pages.js";
 import { tendHub } from "/hub.js";
+import { loadEvents } from "/events.js";
 import { putBack } from "/firsts.js";
 import { askFolder, menuShut } from "/menus.js";
 import { step as showNext } from "/shown.js";
@@ -269,8 +270,9 @@ function arrive() {
       if (next.id) { see(next.id); loadTalk(spot?.from); }
     } else if (next.id) { see(next.id); loadTalk(); }
   }
+  if (next.page !== "bot" || next.part !== "events") S.events = undefined;
   if (next.page === "bot") loadBot();
-  if (next.page === "settings") { loadSettings(); S.seek = undefined; if (S.account) S.account.chosen = false; if (next.tab === "copies") openCopies(); if (next.tab === "skills" && next.part) openSkill(next.part); if (next.tab === "connections") { S.hub = undefined; tendHub("check"); S.mail = undefined; if (S.home?.mail.length) checkMail(); lookAround(); } }
+  if (next.page === "settings") { loadSettings(); S.seek = undefined; if (S.account) S.account.chosen = false; if (next.tab === "copies") openCopies(); if (next.tab === "skills" && next.part) openSkill(next.part); if (next.tab === "connections") { S.hub = S.door = undefined; tendHub("check"); S.mail = undefined; if (S.home?.mail.length) checkMail(); lookAround(); } }
   if (S.home && !bots().some((row) => row.bot.id === next.bot)) { go("/bloody", true); return; }
   render();
   // Only after the drawing is there a field to type in.
@@ -357,7 +359,7 @@ export async function loadHome() {
   }
   render();
 }
-export async function loadBot() { const { bot } = S.route; try { const page = await call(`/api/bots/${bot}`); if (S.route.bot === bot) { S.bot = { id: bot, ...page }; if (S.edit?.kind === "soul" && S.edit.text === S.edit.was) S.edit.text = S.edit.was = page.soul; render(); } } catch (problem) { complain(problem.message); } }
+export async function loadBot() { const { bot } = S.route; try { if (S.route.part === "events") loadEvents(); const page = await call(`/api/bots/${bot}`); if (S.route.bot === bot) { S.bot = { id: bot, ...page }; if (S.edit?.kind === "soul" && S.edit.text === S.edit.was) S.edit.text = S.edit.was = page.soul; render(); } } catch (problem) { complain(problem.message); } }
 /** With `only` it asks for no models. It has to be so for every change that the page hears of, because their answer is one. */
 export async function loadSettings(only = false) {
   try {
@@ -601,7 +603,7 @@ async function keepUp() {
 
 function ring(item) {
   // It waits on another computer, and the words say on which one.
-  const far = item.session.startsWith("pc:");
+  const far = item.session.startsWith("pc:") || item.session.startsWith("event:");
   const { name } = mate(item.bot).bot, title = far ? item.text : item.kind === "asks" ? `${name} asks` : item.kind === "failed" ? `${name} got stuck` : `${name} is done`;
   const open = () => { focus(); if (far) goWaiting(); else goSession(item.bot, item.session); };
   if (document.hidden && item.rings === "later") return;

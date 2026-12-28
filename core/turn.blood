@@ -7,7 +7,9 @@ pub fn system_prompt(home: Home, bot: Bot, workspace: str, now: std.time.DateTim
     let prompt = "You are ${bot.name}, a bot that works on this person's computer."
     if !bot.job.is_empty() && bot.id != FIRST_BOT { prompt.push(" What you are for: ${bot.job}.") }
     let soul = soul_text(home)?
-    if !soul.is_empty() { prompt.push("\n\n# How you work\n$soul") }
+    // What the bot posts by itself, everybody there can read, and what the person wrote here may be private.
+    if !soul.is_empty() && !terms.event.posts { prompt.push("\n\n# How you work\n$soul") }
+    if terms.event.on() { prompt.push(event_words(terms.event, if terms.event.posts { [] } else { marked_places(bot) })); return prompt }
     prompt.push("\n\n$HABITS\n\nToday is ${std.time.weekday_long(std.time.weekday(now.date))}, ${std.time.format_date(now.date)}. The workspace is $workspace.${places_words(if terms.errand.is_empty() { bot.places } else { [Place { folder: place.folder.clone() } for place in marked_places(bot)] })}")
     if !terms.errand.is_empty() { prompt.push(errand_words(terms.errand)); return prompt }
     if terms.brief { prompt.push(" Nothing of this session is kept, so do not save or offer anything.") }
@@ -95,12 +97,15 @@ pub struct Turn {
     pub trial: str = "",
     /// What it has to do with another Bloody, if anything.
     pub far: Option<FarTurn> = .None,
+    /// What happened on GitHub, if that began it.
+    pub event: Option<EventTurn> = .None,
 }
 
 /// Who began it. A person who answers in the session of a job is a person again.
 fn Turn.cause(turn: Turn, bot: str) -> Cause {
     // An answer belongs to whoever gave the errand away.
     if turn.far is .Some(far) { return if !far.task.is_empty() { .Errand(far.pays.clone()) } else if !far.job.is_empty() { .Job { bot: bot.clone(), id: far.job.clone() } } else { .Person } }
+    if turn.event is .Some(event) { return event.cause.clone() }
     if turn.by_itself { .Job { bot: bot.clone(), id: turn.job.clone() } } else { .Person }
 }
 
@@ -264,7 +269,7 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
 {
     let asked = Entry {
         speaker: .User, at_ms: std.sys.Clock.wall().ns / 1000000, text: turn.text.clone(), files: turn.files.clone()
-        folder: turn.workspace.clone(), by_itself: turn.by_itself, trial: turn.trial.clone(), far: if turn.far is .Some(far) { far.label.clone() } else { "" }
+        folder: turn.workspace.clone(), by_itself: turn.by_itself, trial: turn.trial.clone(), far: if turn.far is .Some(far) { far.label.clone() } else { "" }, event: if turn.event is .Some(event) { event.label.clone() } else { "" }
     }
     append_entries(home, turn.session, [asked.clone()])?
     let thoughts = config.this().about.thoughts
@@ -285,7 +290,7 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
     let desk = Desk {
         home: home.clone(), workspace: turn.workspace.clone(), mode: if tries.is_empty() { config.approvals.clone() } else { "auto" }, trial: if tries.is_empty() { "" } else { "${trials_dir(home)}/$tries" }, bin: if tries.is_empty() { "" } else { "${trials_dir(home)}/$tries/.bin" }, given, hub: hub_for(home, bot), post: postman_for(home, bot), linked: linked_for(home, bot), browser: browser_for(bot), forgets: bot.forgets || terms_of(whole).brief, no_web: bot.no_web, blind: Front.blind(config.choice(), config.model), sees: Front.sees(config.choice(), config.model), finder: finder_for(home, config), goal: goal is .Some(open) && open.state == "open", job: if run is .Some(job) { job.id.clone() } else { "" }
         session: turn.session.clone(), base: home.clone(), turn: asked.at_ms
-        to: leaves_for(config), secrets: own_keys(home, config), alone: turn.by_itself, cause, terms: terms_of(whole), far: if terms_of(whole).errand.is_empty() { Others.far_bots() } else { [] }, reins: reins_of(home, config)
+        to: leaves_for(config), secrets: own_keys(home, config), alone: turn.by_itself, cause, terms: terms_of(whole), marked: terms_of(whole).event.on() && !terms_of(whole).event.posts && !marked_places(bot).is_empty(), far: if terms_of(whole).errand.is_empty() && !terms_of(whole).event.on() { Others.far_bots() } else { [] }, reins: reins_of(home, config)
         named: std.text.ascii_lower_str("${soul_text(home)?} ${std.text.join([entry.text.clone() for entry in whole if entry.speaker is .User], " ")}")
         unclear: !unclear_in(whole).is_empty()
     }
@@ -294,7 +299,8 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
     add_pictures(home, entries, mut history, desk.blind)
     if turn.by_itself {
         let time = std.time.format_time(local_now().time)[0..5].clone()
-        history[history.len() - 1].text = if turn.text.starts_with(REMINDER) { "It is $time, and the person wanted to be reminded of this now. They are not here. Say in a few sentences what is open and by when, and what they could do next. If things may have changed since, look first.\n\n${turn.text}" }
+        history[history.len() - 1].text = if desk.terms.event.on() { "It is $time, and the person is not here. If nothing there is worth their time, begin your last message with: Nothing to report\n\n${history[history.len() - 1].text}" }
+            else if turn.text.starts_with(REMINDER) { "It is $time, and the person wanted to be reminded of this now. They are not here. Say in a few sentences what is open and by when, and what they could do next. If things may have changed since, look first.\n\n${turn.text}" }
             else { "It is $time, and this is one of the things that you do by yourself. The person is not here.${alone_words(desk)}${if bot.calls == "urgent" { " If something cannot wait until they look, begin your answer with: Urgent:" } else { "" }} If there is nothing that they need to know, begin your answer with: Nothing to report\n\n${turn.text}" }
     }
     if !before.is_empty() { history[history.len() - 1].text = "${history[history.len() - 1].text}\n\n(${cover(before, desk.secrets)})" }
