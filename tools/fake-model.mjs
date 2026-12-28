@@ -328,7 +328,7 @@ const plan = (messages) => {
     if (done === 3 && /mail/.test(text)) return { calls: [call("mail_draft", { to: "anna@example.com", subject: "Invoice for November", text: "Hello Anna,\n\nhere is the invoice for November.", why: "Ready to send with the invoice." })] };
     return { say: `The invoice is in \`invoice.csv\`, at ${price} euros an hour.` };
   }
-  if (/^look for a tool: /.test(text) && done === 1) { const [first] = JSON.parse(results[0]).tools ?? []; return first ? { calls: [call(first.name, {})] } : { say: "There is no such tool." }; }
+  if (/^look for a tool: /.test(text) && done === 1) { let first; try { [first] = JSON.parse(results[0]).tools ?? []; } catch { /* it said in words that there is none */ } return first ? { calls: [call(first.name, {})] } : { say: "There is no such tool." }; }
   if (/^(read|mail): /.test(text) && results.length) return { say: results.map((one) => { try { const { text, link_to_a_page } = JSON.parse(one); return `${link_to_a_page ?? ""} begins with: ${text.slice(0, 200).replace(/\s+/g, " ")}`; } catch { return one.slice(0, 300); } }).join("\n\n") };
   if (/^(web: |pages: |github[:?!] )/.test(text) && results.length && !results.at(-1).includes('"error"')) {
     const pages = (JSON.parse(results.at(-1)).text ?? '').split(/^# /m).filter((page) => /^Link to cite: /m.test(page)).map((page) => { const [, link, words] = /^Link to cite: (.+)\n*([\s\S]*)/m.exec(page); const quote = (words.replace(/^\[Part.+$/m, "").match(/[A-Za-z ]{25,60}\b/) ?? [""])[0].trim(); return { link: link.replace("a few exact words from there", quote), quote }; });

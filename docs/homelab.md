@@ -2,8 +2,6 @@
 
 Your bots run on a computer that is always on, and you reach them from your phone and every browser of yours. Jobs go on while your own computer sleeps.
 
-> **Not yet from a fresh clone.** The build stops at a line in a library that Linux does not take. The fix is made and waits to be published there. This note goes away with it.
-
 ## What to know before
 
 - The server is a Bloody of its own, with its own bots, memory, sessions, jobs and keys. It shares nothing with the Bloody on your PC.
