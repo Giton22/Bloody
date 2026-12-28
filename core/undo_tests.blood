@@ -1,0 +1,74 @@
+/// Undo and going back, over many random pieces of work: whatever a session did to its files, taking it back
+/// has to bring back exactly what was there. `blood test core/undo_tests.blood --release --seeds 0:3000` tries more of them.
+namespace bloody
+
+/// Numbers that look random and are the same for the same seed.
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.roll(mut d: Dice, below: u64) -> u64 {
+    d.state = d.state ^ (d.state << 13)
+    d.state = d.state ^ (d.state >> 7)
+    d.state = d.state ^ (d.state << 17)
+    (d.state >> 11) % below
+}
+
+priv const PLACES_TO_MESS: [str; 9] = ["a", "b", "c", "x/a", "x/b", "y/c", "y/z/a", "x", "y"]
+
+/// Every file below `folder` with what is in it, and every folder.
+priv fn all_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let found: Vec<str> = []
+    for one in std.sys.Fs.list(folder)? {
+        let path = "$folder/${one.name}"
+        if one.kind == .Dir { found.push("$path/"); for inner in all_in(path)? { found.push(inner.clone()) } } else { found.push("$path=${std.sys.Fs.read_text(path)?}") }
+    }
+    found.sort()
+    found
+}
+
+/// One thing that a bot does to its files. Some of it is refused, which is fine.
+priv fn mess(mut d: Dice, turn: i64, step: u64) -> str needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front } {
+    let (one, other) = (PLACES_TO_MESS[d.roll(9)], PLACES_TO_MESS[d.roll(9)])
+    let (name, arguments) = match d.roll(8) {
+        0 | 1 => ("write_file", "{\"path\":\"$one\",\"content\":\"new $step\\n\"}"),
+        2 | 3 => ("edit_file", "{\"path\":\"$one\",\"old\":\"\\n\",\"new\":\" and $step\\n\"}"),
+        4 | 5 => ("move_files", "{\"moves\":[{\"from\":\"$one\",\"to\":\"$other\"}]}"),
+        6 => ("move_files", "{\"moves\":[{\"from\":\"$one\",\"to\":\"x/\"},{\"from\":\"$other\",\"to\":\"w/\"}]}"),
+        _ => ("delete_files", "{\"paths\":[\"$one\"]}"),
+    }
+    let desk = Desk { turn, ..file_desk() }
+    let done = try { provide { NoOthers } { run_tool(desk, genai.ToolCall { id: "c", name: name.clone(), arguments: arguments.clone() })? }; true } catch { Refused { .. } => false }
+    if done { "$turn $name $arguments" } else { "" }
+}
+
+test "whatever a session did to its files can be taken back, and done again" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        let home = test_home()
+        let d = Dice { state: seed * 7919 + 88172645463325252 }
+        fill([("/work/a", "one\n"), ("/work/x/a", "two\n"), ("/work/y/c", "three\n")])?
+        let story: Vec<str> = []
+        let before: Vec<Vec<str>> = []
+        let turns = 2 + d.roll(4).to_i64()
+        for turn in 1i64..turns + 1 {
+            append_entries(home, "s-1", [Entry { speaker: .User, text: "go", at_ms: turn }, Entry { speaker: .Agent, text: "Done.", at_ms: turn }])?
+            before.push(all_in("/work")?)
+            for step in 0..1 + d.roll(4) {
+                let said = mess(mut d, turn, story.len() * 10 + step)
+                if !said.is_empty() { story.push(said) }
+            }
+        }
+        let end = all_in("/work")?
+        let told = std.text.join(story, "\n")
+        // Back to one of the messages, on again, and then everything.
+        let to = 1 + d.roll(turns.to_u64())
+        let gone = go_back(home, "s-1", to.to_i64(), 1000, true)?
+        std.test.assert_eq("back to $to, stayed ${std.text.join(gone.stayed, ", ")}\n$told", all_in("/work")?, before[to - 1])
+        if !gone.copy.is_empty() {
+            let left = return_from(home, "s-1", gone.copy)? ?? ["no way back"]
+            std.test.assert_eq("on again from $to, stayed ${std.text.join(left, ", ")}\n$told", all_in("/work")?, end)
+        }
+        let stayed = undo_changes(home, "s-1", "")?
+        std.test.assert_eq("undo all, stayed ${std.text.join(stayed, ", ")}\n$told", all_in("/work")?, before[0])
+        assert list_changes(home, "s-1", "/work")?.is_empty()
+    }
+}
