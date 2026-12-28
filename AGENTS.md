@@ -148,7 +148,8 @@ node tools/smoke.mjs dist/bloody-gateway.exe
 
 - The front ends run their workers inside `std.sys.Env.Snapshot`, because a worker cannot use an environment that may change.
 - A `genai.Model` cannot cross threads. Pass the settings and the key, and build the model in the worker.
-- The package `ui.desktop` does not link on Windows with Blood 0.0.23. `browse` in `desktop/frame.blood` opens a web page instead.
+- `package.blood` in the root only names `bloody.gateway.main`. Without it Blood refuses to build the gateway, because the window uses that package too.
+- The package `ui.desktop` does not link on Windows with Blood 0.0.26, which refuses the assembly in it. `browse` in `desktop/frame.blood` opens a web page instead.
 - The toolkit's text field has one line only. `desktop/area.blood` is the one for several, and `desktop/flow.blood` draws text with bold words and links.
 - `std.path.parent` only knows `/`. Replace the backslashes in a Windows path first.
 - An icon has no name for a screen reader. Put it over a `button_box` whose label has font size 0, as `control` in `desktop/sidebar.blood` does.
