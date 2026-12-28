@@ -1442,6 +1442,8 @@ function keys(event) {
   const mod = event.ctrlKey || event.metaKey, key = event.key.toLowerCase();
   if (S.locked || event.isComposing) return;
   if (mod && key === "k") { event.preventDefault(); S.menu = undefined; S.palette = S.palette ? undefined : { text: "", at: 0, hits: [], notes: [] }; render(); return; }
+  // The browser itself finds nothing in messages that are not here yet. In our own field Ctrl F is the browser's again.
+  if (mod && key === "f" && !event.shiftKey && !event.altKey && S.route.page === "talk" && S.route.id && ![S.menu, S.palette, S.ask, S.draft, S.skill, S.quick, S.share, S.source, S.shown, S.rewind].some(Boolean) && document.activeElement?.id !== "find") { event.preventDefault(); findHere(); return; }
   if (mod && key === "g" && S.find) { event.preventDefault(); findNext(event.shiftKey ? -1 : 1); return; }
   if (mod && key === "b" && !phone()) { event.preventDefault(); if (S.wide < 960 ? S.drawer : S.side) hideSide(); else showSide(); return; }
   // With Option a Mac writes another letter.
