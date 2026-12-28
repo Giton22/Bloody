@@ -1,4 +1,4 @@
-// The push to the phone on the page of the permissions, see alerts.blood in the core.
+// The push to the phone on the page General, see alerts.blood in the core.
 import { button, focused, h } from "/kit.js";
 import { S, call, copyText, render, tell } from "/app.js";
 

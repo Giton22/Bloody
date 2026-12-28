@@ -228,7 +228,7 @@ export function phoneHome() {
 export function phoneBotStart() {
   const row = mate(S.route.bot), some = row.days.slice(-12), days = Math.max(0, ...some) ? some : quiet(12, 7);
   return h("div.phone-start.of-bot", { key: `start-${row.bot.id}` }, drips(S.wide, Math.min(190, S.high * 0.23), days, { shape: row.bot.shape, mood: "idle", size: 76, solid: 56, key: "drips" }),
-    h("div.on-red", {}, iconButton("menu", "Bots and sessions", () => { S.drawer = true; render(); }, 20), h("b.cut", {}, row.bot.name), h("span.grow"), button({ class: "word", onclick: () => goPage(row.bot.id) }, "Edit")),
+    h("div.on-red", {}, iconButton("menu", "Bots and sessions", () => { S.drawer = true; render(); }, 20), h("b.cut", {}, row.bot.name), h("span.grow"), button({ class: "word", "aria-label": `Manage ${row.bot.name}`, onclick: () => goPage(row.bot.id) }, "Manage")),
     h("div.scroll", {}, pickUp(row, 40)), h("div.foot", {}, composer()));
 }
 
@@ -600,7 +600,7 @@ function head() {
   const changes = files.length > 0 && !(S.showChanges && roomy()) && button({ class: "changed", onclick: () => { S.showChanges = true; S.openedChanges = false; loadChanges(); render(); } }, countOf(files), sum("added") > 0 && h("small.add", {}, `+${sum("added")}`), sum("removed") > 0 && h("small.del", {}, `−${sum("removed")}`));
   const page = turn?.page?.whose && !(pageShows() && roomy()) && !(phone() && changes) && button({ class: "changed", title: "Show the page in its browser", onclick: openPage }, icon("globe", 14), !phone() && h("span.cut", {}, turn.page.site || "Its browser"));
   if (phone()) return h("header.head", {}, iconButton("menu", "Bots and sessions", () => { S.drawer = true; render(); }, 20), button({ class: "whose", onclick: () => goPage(bot.id) }, h("b.cut", {}, bot.name), h("span.cut", {}, title)), page, changes, !turn?.trial && iconButton("dots", "More", (event) => openMenu(event, { kind: "session", id: S.route.id, bot: bot.id }), 20));
-  return h("header.head", {}, !docked() && iconButton("side", `Show the sidebar, ${CTRL} B`, showSide), button({ class: "bot", title: `Open ${bot.name}’s page`, onclick: () => goPage(bot.id) }, face(bot.shape, 24, mood), bot.name), h("span.title.cut", {}, title), h("span.grow"), page, changes);
+  return h("header.head", {}, !docked() && iconButton("side", `Show the sidebar, ${CTRL} B`, showSide), button({ class: "bot", title: `Manage ${bot.name}`, onclick: () => goPage(bot.id) }, face(bot.shape, 24, mood), bot.name), h("span.title.cut", {}, title), h("span.grow"), page, changes);
 }
 
 const queue = () => (S.talk?.queue ?? []).map((one, i) => h("div.waiting", { key: `waits-${one.id}` }, h("span.cut.grow", {}, one.text), busy() && one.now && !one.held ? h("small", {}, phone() ? "On its way" : `Waiting to tell ${openBot().name}`) : busy() && !one.held ? [button({ class: "word", onclick: () => tellWaiting(one) }, "Tell it now"), h("small", {}, i && !S.talk.queue[i - 1].held ? "Then" : "Next")] : [h("small", {}, "Waiting"), button({ class: "word", onclick: () => sendWaiting(one.id) }, busy() ? "Send next" : "Send now")], iconButton("pen", "Edit this message", () => unqueue(one.id, true), 15), iconButton("x", "Do not send it", () => unqueue(one.id), 15)));

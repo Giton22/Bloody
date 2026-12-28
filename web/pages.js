@@ -22,13 +22,16 @@ const field = (props) => h("input.field", { autocomplete: "off", spellcheck: "fa
 
 // ---------- The sidebar
 
-/** Brings the open bot into view when another one opens. Only this list scrolls. */
-function showOpen(list) {
-  const key = `${S.route.bot} ${bots().length} ${list.clientHeight}`, row = list.querySelector(".on");
+/** Brings the open bot, or the open page of the settings, into view when another one opens. Only this list scrolls. */
+function showOpen(list, fresh) {
+  // A new list has no height before it stands on the page.
+  if (fresh) { requestAnimationFrame(() => list.isConnected && showOpen(list)); return; }
+  const key = `${S.route.bot} ${S.route.tab ?? ""} ${bots().length} ${list.clientHeight}`, row = list.querySelector(".on");
   if (list.shown === key || !row || !list.clientHeight) return;
   list.shown = key;
   const above = row.getBoundingClientRect().top - list.getBoundingClientRect().top, below = above + row.offsetHeight - list.clientHeight;
-  if (above < 0) list.scrollTop += above; else if (below > 0) list.scrollTop += below;
+  // The first line comes with the heading over it.
+  if (row.contains(list.querySelector("button"))) list.scrollTop = 0; else if (above < 0) list.scrollTop += above; else if (below > 0) list.scrollTop += below;
 }
 function botRow(row) {
   const { bot, sessions } = row, on = bot.id === S.route.bot && S.route.page !== "settings" && S.route.page !== "waiting", mood = moodOf(row), turn = S.running.find((one) => one.bot === bot.id), more = (event) => openMenu(event, { kind: "bot", id: bot.id });
@@ -50,7 +53,7 @@ function sidebar() {
     inboxRow(goWaiting),
     h("div.group", {}, h("span.grow", {}, S.home.paused ? "Bots, paused" : "Bots"), S.home.paused > 0 && button({ class: "small resume", onclick: () => pauseAll(false) }, "Resume"), iconButton("plus", "New bot", newBot, 15)),
     h("div.bots", { ref: showOpen }, bots().map(botRow)),
-    h("div.group.second", {}, h("span.cut", {}, `${row.bot.name}’s sessions`)),
+    h("div.group.second", {}, h("span.cut.grow", {}, `${row.bot.name}’s sessions`), button({ class: "word", "aria-label": `Manage ${row.bot.name}`, onclick: () => goPage(row.bot.id) }, "Manage")),
     button({ class: "row-item", onclick: () => { S.drawer = false; fresh(); } }, icon("plus", 16), h("span.grow", {}, "New session"), !phone() && h("kbd", {}, `${ALT} N`)),
     h("div.sessions", {}, helps(row.bot.id).map(([turn, owner, about]) => h("div.row.session-row", { key: `help-${turn.session}` }, button({ class: "open", title: about, onclick: () => goSession(owner.id, turn.session) }, h("span.cut.grow", {}, `For ${owner.name}`), h("i.dot"), h("small", { class: turn.asks ? "asks" : "" }, turn.asks ? "Asks" : lasts(turn.began_ms))))),
       row.sessions.length || helps(row.bot.id).length ? row.sessions.map((one) => sessionRow(one, row.bot.id)) : h("p", {}, "Nothing yet")),
@@ -147,7 +150,7 @@ const choices = (bot) => {
   const config = configOf(bot), all = S.bot.skills, on = all.filter((skill) => !bot.skills_off.includes(skill.name)), browser = browserOf(bot);
   return [["Model", bot.model ? "Its own, whatever the others use" : "The same as new bots", modelName(config, config.model), { kind: "model", whose: "bot" }], ["Permissions", approvalsNote(config.approvals), approvalsName(config.approvals), { kind: "mode", whose: "bot" }],
     ["Limits", limitsOf(config.limits).note + (bot.day_tokens ? `, and after ${S.home.day_limits.find((one) => one.tokens === bot.day_tokens)?.title ?? `${bot.day_tokens} tokens in a day`}` : ""), limitsOf(config.limits).title, { kind: "limits", whose: "bot" }],
-    ["By itself", callsOf(bot.calls).note, callsOf(bot.calls).title, { kind: "calls" }],
+    ["Background notifications", callsOf(bot.calls).note, callsOf(bot.calls).title, { kind: "calls" }],
     ["Works in", "Where new sessions start", bot.folder ? folderName(bot.folder) : "The last one", { kind: "folder", whose: "bot" }], ["Skills", !all.length ? "Bots save one when something worked and may come up again" : on.length ? on.map((skill) => skill.title).join(", ") : "It uses none of them", all.length ? `${on.length} of ${all.length}` : "None yet", all.length ? { kind: "skills" } : undefined],
     isOff("web") ? offRow("Web search") : ["Web search", mate(bot.id).web, "", undefined, h("div.with-switch", {}, !bot.no_web && picker(S.bot.searches.find((one) => one.name === (bot.search ?? ""))?.title ?? bot.search, (event) => openMenu(event, { kind: "seek" })), toggle("Can search the web", !bot.no_web, () => saveBot(bot.id, { no_web: !bot.no_web })))],
     ...(browser ? [isOff("browser") ? offRow("Browser") : ["Browser", ...browser, { kind: "browser" }]] : []),
@@ -168,7 +171,7 @@ function botPage() {
   return h("div.bot-page", { key: `bot-${bot.id}` }, h("section.who-is", {}, h("div.big-face", {}, face(bot.shape, S.high < 640 ? 96 : 132, moodOf(all))), name(bot), whatFor(bot), stateOf(all), shapes(bot.shape, (shape) => saveBot(bot.id, { shape })), h("span.grow"), h("div.acts", {}, small("New session", fresh, true), moreAbout(bot))),
     h("div.scroll", {}, h("div.room", {}, label("Instructions", text.acts), text.card,
       h("div.card.choices", {}, choiceRows(choices(bot))),
-      label("Places", word("Add", "plus", addPlace)), places(), label("Its own memory", word("Add", "plus", () => own.open())), own.card, label("Does by itself", word("Add", "plus", () => editJob())), jobs(), label("When something happens", word("Add", "plus", () => openRule())), events())));
+      label("Places", word("Add", "plus", addPlace)), places(), label("Its own memory", word("Add", "plus", () => own.open())), own.card, label("Scheduled jobs", word("Add", "plus", () => editJob())), jobs(), label("Event triggers", word("Add", "plus", () => openRule())), events())));
 }
 
 /** What a person can choose for a bot that is a program of its own. Everything else is up to that program. */
@@ -192,11 +195,11 @@ function phoneBotPage(all, text, own) {
   if (part === "soul") return subPage("Instructions", text.acts, text.card);
   if (part === "places") return subPage("Places", word("Add", "plus", addPlace), places());
   if (part === "notes") return subPage("Its own memory", word("Add", "plus", () => own.open()), own.card);
-  if (part === "jobs") return subPage("Does by itself", word("Add", "plus", () => editJob()), jobs());
+  if (part === "jobs") return subPage("Scheduled jobs", word("Add", "plus", () => editJob()), jobs());
   if (part === "look") return subPage("Name and shape", undefined, h("div.look", {}, face(bot.shape, 108, "idle"), name(bot), whatFor(bot)), shapes(bot.shape, (shape) => saveBot(bot.id, { shape }), "eight"));
   return h("div.phone-bot", { key: `bot-${bot.id}` }, h("header.head", {}, iconButton("left", "Back", () => goBot(bot.id), 20), h("span.grow"), iconButton("dots", `Copy or delete ${bot.name}`, (event) => openMenu(event, { kind: "bot", id: bot.id }), 20)),
     h("div.scroll", {}, button({ class: "looks", "aria-label": "Change its name and shape", onclick: () => goPage(bot.id, "look") }, face(bot.shape, 108, moodOf(all)), h("h1", {}, h("span.cut", {}, bot.name), icon("pen", 16))), h("p.job", {}, bot.job || "Does anything you ask"),
-      h("div.card", {}, line("Instructions", S.bot.soul || "None yet", () => goPage(bot.id, "soul")), line("Places", S.bot.places.length ? S.bot.places.map((one) => folderName(one.folder)).join(", ") : "Only the folder of its session", () => goPage(bot.id, "places")), line("Its own memory", S.bot.notes.length ? count(S.bot.notes.length, "thing") : "Nothing yet", () => goPage(bot.id, "notes")), line("Does by itself", list.length ? `${list[0].job.text}, ${list[0].when.toLowerCase()}` : "Nothing yet", () => goPage(bot.id, "jobs")), line("When something happens", S.bot.events.length ? S.bot.events[0].title : "Nothing yet", () => goPage(bot.id, "events"))),
+      h("div.card", {}, line("Instructions", S.bot.soul || "None yet", () => goPage(bot.id, "soul")), line("Places", S.bot.places.length ? S.bot.places.map((one) => folderName(one.folder)).join(", ") : "Only the folder of its session", () => goPage(bot.id, "places")), line("Its own memory", S.bot.notes.length ? count(S.bot.notes.length, "thing") : "Nothing yet", () => goPage(bot.id, "notes")), line("Scheduled jobs", list.length ? `${list[0].job.text}, ${list[0].when.toLowerCase()}` : "Nothing yet", () => goPage(bot.id, "jobs")), line("Event triggers", S.bot.events.length ? S.bot.events[0].title : "Nothing yet", () => goPage(bot.id, "events"))),
       h("div.card", {}, choiceLines(choices(bot)))),
     h("div.foot", {}, button({ class: "huge", onclick: fresh }, "New session")));
 }
@@ -246,7 +249,7 @@ function models() {
   const said = [where, key.saved ? (key.hint ? `Key ends in ${key.hint}.` : "Key saved.") : key.variable ? `Uses the key in ${key.variable}.` : "", catalog.loading ? "Asking for the models" : catalog.problem ? "It does not work." : catalog.models.length ? `It works${one.yours && !key.saved ? " without a key" : ""}, with ${count(catalog.models.length, "model")}.` : ""].filter(Boolean).join(" ");
   const others = own.filter((p) => (p !== one || a.another) && !(p.plan && !p.added)).map((p) => [p, ...beside(p)]), line = (list) => list.map(([p, side, sign]) => button({ key: p.id + p.base_url, class: "choice provider", onclick: () => showProvider({ provider: p.id, base_url: p.base_url }, true) }, h("b.grow.cut", {}, p.name), h("span.side", {}, side), icon(sign, 15)));
   return [title("Models"), 
-    (countModels() > 0 || hasModel()) && h("div.card.uses", {}, row("New bots use", "Every bot can have its own model", picker(config.model ? modelName(config, config.model) : "Pick a model", (event) => openMenu(event, { kind: "model", whose: "every" }))), row("Short jobs use", "Names of sessions. A small model is enough", picker(small2 ? modelName(small1, small2) : "None", (event) => openMenu(event, { kind: "model", whose: "small" })))),
+    (countModels() > 0 || hasModel()) && h("div.card.uses", {}, row("New bots use", "Every bot can have its own model", picker(config.model ? modelName(config, config.model) : "Pick a model", (event) => openMenu(event, { kind: "model", whose: "every" }))), row("Titles and summaries use", small2 ? "Names sessions, sums up long ones and may search the web" : "Titles are the first line, and each bot sums up its own", picker(small2 ? modelName(small1, small2) : "None", (event) => openMenu(event, { kind: "model", whose: "small" })))),
     S.settings.plans.length > 0 && [plansLabel(), plansCard(), annexLine()], label("With an API key"), h("div.card.account", {}, h("div.line-1", {}, h("div.about", {}, h("b", {}, a.another ? `Another ${one.kind} account` : one.name), h("span", { class: has && catalog.problem ? "bad" : "" }, has ? said : where || one.note)),
       opened ? small("Cancel", () => showProvider(choice)) : has && small(one.added ? "Change" : key.saved ? "Change key" : "Use another key", () => { a.change = true; a.problem = ""; render(); }), !opened && (one.can_go || (has && key.saved)) && small(S.sure === "key" ? "Really?" : one.can_go ? "Remove" : "Disconnect", disconnect)),
     !has || opened ? keyForm(one) : catalog.problem && h("p.trouble-line", {}, catalog.problem), key.trouble && !opened && h("p.trouble-line", {}, key.trouble), has && catalog.usage.length > 0 && h("div.usage", {}, catalog.usage.map(usageBar)),
@@ -291,8 +294,12 @@ function permissions() {
     S.home.server ? [label("Commands"), h("div.card", {}, h("p.none", {}, "Bots run no commands on a server yet"))] : [label("Commands", small("Add a rule", () => add(""))), listed("", "The words a command starts with, such as git push", "Command", "None. “Always allow” in a question makes one too"),
     h("div.card.try", {}, h("input.plain.mono", { value: S.trial?.text ?? "", placeholder: "Try a command to see what happens", "aria-label": "Try a command", autocapitalize: "off", autocomplete: "off", spellcheck: "false", oninput: (event) => tryCommand(event.target.value) }), S.trial?.action && h("p", { role: "status" }, h("b", {}, S.trial.action), S.trial.because))],
     label("Websites", small("Add a site", () => add("site"))), listed("site", "docs.rs, or * for every site", "Site", "None. A bot asks before it reads a site for the first time"),
-    h("div.card.alone", {}, row("Limits for one task", limitsOf(S.home.config.limits).note, picker(limitsOf(S.home.config.limits).title, (event) => openMenu(event, { kind: "limits", whose: "every" }))), row("Tell me when a bot waits or is done", globalThis.Notification ? "A notification, if this page is not in front" : "This browser only allows it over https", toggle("Notifications", S.home.config.notify && globalThis.Notification?.permission === "granted", notify)), alertRows(row, toggle), quietHours())];
+    h("div.card.alone", {}, row("Limits for one task", limitsOf(S.home.config.limits).note, picker(limitsOf(S.home.config.limits).title, (event) => openMenu(event, { kind: "limits", whose: "every" }))))];
 }
+
+/** When Bloody speaks up. What the window has below that is only for the computer it runs on. */
+const general = () => [title("General"), label("Notifications"),
+  h("div.card", {}, row("Tell me when a bot waits or is done", globalThis.Notification ? "A notification, if this page is not in front" : "This browser only allows it over https", toggle("Notifications", S.home.config.notify && globalThis.Notification?.permission === "granted", notify)), alertRows(row, toggle), quietHours())];
 
 function memory() {
   const user = notes("user", S.settings.user_notes, "Nothing yet. For example: Prefers short answers"), work = notes("work", S.settings.work_notes, "Nothing yet. For example: The app uses PostgreSQL 18");
@@ -347,15 +354,17 @@ function connections() {
     S.known && h("div.card", {}, S.settings.known.map((one) => h("div.setting.known-link", { key: one.name }, h("b", {}, one.name), h("dl", {}, [["Reads", one.reads], ["Changes", one.changes], ["Events", one.events], ["Sign-in", one.signs]].map(([what, text]) => [h("dt", {}, what), h("dd", {}, text)]))))))];
 }
 
-const PAGES = { models, permissions, connections, plugins: () => plugins(title, label, row, picker), memory, skills, look, web, server: () => serverPage(title, label, row, toggle), copies: () => copiesPage(title, label, row, word), deleted };
+const PAGES = { models, permissions, connections, plugins: () => plugins(title, label, row, picker), memory, skills, general, look, web, server: () => serverPage(title, label, row, toggle), copies: () => copiesPage(title, label, row, word), deleted };
+/** The pages under their headings: [heading, its pages]. */
+const tabGroups = () => [...new Set(tabs().map(([, , , group]) => group))].map((name) => [name, tabs().filter(([, , , group]) => group === name)]);
 function settings() {
   const { tab } = S.route, ready = S.settings && S.account, inner = ready && tab ? (PAGES[tab] ?? models)() : undefined;
   if (phone()) {
     if (tab === "skills" && S.route.part) return subPage(S.route.part, undefined, h("div.settings-inner", { key: S.route.part }, inner));
     if (tab) return subPage(TABS.find(([id]) => id === tab)?.[2] ?? "Settings", undefined, h("div.settings-inner", { key: tab }, inner));
-    return h("div.sub", { key: "settings" }, h("header.head", {}, iconButton("left", "Back", () => go("/"), 20), h("b", {}, "Settings")), h("div.scroll", {}, h("div.card", {}, tabs().map(([id, sign, text]) => button({ class: "choice", onclick: () => goSettings(id) }, icon(sign, 18), h("b.grow", {}, text), icon("right", 15))))));
+    return h("div.sub", { key: "settings" }, h("header.head", {}, iconButton("left", "Back", () => go("/"), 20), h("b", {}, "Settings")), h("div.scroll", {}, tabGroups().map(([name, all]) => [h("h2.tab-group", { key: `group-${name}` }, name), h("div.card", { key: name }, all.map(([id, sign, text]) => button({ class: "choice", onclick: () => goSettings(id) }, icon(sign, 18), h("b.grow", {}, text), icon("right", 15))))])));
   }
-  return h("div.settings", { key: "settings" }, h("nav", { "aria-label": "Settings" }, h("h1", {}, !docked() && iconButton("side", `Show the sidebar, ${CTRL} B`, showSide), "Settings"), tabs().map(([id, sign, text]) => button({ class: id === tab ? "on" : "", "aria-current": id === tab ? "page" : undefined, onclick: () => goSettings(id) }, icon(sign, 16), text))), h("div.scroll", { key: `${tab}/${S.route.part ?? ""}` }, h("div.settings-inner", {}, inner)));
+  return h("div.settings", { key: "settings" }, h("nav", { "aria-label": "Settings" }, h("h1", {}, !docked() && iconButton("side", `Show the sidebar, ${CTRL} B`, showSide), "Settings"), h("div.tabs", { ref: showOpen }, tabGroups().map(([name, all]) => [h("h2.tab-group", { key: `group-${name}` }, name), all.map(([id, sign, text]) => button({ key: id, class: id === tab ? "on" : "", "aria-current": id === tab ? "page" : undefined, onclick: () => goSettings(id) }, icon(sign, 16), text))]))), h("div.scroll", { key: `${tab}/${S.route.part ?? ""}` }, h("div.settings-inner", {}, inner)));
 }
 
 // ---------- The first start, and a page without its key
