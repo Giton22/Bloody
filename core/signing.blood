@@ -1,0 +1,131 @@
+/// Signs for the GitHub bot of the person (RS256). Windows does it with its own code, and other systems with `openssl`.
+/// The key never goes into an argument or a file.
+namespace bloody
+
+/// Windows' own cryptography.
+pub shareable extern service WinSignSys {
+    @target(os = "windows")
+    priv fn open_way(mut way: u64, @ptr name: [u16], maker: u64, flags: u32) -> i32 = "BCryptOpenAlgorithmProvider";
+    @target(os = "windows")
+    priv fn close_way(way: u64, flags: u32) -> i32 = "BCryptCloseAlgorithmProvider";
+    @target(os = "windows")
+    priv fn take_key(way: u64, wrapped: u64, @ptr kind: [u16], mut key: u64, @ptr blob: [u8], size: u32, flags: u32) -> i32 = "BCryptImportKeyPair";
+    @target(os = "windows")
+    priv fn drop_way_key(key: u64) -> i32 = "BCryptDestroyKey";
+    @target(os = "windows")
+    priv fn sign_hash(key: u64, padding: u64, @ptr hash: [u8], size: u32, @ptr mut out: [u8], room: u32, mut done: u32, flags: u32) -> i32 = "BCryptSignHash";
+    @target(os = "windows")
+    priv fn sign_room(flags: u32, bytes: u64) -> u64 = "LocalAlloc";
+    @target(os = "windows")
+    priv fn sign_free(block: u64) -> u64 = "LocalFree";
+    @target(os = "windows")
+    priv fn sign_copy(to: u64, @ptr from: [u8], bytes: u64) = "RtlMoveMemory";
+}
+
+priv struct SignProblem { why: str }
+
+/// The numbers of a private key: n, e, d, p, q and the rest, each without zeros in front.
+priv fn key_numbers(der: [u8]) -> Vec<Vec<u8>> fails { SignProblem } {
+    let (at, end) = der_part(der, 0, 0x30)?
+    let out: Vec<Vec<u8>> = []
+    while at < end {
+        let (from, to) = der_part(der, at, 0x02)?
+        at = to
+        while from < to && der[from] == 0 { from += 1 }
+        out.push(owned(der[from..to]))
+    }
+    out
+}
+
+/// Where the content of the part at `at` begins and ends.
+priv fn der_part(der: [u8], at: u64, kind: u8) -> (u64, u64) fails { SignProblem } {
+    let bad = SignProblem { why: "This key cannot be read" }
+    if at + 2 > der.len() || der[at] != kind { fail bad }
+    let size = der[at + 1].to_u64()
+    let from = at + 2
+    if size >= 128 {
+        let more = size - 128
+        if more == 0 || more > 4 || from + more > der.len() { fail bad }
+        size = 0
+        for i in 0..more { size = size * 256 + der[from + i].to_u64() }
+        from += more
+    }
+    if from + size > der.len() { fail bad }
+    (from, from + size)
+}
+
+/// The key as Windows wants it, a `BCRYPT_RSAPRIVATE_BLOB`.
+priv fn windows_key(pem: str) -> std.bytes.Bytes fails { SignProblem } {
+    let body = ""
+    let inside = false
+    for line in pem.replace("\r", "").split("\n") {
+        if line.starts_with("-----BEGIN RSA PRIVATE KEY-----") { inside = true } else if line.starts_with("-----END") { inside = false } else if inside { body.push(line.trim()) }
+    }
+    let der = std.enc.base64_decode_vec(std.bytes.of_str(body), .Standard) catch { _ => fail SignProblem { why: "This key cannot be read" } }
+    // The first number says the version.
+    let all = key_numbers(der)?
+    if all.len() < 9 || all[1].is_empty() || all[4].is_empty() || all[5].is_empty() { fail SignProblem { why: "This key cannot be read" } }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0x32415352)
+    let top = 0u64
+    let high = all[1][0]
+    while high > 0 { top += 1; high = high >> 1 }
+    out.push_u32_le(((all[1].len() - 1) * 8 + top).to_u32())
+    for i in [2u64, 1, 4, 5] { out.push_u32_le(all[i].len().to_u32()) }
+    for i in [2u64, 1, 4, 5] { out.push_bytes(all[i].view_of()) }
+    out
+}
+
+/// Signs `text` with the key in `pem`.
+priv fn sign_on_windows(pem: str, text: str) -> Vec<u8> needs { WinSignSys } fails { SignProblem } {
+    if std.os.target() != .Windows { fail SignProblem { why: "This is not Windows" } }
+    let blob = windows_key(pem)?
+    let hash = std.crypto.sha256(std.bytes.of_str(text))
+    let (way, key) = (0u64, 0u64)
+    let no = SignProblem { why: "Windows could not sign for your GitHub bot" }
+    if WinSignSys.open_way(mut way, std.sys.utf8_to_utf16_nul("RSA").view_of(), 0, 0) != 0 { blob.zeroize(); fail no }
+    let taken = WinSignSys.take_key(way, 0, std.sys.utf8_to_utf16_nul("RSAPRIVATEBLOB").view_of(), mut key, blob.view_of(), blob.len().to_u32(), 0)
+    blob.zeroize()
+    if taken != 0 { let _ = WinSignSys.close_way(way, 0); fail SignProblem { why: "Windows does not take the key of your GitHub bot" } }
+    // A pointer to the name of the hash, and the name right behind it.
+    let out: Vec<u8> = []
+    let at = WinSignSys.sign_room(0x40, 32)
+    if at != 0 {
+        let padding = std.bytes.Bytes.new()
+        padding.push_u64_le(at + 8)
+        for unit in std.sys.utf8_to_utf16_nul("SHA256") { padding.push_u16_le(unit) }
+        WinSignSys.sign_copy(at, padding.view_of(), padding.len())
+        let room = std.bytes.Bytes.zeroed(1024)
+        let done = 0u32
+        if WinSignSys.sign_hash(key, at, hash, 32, mut room.slice_mut(0, 1024), 1024, mut done, 2) == 0 { out = owned(room.view_of()[0..done.to_u64()]) }
+        let _ = WinSignSys.sign_free(at)
+    }
+    let _ = WinSignSys.drop_way_key(key)
+    let _ = WinSignSys.close_way(way, 0)
+    if out.is_empty() { fail no }
+    out
+}
+
+/// Signs with `openssl`, which gets the key through standard input. What it signs is no secret.
+priv fn sign_command(text: str) -> std.sys.Command {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", "exec 3<&0; printf %s \"$$1\" | openssl dgst -sha256 -sign /dev/fd/3", "sh", text.clone()]
+    cmd
+}
+
+priv fn owned(bytes: [u8]) -> Vec<u8> { let out: Vec<u8> = []; for b in bytes { out.push(b) }; out }
+
+priv fn web_base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .Url).replace("=", "") }
+
+/// What a GitHub bot says about itself for the next eight minutes, before it signs that.
+priv fn app_words(maker: str, now_s: i64) -> str {
+    // Clocks differ a little.
+    let claims = "{\"iat\":${now_s - 60},\"exp\":${now_s + 480},\"iss\":${json_str(maker)}}"
+    "${web_base64(std.bytes.of_str("{\"alg\":\"RS256\",\"typ\":\"JWT\"}").view_of())}.${web_base64(std.bytes.of_str(claims).view_of())}"
+}
+
+priv fn sign_with_program(pem: str, text: str) -> Vec<u8> needs { Runner } fails { HubTrouble } {
+    let ran = Runner.run(sign_command(text), pem) catch { std.sys.IoError { .. } => fail HubTrouble { why: "The program openssl did not start" } }
+    if ran.code != .Some(0) || ran.stdout.is_empty() { fail HubTrouble { why: "The program openssl could not sign for your GitHub bot" } }
+    std.bytes.Bytes.into_vec(ran.stdout.clone())
+}

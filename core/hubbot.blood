@@ -1,0 +1,300 @@
+/// The person's own bot on GitHub. It is a GitHub App that they make there with a prepared form, so nobody else can use
+/// it and nothing of it goes over a server of ours. Its private key lies with the other keys, and what goes out with a
+/// request is a pass for one hour, for the one repository and the rights that the request needs.
+namespace bloody
+
+/// A repository that the bot may see.
+@derive(std.Json, Eq)
+pub struct HubRepo { pub id: u64 = 0, pub name: str = "", pub hidden: bool = false }
+
+/// An account that let the bot in, with the repositories that it chose.
+@derive(std.Json, Eq)
+pub struct HubInstall {
+    pub id: u64 = 0,
+    pub account: str = "",
+    pub account_id: u64 = 0,
+    /// Every repository of this account, also the ones that come later.
+    pub all: bool = false,
+    /// The account holds it back for now.
+    pub paused: bool = false,
+    pub repos: Vec<HubRepo> = [],
+}
+
+@derive(std.Json, Eq)
+pub struct HubBot {
+    pub id: u64 = 0,
+    /// What GitHub calls the client ID. The bot says it to show who it is.
+    pub maker: str = "",
+    /// Its name in addresses and in "@name".
+    pub slug: str = "",
+    pub owner: str = "",
+    pub owner_id: u64 = 0,
+    /// It belongs to an organization.
+    pub org: bool = false,
+    pub made_ms: i64 = 0,
+    pub installs: Vec<HubInstall> = [],
+}
+
+/// A bot that is being made: what has to come back from GitHub, and until when.
+@derive(std.Json, Eq)
+priv struct HubStart { state: str = "", until_ms: i64 = 0, org: str = "", name: str = "", back: str = "" }
+
+/// A bot that Bloody forgot, and that still is on GitHub.
+@derive(std.Json, Eq)
+pub struct HubLeft { pub name: str = "", pub page: str = "" }
+
+priv const BOT_KEY: str = "github-bot-key"
+priv const HOOK_KEY: str = "github-bot-hook"
+/// GitHub gives an hour for all of it.
+priv const HOUR_MS: i64 = 3600000
+/// Until there is an address where events can come in, they go nowhere. No computer can ever have this name.
+priv const NO_HOOK: str = "https://nowhere.invalid/hooks/github"
+/// What the bot hears of once events are on.
+priv const HUB_EVENTS: [str; 6] = ["pull_request", "issues", "issue_comment", "pull_request_review", "pull_request_review_comment", "check_suite"]
+
+/// The rights of the bot, and of one pass. More than these never stand in a request.
+priv fn hub_rights(writes: bool) -> str {
+    let word = if writes { "write" } else { "read" }
+    "{\"metadata\":\"read\",\"contents\":\"read\",\"checks\":\"read\",\"issues\":\"$word\",\"pull_requests\":\"$word\"}"
+}
+
+/// The page of the bot in the settings of its owner.
+pub fn HubBot.page(bot: HubBot) -> str { "https://github.com/${if bot.org { "organizations/${bot.owner}/" } else { "" }}settings/apps/${bot.slug}" }
+/// The page where a person chooses its repositories.
+pub fn HubBot.choose(bot: HubBot) -> str { "https://github.com/apps/${bot.slug}/installations/new" }
+/// "bloody-mona[bot]", as GitHub writes it.
+pub fn HubBot.account(bot: HubBot) -> str { "${bot.slug}[bot]" }
+pub fn HubBot.repos(bot: HubBot) -> Vec<HubRepo> { let out: Vec<HubRepo> = []; for one in bot.installs { if !one.paused { for repo in one.repos { out.push(repo.clone()) } } }; out }
+
+/// "3 repositories", or what is missing.
+pub fn HubBot.sees(bot: HubBot) -> str {
+    let repos = bot.repos()
+    if repos.is_empty() { return if bot.installs.any({ one => one.paused }) { "Held back on GitHub" } else { "Sees no repositories yet" } }
+    if repos.len() < 3 { return "Sees ${std.text.join([repo.name.clone() for repo in repos], " and ")}" }
+    "Sees ${repos.len()} repositories"
+}
+
+/// Begins a new bot and returns the secret that GitHub has to bring back. `back` is where Bloody can be reached from the
+/// browser of the person. `org` is an organization, or "" for their own account.
+pub fn begin_hub_bot(home: Home, org: str, back: str, now_ms: i64) -> str needs { std.sys.Fs, std.sys.Random } fails { Refused, std.sys.IoError } {
+    let owner = org.trim()
+    if !owner.is_empty() && !valid_owner(owner) { fail Refused { why: "This is no name of an organization" } }
+    let state = std.text.to_hex(std.sys.Random.bytes(24) catch { _ => fail Refused { why: "Could not make a secret" } })
+    let all = load_connections(home)
+    // Names are taken all over GitHub, so this one is only a suggestion. The person can change it there.
+    let own = if !owner.is_empty() { owner.clone() } else if all.github.way != "bot" && valid_owner(all.github.account) { all.github.account.clone() } else { state[0..5].clone() }
+    all.start = HubStart { state: state.clone(), until_ms: now_ms + HOUR_MS, org: owner.clone(), name: std.text.ascii_lower_str("bloody-$own"[0..std.num.min(34, "bloody-$own".len())].clone()), back: back.clone() }
+    save_json(home.connections_path(), all)?
+    state
+}
+
+/// The host in an address that has nothing behind it, such as "127.0.0.1:7717", or "".
+pub fn host_of(address: str) -> str {
+    for start in ["https://", "http://"] { if address.starts_with(start) { let host = address[start.len()..address.len()].clone(); return if host.len() < 260 && std.bytes.of_str(host).all({ b => (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == ':' || b == '[' || b == ']' }) { host } else { "" } } }
+    ""
+}
+
+/// The start that this secret belongs to.
+priv fn start_with(home: Home, state: str, now_ms: i64) -> Option<HubStart> needs { std.sys.Fs } {
+    let start = load_connections(home).start
+    if start.state.len() < 32 || now_ms > start.until_ms || !std.crypto.ct_eq(std.bytes.of_str(start.state), std.bytes.of_str(state)) { .None } else { .Some(start) }
+}
+
+/// Whether somebody still makes a bot with this secret.
+pub fn hub_begun(home: Home, state: str, now_ms: i64) -> bool needs { std.sys.Fs } { start_with(home, state, now_ms).is_some() }
+
+/// Where the prepared form goes, and what is in it.
+pub fn hub_form(home: Home, state: str, now_ms: i64) -> Option<(str, str)> needs { std.sys.Fs } {
+    let .Some(start) = start_with(home, state, now_ms) else { return .None }
+    let form = std.json.object()
+    form.push("name", text_value(start.name))
+    form.push("url", text_value("https://github.com/Giton22/Bloody"))
+    form.push("description", text_value("Bots of one person. They read here and write what that person lets them."))
+    form.push("public", .Bool(false))
+    form.push("redirect_url", text_value("${start.back}/github/made"))
+    let hook = std.json.object()
+    hook.push("url", text_value(NO_HOOK))
+    hook.push("active", .Bool(true))
+    form.push("hook_attributes", hook.finish())
+    form.push("default_permissions", std.json.Value.parse(hub_rights(true)) ?? .Null)
+    let events: Vec<std.json.Value> = [text_value(one) for one in HUB_EVENTS]
+    form.push("default_events", .List(events.items))
+    let place = if start.org.is_empty() { "https://github.com/settings/apps/new" } else { "https://github.com/organizations/${start.org}/settings/apps/new" }
+    .Some(("$place?state=$state", form.finish().encode()))
+}
+
+/// Takes what GitHub sent back and gets the keys of the new bot for it. The secret counts once, whatever comes of it.
+priv fn finish_hub_bot(home: Home, code: str, state: str, now_ms: i64) -> HubBot needs { std.sys.Fs, Runner, Vault } fails { Refused, std.sys.IoError } {
+    let .Some(start) = start_with(home, state, now_ms) else { fail Refused { why: "This page is too old. Begin again in Bloody" } }
+    let all = load_connections(home)
+    all.start = HubStart {}
+    save_json(home.connections_path(), all)?
+    if code.is_empty() || code.len() > 200 || !valid_repo_name(code[0..std.num.min(100, code.len())].clone()) || code.contains("/") { fail Refused { why: "GitHub did not send what is needed. Begin again in Bloody" } }
+    let ran = Runner.run(curl_command(home, HubCall { method: "POST", path: "/app-manifests/${escaped(code)}/conversions" }), "") catch { std.sys.IoError { .. } => fail Refused { why: "curl did not start" } }
+    let .Some(reply) = read_hub_reply(std.text.from_utf8_lossy(ran.stdout)) else { fail Refused { why: "GitHub did not answer. The bot may be there all the same, so look at your GitHub Apps before you begin again" } }
+    if reply.status < 200 || reply.status > 299 { fail Refused { why: reply_trouble(reply, now_ms).why } }
+    let made = std.json.Value.parse(reply.body) ?? .Null
+    let bot = HubBot {
+        id: count_at(made, "id"), maker: word_at(made, "client_id"), slug: word_at(made, "slug"), owner: word_at(made, "owner.login"), owner_id: count_at(made, "owner.id"), org: word_at(made, "owner.type") == "Organization", made_ms: now_ms
+    }
+    if bot.maker.is_empty() { bot.maker = "${bot.id}" }
+    let pem = deep(made, "pem").as_str() ?? ""
+    if bot.id == 0 || !valid_owner(bot.slug) || !valid_owner(bot.owner) || !pem.contains("PRIVATE KEY") { fail Refused { why: "GitHub sent something that cannot be read" } }
+    put_key(home, BOT_KEY, pem)?
+    let hook = deep(made, "webhook_secret").as_str() ?? ""
+    if hook.is_empty() { let _ = drop_key(home, HOOK_KEY)? } else { put_key(home, HOOK_KEY, hook)? }
+    let _ = drop_key(home, HUB_KEY)?
+    let next = load_connections(home)
+    next.github = HubLink { way: "bot", account: bot.account(), checked_ms: now_ms, bot: bot.clone() }
+    if next.left.name == bot.slug { next.left = HubLeft {} }
+    save_json(home.connections_path(), next)?
+    bot
+}
+
+pub fn made_hub_bot(home: Home, code: str, state: str) -> HubBot needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Vault } fails { Refused, std.sys.IoError } {
+    provide { NoFront } { provide { Runner.Real("") } { finish_hub_bot(home, code, state, std.sys.Clock.wall().ns / 1000000)? } }
+}
+
+// ---------- Passes
+
+/// Signs for the bot. Windows does it itself, elsewhere it is a program.
+priv fn sign_out(pem: str, text: str) -> Vec<u8> needs { Vault, Runner } fails { HubTrouble } {
+    (Vault.sign(pem, text) catch { VaultProblem { why } => fail HubTrouble { why } }) ?? sign_with_program(pem, text)?
+}
+
+/// What was signed goes with "Bearer" and says that this is the bot itself. It can do nothing in a repository.
+priv fn own_pass(bot: HubBot, pem: str, now_s: i64) -> str needs { Vault, Runner } fails { HubTrouble } {
+    let words = app_words(bot.maker, now_s)
+    "$words.${web_base64(sign_out(pem, words)?.view_of())}"
+}
+
+/// A pass for one hour. `repo` is the name of the only repository that it opens, without its owner, or "" for all that
+/// the account chose.
+priv fn hour_pass(home: Home, own: str, install: u64, repo: str, writes: bool, now_ms: i64) -> str needs { Runner } fails { HubTrouble } {
+    let body = "{${if repo.is_empty() { "" } else { "\"repositories\":[${json_str(repo)}]," }}\"permissions\":${hub_rights(writes)}}"
+    let reply = send_hub(home, Hub { way: "bot", key: own.clone() }, HubCall { method: "POST", path: "/app/installations/$install/access_tokens", body })?
+    // It has not been let into this repository.
+    if reply.status == 404 || reply.status == 422 { fail HubTrouble { why: NOT_IN } }
+    if reply.status < 200 || reply.status > 299 { fail reply_trouble(reply, now_ms) }
+    let pass = deep(std.json.Value.parse(reply.body) ?? .Null, "token").as_str() ?? ""
+    if pass.is_empty() { fail HubTrouble { why: "GitHub sent something that cannot be read" } }
+    pass
+}
+
+priv const NOT_IN: str = "Your GitHub bot has not been let into this repository"
+
+/// The account and the name in the path of a request, or two empty words.
+priv fn repo_in_path(path: str) -> (str, str) {
+    let parts = path.split("?")[0].split("/")
+    if parts.len() > 3 && parts[1] == "repos" { (parts[2].clone(), parts[3].clone()) } else { ("", "") }
+}
+
+/// The account that a request goes to. One that did not let the bot in is as public to it as to everybody.
+priv fn install_for(bot: HubBot, path: str) -> Option<HubInstall> {
+    let open = [one.clone() for one in bot.installs if !one.paused]
+    let (owner, _) = repo_in_path(path)
+    let low = std.text.ascii_lower_str(path)
+    for one in open {
+        let account = std.text.ascii_lower_str(one.account)
+        if std.text.ascii_lower_str(owner) == account || (owner.is_empty() && (low.contains("$account/") || low.contains("$account%2f"))) { return .Some(one.clone()) }
+    }
+    if open.is_empty() { .None } else { .Some(open[0].clone()) }
+}
+
+/// The login for one request of a bot of the person. Another way than the GitHub bot stays as it is.
+priv fn hub_with_pass(home: Home, hub: Hub, call: HubCall) -> Hub needs { Runner, Front, std.sys.Clock } fails { HubTrouble } {
+    if hub.way != "bot" { return hub.clone() }
+    if hub.key.is_empty() { fail HubTrouble { why: "The key of your GitHub bot is gone", out: true } }
+    let now = std.sys.Clock.wall().ns / 1000000
+    let writes = call.method != "GET"
+    let about = call.path.split("?")[0].clone()
+    let itself = about == "/app"
+    let (owner, name) = repo_in_path(call.path)
+    let install = install_for(hub.bot, call.path)
+    if !itself && install is .None { fail HubTrouble { why: "Your GitHub bot sees no repositories yet. They are chosen under Settings, Connections" } }
+    let (number, one) = if install is .Some(got) { (got.id, if std.text.ascii_lower_str(got.account) == std.text.ascii_lower_str(owner) { name.clone() } else { "" }) } else { (0u64, "") }
+    if writes && one.is_empty() { fail HubTrouble { why: NOT_IN } }
+    let mark = if itself { "itself" } else { "$number ${std.text.ascii_lower_str(one)} ${if writes { "writes" } else { "reads" }}" }
+    let kept = Front.pass(mark, now)
+    if !kept.is_empty() { return Hub { key: kept, ..hub.clone() } }
+    let words = app_words(hub.bot.maker, now / 1000)
+    let signed = Front.sign_out(hub.key, words) ?? sign_with_program(hub.key, words)?
+    let own = "$words.${web_base64(signed.view_of())}"
+    if itself { Front.keep_pass(mark, own, now + 420000); return Hub { key: own, ..hub.clone() } }
+    let pass = hour_pass(home, own, number, one, writes, now) catch {
+        HubTrouble { why, out } => {
+            // It may be public all the same.
+            if why != NOT_IN || writes || one.is_empty() { fail HubTrouble { why, out } }
+            hour_pass(home, own, number, "", false, now)?
+        }
+    }
+    Front.keep_pass(mark, pass, now + 3300000)
+    Hub { key: pass, ..hub.clone() }
+}
+
+// ---------- What the person sees and does
+
+/// Asks GitHub how the bot is called now, who let it in, and which repositories it sees.
+priv fn look_at_bot(home: Home, bot: HubBot, now_ms: i64) -> HubBot needs { std.sys.Fs, Runner, Vault } fails { HubTrouble } {
+    let pem = get_key(home, BOT_KEY) ?? ""
+    if pem.is_empty() { fail HubTrouble { why: "The key of your GitHub bot is gone", out: true } }
+    let own = own_pass(bot, pem, now_ms / 1000)?
+    let me = Hub { way: "bot", key: own.clone() }
+    let itself = hub_value(home, me, "/app", now_ms)?
+    let next = HubBot { installs: [], ..bot.clone() }
+    if valid_owner(word_at(itself, "slug")) { next.slug = word_at(itself, "slug") }
+    for one in all_of(hub_value(home, me, "/app/installations?per_page=100", now_ms)?, 100) {
+        let install = HubInstall { id: count_at(one, "id"), account: word_at(one, "account.login"), account_id: count_at(one, "account.id"), all: word_at(one, "repository_selection") == "all", paused: !word_at(one, "suspended_at").is_empty() }
+        if !valid_owner(install.account) || install.id == 0 { continue }
+        if !install.paused {
+            let pass = Hub { way: "bot", key: hour_pass(home, own, install.id, "", false, now_ms)? }
+            for page in 1..=5 {
+                let list = all_of(deep(hub_value(home, pass, "/installation/repositories?per_page=100&page=$page", now_ms)?, "repositories"), 100)
+                for repo in list { if (try repo_of(word_at(repo, "full_name"))) is .Ok(name) { install.repos.push(HubRepo { id: count_at(repo, "id"), name: name.clone(), hidden: is_true(repo, "private") }) } }
+                if list.len() < 100 { break }
+            }
+        }
+        next.installs.push(install)
+    }
+    next
+}
+
+priv fn hub_value(home: Home, hub: Hub, path: str, now_ms: i64) -> std.json.Value needs { Runner } fails { HubTrouble } {
+    let reply = send_hub(home, hub, HubCall { path: path.clone() })?
+    if reply.status < 200 || reply.status > 299 { fail reply_trouble(reply, now_ms) }
+    std.json.Value.parse(reply.body) catch { std.json.Bad { .. } => fail HubTrouble { why: "GitHub sent something that cannot be read" } }
+}
+
+/// Takes the bot out of every account that let it in. Returns the accounts where that did not work.
+priv fn leave_accounts(home: Home, bot: HubBot, now_ms: i64) -> Vec<str> needs { std.sys.Fs, Runner, Vault } {
+    let left: Vec<str> = []
+    let own = own_pass(bot, get_key(home, BOT_KEY) ?? "", now_ms / 1000) catch { HubTrouble { .. } => return [one.account.clone() for one in bot.installs] }
+    for one in bot.installs {
+        let status = try { send_hub(home, Hub { way: "bot", key: own.clone() }, HubCall { method: "DELETE", path: "/app/installations/${one.id}" })?.status } catch { HubTrouble { .. } => 0 }
+        if status != 204 && status != 404 { left.push(one.account.clone()) }
+    }
+    left
+}
+
+/// Forgets the bot. With `leave`, it is taken out of the repositories first. Only its owner can delete it on GitHub, so its
+/// page stays in sight. Returns one sentence about what did not work, else "".
+priv fn drop_hub_bot(home: Home, leave: bool, now_ms: i64) -> str needs { std.sys.Fs, Runner, Vault } fails { std.sys.IoError } {
+    let all = load_connections(home)
+    let bot = all.github.bot
+    let left = if leave { leave_accounts(home, bot, now_ms) } else { [] }
+    let key = drop_key(home, BOT_KEY)?
+    if !key.is_empty() { return key }
+    let _ = drop_key(home, HOOK_KEY)?
+    let next = load_connections(home)
+    next.github = HubLink {}
+    next.left = HubLeft { name: bot.slug.clone(), page: "${bot.page()}/advanced" }
+    save_json(home.connections_path(), next)?
+    if left.is_empty() { "" } else { "It still is in the repositories of ${std.text.join(left, " and ")}. Take it out on GitHub" }
+}
+
+/// The person has seen that the old bot still is on GitHub.
+priv fn forget_left(home: Home) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = load_connections(home)
+    all.left = HubLeft {}
+    save_json(home.connections_path(), all)?
+}

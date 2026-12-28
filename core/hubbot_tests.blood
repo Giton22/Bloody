@@ -1,0 +1,141 @@
+/// Tests of the person's own bot on GitHub, against a stand-in.
+namespace bloody
+
+/// Keeps passes like the real one, and says yes.
+priv layer PassFront: Front {
+    let passes: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new(Map.new())
+    fn approve(_question: Question) -> Verdict { Verdict { allow: true } }
+    fn pass(mark: str, _now_ms: i64) -> str { let kept: Option<str> = passes.with { all => all.lookup(mark) }; kept ?? "" }
+    fn keep_pass(mark: str, pass: str, _until_ms: i64) { passes.with { mut all => all.insert(mark.clone(), pass.clone()) } }
+}
+
+/// GitHub for a bot that mona let into two repositories. `down` is the answer to every request instead.
+priv layer AppHub(down: str): Runner, Wire {
+    let past: std.sync.Mutex<Vec<Sent>> = std.sync.Mutex.new([])
+    fn sent() -> Vec<Sent> { past.with { s => s.clone() } }
+    fn rename(_who: str) {}
+    fn run(command: std.sys.Command, input: str) -> Ran fails { std.sys.IoError } {
+        past.with { mut s => s.push(Sent { command: command.args.clone(), input: input.clone() }) }
+        let ran = Ran { code: .Some(0), stdout: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new() }
+        // The signature of the program.
+        if command.program == "sh" { ran.stdout.push_str("signed"); return ran }
+        if !down.is_empty() { ran.stdout.push_str(down); return ran }
+        let path = command.args[command.args.len() - 1].replace("https://api.github.com", "")
+        let text = if path.starts_with("/app-manifests/") { hub_answer(201, std.text.join(["{\"id\":77,\"client_id\":\"Iv23\",\"slug\":\"bloody-mona\",\"owner\":{\"login\":\"mona\",\"id\":5,\"type\":\"User\"},\"client_secret\":\"never\",\"webhook_secret\":\"hush\",\"pem\":\"-----BEGIN RSA PRIV", "ATE KEY-----\\nAA\\n\"}"], "")) }
+            else if path == "/app" { hub_answer(200, r#"{"slug":"bloody-mona"}"#) }
+            else if path.starts_with("/app/installations?") { hub_answer(200, r#"[{"id":9,"account":{"login":"mona","id":5},"repository_selection":"selected","suspended_at":null},{"id":10,"account":{"login":"other","id":6},"repository_selection":"all","suspended_at":"2026-12-01T00:00:00Z"}]"#) }
+            else if path.ends_with("/access_tokens") && input.contains("elsewhere") { hub_answer(422, "{}") }
+            else if path.ends_with("/access_tokens") { hub_answer(201, "{\"token\":\"pass-${past.with { s => s.len() }}\"}") }
+            else if path.starts_with("/installation/repositories") { hub_answer(200, r#"{"repositories":[{"id":1,"full_name":"mona/pump","private":false},{"id":2,"full_name":"mona/secret","private":true}]}"#) }
+            else if path == "/app/installations/9" { hub_answer(204, "") }
+            else if path == "/app/installations/10" { hub_answer(500, "{}") }
+            else if path.starts_with("/repos/") && !input.contains("POST") { hub_answer(200, r#"{"full_name":"mona/pump","private":false,"default_branch":"main","html_url":"https://github.com/mona/pump","number":142,"title":"Fix","pull_request":{},"login":"x"}"#) }
+            else { hub_answer(404, "{}") }
+        ran.stdout.push_str(text)
+        ran
+    }
+}
+
+priv fn made_bot(home: Home) -> HubBot needs { std.sys.Fs, std.sys.Random, Runner, Vault } fails { Refused, std.sys.IoError } {
+    home.prepare()?
+    let state = begin_hub_bot(home, "", "http://127.0.0.1:4000", 1000)?
+    finish_hub_bot(home, "a1b2c3", state, 2000)?
+}
+
+test "the form asks for no more than the bot needs, and comes back once" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Vault.File, AppHub("") } {
+        let home = test_home()
+        home.prepare()?
+        let wrong: Option<str> = try begin_hub_bot(home, "../x", "http://127.0.0.1:4000", 0)
+        assert wrong is .None
+        let state = begin_hub_bot(home, "acme", "http://127.0.0.1:4000", 0)?
+        let .Some((place, form)) = hub_form(home, state, 5000) else { assert false; return }
+        assert place == "https://github.com/organizations/acme/settings/apps/new?state=$state"
+        let said = std.json.Value.parse(form)?
+        assert word_at(said, "redirect_url") == "http://127.0.0.1:4000/github/made" && word_at(said, "name") == "bloody-acme" && deep(said, "public") == .Bool(false)
+        assert word_at(said, "default_permissions.contents") == "read" && word_at(said, "default_permissions.issues") == "write" && !form.contains("workflows") && !form.contains("administration")
+        // A wrong secret, a late one and one that was used already lead nowhere.
+        assert hub_form(home, "x", 5000) is .None && hub_form(home, state, HOUR_MS + 1) is .None
+        let other: Option<HubBot> = try finish_hub_bot(home, "a1", "x$state", 5000)
+        assert other is .None && Wire.sent().is_empty()
+        assert finish_hub_bot(home, "a1", state, 5000)?.slug == "bloody-mona"
+        let again: Option<HubBot> = try finish_hub_bot(home, "a1", state, 5000)
+        assert again is .None && Wire.sent().len() == 1
+    }
+}
+
+test "the keys of a new bot lie with the other keys, and nothing else is kept" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Vault.File, AppHub("") } {
+        let home = test_home()
+        let bot = made_bot(home)?
+        assert bot.id == 77 && bot.account() == "bloody-mona[bot]" && bot.page() == "https://github.com/settings/apps/bloody-mona"
+        let kept = std.sys.Fs.read_text(home.connections_path())?
+        assert !kept.contains("hush") && !kept.contains("never") && !kept.contains("PRIVATE") && load_connections(home).github.way == "bot"
+        assert get_key(home, BOT_KEY)?.contains("PRIVATE") && get_key(home, HOOK_KEY)? == "hush" && !std.sys.Fs.read_text(home.keys_path())?.contains("never")
+        assert bot.sees() == "Sees no repositories yet"
+        let next = look_at_bot(home, bot, 9000) catch { HubTrouble { .. } => { assert false; return } }
+        assert next.repos().len() == 2 && next.sees() == "Sees mona/pump and mona/secret" && next.installs[1].paused
+    }
+}
+
+priv fn bot_desk(home: Home) -> Desk needs { std.sys.Fs, std.sys.Random, Runner, Vault } fails { Refused, std.sys.IoError } {
+    let made = made_bot(home)?
+    let bot = look_at_bot(home, made, 9000) catch { HubTrouble { why, .. } => fail Refused { why } }
+    keep_link(home, HubLink { way: "bot", account: bot.account(), bot: bot.clone() })?
+    Desk { home: home.clone(), workspace: "/work", mode: "auto", session: "s-1", hub: hub_for(home, Bot { name: "A", github: "write" }) }
+}
+
+/// The bodies of the requests for a pass since `from`.
+priv fn passes_asked(from: u64) -> Vec<str> needs { Wire } { let all = Wire.sent(); [all[i].input.clone() for i in from..all.len() if all[i].command[all[i].command.len() - 1].ends_with("/access_tokens")] }
+
+test "a request gets a pass for its own repository, and only a post one that writes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Vault.File, AppHub(""), PassFront } {
+        let desk = bot_desk(test_home())?
+        let from = Wire.sent().len()
+        let _ = on_hub(desk, "github_read", r#"{"what":"mona/pump#142"}"#)
+        let asked = passes_asked(from)
+        // One pass serves the whole step.
+        assert asked.len() == 1 && asked[0].contains(r#"repositories\":[\"pump\"]"#) && asked[0].contains(r#"\"issues\":\"read\""#) && !asked[0].contains(r#"\"write\""#)
+        let before = Wire.sent().len()
+        let _ = on_hub(desk, "github_write", r#"{"action":"comment","repo":"mona/pump","number":142,"text":"x"}"#)
+        let more = passes_asked(before)
+        assert more.len() == 1 && more[0].contains(r#"\"issues\":\"write\""#) && more[0].contains("pump") && !more[0].contains("contents\\\":\\\"write")
+        for one in Wire.sent() { assert !std.text.join(one.command, " ").contains("PRIVATE") && !std.text.join(one.command, " ").contains("pass-") }
+    }
+}
+
+test "a bot writes only where it was let in, and reads what is public elsewhere" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Vault.File, AppHub(""), PassFront } {
+        let desk = bot_desk(test_home())?
+        for repo in ["mona/elsewhere", "stranger/pump"] {
+            assert on_hub(desk, "github_read", "{\"what\":\"$repo\"}").contains("mona/pump")
+            assert on_hub(desk, "github_write", "{\"action\":\"comment\",\"repo\":\"$repo\",\"number\":1,\"text\":\"x\"}").contains("has not been let into")
+        }
+        assert hub_tools(desk.hub).len() == 4 && hub_tools(Hub { bot: HubBot { org: true, ..desk.hub.bot.clone() }, ..desk.hub.clone() }).len() == 3
+    }
+}
+
+test "a review says what it says, and never approves" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, StandIn(""), TestFront(true) } {
+        let _ = on_hub(hub_desk()?, "github_write", r#"{"action":"review","repo":"mona/pump","number":142,"text":"Two things","notes":[{"path":"a.go","line":3,"text":"Drips"}]}"#)
+        assert Tally.last().title == "Post a review on #142 as mona?" && Tally.last().detail == "Two things\n\na.go, line 3:\nDrips"
+        let last = Wire.sent()[Wire.sent().len() - 1].clone()
+        assert last.command[last.command.len() - 1] == "/repos/mona/pump/pulls/142/reviews" && last.input.contains("\"event\":\"COMMENT\"") && last.input.contains("\"line\":3")
+        let before = Tally.asked()
+        assert on_hub(hub_desk()?, "github_write", r#"{"action":"review","repo":"mona/pump","number":142,"notes":[{"path":"","line":3,"text":"x"}]}"#).contains("needs a file") && Tally.asked() == before
+    }
+}
+
+test "without its key the bot says so, and disconnecting leaves its page in sight" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Vault.File, AppHub(""), PassFront } {
+        let home = test_home()
+        let desk = bot_desk(home)?
+        assert drop_hub_bot(home, true, 9000)? == "It still is in the repositories of other. Take it out on GitHub"
+        assert Wire.sent().any({ one => one.command.contains("DELETE") && one.command[one.command.len() - 1].ends_with("/app/installations/9") })
+        let left = load_connections(home)
+        assert left.github.way.is_empty() && left.left.page == "https://github.com/settings/apps/bloody-mona/advanced" && get_key(home, BOT_KEY)? == "" && get_key(home, HOOK_KEY)? == ""
+        forget_left(home)?
+        assert load_connections(home).left.name.is_empty()
+        assert on_hub(Desk { hub: Hub { key: "", ..desk.hub.clone() }, ..desk.clone() }, "github_read", r#"{"what":"mona/pump"}"#).contains("The key of your GitHub bot is gone")
+    }
+}

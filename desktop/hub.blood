@@ -1,0 +1,252 @@
+/// GitHub on the page of the connections: the person's own bot there, or their login. See hubbot.blood in the core.
+namespace bloody.desktop
+
+pub enum HubMove { Show { what: str }, Team { on: bool }, Org { text: str }, Token { text: str }, Leave, Tend { what: str }, Choose }
+
+/// The connection to GitHub, on the page of the connections.
+pub struct HubForm {
+    pub state: bloody.HubState = bloody.HubState {},
+    /// What Bloody does about it right now, or "".
+    pub busy: str = "",
+    /// Which part is open: "make", "token", "cli", "drop" or "".
+    pub open: str = "",
+    /// It is gone once it is saved.
+    pub token: str = "",
+    /// The new bot is for this organization, and not for the account of the person.
+    pub team: bool = false,
+    pub org: str = "",
+    /// Somebody wants a new bot, and the door has not heard of it yet.
+    pub wish: Option<str> = .None,
+    /// GitHub is open in the browser.
+    pub went: bool = false,
+    /// Leaving also takes the bot out of the repositories.
+    pub leave: bool = true,
+    /// Until when Bloody looks whether something came of it, when it last did, and what the bot saw then.
+    pub until_ms: i64 = 0,
+    pub asked_ms: i64 = 0,
+    pub saw: str = "",
+    pub problem: str = "",
+}
+
+pub fn org_id() -> ui.Id { panel_id().child("settings").child("page").child("inner").child("github").child("form").child("for").child("org") }
+
+priv fn saw(link: bloody.HubLink) -> str { std.text.join(["${repo.id}" for repo in link.bot.repos()], " ") }
+
+/// Starts something about the connection. It takes a moment, so the page says so.
+pub fn tend_hub(mut s: State, what: str) {
+    if !s.hub.busy.is_empty() { return }
+    s.hub.busy = what.clone()
+    s.hub.problem = ""
+    s.wants.push(.Hub { what: what.clone(), token: if what == "token" { s.hub.token.clone() } else { "" } })
+}
+
+pub fn got_hub(mut s: State, next: bloody.HubState, problem: str) needs { bloody.Board } {
+    let what = std.mem.take(mut s.hub.busy)
+    s.hub.state = next.clone()
+    if what.is_empty() {
+        // It looked by itself, while the person chooses repositories.
+        let now = saw(next.link)
+        if s.hub.until_ms > 0 && now != s.hub.saw { s.hub.until_ms = 0; tell(mut s, if now.is_empty() { "Your GitHub bot sees nothing now" } else { "Your bots can look at GitHub now" }) }
+        return
+    }
+    s.hub.problem = problem.clone()
+    if what == "check" || what == "seen" || (!problem.is_empty() && !next.link.way.is_empty()) { return }
+    s.hub.open = ""
+    s.hub.token = ""
+    if what == "drop" || what == "leave" { tell(mut s, "GitHub is disconnected") } else if problem.is_empty() { tell(mut s, "Your bots can look at GitHub now") }
+    touch(mut s)
+}
+
+/// Looks now and then whether the person did something on GitHub. Returns true if something changed.
+pub fn mind_hub(mut s: State) -> bool needs { std.sys.Fs, bloody.Board, bloody.gateway.Porch } {
+    if std.mem.take(mut s.hub.wish) is .Some(org) { bloody.gateway.Porch.wish_hub(org) }
+    let go = bloody.gateway.Porch.hub_gone()
+    if !go.page.is_empty() || !go.problem.is_empty() {
+        s.hub.busy = ""
+        s.hub.problem = go.problem.clone()
+        if !go.page.is_empty() { s.hub.went = true; s.hub.until_ms = s.now_ms + 3600000; s.wants.push(.Visit(go.page.clone())) }
+        return true
+    }
+    if s.hub.until_ms < s.now_ms || s.page != .Settings || s.tab != .Connections || !s.hub.busy.is_empty() { return false }
+    if s.hub.went {
+        if s.now_ms < s.hub.asked_ms + 1000 { return false }
+        s.hub.asked_ms = s.now_ms
+        let link = bloody.load_connections(s.home).github
+        if link.way != "bot" || link.bot == s.hub.state.link.bot { return false }
+        s.hub.state.link = link
+        s.hub.went = false
+        s.hub.open = ""
+        s.hub.saw = ""
+        s.hub.until_ms = s.now_ms + 600000
+        tell(mut s, "Your GitHub bot is there")
+        touch(mut s)
+        return true
+    }
+    if s.now_ms > s.hub.asked_ms + 4000 { s.hub.asked_ms = s.now_ms; s.wants.push(.Hub { what: "check", token: "" }) }
+    false
+}
+
+pub fn on_hub(mut s: State, step: HubMove, sure: str, mut cmds: ui.Cmds<Msg>) {
+    match step {
+        .Show(what) => {
+            s.hub.open = if s.hub.open == what { "" } else { what.clone() }
+            s.hub.problem = ""
+            s.hub.token = ""
+            if s.hub.went { s.hub.went = false; s.hub.until_ms = 0 }
+            if s.hub.open == "token" { cmds.focus(hub_id()) }
+        },
+        .Team(on) => { s.hub.team = on; s.hub.problem = ""; if on { cmds.focus(org_id()) } },
+        .Org(text) => { s.hub.org = text.clone(); s.hub.problem = "" },
+        .Token(text) => { s.hub.token = text.clone(); s.hub.problem = "" },
+        .Leave => s.hub.leave = !s.hub.leave,
+        .Choose => { s.hub.saw = saw(s.hub.state.link); s.hub.until_ms = s.now_ms + 600000; s.hub.asked_ms = s.now_ms; s.wants.push(.Visit(s.hub.state.link.bot.choose())) },
+        .Tend(what) => match what {
+            "make" => if s.hub.busy.is_empty() && !(s.hub.team && s.hub.org.trim().is_empty()) { s.hub.busy = "make"; s.hub.problem = ""; s.hub.wish = .Some(if s.hub.team { s.hub.org.trim().clone() } else { "" }) },
+            // A login goes after a second press. The bot has a page for that.
+            "drop" => if s.hub.state.link.way != "bot" && sure != "hub" { s.sure = "hub" } else { tend_hub(mut s, "drop") },
+            _ => tend_hub(mut s, what),
+        },
+    }
+}
+
+priv fn hub_note(s: State) -> str {
+    let link = s.hub.state.link.clone()
+    let when = bloody.ago_words(s.now_ms, link.checked_ms, s.zone_ms)
+    if !link.way.is_empty() && !link.problem.is_empty() { return "${link.problem}. It last worked $when" }
+    if link.way.is_empty() { return "Issues, pull requests, code and releases" }
+    if link.way != "bot" { return "As ${link.account} · checked $when" }
+    let repos = link.bot.repos()
+    if repos.is_empty() { return if link.bot.installs.any({ one => one.paused }) { "${link.account} is held back on GitHub" } else if s.hub.until_ms > s.now_ms { "${link.account} waits for the repositories that you choose on GitHub" } else { "${link.account} sees no repositories yet" } }
+    "${link.account} · ${if repos.len() < 3 { std.text.join([one.name.clone() for one in repos], " and ") } else { "${repos.len()} repositories" }}"
+}
+
+priv fn hub_says(mut v: ui.View<Msg>, text: str, t: Ink, room: f32) { v.text_box("says", text, .Fixed(room - 36.0), .Hug, v.style(words(14.0, REGULAR, t.second))) }
+
+pub fn draw_hub(mut v: ui.View<Msg>, s: State, t: Ink, room: f32) {
+    let (hub, link) = (s.hub.clone(), s.hub.state.link.clone())
+    let there = !link.way.is_empty()
+    let own = link.way == "bot"
+    let bad = there && !link.problem.is_empty()
+    let ready = hub.state.gh == "ready"
+    let busy = !hub.busy.is_empty()
+    v.col("github", ui.Box { style: v.style(card(t, 14.0, sides(0.0))) }) { mut v =>
+        let note = hub_note(s)
+        let some = !link.bot.repos().is_empty()
+        let (main, does) = if !hub.open.is_empty() { ("", HubMove.Leave) } else if !there { ("Create my GitHub bot", HubMove.Show("make")) } else if own { if bad { ("Make a new one", HubMove.Show("make")) } else { (if some { "Change repositories" } else { "Choose repositories" }, HubMove.Choose) } }
+            else if bad && (ready || link.way == "token") { ("Sign in again", if link.way == "token" { HubMove.Show("token") } else { HubMove.Tend("gh") }) } else { ("", HubMove.Leave) }
+        let side = if there && hub.open != "drop" { if s.sure == "hub" { "Really?" } else { "Disconnect" } } else { "" }
+        let rest = room - 36.0 - 48.0 - (if main.is_empty() { 0.0 } else { v.measure_text(main, font(13.5, MEDIUM)) + 50.0 }) - (if side.is_empty() { 0.0 } else { v.measure_text(side, font(13.5, MEDIUM)) + 50.0 })
+        let look = words(13.5, REGULAR, if bad { t.ink } else { t.muted })
+        v.row("row", ui.Box { h: .Fixed(66.0 + note_more(mut v, note, look.font, rest)), gap: 14.0, align: .Center, pad: around(20.0, 0.0, 16.0, 0.0) }) { mut v =>
+            sign(mut v, "icon", .Branch, 18.0, t.second)
+            v.col("about", ui.Box { w: .Fixed(rest) }) { mut v =>
+                v.text("name", "GitHub", v.style(words(15.0, MEDIUM, t.ink)))
+                v.text_box("note", note, .Fixed(rest), .Hug, v.style(look))
+            }
+            v.space()
+            if !side.is_empty() { small_button(mut v, "drop", side, t, false, .Hub(if own { HubMove.Show("drop") } else { HubMove.Tend("drop") }), !busy) }
+            if !main.is_empty() { small_button(mut v, "use", main, t, !(own && some && !bad), .Hub(does), !busy) }
+        }
+        if !hub.open.is_empty() && hub.open != "cli" {
+            rule(mut v, "edge-form", t)
+            v.col("form", ui.Box { pad: around(20.0, 16.0, 16.0, 16.0) }) { mut v => match hub.open { "make" => draw_make(mut v, hub, t, room), "drop" => draw_drop(mut v, hub, t, room), _ => draw_token(mut v, s, t, room) } }
+        }
+        // What GitHub's own program needs before its login can be used.
+        if (hub.open == "cli" || (bad && link.way == "gh")) && !ready && !hub.state.gh.is_empty() {
+            rule(mut v, "edge-cli", t)
+            v.row("cli", ui.Box { h: .Fixed(60.0), gap: 8.0, align: .Center, pad: around(52.0, 0.0, 16.0, 0.0) }) { mut v =>
+                if hub.state.gh == "out" {
+                    v.text("say", "Run", v.style(words(14.0, REGULAR, t.second)))
+                    v.text("command", "gh auth login", v.style(words(13.5, MONO, t.ink)))
+                    v.text("then", "in a terminal", v.style(words(14.0, REGULAR, t.second)))
+                    v.space()
+                    small_button(mut v, "copy", "Copy", t, false, .CopyText("gh auth login"))
+                    small_button(mut v, "again", if hub.busy == "check" { "Looking" } else { "Look again" }, t, false, .Hub(.Tend("check")), !busy)
+                } else {
+                    v.text("say", "This needs GitHub’s own program, with you signed in", v.style(words(14.0, REGULAR, t.second)))
+                    v.space()
+                    small_button(mut v, "get", "Get GitHub CLI", t, false, .Visit(bloody.GH_PAGE))
+                }
+            }
+        }
+        if !hub.state.left.name.is_empty() {
+            rule(mut v, "edge-left", t)
+            v.row("left", ui.Box { h: .Fixed(60.0), gap: 8.0, align: .Center, pad: around(52.0, 0.0, 16.0, 0.0) }) { mut v =>
+                v.text("name", hub.state.left.name, v.style(words(14.0, MEDIUM, t.ink)))
+                v.text("say", "still is on GitHub. Only you can delete it there", v.style(words(14.0, REGULAR, t.second)))
+                v.space()
+                small_button(mut v, "done", "Done", t, false, .Hub(.Tend("seen")), !busy)
+                small_button(mut v, "page", "Go to its page", t, false, .Visit(hub.state.left.page.clone()))
+            }
+        }
+        if !hub.problem.is_empty() { v.col("problem", ui.Box { pad: around(20.0, 0.0, 20.0, 16.0) }) { mut v => v.text_box("text", hub.problem, .Fixed(room - 40.0), .Hug, v.style(words(13.5, MEDIUM, t.del))) } }
+    }
+    if !own && hub.open.is_empty() && !hub.state.gh.is_empty() {
+        v.row("other", ui.Box { gap: 4.0, align: .Center, pad: around(12.0, 8.0, 0.0, 0.0) }) { mut v =>
+            if there { plain_word(mut v, "make", "Create my GitHub bot instead", t, .Hub(.Show("make"))) } else {
+                plain_word(mut v, "login", if hub.busy == "gh" { "Asking" } else { "Use my GitHub login" }, t, .Hub(if ready { HubMove.Tend("gh") } else { HubMove.Show("cli") }))
+                plain_word(mut v, "token", "Use a token", t, .Hub(.Show("token")))
+                v.text("as", "Then your bots write as you", v.style(words(13.0, REGULAR, t.muted)))
+            }
+        }
+    }
+    if !there { return }
+    gap(mut v, "gap-who", 20.0)
+    label(mut v, "who-label", "What each bot may do on GitHub", t, room) { _ => {} }
+    v.col("who", ui.Box { style: v.style(card(t, 14.0, sides(0.0))) }) { mut v =>
+        for i in 0..s.mates.len() { hub_row(mut v, s.mates[i].bot.name, s.mates[i].bot, t, room, i == 0) }
+    }
+}
+
+priv fn pick_team(at: u64) -> Msg { .Hub(.Team(at == 1)) }
+
+priv fn draw_make(mut v: ui.View<Msg>, hub: HubForm, t: Ink, room: f32) {
+    if hub.went {
+        hub_says(mut v, "GitHub is open in your browser. Give your bot a name there and press “Create GitHub App”. Then choose the repositories that it may see.", t, room)
+        gap(mut v, "gap", 14.0)
+        v.row("acts", ui.Box { gap: 8.0 }) { mut v => small_button(mut v, "again", "Open it again", t, false, .Hub(.Tend("make"))); small_button(mut v, "cancel", "Cancel", t, false, .Hub(.Show("make"))) }
+        return
+    }
+    hub_says(mut v, "Your bots get a name of their own on GitHub and write there with it, never with yours. Only you can use it, and you choose the repositories.", t, room)
+    gap(mut v, "gap-1", 14.0)
+    v.row("for", ui.Box { h: .Fixed(38.0), gap: 8.0, align: .Center }) { mut v =>
+        segments(mut v, "whose", t, ["My account", "An organization"], if hub.team { 1 } else { 0 }) { at => pick_team(at) }
+        if hub.team { entry(mut v, "org", "Its name on GitHub", hub.org, t, t.panel, 38.0, 14.0) { move text => Msg.Hub(HubMove.Org(move text)) } }
+    }
+    gap(mut v, "gap-2", 14.0)
+    v.row("acts", ui.Box { gap: 8.0 }) { mut v =>
+        small_button(mut v, "go", if hub.busy == "make" { "Asking" } else { "Go on to GitHub" }, t, true, .Hub(.Tend("make")), hub.busy.is_empty() && !(hub.team && hub.org.trim().is_empty()))
+        small_button(mut v, "cancel", "Cancel", t, false, .Hub(.Show("make")))
+    }
+}
+
+/// What stops and what stays, before the bot goes.
+priv fn draw_drop(mut v: ui.View<Msg>, hub: HubForm, t: Ink, room: f32) {
+    let many = hub.state.link.bot.installs.len()
+    hub_says(mut v, "Bloody forgets the keys of the bot. What it wrote on GitHub stays.", t, room)
+    if many > 0 {
+        v.row("leave", ui.Box { h: .Fixed(44.0), align: .Center }) { mut v =>
+            v.text("say", "Take it out of the repositories too", v.style(words(14.0, REGULAR, t.ink)))
+            v.space()
+            switch(mut v, "switch", "Take it out of the repositories too", t, hub.leave, .Hub(.Leave))
+        }
+    } else { gap(mut v, "gap", 14.0) }
+    v.row("acts", ui.Box { gap: 8.0 }) { mut v =>
+        small_button(mut v, "go", if hub.busy.is_empty() { "Disconnect" } else { "Disconnecting" }, t, true, .Hub(.Tend(if hub.leave && many > 0 { "leave" } else { "drop" })), hub.busy.is_empty())
+        small_button(mut v, "cancel", "Cancel", t, false, .Hub(.Show("drop")))
+    }
+}
+
+priv fn draw_token(mut v: ui.View<Msg>, s: State, t: Ink, room: f32) {
+    v.row("typed", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        entry(mut v, "token", "Paste a token", s.hub.token, t, t.panel, 40.0, 14.0, true) { move text => Msg.Hub(HubMove.Token(move text)) }
+        small_button(mut v, "connect", if s.hub.busy == "token" { "Asking" } else { "Connect" }, t, true, .Hub(.Tend("token")), s.hub.busy.is_empty() && !s.hub.token.trim().is_empty())
+    }
+    gap(mut v, "gap", 12.0)
+    v.text_box("rights", bloody.TOKEN_RIGHTS, .Fixed(room - 36.0), .Hug, v.style(words(13.5, REGULAR, t.second)))
+    v.row("foot", ui.Box { h: .Fixed(28.0), align: .Center, pad: around(0.0, 6.0, 0.0, 0.0) }) { mut v =>
+        v.text("where", if s.windows_keeps { "Windows keeps it on this computer" } else { "Stays on this computer" }, v.style(words(13.0, REGULAR, t.muted)))
+        v.space()
+        plain_word(mut v, "make", "Make one on GitHub", t, .Visit(bloody.TOKEN_PAGE))
+    }
+}

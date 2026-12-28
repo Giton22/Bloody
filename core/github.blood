@@ -1,23 +1,25 @@
-/// The way to GitHub, as the person: through GitHub's own program `gh` if it is signed in, or with a token that
-/// they made. Bloody never sees the login of `gh`, and a bot never writes an argument of it. Every request is
+/// The way to GitHub: as the person's own GitHub bot (`hubbot.blood`), or as the person, through GitHub's own program
+/// `gh` if it is signed in there or with a token that they made. Bloody never sees the login of `gh`, and a bot never writes an argument of it. Every request is
 /// built here from a method, a path and values.
 namespace bloody
 
 /// How GitHub is connected.
 @derive(std.Json, Eq)
 pub struct HubLink {
-    /// "gh", "token" or "" for not at all.
+    /// "bot", "gh", "token" or "" for not at all.
     pub way: str = "",
     pub account: str = "",
     /// When GitHub last answered with this login.
     pub checked_ms: i64 = 0,
     /// Why it does not work any more, or "".
     pub problem: str = "",
+    /// With "bot", which one.
+    pub bot: HubBot = HubBot {},
 }
 
 /// Other places that the bots can reach.
 @derive(std.Json, Eq)
-pub struct Connections { pub github: HubLink = HubLink {}, pub servers: Vec<Server> = [], pub mail: Vec<Postbox> = [] }
+pub struct Connections { pub github: HubLink = HubLink {}, pub servers: Vec<Server> = [], pub mail: Vec<Postbox> = [], priv start: HubStart = HubStart {}, pub left: HubLeft = HubLeft {} }
 
 /// What a person can do to connect.
 @derive(std.Json, Eq)
@@ -27,10 +29,14 @@ pub struct HubState {
     pub gh: str = "",
     /// Who is signed in there.
     pub gh_account: str = "",
+    /// An old GitHub bot that still is there.
+    pub left: HubLeft = HubLeft {},
+    /// Where the browser goes to make a new one.
+    pub go: str = "",
 }
 
 /// What one bot may do on GitHub, and how. `way` is "" for a bot that may do nothing there.
-pub struct Hub { way: str = "", key: str = "", account: str = "", writes: bool = false }
+pub struct Hub { way: str = "", key: str = "", account: str = "", writes: bool = false, bot: HubBot = HubBot {} }
 
 /// What a bot may do there: "off", "look" or "write". New bots may look, once the person has connected it.
 pub fn valid_hub(name: str) -> bool { name.is_empty() || name == "off" || name == "look" || name == "write" }
@@ -56,8 +62,8 @@ priv fn keep_link(home: Home, link: HubLink) needs { std.sys.Fs } fails { std.sy
 priv fn hub_for(home: Home, bot: Bot) -> Hub needs { std.sys.Fs, Vault } {
     let link = load_connections(home).github
     if link.way.is_empty() || bot.github == "off" { return Hub {} }
-    let key = if link.way == "token" { get_key(home, HUB_KEY) ?? "" } else { "" }
-    Hub { way: link.way.clone(), key, account: link.account.clone(), writes: bot.github == "write" }
+    let key = if link.way == "token" { get_key(home, HUB_KEY) ?? "" } else if link.way == "bot" { get_key(home, BOT_KEY) ?? "" } else { "" }
+    Hub { way: link.way.clone(), key, account: link.account.clone(), writes: bot.github == "write", bot: link.bot.clone() }
 }
 
 /// Runs a program and gives it `input` to read. Tests answer in its place.
@@ -185,16 +191,18 @@ priv fn deep(value: std.json.Value, path: str) -> std.json.Value {
 }
 
 /// Who is signed in, from GitHub itself.
-priv fn hub_account(home: Home, hub: Hub) -> str needs { Runner, std.sys.Clock } fails { HubTrouble } {
-    let reply = send_hub(home, hub, HubCall { path: "/user" })?
+priv fn hub_account(home: Home, hub: Hub) -> str needs { Runner, std.sys.Clock, Front } fails { HubTrouble } {
+    let bot = hub.way == "bot"
+    let call = HubCall { path: if bot { "/app" } else { "/user" } }
+    let reply = send_hub(home, hub_with_pass(home, hub, call)?, call)?
     if reply.status != 200 { fail reply_trouble(reply, std.sys.Clock.wall().ns / 1000000) }
-    let name = deep(std.json.Value.parse(reply.body) ?? .Null, "login").as_str() ?? ""
+    let name = deep(std.json.Value.parse(reply.body) ?? .Null, if bot { "slug" } else { "login" }).as_str() ?? ""
     if !valid_owner(name) { fail HubTrouble { why: "GitHub did not say who this is" } }
-    name
+    if bot { "$name[bot]" } else { name }
 }
 
 /// Connects GitHub and returns one sentence if that does not work, else "". A `token` is only kept once GitHub knows it.
-priv fn connect_with(home: Home, way: str, token: str) -> str needs { std.sys.Fs, std.sys.Clock, Runner, Vault } fails { std.sys.IoError } {
+priv fn connect_with(home: Home, way: str, token: str) -> str needs { std.sys.Fs, std.sys.Clock, Runner, Vault, Front } fails { std.sys.IoError } {
     let clean = token.trim()
     if way == "token" && (clean.len() < 20 || clean.len() > 300 || !std.bytes.of_str(clean).all({ b => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' })) { return "This is no token of GitHub" }
     let account = hub_account(home, Hub { way: way.clone(), key: clean.clone() }) catch { HubTrouble { why, out } => return if way == "token" && out { "GitHub does not know this token" } else { why } }
@@ -209,7 +217,8 @@ pub fn connect_github(home: Home, way: str, token: str) -> str needs { std.sys.F
 }
 
 /// Returns one sentence if the token is still there, else "".
-pub fn disconnect_github(home: Home) -> str needs { std.sys.Fs, Vault } fails { std.sys.IoError } {
+pub fn disconnect_github(home: Home, leave: bool = false) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Vault } fails { std.sys.IoError } {
+    if load_connections(home).github.way == "bot" { return provide { NoFront } { provide { Runner.Real("") } { drop_hub_bot(home, leave, std.sys.Clock.wall().ns / 1000000)? } } }
     let left = drop_key(home, HUB_KEY)?
     if left.is_empty() { keep_link(home, HubLink {})? }
     left
@@ -219,6 +228,7 @@ pub fn disconnect_github(home: Home) -> str needs { std.sys.Fs, Vault } fails { 
 pub fn check_github(home: Home) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Vault } fails { std.sys.IoError } {
     let link = load_connections(home).github
     if link.way.is_empty() { return }
+    if link.way == "bot" { check_bot(home, link)?; return }
     let key = if link.way == "token" { get_key(home, HUB_KEY)? } else { "" }
     try {
         link.account = provide { NoFront } { provide { Runner.Real("") } { hub_account(home, Hub { way: link.way.clone(), key })? } }
@@ -228,24 +238,38 @@ pub fn check_github(home: Home) needs { std.sys.Fs, std.sys.Clock, std.sys.Proce
     keep_link(home, link)?
 }
 
+priv fn check_bot(home: Home, was: HubLink) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Vault } fails { std.sys.IoError } {
+    let link = was.clone()
+    let now = std.sys.Clock.wall().ns / 1000000
+    try {
+        link.bot = provide { NoFront } { provide { Runner.Real("") } { look_at_bot(home, link.bot, now)? } }
+        link.account = link.bot.account()
+        link.problem = ""
+        link.checked_ms = now
+    } catch { HubTrouble { why, out } => { link.problem = if out { why } else { "" }; if !out { return } } }
+    keep_link(home, link)?
+}
+
 /// What stands on the page of the connections. It asks `gh` only what stands in its own settings, so nothing goes to GitHub.
 pub fn hub_state(home: Home) -> HubState needs { std.sys.Fs, std.sys.Process } {
-    let link = load_connections(home).github
+    let (link, left) = (load_connections(home).github, load_connections(home).left)
     let cmd = std.sys.command("gh")
     cmd.args = ["config", "get", "user", "--host", "github.com"]
     cmd.timeout_ns = 8000000000
-    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return HubState { link, gh: "missing" } }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return HubState { link, left, gh: "missing" } }
     let name = out.stdout.trim()
-    if valid_owner(name) { HubState { link, gh: "ready", gh_account: name } } else { HubState { link, gh: "out" } }
+    if valid_owner(name) { HubState { link, left, gh: "ready", gh_account: name } } else { HubState { link, left, gh: "out" } }
 }
 
-/// Does one thing about the connection: "gh" or "token" connects, "drop" ends it, "check" asks GitHub whether it still
+/// Does one thing about the connection: "gh" or "token" connects, "drop" ends it and "leave" also takes the GitHub bot out
+/// of the repositories, "seen" forgets the page of an old bot, "check" asks GitHub whether it still
 /// works, and "" only looks. Returns how it stands then, and one sentence if that did not work.
 pub fn tend_github(home: Home, what: str, token: str) -> (HubState, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Vault } {
     let problem = try {
         match what {
             "gh" | "token" => connect_github(home, what, token)?
-            "drop" => disconnect_github(home)?
+            "drop" | "leave" => disconnect_github(home, what == "leave")?
+            "seen" => { forget_left(home)?; "" },
             "check" => { check_github(home)?; "" },
             _ => "",
         }

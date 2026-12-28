@@ -15,6 +15,8 @@ pub shareable service Vault {
     fn read(home: Home, name: str) -> Option<str> fails { VaultProblem }
     fn keep(home: Home, name: str, key: str) fails { VaultProblem }
     fn drop(home: Home, name: str) fails { VaultProblem }
+    /// Signs a text with a private key (RS256), or `.None` if this system leaves that to a program.
+    fn sign(_pem: str, _text: str) -> Option<Vec<u8>> fails { VaultProblem } { .None }
 }
 
 /// No such place, for other systems and for tests.
@@ -29,20 +31,70 @@ pub layer Vault.File: Vault {
 pub fn wants_vault() -> bool needs { std.sys.Env } { std.os.target() is .Windows && (std.sys.Env.var("BLOODY_KEYS") ?? "") != "file" }
 
 /// The Credential Manager.
-pub layer Vault.Windows(on: bool): Vault needs { WinCredSys } {
+pub layer Vault.Windows(on: bool): Vault needs { WinCredSys, WinSignSys } {
     fn here() -> bool { on }
     fn read(home: Home, name: str) -> Option<str> fails { VaultProblem } {
         // A home from another computer may say that Windows has a key where there is no Windows.
         if std.os.target() != .Windows { return .None }
-        cred_get(vault_name(home), name) catch { CredError { message, .. } => fail VaultProblem { why: message } }
+        try { get_parts(vault_name(home), name)? } catch { CredError { message, .. } => fail VaultProblem { why: message } }
     }
     fn keep(home: Home, name: str, key: str) fails { VaultProblem } {
-        cred_set(vault_name(home), name, key) catch { CredError { message, .. } => fail VaultProblem { why: message } }
+        try { set_parts(vault_name(home), name, key)? } catch { CredError { message, .. } => fail VaultProblem { why: message } }
     }
     fn drop(home: Home, name: str) fails { VaultProblem } {
         if std.os.target() != .Windows { return }
-        let _ = cred_forget(vault_name(home), name) catch { CredError { message, .. } => fail VaultProblem { why: message } }
+        try { drop_parts(vault_name(home), name)? } catch { CredError { message, .. } => fail VaultProblem { why: message } }
     }
+    fn sign(pem: str, text: str) -> Option<Vec<u8>> fails { VaultProblem } {
+        if std.os.target() != .Windows { return .None }
+        .Some(sign_on_windows(pem, text) catch { SignProblem { why } => fail VaultProblem { why } })
+    }
+}
+
+/// How much of a key goes into one entry. Windows takes 2560 bytes, with two for a letter.
+priv const ENTRY: u64 = 1200
+/// What stands in the first entry of a longer key, before the number of its parts. A real key has no spaces.
+priv const IN_PARTS: str = "in parts "
+
+/// The parts of a key, or one if it fits.
+priv fn key_parts(key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = 0u64
+    while at < key.len() {
+        let end = key.floor_char_boundary(std.num.min(at + ENTRY, key.len()))
+        out.push(key[at..end].clone())
+        at = end
+    }
+    out
+}
+
+/// How many parts this entry says there are, or 0 for a key that is there itself.
+priv fn part_count(entry: str) -> u64 { if entry.starts_with(IN_PARTS) { std.num.parse_u64(entry[IN_PARTS.len()..entry.len()]) ?? 0 } else { 0 } }
+
+priv fn get_parts(service: str, name: str) -> Option<str> needs { WinCredSys } fails { CredError } {
+    let .Some(first) = cred_get(service, name)? else { return .None }
+    let many = part_count(first)
+    if many == 0 { return .Some(first) }
+    let key = ""
+    for i in 1..=many { key.push(cred_get(service, "$name part $i")? ?? { return .None }) }
+    .Some(key)
+}
+
+priv fn set_parts(service: str, name: str, key: str) needs { WinCredSys } fails { CredError } {
+    let before = part_count(cred_get(service, name)? ?? "")
+    let parts = key_parts(key)
+    let many = if parts.len() > 1 { parts.len() } else { 0 }
+    if many == 0 { cred_set(service, name, key)? } else {
+        for i in 1..=many { cred_set(service, "$name part $i", parts[i - 1])? }
+        cred_set(service, name, "$IN_PARTS$many")?
+    }
+    for i in many + 1..before + 1 { let _ = cred_forget(service, "$name part $i")? }
+}
+
+priv fn drop_parts(service: str, name: str) needs { WinCredSys } fails { CredError } {
+    let many = part_count(cred_get(service, name) catch { CredError { .. } => .None } ?? "")
+    let _ = cred_forget(service, name)?
+    for i in 1..many + 1 { let _ = cred_forget(service, "$name part $i")? }
 }
 
 priv fn vault_name(home: Home) -> str { "Bloody in ${fold_path(home.root)}" }

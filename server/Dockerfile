@@ -18,7 +18,7 @@ ENV PATH="/opt/blood:$PATH" BLOOD_TOOLCHAIN=local BLOOD_CC=clang BLOOD_CPU=gener
 RUN blood pkg fetch && blood build bloody.gateway.main -o /out/bloody-gateway-generic
 
 FROM debian:trixie-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tzdata && rm -rf /var/lib/apt/lists/* && mkdir -p /data /work /meet && chmod 777 /data /meet
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl openssl tzdata && rm -rf /var/lib/apt/lists/* && mkdir -p /data /work /meet && chmod 777 /data /meet
 COPY --from=build /out/ /app/
 COPY web /app/web
 COPY server/start.sh /app/bloody-gateway-start

@@ -1,0 +1,91 @@
+/// The two pages between Bloody and GitHub while a person makes their GitHub bot: one sends the prepared form there, and
+/// one takes what comes back. Neither shows anything of Bloody, and both work only with the secret of that one start. A
+/// server has them next to its web client. The window opens a door of its own for them, for this computer only.
+namespace bloody.gateway
+
+priv const HUB_NEW: u32 = 30
+priv const HUB_MADE: u32 = 31
+
+/// All that the first page does. Its mark stands in the rules of the page, so nothing else can run there.
+priv const SEND_FORM: str = "document.forms[0].submit()"
+
+priv fn hub_page(status: u16, title: str, body: str, sends: bool) -> http.Response {
+    let mark = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(SEND_FORM)), .Standard)
+    let look = "html{color-scheme:dark;background:#121214;color:#ececee;font:16px/1.5 'Host Grotesk',system-ui,sans-serif}body{min-height:92vh;margin:0;display:grid;place-content:center;padding:24px}main{max-width:380px}h1{font-size:22px;font-weight:500;line-height:1.3;margin:0 0 8px}p{margin:0 0 20px;color:#a6a6ad}button{font:inherit;font-weight:500;border:0;border-radius:9px;height:40px;padding:0 18px;background:#ececee;color:#121214;cursor:pointer}"
+    http.Response.text(status, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>$title</title><style>$look</style></head><body><main><h1>$title</h1>$body</main>${if sends { "<script>$SEND_FORM</script>" } else { "" }}</body></html>")
+        .with_content_type("text/html; charset=utf-8")
+        .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-$mark'; form-action https://github.com; base-uri 'none'; frame-ancestors 'none'")
+        .with_header("X-Content-Type-Options", "nosniff")
+        // GitHub gets the address of Bloody with the form anyway, but the secret behind it stays out of the headers.
+        .with_header("Referrer-Policy", "strict-origin")
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn safe_html(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;") }
+
+/// Sends the form on. The button is there for a browser that runs no scripts.
+priv fn hub_new(home: bloody.Home, state: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let .Some((place, form)) = bloody.hub_form(home, state, std.sys.Clock.wall().ns / 1000000) else { return hub_page(410, "This page is too old", "<p>Begin again in Bloody.</p>", false) }
+    hub_page(200, "On to GitHub", "<p>Give your bot a name there and press “Create GitHub App”.</p><form method=\"post\" action=\"${safe_html(place)}\"><input type=\"hidden\" name=\"manifest\" value=\"${safe_html(form)}\"><button>Go on to GitHub</button></form>", true)
+}
+
+/// One value of the part of an address behind the "?", if it is made of plain letters.
+priv fn asked_for(query: str, name: str) -> str {
+    for part in query.split("&") { if part.starts_with("$name=") { let value = part[name.len() + 1..part.len()].clone(); return if value.len() < 200 && std.bytes.of_str(value).all({ b => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' }) { value } else { "" } } }
+    ""
+}
+
+/// Takes the code, gets the keys for it, and goes on to the page where the person chooses the repositories.
+priv fn hub_made(home: bloody.Home, query: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, bloody.Vault, bloody.Board } {
+    let bot = bloody.made_hub_bot(home, asked_for(query, "code"), asked_for(query, "state")) catch {
+        bloody.Refused { why } => return hub_page(409, "That did not work", "<p>${safe_html(why)}.</p>", false)
+        std.sys.IoError { .. } => return hub_page(500, "That did not work", "<p>Bloody could not save the keys of your bot. Delete it on GitHub and begin again.</p>", false)
+    }
+    bloody.Board.touch()
+    hub_page(303, "Your GitHub bot is there", "<p>Now choose its repositories.</p>", false).with_header("Location", bot.choose())
+}
+
+/// The door of the window. It has these two pages and nothing else.
+priv layer HubDoor(home: bloody.Home): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Process, bloody.Vault, bloody.Board } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/github/new/{state}", HUB_NEW)?
+        b.add(.Get, "/github/made", HUB_MADE)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer.clone() }
+        if bare_host(req.header("Host") ?? "") != "127.0.0.1" { return http.Response.status(421) }
+        if req.route_id == HUB_NEW { hub_new(home, req.param(0) ?? "") } else { hub_made(home, std.bytes.to_str(req.query()) ?? "") }
+    }
+}
+
+/// Opens that door whenever somebody in the window wants a GitHub bot, until it is made or the time is over. Start one.
+pub fn keep_hub_door(home: bloody.Home) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, bloody.Vault, bloody.Board, Porch } {
+    while !bloody.Board.closing() {
+        let .Some(org) = Porch.hub_wish() else { std.sys.Clock.sleep(std.time.millis(TICK_MS)); continue }
+        let problem = open_hub_door(home, org) catch { bloody.Refused { why } => why, std.sys.IoError { .. } => "Could not open a page for GitHub", _ => "Two routes conflict" }
+        if !problem.is_empty() { Porch.hub_go("", problem) }
+    }
+}
+
+priv fn open_hub_door(home: bloody.Home, org: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, bloody.Vault, bloody.Board, Porch } fails { bloody.Refused, std.sys.IoError, http.RouteConflict } {
+    for _ in 0..8 {
+        // Any port that is free, from the range for such things.
+        let port = 49152 + (std.sys.Random.bytes(2) catch { _ => return "Could not choose a port" })[0].to_u16() * 60 + (std.sys.Random.bytes(1) catch { _ => return "Could not choose a port" })[0].to_u16() % 60
+        let listener = http.listen_on(http.LOOPBACK, port) catch { std.sys.IoError { .. } => continue }
+        defer { std.sys.Net.close(move listener) ?? () }
+        let back = "http://127.0.0.1:$port"
+        let state = bloody.begin_hub_bot(home, org, back, std.sys.Clock.wall().ns / 1000000)?
+        Porch.hub_go("$back/github/new/$state", "")
+        let over: i64 = 0
+        provide { HubDoor(home) } {
+            http.serve_on(listener, http.ServeOptions { config: http.Config { max_body: 4096 }, tick_ms: .Some(150), drain_ms: 400 }) { _ =>
+                let now = std.sys.Clock.wall().ns / 1000000
+                // The browser still has to get its answer.
+                if over == 0 && !bloody.hub_begun(home, state, now) { over = now + 1500 }
+                if bloody.Board.closing() || Porch.hub_waits() || (over > 0 && now > over) { .Stop } else { .Continue }
+            }?
+        }
+        return ""
+    }
+    "Every port is in use"
+}

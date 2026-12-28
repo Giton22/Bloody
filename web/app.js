@@ -1,6 +1,7 @@
 // What the page knows, how it talks to Bloody, and what a person can do. The other files only draw.
 import { draw, folderName } from "/kit.js";
 import { page } from "/pages.js";
+import { tendHub } from "/hub.js";
 import { putBack } from "/firsts.js";
 import { askFolder, menuShut } from "/menus.js";
 import { step as showNext } from "/shown.js";
@@ -269,7 +270,7 @@ function arrive() {
     } else if (next.id) { see(next.id); loadTalk(); }
   }
   if (next.page === "bot") loadBot();
-  if (next.page === "settings") { loadSettings(); S.seek = undefined; if (S.account) S.account.chosen = false; if (next.tab === "copies") openCopies(); if (next.tab === "skills" && next.part) openSkill(next.part); if (next.tab === "connections") { S.hub = { token: "" }; tendHub("check"); S.mail = undefined; if (S.home?.mail.length) checkMail(); lookAround(); } }
+  if (next.page === "settings") { loadSettings(); S.seek = undefined; if (S.account) S.account.chosen = false; if (next.tab === "copies") openCopies(); if (next.tab === "skills" && next.part) openSkill(next.part); if (next.tab === "connections") { S.hub = undefined; tendHub("check"); S.mail = undefined; if (S.home?.mail.length) checkMail(); lookAround(); } }
   if (S.home && !bots().some((row) => row.bot.id === next.bot)) { go("/bloody", true); return; }
   render();
   // Only after the drawing is there a field to type in.
@@ -1290,19 +1291,6 @@ export async function disconnect() {
   if (!one.can_go) showProvider(choice);
 }
 /** Does something about the connection to GitHub: "gh" or "token" connects, "drop" ends it, "check" looks whether it works. */
-export async function tendHub(what) {
-  if (what === "drop" && S.sure !== "hub") { S.sure = "hub"; render(); return; }
-  const hub = (S.hub ??= { token: "" });
-  if (hub.busy) return;
-  S.sure = ""; hub.busy = what; hub.problem = ""; render();
-  try {
-    hub.state = (await call("/api/do/github", { choice: what, key: what === "token" ? hub.token : "" })).github;
-    if (what !== "check") { hub.open = false; hub.token = ""; tell(what === "drop" ? "GitHub is disconnected" : "Your bots can look at GitHub now"); }
-  } catch (problem) { hub.problem = problem.message; }
-  hub.busy = "";
-  await loadHome();
-  render();
-}
 export async function chooseModel(whose, choice, model) {
   S.menu = undefined;
   if (whose === "bot") return saveBot(S.route.bot, { provider: model ? choice.provider : "", base_url: model ? choice.base_url : "", model });
@@ -1376,7 +1364,7 @@ export function back() {
   else if (S.route.tab === "plugins" && S.seek?.open) S.seek = undefined;
   else if (S.route.tab === "plugins" && offers()) later();
   else if (S.route.tab === "connections" && S.mail?.open) S.mail = undefined;
-  else if (S.route.tab === "connections" && S.hub?.open) Object.assign(S.hub, { open: false, token: "", problem: "" });
+  else if (S.route.tab === "connections" && S.hub?.open) Object.assign(S.hub, { open: "", token: "", problem: "", go: "", until: 0 });
   else if (S.route.page === "bot" || S.route.page === "settings" || S.route.page === "waiting") { history.length > 1 ? history.back() : fresh(); return true; }
   else if (S.talk?.asks.length) refuse(S.talk.asks[0]);
   else if (S.redo) { cancelRedo(); return true; }
