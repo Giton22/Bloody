@@ -1,6 +1,7 @@
 // The plugins that a person added, and the page that says what one brings before it is added. Bloody made that page from the files.
 import { button, h, icon, seen, small, toggle } from "/kit.js";
 import { S, bots, call, complain, goSettings, loadHome, loadSettings, phone, render, tell } from "/app.js";
+import { openShare, shareCard } from "/making.js";
 import { openMenu } from "/menus.js";
 
 const plug = () => (S.plug ??= { text: "", busy: "", bot: "", open: "", read: "", page: undefined, picks: [], problem: "" });
@@ -78,6 +79,9 @@ function finish(row) {
   goSettings(row.wants.length ? "models" : "connections");
 }
 
+/** The same from a page where the settings are not open. */
+export async function goodFor(row) { goSettings("plugins"); await loadSettings(); finish(row); }
+
 /** The bots that can have it. An empty `id` is the page of one that is not added yet. */
 export function whoItems({ id }) {
   const at = plug(), now = id ? S.settings.added.rows.find((one) => one.id === id)?.bot : at.bot;
@@ -85,9 +89,9 @@ export function whoItems({ id }) {
   return [{ title: "All bots", on: !now, act: pick("") }, ...bots().map(({ bot }) => ({ title: bot.name, shape: bot.shape, on: now === bot.id, act: pick(bot.id) }))];
 }
 
-const facts = (all) => h("dl.known", {}, all.map((one, i) => h("div", { key: `${i}` }, h("dt", {}, one.about), h("dd", { class: one.about === "Starts" ? "mono" : "" }, one.text))));
+export const facts = (all) => h("dl.known", {}, all.map((one, i) => h("div", { key: `${i}` }, h("dt", {}, one.about), h("dd", { class: one.about === "Starts" ? "mono" : "" }, one.text))));
 /** Everything in a plugin. One with words opens to show them, as text and nothing else. */
-function things(of, all) {
+export function things(of, all) {
   const at = plug();
   return h("div.things", {}, all.map((one, i) => {
     const key = `${of}/${i}`, open = at.read === key, inside = [h("span.kind", {}, one.kind), h("b", {}, one.name), h("span.cut.note", {}, one.note), one.text && icon("down", 14)];
@@ -122,7 +126,7 @@ function added(row) {
     on && (row.wants.length > 0 || unready) && small("Finish", () => finish(row), true), !phone() && whose(), !all.off && !all.plain && toggle(row.name, row.on, () => change({ what: row.on ? "off" : "on", id: row.id }))),
   open && at.page?.update && at.page.id === row.id ? h("div.more", {}, newer(at.page)) : open && h("div.more", {}, phone() && whose(), facts([{ about: "From", text: `${row.from}${row.version ? `, version ${row.version}` : ""}` }, ...(row.by ? [{ about: "By", text: row.by }] : []), { about: "Last used", text: row.used }, ...row.facts]), things(row.id, row.things),
     sure && row.missed.map((text) => h("p.missed", { key: text }, `${text}`)),
-    h("div.acts", {}, row.link && h("a.word", { href: row.link, target: "_blank", rel: "noopener noreferrer" }, "Look at it on GitHub"), button({ class: "word", onclick: () => order({ what: "seek", id: row.id }) }, at.busy === "seek" ? "Looking" : "Look for updates"), row.back && button({ class: "word", onclick: () => swap({ what: "back", id: row.id }) }, row.back), h("span.grow"), button({ class: "word", onclick: () => remove(row) }, sure ? "Really remove it?" : "Remove"))));
+    h("div.acts", {}, row.link && h("a.word", { href: row.link, target: "_blank", rel: "noopener noreferrer" }, "Look at it on GitHub"), row.made ? button({ class: "word", onclick: () => openShare(`plugins/${row.id}`) }, "Share a copy") : button({ class: "word", onclick: () => order({ what: "seek", id: row.id }) }, at.busy === "seek" ? "Looking" : "Look for updates"), row.back && button({ class: "word", onclick: () => swap({ what: "back", id: row.id }) }, row.back), h("span.grow"), button({ class: "word", onclick: () => remove(row) }, sure ? "Really remove it?" : "Remove"))));
 }
 
 /** Above what comes with Bloody: what the person added, and the way to more. */
@@ -132,5 +136,6 @@ export function addedCards(label) {
     label("Add a plugin"),
     at.page && !at.page.update ? offer(at.page) : at.picks.length ? picks(at.picks) : h("form.card.add-plugin", { key: "add-plugin", onsubmit: (event) => { event.preventDefault(); look(at.text); } },
       h("div.typed", {}, h("input.field", { value: at.text, placeholder: "github.com/somebody/something", "aria-label": "Address on GitHub, or a folder on that computer", inputmode: "url", autocomplete: "off", autocapitalize: "off", spellcheck: "false", oninput: (event) => { at.text = event.target.value; at.problem = ""; render(); } }), button({ class: "connect", type: "submit", disabled: looks || !at.text.trim() }, looks ? "Looking" : "Look at it")),
-      at.problem && h("p.bad", { role: "alert", key: at.problem, ref: seen }, `${at.problem}.`), h("p.under", {}, "You see what it brings before anything is added. A folder on that computer works too"))];
+      at.problem && h("p.bad", { role: "alert", key: at.problem, ref: seen }, `${at.problem}.`), h("p.under", {}, "You see what it brings before anything is added. A folder on that computer works too. Or ask a bot to make one, such as “Add Kagi as a search”")),
+    shareCard(label)];
 }

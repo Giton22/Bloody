@@ -8,6 +8,7 @@ import { checkMail } from "/mail.js";
 import { openCopies } from "/copies.js";
 import { openSkill, tendTrial } from "/trials.js";
 import { later, offers } from "/adding.js";
+import { saveAction } from "/making.js";
 import { lookAround } from "/servers.js";
 
 const read = (name, or) => { try { return JSON.parse(localStorage.getItem(`bloody.${name}`)) ?? or; } catch { return or; } };
@@ -167,7 +168,7 @@ export const busy = () => Boolean(S.talk?.busy || (S.sent && S.route.id));
  * its own for it. `held` says that we are on such a step, `leaving` that we are on the way off it.
  */
 let held = Boolean(history.state?.over), leaving = 0, after_leaving;
-const over = () => phone() && Boolean((S.menu && S.menu.kind !== "mention") || S.palette || S.ask || S.draft || S.skill || S.source || S.shown || S.rewind || S.first?.id || S.drawer || S.edit?.kind === "rename" || (S.showChanges && S.route.id));
+const over = () => phone() && Boolean((S.menu && S.menu.kind !== "mention") || S.palette || S.ask || S.draft || S.skill || S.quick || S.share || S.source || S.shown || S.rewind || S.first?.id || S.drawer || S.edit?.kind === "rename" || (S.showChanges && S.route.id));
 function hold() {
   if (leaving || S.locked) return;
   if (over() && !held) { history.pushState({ over: true }, "", location.hash); held = true; }
@@ -181,7 +182,7 @@ function popped() {
   if (was && !held && over()) { closeTop(); render(); return; }
   S.menu = S.palette = S.ask = undefined;
   if (S.draft) closeDraft();
-  S.skill = S.source = S.shown = S.rewind = undefined;
+  S.skill = S.quick = S.share = S.source = S.shown = S.rewind = undefined;
   arrive();
 }
 
@@ -1271,6 +1272,8 @@ function closeTop() {
   else if (S.source) S.source = undefined;
   else if (S.rewind) S.rewind = undefined;
   else if (S.skill) S.skill = undefined;
+  else if (S.quick) S.quick = undefined;
+  else if (S.share) S.share = undefined;
   else if (S.edit) S.edit = undefined;
   else if (S.remark) S.remark = undefined;
   else if (S.drawer) S.drawer = false;
@@ -1299,7 +1302,7 @@ export function back() {
   else return false;
   render();
   // What lies over the page keeps the keyboard, and a field that opened a menu gets it back.
-  if (S.route.page === "talk" && !phone() && !menu && !S.draft && !S.skill && !S.ask && !S.source && !S.shown && !S.rewind) (document.getElementById("instead") ?? document.getElementById("write"))?.focus();
+  if (S.route.page === "talk" && !phone() && !menu && !S.draft && !S.skill && !S.quick && !S.share && !S.ask && !S.source && !S.shown && !S.rewind) (document.getElementById("instead") ?? document.getElementById("write"))?.focus();
   return true;
 }
 
@@ -1359,14 +1362,14 @@ function keys(event) {
       if (one && one.ask.id === top.id && Date.now() - top.since > 700) answerMatter(one, "once");
       return;
     }
-    if (S.draft) { event.preventDefault(); makeBot(); } else if (S.skill) { event.preventDefault(); S.skill.fold ? saveFold() : takeOffer(S.skill.offer, S.skill); } else if (ask && !S.palette && !S.menu && !S.ask && !S.source && !S.rewind && !S.drawer) { event.preventDefault(); decide(ask.id, saysInstead() ? "no" : "once"); }
+    if (S.draft) { event.preventDefault(); makeBot(); } else if (S.skill) { event.preventDefault(); S.skill.fold ? saveFold() : takeOffer(S.skill.offer, S.skill); } else if (S.quick) { event.preventDefault(); saveAction(); } else if (S.share) event.preventDefault(); else if (ask && !S.palette && !S.menu && !S.ask && !S.source && !S.rewind && !S.drawer) { event.preventDefault(); decide(ask.id, saysInstead() ? "no" : "once"); }
     else if (S.route.page === "talk" && S.talk?.turns.at(-1)?.unfinished && !busy() && !S.text.trim() && !S.files.length && !S.remarks.length && !S.remark && !S.palette && !S.menu && !S.ask && !S.drawer) { event.preventDefault(); send("Go on.", []); }
     return;
   }
   // With nothing written, Ctrl Z is about what was just deleted.
   if (mod && key === "z" && !event.shiftKey && S.toast?.undo && !document.activeElement?.value) { event.preventDefault(); const { undo } = S.toast; S.toast = undefined; render(); undo(); return; }
   // Typing anywhere goes to the field for messages.
-  if (!mod && !event.altKey && event.key.length === 1 && event.key !== " " && S.route.page === "talk" && !S.menu && !S.palette && !S.draft && !S.skill && !S.source && !S.shown && !S.rewind && !S.ask && !/^(input|textarea|select)$/i.test(document.activeElement?.tagName ?? "")) document.getElementById("write")?.focus();
+  if (!mod && !event.altKey && event.key.length === 1 && event.key !== " " && S.route.page === "talk" && !S.menu && !S.palette && !S.draft && !S.skill && !S.quick && !S.share && !S.source && !S.shown && !S.rewind && !S.ask && !/^(input|textarea|select)$/i.test(document.activeElement?.tagName ?? "")) document.getElementById("write")?.focus();
 }
 
 export function unlock(text) {

@@ -6,6 +6,7 @@ import { DAYS, HUB, TABS, askFolder, browserOf, chosen, countModels, dayAfter, f
 import { goTools, serverCards, sourceCard, toolsLine } from "/servers.js";
 import { copiesPage, moverLine } from "/copies.js";
 import { skillPage } from "/trials.js";
+import { actionCards, actionDialog, shareDialog } from "/making.js";
 import { OFF, asleep, isOff, offRow, plugins } from "/plugins.js";
 import { boxes, mailCard, mailLevel, mailRest } from "/mail.js";
 import { shownDialog } from "/shown.js";
@@ -284,7 +285,7 @@ function memory() {
   return [title("Shared memory", "What every bot knows about you. Each bot also has its own memory, on its page."), label("About you", word("Add", "plus", () => user.open())), user.card, label("About your work", word("Add", "plus", () => work.open())), work.card, moverLine(word, () => goSettings("copies")), h("p.hint", {}, `Plain text in ${S.settings.home}/memory`)];
 }
 const skills = () => S.route.part ? skillPage(title, label, word, !phone()) : [title("Skills", "Ways to do something that worked before. A bot reads one when a task fits, and saves new ones itself."),
-  h("div.card", {}, S.settings.skills.length ? S.settings.skills.map((skill) => button({ class: "setting open", key: skill.name, onclick: () => go(`/settings/skills/${skill.name}`) }, h("span.about", {}, h("b", {}, skill.name), h("span", {}, skill.description), phone() && skill.tried && h("span", { class: "tried-line" }, skill.tried)), !phone() && skill.tried && h("small", {}, skill.tried), icon("right", 15))) : h("p.none", {}, "None yet. Ask a bot to save how it did something")), h("p.hint", {}, `A folder with a SKILL.md in ${S.settings.home}/skills is a skill`), moverLine(word, () => goSettings("copies"))];
+  h("div.card", {}, S.settings.skills.length ? S.settings.skills.map((skill) => button({ class: "setting open", key: skill.name, onclick: () => go(`/settings/skills/${skill.name}`) }, h("span.about", {}, h("b", {}, skill.name), h("span", {}, skill.description), phone() && skill.tried && h("span", { class: "tried-line" }, skill.tried)), !phone() && skill.tried && h("small", {}, skill.tried), icon("right", 15))) : h("p.none", {}, "None yet. Ask a bot to save how it did something")), h("p.hint", {}, `A folder with a SKILL.md in ${S.settings.home}/skills is a skill`), moverLine(word, () => goSettings("copies")), actionCards(label, word)];
 
 const FALLS = '<path d="M0 0V10H4V22a6 6 0 0 0 12 0V10H24V34a6 6 0 0 0 12 0V10H44V18a6 6 0 0 0 12 0V10H64V42a6 6 0 0 0 12 0V10H84V28a6 6 0 0 0 12 0V10H104V36a6 6 0 0 0 12 0V10H120V0Z"/>';
 const mini = (theme) => h("div.mini", { "data-theme": theme }, h("div.mini-side", {}, h("svg", { width: 12, height: 12, viewBox: "0 0 24 24", html: '<path d="M9 0h6v9.2a7.5 7.5 0 1 1-6 0z"/>' }), h("i"), h("i"), h("i")), h("div.mini-page", {}, h("svg", { viewBox: "0 0 120 50", preserveAspectRatio: "none", html: FALLS }), h("i")));
@@ -424,7 +425,7 @@ function toast() {
 export function page() {
   if (S.locked) return locked();
   if (!S.home) return h("div.wait", { key: "wait" }, S.away && h("p", {}, "Cannot reach Bloody. Is it still open on your computer?"));
-  const small = phone(), { page: which, id } = S.route, top = [renameDialog(), rewindDialog(), draft(), skillDialog(), sourceDialog(), shownDialog(), folderDialog(), palette(), menu(), toast(), S.away && h("div.toast.away", { key: "away", role: "status" }, h("i.dot"), "Cannot reach Bloody. Trying again")];
+  const small = phone(), { page: which, id } = S.route, top = [renameDialog(), rewindDialog(), draft(), skillDialog(), actionDialog(), shareDialog(), sourceDialog(), shownDialog(), folderDialog(), palette(), menu(), toast(), S.away && h("div.toast.away", { key: "away", role: "status" }, h("i.dot"), "Cannot reach Bloody. Trying again")];
   if (!hasModel()) { if (!S.settings || !S.account) import("/app.js").then((app) => { if (!S.asking) { S.asking = true; app.loadSettings().finally(() => { S.asking = false; }); } }); return [h("main.panel.alone", { key: "panel" }, setup()), ...top]; }
   const inner = which === "waiting" ? inbox() : which === "settings" ? settings() : which === "bot" ? botPage() : which === "home" ? phoneHome() : id ? session() : small ? phoneBotStart() : start();
   return [docked() && sidebar(), S.wide < 960 && S.drawer && h("div.drawer", { key: "drawer" }, h("div.veil.dim", { onclick: () => { S.drawer = false; render(); } }), sidebar()), h("main.panel", { key: "panel", class: !small && !docked() ? "alone" : "" }, inner, which === "bot" && !small && !docked() && h("div.show-side.plain", { key: "show-side" }, iconButton("side", "Show the sidebar, Ctrl B", showSide))), ...top];

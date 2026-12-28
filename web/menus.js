@@ -4,6 +4,7 @@ import { agentOf, setAgentFolder, capOf, goMemory, dropGoal, goalOf, writeGoal, 
 import { askFirst } from "/firsts.js";
 import { settleSearch } from "/plugins.js";
 import { whoItems } from "/adding.js";
+import { keepItems, madeItems } from "/making.js";
 import { toolItems, whoseItems } from "/servers.js";
 import { approvalsName, approvalsNote, name, request } from "/talk.js";
 
@@ -185,6 +186,8 @@ const ITEMS = {
     return (S.bot?.skills ?? []).map((skill) => { const on = !bot.skills_off.includes(skill.name); return { title: skill.title, note: skill.description, on, stays: true, act: () => { const { menu } = S; saveBot(bot.id, { skills_off: on ? [...bot.skills_off, skill.name] : bot.skills_off.filter((one) => one !== skill.name) }); S.menu = menu; } }; });
   },
   plug: whoItems,
+  made: madeItems,
+  keep: keepItems,
   days: () => [...DAYS, ["once", "Once"], ...(S.edit?.job?.every ? [["other", S.edit.when]] : [])].map(([id, title]) => ({ title, on: S.edit?.job?.days === id, act: () => { const { job } = S.edit; job.days = id; if (id === "once") job.day ||= dayAfter(1); } })),
   letters: ({ file, list }) => list.map((one) => ({ title: one.sample, side: one.letters, on: file.charset === one.charset, act: () => readAs(file, one.charset) })),
   later: ({ turn }) => (S.talk?.later ?? []).map((day) => ({ title: day.title, side: day.when, act: () => remind({ session: S.route.id, turn, kind: "reminder", title: S.talk.title, day: day.day }) })),
@@ -204,8 +207,8 @@ const ITEMS = {
     return [{ title: "Every folder", on: !now, act: () => changeRule(index, { folder: "" }) }, ...folders().map((path) => ({ icon: "folder", title: folderName(path), side: path, on: path === now, act: () => changeRule(index, { folder: path }) }))];
   },
 };
-const WIDTH = { cap: 360, model: 340, goes: 420, mode: 456, limits: 456, calls: 480, browser: 420, folder: 420, always: 480, skills: 420, place: 380, hub: 360, mail: 400, seek: 360, instead: 400, tool: 380, whose: 260, "rule-action": 360, "rule-folder": 380, mention: 340, later: 300, letters: 460, days: 180, session: 190, bot: 190 };
-const TITLE = { cap: "How often it may use the plan", model: "Model", goes: "Where this goes", mode: "Permissions", limits: "Limits", calls: "When it works by itself", browser: "What it may do in its browser", folder: "Works in", always: "Always allow", skills: "Skills", days: "When", later: "Come back to this", letters: "Which line looks right?", place: "What it may do there", hub: "What it may do on GitHub", mail: "What it may do with your mail", seek: "Looks things up with", instead: "If it does not answer", tool: "What a bot may do with it", whose: "Whose choices", "rule-action": "What happens", "rule-folder": "Where it counts" };
+const WIDTH = { cap: 360, model: 340, goes: 420, mode: 456, limits: 456, calls: 480, browser: 420, folder: 420, always: 480, skills: 420, place: 380, hub: 360, mail: 400, seek: 360, instead: 400, tool: 380, whose: 260, "rule-action": 360, "rule-folder": 380, mention: 340, later: 300, keep: 340, letters: 460, days: 180, session: 190, bot: 190 };
+const TITLE = { cap: "How often it may use the plan", model: "Model", goes: "Where this goes", mode: "Permissions", limits: "Limits", calls: "When it works by itself", browser: "What it may do in its browser", folder: "Works in", always: "Always allow", skills: "Skills", days: "When", later: "Come back to this", keep: "Keep for next time", made: "Who gets it", plug: "Who gets it", letters: "Which line looks right?", place: "What it may do there", hub: "What it may do on GitHub", mail: "What it may do with your mail", seek: "Looks things up with", instead: "If it does not answer", tool: "What a bot may do with it", whose: "Whose choices", "rule-action": "What happens", "rule-folder": "Where it counts" };
 const TALL = new Set(["calls", "browser", "mode", "limits", "goes", "skills", "place", "hub", "mail", "seek", "instead", "tool", "rule-action"]);
 
 const items = () => ITEMS[S.menu.kind]?.(S.menu) ?? [];

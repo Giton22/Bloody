@@ -1,6 +1,7 @@
 // The page of one skill: what it says, its sample, and whether it still works.
 import { agoWords, button, h, icon } from "/kit.js";
 import { S, act, bots, call, complain, configOf, deleteSkill, go, goSession, modelName, render, tell } from "/app.js";
+import { openShare } from "/making.js";
 import { passages } from "/talk.js";
 
 const page = () => S.tried;
@@ -56,5 +57,5 @@ export function skillPage(title, label, word, wide) {
     : [result(v), label("Its sample", word("Take it away", undefined, () => tendTrial("drop"))),
       h("div.card.sample", {}, h("p", {}, v.ask), h("small", {}, [`From “${v.title}”`, v.files.length && count(v.files.length, "file", "files"), v.left && `${count(v.left, "file was", "files were")} too large to keep`].filter(Boolean).join(" · ")),
         v.files.length > 0 && h("ul.paths", {}, v.files.slice(0, 6).map((file) => h("li.cut", {}, file)), v.files.length > 6 && h("li", {}, `and ${v.files.length - 6} more`)))];
-  return [back, title(v.skill, v.description), label("Does it still work?"), sample, label("What it says", word("Delete", undefined, () => deleteSkill(v.skill)), word("Edit", "pen", edit)), h("div.card.told.work", {}, h("div.said", {}, passages(v.body)))];
+  return [back, title(v.skill, v.description), label("Does it still work?"), sample, label("What it says", word("Share a copy", undefined, () => openShare(`skills/${v.skill}`)), word("Delete", undefined, () => deleteSkill(v.skill)), word("Edit", "pen", edit)), h("div.card.told.work", {}, h("div.said", {}, passages(v.body)))];
 }

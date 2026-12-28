@@ -1,0 +1,102 @@
+namespace bloody
+
+priv fn kagi() -> MadeFile { MadeFile { path: "searches/kagi.json", text: r#"{"name":"Kagi","address":"https://kagi.com","path":"/api/v0/search","keys_page":"https://kagi.com/settings","key_header":"Authorization","key_before":"Bot ","asks":[{"name":"q","value":"$query"},{"name":"limit","value":"$count"}],"list":"data"}"# } }
+
+test "a person has quick actions of their own" {
+    provide { std.sys.MemFs } {
+        let home = a_home()?
+        let one = save_own_action(home, Action { name: " Reply short ", text: "Reply to this:\n\n[text]" })?
+        assert one.id == "reply-short" && one.name == "Reply short"
+        let all = list_actions(home)
+        assert all.len() == 1 && all[0].plugin.is_empty() && all[0].blank == "[text]" && all[0].before == "Reply to this:\n\n"
+        let twin: Option<Action> = try save_own_action(home, Action { name: "reply SHORT", text: "x" })
+        assert twin is .None
+        // Changing one is no second one.
+        let _ = save_own_action(home, Action { text: "Else [text]", ..one.clone() })?
+        assert load_own_actions(home).len() == 1 && list_actions(home)[0].before == "Else "
+        drop_own_action(home, one.id)?
+        assert list_actions(home).is_empty()
+        assert action_from("Compare these two offers: which one is cheaper?\nThanks") == Action { name: "Compare these two offers", text: "Compare these two offers: which one is cheaper?\nThanks" }
+        assert action_from("what is new?").name == "What is new"
+    }
+}
+
+test "what a bot makes waits below its answer and changes nothing" {
+    provide { std.sys.MemFs, Vault.File, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Test, Board.Memory } {
+        let home = a_home()?
+        let desk = Desk { home: home.of("mira"), workspace: "/w", session: "s1", turn: 5 }
+        // Without files it gets the words that say how they are written.
+        assert (offer_plugin(desk, MakeInput {})?.as_str() ?? "").contains("searches/NAME.json")
+        let _ = offer_plugin(desk, MakeInput { name: "Kagi search", about: "Without ads", files: [kagi()] })?
+        assert load_plugins(home).is_empty() && (Config.load(home) ?? Config {}).brought_searches.is_empty()
+        let views = made_views(home.of("mira"), "s1")
+        assert views.len() == 1 && views[0].0 == 5 && views[0].1.page.name == "Kagi search" && views[0].1.page.origin == "Made here by Mira" && !views[0].1.page.update
+        assert views[0].1.tries[0].text == "Looking for “blood oranges in winter” would send q=blood oranges in winter, limit=8 to kagi.com/api/v0/search, with your key in “Authorization”. Nothing else goes there"
+        assert made_views(home.of("mira"), "s2").is_empty()
+        // A better one takes the place of the first.
+        let more: Vec<MadeFile> = [kagi(), MadeFile { path: "actions/look.json", text: r#"{"name":"Look it up","text":"Look up [what]"}"# }]
+        let _ = offer_plugin(desk, MakeInput { name: "Kagi search", about: "Without ads", files: more.clone() })?
+        assert load_made(home.of("mira")).len() == 1
+        let hash = made_views(home.of("mira"), "s1")[0].1.page.hash.clone()
+        // Dropping it can be undone.
+        assert tend_plugins(home, PluginOrder { what: "drop-made", hash: hash.clone(), bot: "mira" }).problem.is_empty() && made_views(home.of("mira"), "s1").is_empty()
+        assert tend_plugins(home, PluginOrder { what: "undrop-made", hash: hash.clone(), bot: "mira", session: "s1", turn: 5 }).problem.is_empty() && made_views(home.of("mira"), "s1").len() == 1
+        let kept = tend_plugins(home, PluginOrder { what: "add", hash: hash.clone(), bot: "mira" })
+        assert kept.problem.is_empty() && kept.rows[0].made && kept.rows[0].bot == "mira" && kept.mine.any({ one => one.id == "plugins/kagi-search" })
+        assert load_made(home.of("mira")).is_empty()
+        // The same again is nothing new, and a change is one that the person sees as a change.
+        assert (try offer_plugin(desk, MakeInput { name: "Kagi search", about: "Without ads", files: more.clone() })) is .Err(e) && e.why == "The person has exactly this already."
+        let _ = offer_plugin(desk, MakeInput { name: "Kagi search", about: "Without ads", files: [kagi()] })?
+        let next = made_views(home.of("mira"), "s1")[0].1.page.clone()
+        assert next.update && next.changes[0] == Fact { about: "No longer has", text: "The quick action Look it up" } && load_plugins(home)[0].hash == hash
+    }
+}
+
+test "a bot cannot make what runs, holds a key, or is half right" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = a_home()?
+        let desk = Desk { home: home.of("mira"), workspace: "/w", session: "s1", turn: 5 }
+        let secret = "${"sk-"}ant-api03-abcdefghijklmnopqrstuvwxyz0123456789"
+        for (path, text, why) in [
+            ("mcp.json", "{}", "There is no place for a file mcp.json."), ("../bot.json", "{}", "There is no place for a file ../bot.json."), ("searches/../x.json", "{}", "There is no place"), ("plugin.json", "{}", "There is no place")
+            ("actions/a.json", "{\"name\":\"A\",\"text\":\"Use $secret\"}", "There is a key in actions/a.json."), ("actions/a.json", "{\"name\":\"A\"}", "at most 8000 letters"), ("bots/a.json", r#"{"name":"A","approvals":"auto"}"#, "approvals")
+        ] {
+            assert (try offer_plugin(desk, MakeInput { name: "Thing", files: [MadeFile { path: path.clone(), text: text.clone() }] })) is .Err(e) && e.why.contains(why)
+        }
+        assert load_made(home.of("mira")).is_empty() && !(std.sys.Fs.exists(waiting_dir(home)) ?? true)
+    }
+}
+
+test "a copy for others has no keys, folders, addresses or names" {
+    let count = TakenOut {}
+    let secret = "${"gh"}p_abcdefghijklmnopqrstuvwxyz0123456789"
+    let text = "Read C:\\Users\\Ada Lee\\Notes\\a.md and D:/work/x, then ~/b. Mail ada@home.example or call http://192.168.1.4:8080/x with $secret. Look at https://docs.rs/a at 10:30, ada lee."
+    let clean = without_person(text, "C:/Users/Ada Lee", [], mut count)
+    assert clean == "Read [a folder] and [a folder], then [a folder]. Mail [a mail address] or call [an address] with [your key]. Look at https://docs.rs/a at 10:30, ada lee."
+    assert count == TakenOut { keys: 1, folders: 3, addresses: 1, mails: 1 }
+    assert without_person("Ask mrsmith, nested/mrsmith and MrSmith", "/home/mrsmith", [], mut count) == "Ask [a name], nested/mrsmith and [a name]"
+}
+
+test "a copy shows every line, and others can add it" {
+    provide { std.sys.MemFs, Vault.File, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        std.sys.Env.Test.set("USERPROFILE", "/home/adalee")
+        std.sys.Env.Test.set("HOME", "/home/adalee")
+        let home = a_home()?
+        let own = save_own_action(home, Action { name: "Look in my notes", text: "Look in /home/adalee/notes for [what]" })?
+        save_skill(home, "weekly-list", "Fridays", "1. Look.")?
+        save_soul(home.of("mira"), "Be kind.")?
+        write_bot(home, Bot { places: [Place { folder: "/home/adalee/work" }], ..load_bot(home.of("mira")) ?? Bot {} })?
+        assert [one.id.clone() for one in share_choices(home)] == ["actions/look-in-my-notes", "skills/weekly-list", "bots/mira"]
+        let view = look_at_share(home, ["actions/${own.id}", "skills/weekly-list", "bots/mira"], "", "Ada")
+        assert view.problem.is_empty() && view.id == "look-in-my-notes" && view.hid == ["a folder"] && view.files.len() == 4
+        for file in view.files { for line in file.lines { assert !line.contains("adalee") && !line.contains("places") } }
+        assert view.files.any({ file => file.touched.len() == 1 && file.path.ends_with("actions/look-in-my-notes.json") })
+        assert look_at_share(home, [], "", "").problem == "Choose what goes into the copy"
+        // Somebody else gets it as a folder.
+        let folder = share_folder(home, ["actions/${own.id}", "bots/mira"], "For Bob", "Ada", "/out")?
+        assert folder == "/out/for-bob"
+        let page = look_at_folder(Home { root: "/bob" }, folder, 5)?
+        assert page.name == "For Bob" && page.by == "Ada" && page.version == "1.0.0" && page.first == "Only text, runs nothing" && page.facts[0].text == "A quick action and a bot"
+        assert share_zip(home, ["bots/mira"], "", "").0 == "mira.zip" && share_zip(home, ["bots/mira"], "", "").1.len() > 100 && share_zip(home, [], "", "").1.is_empty()
+    }
+}

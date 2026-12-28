@@ -1,0 +1,366 @@
+/// What the person makes for themselves: their own quick actions, a plugin that a bot wrote because they asked for it, and a
+/// copy of what they have for somebody else. A bot writes into the place where plugins wait and nowhere else. It can never
+/// keep one, switch one on or bring one up to date, and nothing that it writes can start a program.
+namespace bloody
+
+// ---------- Quick actions of the person
+
+pub fn Home.actions_path(home: Home) -> str { "${home.root}/actions.json" }
+
+pub fn load_own_actions(home: Home) -> Vec<Action> needs { std.sys.Fs } { std.json.decode<Vec<Action>>(read_or_empty(home.actions_path()) ?? "") ?? [] }
+
+/// One sentence without a full stop if it cannot be saved like this, or "".
+fn action_problem(all: Vec<Action>, one: Action) -> str {
+    if one.name.trim().is_empty() { return "Give it a name" }
+    if one.text.trim().is_empty() { return "Say what a bot should do" }
+    if one.text.len() > 8000 { return "This is too long for a quick action" }
+    if all.any({ each => each.id != one.id && std.text.ascii_lower_str(each.name) == std.text.ascii_lower_str(one.name.trim()) }) { return "There is one with this name already" }
+    ""
+}
+
+/// Saves one, a new one without an ID. Returns it as it is now.
+fn save_own_action(home: Home, one: Action) -> Action needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let all = load_own_actions(home)
+    let next = Action { id: one.id.clone(), name: one_line(plain(one.name), 60), note: one_line(plain(one.note), 160), text: plain(one.text).trim() }
+    let wrong = action_problem(all, next)
+    if !wrong.is_empty() { fail Refused { why: wrong } }
+    if next.id.is_empty() {
+        let base = skill_name(next.name)
+        if base.is_empty() { base = "action" }
+        next.id = base.clone()
+        for n in 2..1000u64 { if !all.any({ each => each.id == next.id }) { break }; next.id = "$base-$n" }
+    }
+    let found = false
+    for i in 0..all.len() { if all[i].id == next.id { all[i] = next.clone(); found = true } }
+    if !found { all.push(next.clone()) }
+    save_json(home.actions_path(), all)?
+    next
+}
+
+fn drop_own_action(home: Home, id: str) needs { std.sys.Fs } fails { std.sys.IoError } { save_json(home.actions_path(), [one.clone() for one in load_own_actions(home) if one.id != id])? }
+
+/// What a message would be called as a quick action.
+pub fn action_from(text: str) -> Action {
+    let clean = text.trim()
+    let first = clean.split("\n")[0].split(". ")[0].split(":")[0].trim()
+    while first.ends_with(".") || first.ends_with("?") || first.ends_with("!") { first = first[0..first.len() - 1].clone() }
+    Action { name: capital(one_line(first, 40)), text: clean }
+}
+
+// ---------- What a bot makes
+
+/// Where a plugin is from that a bot made here. No address and no folder looks like this.
+pub const MADE_HERE: str = "a bot of yours"
+
+priv const MAKE_TOOL: str = "offer_plugin"
+
+/// One that waits below the answer until the person decides.
+@derive(std.Json, Eq)
+pub struct MadeOffer { pub session: str = "", pub turn: i64 = 0, pub hash: str = "" }
+
+/// The same for a person: its page, and what would happen with it.
+@derive(std.Json, Eq)
+pub struct MadeView { pub page: PluginPage = PluginPage {}, pub tries: Vec<Fact> = [] }
+
+priv fn made_path(home: Home) -> str { "${home.own()}/made.json" }
+fn load_made(home: Home) -> Vec<MadeOffer> needs { std.sys.Fs } { std.json.decode<Vec<MadeOffer>>(read_or_empty(made_path(home)) ?? "") ?? [] }
+
+@derive(std.Json, Eq)
+priv struct MadeFile { path: str = "", text: str = "" }
+@derive(std.Json, Eq)
+priv struct MakeInput { name: str = "", about: str = "", files: Vec<MadeFile> = [] }
+
+fn make_tool() -> genai.Tool {
+    genai.Tool {
+        name: MAKE_TOOL.clone(), description: "Make something new for Bloody because the person asked for it: another web search, a service for models, a quick action (a saved request with a blank), or another bot. They see below your answer what it is and what it would send where, and they keep it or not, so do not ask about it. Call it without files first to read how the files are written."
+        schema: r#"{"type":"object","properties":{"name":{"type":"string","description":"A short name, such as Kagi search"},"about":{"type":"string","description":"One sentence for the person"},"files":{"type":"array","maxItems":20,"items":{"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string"}},"required":["path","text"],"additionalProperties":false}}},"additionalProperties":false}"#
+    }
+}
+
+/// How the files are written, for the bot. Only one that makes something reads it.
+priv const MAKE_GUIDE: str = r#"Write one file for each thing. NAME has lowercase letters, digits and hyphens. Read the documentation of a service on the web before you describe it, and never guess an address or a field. Never put a key into a file, the person types it in themselves later. Nothing here can run a program.
+
+searches/NAME.json, a web search:
+{"name":"Kagi","note":"Without ads","address":"https://kagi.com","path":"/api/v0/search","keys_page":"https://kagi.com/settings?p=api","key_header":"Authorization","key_before":"Bot ","asks":[{"name":"q","value":"$query"},{"name":"limit","value":"$count"}],"list":"data","title":"title","link":"url","text":"snippet"}
+"list" is where the results are in the answer, and "title", "link" and "text" are the fields of one, all with dots for what lies deeper. "post":true sends "asks" as JSON, and "bare":true in one of them sends a number or true instead of a text. "headers":[{"name":"...","value":"..."}] are sent as they are. "free":true if it needs no key. "yours":true without "address" if the person has a server of their own.
+
+providers/NAME.json, a service that speaks like the Chat Completions of OpenAI:
+{"name":"Groq","note":"Fast","address":"https://api.groq.com/openai/v1","keys_page":"https://console.groq.com/keys"}
+"free":true if it needs no key.
+
+actions/NAME.json, a quick action. What changes every time is a blank in brackets:
+{"name":"Reply, short","note":"Two sentences","text":"Reply to this in two friendly sentences:\n\n[text]"}
+
+bots/NAME.json, another bot:
+{"name":"Nib","shape":"drop","job":"Reads letters before you send them","instructions":"...","jobs":[{"text":"Look through my drafts","days":"fri","at":"16:00"}]}
+"shape" is one of drop, legs, splat, puddle, cell, pill, tile, twin. "days" is daily, weekdays, hourly, or a day such as mon. Its jobs start switched off.
+
+skills/NAME/SKILL.md, only together with something else. For a skill alone use offer_skill."#
+
+/// The manifest of a plugin with these files, and the files where a plugin has them.
+priv fn pack_of_ours(id: str, name: str, about: str, by: str, version: str, files: Vec<MadeFile>) -> Pack fails { Refused } {
+    let leaves: Vec<Leaf> = []
+    let lists: Map<str, Vec<str>> = Map.new()
+    for file in files {
+        let parts = file.path.trim().split("/")
+        let kind = parts[0].clone()
+        if kind == "skills" && parts.len() == 3 && valid_skill_name(parts[1]) && parts[2] == "SKILL.md" { leaves.push(Leaf { path: file.path.trim(), bytes: std.bytes.of_str(file.text) }); continue }
+        if parts.len() != 2 || !one_of(["searches", "providers", "actions", "bots"][..], kind) || !parts[1].ends_with(".json") || !valid_skill_name(parts[1][0..parts[1].len() - 5]) {
+            fail Refused { why: "There is no place for a file ${one_line(plain(file.path), 80)}. Call this without files to read which ones there are." }
+        }
+        let list = lists.lookup(kind) ?? []
+        list.push(parts[1][0..parts[1].len() - 5].clone())
+        lists.insert(kind.clone(), list)
+        leaves.push(Leaf { path: "$PLUGIN_SPACE/${file.path.trim()}", bytes: std.bytes.of_str(file.text) })
+    }
+    let own = std.json.object()
+    own.push("version", std.json.Value.parse("1") ?? .Null)
+    for kind in ["searches", "providers", "actions", "bots"] { if lists.lookup(kind) is .Some(names) { own.push(kind, std.json.Value.parse(std.json.encode(names)) ?? .Null) } }
+    let extensions = std.json.object()
+    extensions.push(PLUGIN_SPACE, own.finish())
+    let root = std.json.object()
+    root.push("$$schema", text_value(PLUGIN_SCHEMA))
+    root.push("name", text_value(id))
+    root.push("displayName", text_value(name))
+    if !version.is_empty() { root.push("version", text_value(version)) }
+    if !about.is_empty() { root.push("description", text_value(about)) }
+    if !by.is_empty() { let author = std.json.object(); author.push("name", text_value(by)); root.push("author", author.finish()) }
+    root.push("extensions", extensions.finish())
+    leaves.push(Leaf { path: "plugin.json", bytes: std.bytes.of_str("${std.json.format_pretty(root.finish().encode()) ?? "{}"}\n") })
+    pack_of(leaves)?
+}
+
+/// Puts what a bot wrote where plugins wait, and below its answer. Everything that Bloody would leave out goes back to the
+/// bot, so that the person never sees half of a thing.
+fn offer_plugin(desk: Desk, input: MakeInput) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
+    if input.files.is_empty() { return text_value(MAKE_GUIDE) }
+    let home = if desk.base.root.is_empty() { desk.home.clone() } else { desk.base.clone() }
+    let name = one_line(plain(input.name), 60)
+    let id = skill_name(name)
+    if !valid_plugin_id(id) { fail Refused { why: "Give it a short name with letters or digits." } }
+    for file in input.files { if !find_keys(file.text, desk.secrets).is_empty() { fail Refused { why: "There is a key in ${one_line(plain(file.path), 80)}. Leave it out. The person types it in themselves after they keep this." } } }
+    let maker = (load_bot(desk.home) ?? Bot { name: "Bloody" }).name
+    let pack = pack_of_ours(id, name, one_line(plain(input.about), 300), maker, "", input.files)?
+    let one = open_plugin(pack, home.plugins_dir(), id) catch { Refused { why } => fail Refused { why: "$why." } }
+    if !one.brings.left.is_empty() { fail Refused { why: "Bloody cannot take this yet. ${std.text.join(one.brings.left, ". ")}. Correct it and offer it again." } }
+    let page = hold_pack(home, pack, Origin { from: MADE_HERE.clone(), fallback: id }, std.sys.Clock.wall().ns / 1000000) catch { Refused { why } => fail Refused { why: "$why. Give this one another name." } }
+    if page.hash.is_empty() { fail Refused { why: "The person has exactly this already." } }
+    put_made(desk.home, MadeOffer { session: desk.session.clone(), turn: desk.turn, hash: page.hash.clone() }, page.id) catch { std.sys.IoError { path, .. } => fail Refused { why: "Could not write $path." } }
+    let out = std.json.object()
+    out.push("text", text_value("${if page.update { "What would be different" } else { "It" }} stands below your answer now. The person tries it, keeps it or drops it. You cannot do that for them."))
+    out.finish()
+}
+
+/// Keeps an offer. A new try at the same plugin takes the place of the one before.
+priv fn put_made(home: Home, one: MadeOffer, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kept: Vec<MadeOffer> = []
+    for old in load_made(home) {
+        if old.hash == one.hash || old.session == one.session && waiting_id(home, old.hash) == id { continue }
+        kept.push(old.clone())
+    }
+    kept.push(one.clone())
+    save_json(made_path(home), [kept[i].clone() for i in (if kept.len() > OFFERS { kept.len() - OFFERS } else { 0 })..kept.len()])?
+}
+
+/// The short name of a plugin that waits, or "".
+priv fn waiting_id(home: Home, hash: str) -> str needs { std.sys.Fs } {
+    let (origin, pack) = waiting_pack(home, hash) catch { Refused { .. } => return "" }
+    (open_plugin(pack, home.plugins_dir(), origin.fallback) catch { Refused { .. } => return "" }).id
+}
+
+/// Takes an offer away, because the person decided. The files stay for a while, so that "Undo" can bring it back.
+fn unoffer(home: Home, hash: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = load_made(home)
+    if all.any({ one => one.hash == hash }) { save_json(made_path(home), [one.clone() for one in all if one.hash != hash])? }
+}
+
+/// What waits below the answers of a session. One whose files are gone is not shown.
+fn made_views(home: Home, session: str) -> Vec<(i64, MadeView)> needs { std.sys.Fs } {
+    let all: Vec<(i64, MadeView)> = []
+    for one in load_made(home) {
+        if one.session != session { continue }
+        let (origin, pack) = waiting_pack(home, one.hash) catch { Refused { .. } => continue }
+        let page = page_of(home, pack, origin) catch { Refused { .. } => continue }
+        if find_plugin(home, page.id) is .Some(old) {
+            if old.from != origin.from { continue }
+            page = page_of_update(home, old.id, page, pack, origin.fallback) catch { Refused { .. } => continue }
+            if page.hash.is_empty() { continue }
+        }
+        let opened = open_plugin(pack, home.plugins_dir(), origin.fallback) catch { Refused { .. } => continue }
+        all.push((one.turn, MadeView { page, tries: tries_of(opened.brings) }))
+    }
+    all
+}
+
+/// What would happen with each thing, with made-up words. Nothing is sent for this.
+fn tries_of(brings: Brings) -> Vec<Fact> {
+    let all: Vec<Fact> = []
+    let query = "blood oranges in winter"
+    for one in brings.searches {
+        let key = if one.key_header.is_empty() { "" } else { ", with your key in “${one.key_header}”" }
+        let place = "${if one.yours { "your server" } else { one.address.clone() }}${one.path}"
+        let parts = ["${blank.name}=${fill_in(blank, query, query)}" for blank in one.asks]
+        all.push(Fact { about: one.name.clone(), text: "Looking for “$query” would send ${std.text.join(parts, ", ")} to ${short_address(place)}$key. Nothing else goes there" })
+    }
+    for one in brings.providers { all.push(Fact { about: one.name.clone(), text: "Every message to a bot with one of its models would go to ${short_address(one.address)}${if one.free { "" } else { ", with your key" }}" }) }
+    for one in brings.actions { all.push(Fact { about: one.name.clone(), text: clip((Ready { id: "", name: "", ..cut_request(one.text) }).filled(if one_of(["[text]", "[message]", "[mail]", "[letter]"][..], cut_request(one.text).blank) { "Thanks for the photos! When do we meet?" } else { query }).0, 600) }) }
+    for one in brings.skills { all.push(Fact { about: one.name.clone(), text: "A bot reads it when this fits: ${one.about}" }) }
+    for one in brings.bots { all.push(Fact { about: one.name.clone(), text: "Asks before everything and has no folder yet${if one.jobs.is_empty() { "" } else { ". ${capital(some_of(one.jobs.len(), "job"))} switched off" }}" }) }
+    all
+}
+
+// ---------- A copy for somebody else
+
+/// Something of the person that others could use, with an ID such as "actions/reply".
+@derive(std.Json, Eq)
+pub struct ShareChoice { pub id: str = "", pub kind: str = "", pub name: str = "" }
+
+/// One file of the copy, line by line, and the numbers of the lines in which something was taken out.
+@derive(std.Json, Eq)
+pub struct ShareFile { pub path: str = "", pub lines: Vec<str> = [], pub touched: Vec<u64> = [] }
+
+@derive(std.Json, Eq)
+pub struct ShareView {
+    /// The name of the folder.
+    pub id: str = "",
+    pub files: Vec<ShareFile> = [],
+    /// What was taken out, such as "2 folders of yours".
+    pub hid: Vec<str> = [],
+    /// Why there can be no copy like this, a sentence without a full stop.
+    pub problem: str = "",
+}
+
+/// What the person has made or changed themselves.
+fn share_choices(home: Home) -> Vec<ShareChoice> needs { std.sys.Fs } {
+    let all: Vec<ShareChoice> = []
+    for one in load_own_actions(home) { all.push(ShareChoice { id: "actions/${one.id}", kind: "Quick action", name: one.name.clone() }) }
+    for one in list_skills(home) ?? [] { all.push(ShareChoice { id: "skills/${one.name}", kind: "Skill", name: one.name.clone() }) }
+    for one in list_bots(home) { if one.plugin.is_empty() && !(read_or_empty(home.of(one.id).soul_path()) ?? "").trim().is_empty() { all.push(ShareChoice { id: "bots/${one.id}", kind: "Bot", name: one.name.clone() }) } }
+    for one in load_plugins(home) { if one.from == MADE_HERE { all.push(ShareChoice { id: "plugins/${one.id}", kind: one.brings.brief(), name: one.name.clone() }) } }
+    all
+}
+
+/// How often something of each kind was taken out.
+@derive(Eq)
+priv struct TakenOut { keys: u64 = 0, folders: u64 = 0, addresses: u64 = 0, mails: u64 = 0, names: u64 = 0 }
+
+priv fn ends_path(b: u8) -> bool { b <= ' ' || b == '"' || b == '\'' || b == '`' || b == '<' || b == '>' || b == '|' || b == '*' || b == '?' || b == ')' || b == ']' || b == ',' || b == ';' }
+
+/// A text without what only belongs to this person. `root` is their own folder on this computer.
+priv fn without_person(text: str, root: str, secrets: Vec<str>, mut count: TakenOut) -> str {
+    let clean = ""
+    let at: u64 = 0
+    for leak in find_keys(text, secrets) { clean.push(text[at..leak.start]); clean.push("[your key]"); at = leak.end; count.keys += 1 }
+    clean.push(text[at..text.len()])
+    let me = name_of(root)
+    // Their own folder first, because its name can have a space in it.
+    if root.len() > 3 { for form in [root.clone(), root.replace("/", "\\"), root.replace("/", "\\\\")] { clean = clean.replace(form, "~") } }
+    let out = ""
+    let i: u64 = 0
+    while i < clean.len() {
+        let b = clean.byte(i)
+        let fresh = i == 0 || ends_path(clean.byte(i - 1)) || clean.byte(i - 1) == '(' || clean.byte(i - 1) == '[' || clean.byte(i - 1) == '=' || clean.byte(i - 1) == ':'
+        let end = i
+        while end < clean.len() && !ends_path(clean.byte(end)) { end += 1 }
+        let word = clean[i..end].clone()
+        while word.ends_with(".") || word.ends_with(":") { word = word[0..word.len() - 1].clone() }
+        if fresh && !word.is_empty() {
+            let drive = word.len() > 2 && word.byte(1) == ':' && (word.byte(2) == '\\' || word.byte(2) == '/')
+            if drive || word.starts_with("~") && (word.len() == 1 || word.byte(1) == '/' || word.byte(1) == '\\') || word.starts_with("\\\\") || word.starts_with("/home/") || word.starts_with("/Users/") { out.push("[a folder]"); count.folders += 1; i += word.len(); continue }
+            if is_mail_word(word) { out.push("[a mail address]"); count.mails += 1; i += word.len(); continue }
+            let host = std.text.ascii_lower_str(host_in(if word.contains("://") { word.clone() } else { "http://$word" }).split(":")[0])
+            if host == "localhost" || http.parse_ip(host) is .Some(_) || host.ends_with(".local") || host.ends_with(".lan") || host.ends_with(".ts.net") { out.push("[an address]"); count.addresses += 1; i += word.len(); continue }
+            if me.len() > 3 && std.text.ascii_lower_str(word) == std.text.ascii_lower_str(me) { out.push("[a name]"); count.names += 1; i += word.len(); continue }
+            out.push(word)
+            i += word.len()
+            continue
+        }
+        let next = i + 1
+        while next < clean.len() && !clean.is_char_boundary(next) { next += 1 }
+        out.push(clean[i..next])
+        i = next
+        let _ = b
+    }
+    out
+}
+
+priv fn is_mail_word(word: str) -> bool {
+    let at = word.find("@") catch { NotFound { .. } => return false }
+    at > 0 && at + 3 < word.len() && word[at + 1..word.len()].contains(".") && !word.contains("/")
+}
+
+@derive(std.Json, Eq)
+priv struct SharedBot { name: str, shape: str, job: str, instructions: str, jobs: Vec<SharedJob> = [] }
+@derive(std.Json, Eq)
+priv struct SharedJob { text: str, days: str, at: str, every: str = "" }
+
+/// Makes the copy in memory: no keys, no folders, addresses or names of the person, no permissions and nothing of a session.
+fn share_pack(home: Home, picks: Vec<str>, name: str, by: str, root: str, secrets: Vec<str>) -> (ShareView, Pack) needs { std.sys.Fs } {
+    let files: Vec<MadeFile> = []
+    let called = ""
+    let about = ""
+    for pick in picks {
+        let at = pick.find("/") catch { NotFound { .. } => continue }
+        let (kind, id) = (pick[0..at].clone(), pick[at + 1..pick.len()].clone())
+        match kind {
+            "actions" => for one in load_own_actions(home) { if one.id == id { files.push(MadeFile { path: "actions/$id.json", text: shown_json(std.json.encode(SharedAction { name: one.name.clone(), note: one.note.clone(), text: one.text.clone() })) }); if called.is_empty() { called = one.name.clone() } } },
+            "skills" => { let text = read_skill(home, id) ?? ""; if !text.is_empty() { files.push(MadeFile { path: "skills/$id/SKILL.md", text }); if called.is_empty() { called = capital(id.replace("-", " ")) } } },
+            "bots" => if load_bot(home.of(id)) is .Some(bot) {
+                let jobs = [SharedJob { text: job.text.clone(), days: job.days.clone(), at: clock_text(job.at), every: job.every.clone() } for job in load_jobs(home.of(id)) ?? [] if job.days != "once"]
+                files.push(MadeFile { path: "bots/${if skill_name(bot.name).is_empty() { id.clone() } else { skill_name(bot.name) }}.json", text: shown_json(std.json.encode(SharedBot { name: bot.name.clone(), shape: bot.shape.clone(), job: bot.job.clone(), instructions: soul_text(home.of(id)) ?? "", jobs })) })
+                if called.is_empty() { called = bot.name.clone() }
+            },
+            "plugins" => if find_plugin(home, id) is .Some(one) && one.from == MADE_HERE {
+                let pack = read_pack(one.folder(home)) catch { Refused { .. } => continue }
+                for leaf in pack.leaves { if leaf.path != "plugin.json" { files.push(MadeFile { path: leaf.path.replace("$PLUGIN_SPACE/", ""), text: pack.text(leaf.path) ?? "" }) } }
+                if called.is_empty() { called = one.name.clone(); about = one.about.clone() }
+            },
+            _ => {},
+        }
+    }
+    let shown = one_line(plain(if name.trim().is_empty() { called } else { name }), 60)
+    let view = ShareView { id: skill_name(shown) }
+    if files.is_empty() { view.problem = "Choose what goes into the copy"; return (view, Pack { leaves: [] }) }
+    if !valid_plugin_id(view.id) { view.problem = "Give it a short name with letters or digits"; return (view, Pack { leaves: [] }) }
+    let count = TakenOut {}
+    let clean = [MadeFile { path: file.path.clone(), text: without_person(file.text, root, secrets, mut count) } for file in files]
+    let pack = pack_of_ours(view.id, shown, about, one_line(plain(by), 60), "1.0.0", clean) catch { Refused { why } => { view.problem = without_stop(why); return (view, Pack { leaves: [] }) } }
+    let opened = open_plugin(pack, "/", view.id) catch { Refused { why } => { view.problem = why; return (view, Pack { leaves: [] }) } }
+    if !opened.brings.left.is_empty() { view.problem = "Others could not use all of it. ${opened.brings.left[0]}" }
+    // The list of what is in there comes last, because nobody wrote it.
+    for last in [false, true] { for leaf in pack.leaves {
+        if (leaf.path == "plugin.json") != last { continue }
+        let lines = (pack.text(leaf.path) ?? "").trim_end().split("\n")
+        view.files.push(ShareFile { path: leaf.path.clone(), lines: lines.clone(), touched: [i for i in 0..lines.len() if ["[your key]", "[a folder]", "[an address]", "[a mail address]", "[a name]"].any({ mark => lines[i].contains(mark) })] })
+    } }
+    for (n, one, many) in [(count.keys, "a key", "keys"), (count.folders, "a folder", "folders"), (count.addresses, "an address", "addresses"), (count.mails, "a mail address", "mail addresses"), (count.names, "your name", "times your name")] { if n > 0 { view.hid.push(if n == 1 { one.clone() } else { "$n $many" }) } }
+    (view, pack)
+}
+
+@derive(std.Json, Eq)
+priv struct SharedAction { name: str, note: str, text: str }
+
+priv fn shown_json(text: str) -> str { "${std.json.format_pretty(text) ?? text}\n" }
+
+/// The folder of the person on this computer.
+priv fn person_root() -> str needs { std.sys.Env } { trim_slash((std.sys.Env.var_non_empty(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) ?? "").replace("\\", "/")) }
+
+/// Shows every line that would go into the copy.
+pub fn look_at_share(home: Home, picks: Vec<str>, name: str, by: str) -> ShareView needs { std.sys.Fs, std.sys.Env, Vault } { share_pack(home, picks, name, by, person_root(), own_keys(home, Config.load(home) ?? Config {})).0 }
+
+/// The same copy as one zip file, and its name. No bytes if there is a problem.
+pub fn share_zip(home: Home, picks: Vec<str>, name: str, by: str) -> (str, Vec<u8>) needs { std.sys.Fs, std.sys.Env, Vault } {
+    let (view, pack) = share_pack(home, picks, name, by, person_root(), own_keys(home, Config.load(home) ?? Config {}))
+    let archive = zip.Archive.new()
+    for leaf in pack.leaves { archive.put("${view.id}/${leaf.path}", leaf.bytes, .Deflated) catch { _ => return (view.id.clone(), []) } }
+    if pack.leaves.is_empty() { (view.id.clone(), []) } else { ("${view.id}.zip", archive.to_bytes()) }
+}
+
+/// Writes the copy as a folder into `place`, and returns its path.
+pub fn share_folder(home: Home, picks: Vec<str>, name: str, by: str, place: str) -> str needs { std.sys.Fs, std.sys.Env, Vault } fails { std.sys.IoError } {
+    let (view, pack) = share_pack(home, picks, name, by, person_root(), own_keys(home, Config.load(home) ?? Config {}))
+    let folder = free_path(place, view.id)?
+    std.sys.Fs.make_dir_all(folder)?
+    write_pack(pack, folder)?
+    folder
+}
