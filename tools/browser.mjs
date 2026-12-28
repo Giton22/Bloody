@@ -61,7 +61,7 @@ const FIND = `(want) => {
   }
   const node = list[0];
   if (!node) return undefined;
-  node.scrollIntoView({ block: "nearest" });
+  node.scrollIntoView({ block: "nearest", behavior: "instant" });
   const box = node.getBoundingClientRect();
   return { x: box.left + box.width / 2, y: box.top + Math.min(box.height / 2, 200) };
 }`;
