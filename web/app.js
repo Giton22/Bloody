@@ -108,7 +108,8 @@ export function complain(text) { if (text !== lost()) toast({ text, bad: true, u
 /** What a bot says waits until the message of another one is gone. Its button must not change below a finger. */
 let waiting = [];
 function toast(next) {
-  if (next.bot && S.toast?.bot && S.toast.session !== next.session) { waiting = [...waiting.filter((one) => one.session !== next.session && (one.mood === "asks" || next.mood === "asks")), next]; return; }
+  // One with an Undo keeps its time.
+  if (next.bot && (S.toast?.undo || (S.toast?.bot && S.toast.session !== next.session))) { waiting = [...waiting.filter((one) => one.session !== next.session && (one.mood === "asks" || next.mood === "asks")), next]; return; }
   S.toast = next;
   render();
   setTimeout(() => { if (S.toast === next) shutToast(); }, next.until - Date.now());
@@ -1477,7 +1478,7 @@ function keys(event) {
     return;
   }
   // With nothing written, Ctrl Z is about what was just deleted.
-  if (mod && key === "z" && !event.shiftKey && S.toast?.undo && !document.activeElement?.value) { event.preventDefault(); const { undo } = S.toast; S.toast = undefined; render(); undo(); return; }
+  if (mod && key === "z" && !event.shiftKey && S.toast?.undo && !document.activeElement?.value) { event.preventDefault(); const { undo } = S.toast; shutToast(); undo(); return; }
   // Typing anywhere goes to the field for messages.
   if (!mod && !event.altKey && event.key.length === 1 && event.key !== " " && S.route.page === "talk" && !S.menu && !S.palette && !S.draft && !S.skill && !S.quick && !S.share && !S.source && !S.shown && !S.rewind && !S.ask && !/^(input|textarea|select)$/i.test(document.activeElement?.tagName ?? "")) document.getElementById("write")?.focus();
 }
