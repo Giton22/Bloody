@@ -168,7 +168,7 @@ const ITEMS = {
     const bot = openBot();
     return (S.bot?.skills ?? []).map((skill) => { const on = !bot.skills_off.includes(skill.name); return { title: skill.name, note: skill.description, on, stays: true, act: () => { const { menu } = S; saveBot(bot.id, { skills_off: on ? [...bot.skills_off, skill.name] : bot.skills_off.filter((one) => one !== skill.name) }); S.menu = menu; } }; });
   },
-  days: () => [...(S.edit?.job?.day ? [["once", "Once"]] : []), ...DAYS, ...(S.edit?.job?.every ? [["other", S.edit.when]] : [])].map(([id, title]) => ({ title, on: S.edit?.job?.days === id, act: () => { S.edit.job.days = id; } })),
+  days: () => [...DAYS, ["once", "Once"], ...(S.edit?.job?.every ? [["other", S.edit.when]] : [])].map(([id, title]) => ({ title, on: S.edit?.job?.days === id, act: () => { const { job } = S.edit; job.days = id; if (id === "once") job.day ||= dayAfter(1); } })),
   letters: ({ file, list }) => list.map((one) => ({ title: one.sample, side: one.letters, on: file.charset === one.charset, act: () => readAs(file, one.charset) })),
   later: ({ turn }) => (S.talk?.later ?? []).map((day) => ({ title: day.title, side: day.when, act: () => remind({ session: S.route.id, turn, kind: "reminder", title: S.talk.title, day: day.day }) })),
   place: ({ place }) => [["look", "Look", "Reads what is in there. Any change asks you first"], ["change", "Look and change", "Changes follow the permissions of this bot"]].map(([id, title, note]) => ({ title, note, on: place.change === (id === "change"), act: () => setPlace(place.folder, id) }))
