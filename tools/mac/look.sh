@@ -8,7 +8,7 @@ rm -rf "$OUT" "$TRY"; mkdir -p "$OUT" "$TRY"
 shot() { sleep "$2"; screencapture -x "$OUT/$1.png"; }
 press() { osascript -e "tell application \"System Events\" to $1" || echo "Could not press: $1"; }
 # A letter after the other, the way a person types. The window takes in only so many at once.
-types() { osascript -e 'on run given' -e 'repeat with one in characters of (item 1 of given)' -e 'tell application "System Events" to keystroke (one as text)' -e 'delay 0.03' -e 'end repeat' -e 'end run' "$1" || echo "Could not type: $1"; }
+types() { osascript -e 'on run argv' -e 'repeat with aLetter in characters of (item 1 of argv)' -e 'tell application "System Events" to keystroke (aLetter as text)' -e 'delay 0.03' -e 'end repeat' -e 'end run' "$1" || echo "Could not type: $1"; }
 
 echo "What the app needs from the system:"; otool -L dist/Bloody.app/Contents/MacOS/Bloody
 hdiutil attach dist/Bloody.dmg; open /Volumes/Bloody; shot image 4
