@@ -206,6 +206,55 @@ priv fn clear_places(scene: ui.Scene<Msg>, s: State) -> Vec<ui.Rect> {
 }
 
 /// The right button of the mouse opens the menu of the bot or the session under it.
+/// Looks what the keyboard is on. Returns true if that changed.
+priv fn mind_focus(mut s: State, scene: ui.Scene<Msg>) -> bool {
+    let on = scene.focused()
+    let open = s.layers_open().len()
+    if open > s.layers { s.opener = s.held; s.behind = on; s.within = ui.Id.none() } else if open < s.layers { s.behind = ui.Id.none(); s.within = ui.Id.none() }
+    s.layers = open
+    if open == 0 { s.opener = ui.Id.none() }
+    let held = if scene.focus_visible() && on != s.behind && takes_press(scene, on) { on } else { ui.Id.none() }
+    if held == s.held { return false }
+    s.held = held
+    true
+}
+
+/// Tab stays in what lies on top. Returns where the keyboard has to go instead, if it is somewhere below.
+priv fn keep_within(mut s: State, scene: ui.Scene<Msg>) -> Option<ui.Id> {
+    let layers = s.layers_open()
+    let on = scene.focused()
+    if layers.is_empty() || s.menu is .Some(.Mention) || on == ui.Id.none() { return .None }
+    let top = layers[layers.len() - 1].clone()
+    let decl = scene.slab.v.decl
+    let .Some(box) = decl.find(ui.key("root").child(top).child("place").child("box")) else { return .None }
+    let .Some(node) = decl.find(on) else { return .None }
+    if lies_in(scene, node, box) { s.within = on; return .None }
+    if on == s.behind {
+        // A list belongs to the button that opened it. A card without a field takes the keyboard off what is behind it.
+        return if top == "menu" || top == "palette" || top == "dialog" || top == "skill" { .None } else { .Some(ui.Id.none()) }
+    }
+    let first = ui.Id.none()
+    let last = ui.Id.none()
+    for i in box..decl.len().to_u32() {
+        if !lies_in(scene, i, box) { break }
+        if decl.msg[i.to_u64()] is .None && !(decl.kind[i.to_u64()] is .Button) { continue }
+        if first == ui.Id.none() { first = decl.id[i.to_u64()] }
+        last = decl.id[i.to_u64()]
+    }
+    if first == ui.Id.none() { return .None }
+    .Some(if s.within == first { last } else { first })
+}
+
+priv fn lies_in(scene: ui.Scene<Msg>, node: u32, box: u32) -> bool {
+    let at = node
+    while at != box { if at == ui.NO_NODE { return false }; at = scene.slab.v.decl.parent[at.to_u64()] }
+    true
+}
+
+priv fn takes_press(scene: ui.Scene<Msg>, id: ui.Id) -> bool {
+    if scene.slab.v.decl.find(id) is .Some(node) { scene.slab.v.decl.msg[node.to_u64()] is .Some(_) } else { false }
+}
+
 priv fn menu_under(mut s: State, scene: ui.Scene<Msg>, x: f32, y: f32) -> bool {
     if s.palette || s.draft is .Some(_) || s.skill is .Some(_) || s.source is .Some(_) || s.gallery is .Some(_) || s.rewind != 0 || !s.voice.card.is_empty() || !s.side { return false }
     if s.menu is .Some(_) { close_menu(mut s); return true }
@@ -360,14 +409,14 @@ priv fn run_window(move first: State, assets: str, queue: std.sync.Channel<blood
     want_all_models(mut state, queue, looks)
     while runner.next(mut state,
         { s, mut shell =>
-            shell.window_with(Win.Main, "Bloody", ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: 1280.0, h: TALL }, min: .Some(LEAST) }, capacity: 4096 })
+            shell.window_with(Win.Main, "Bloody", ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: 1280.0, h: TALL }, min: .Some(LEAST) }, theme: s.shell_theme(), capacity: 4096 })
             if s.quick.open || s.quick.bar != 0 {
-                shell.window_with(Win.Quick, "Ask Bloody", ui.app.WindowSpec { kind: .FloatingPanel { size: ui.app.Size { w: QUICK_WIDE, h: s.quick.high }, focus: .Activating, visible: s.quick.open && s.quick.placed }, capacity: 1024 })
+                shell.window_with(Win.Quick, "Ask Bloody", ui.app.WindowSpec { kind: .FloatingPanel { size: ui.app.Size { w: QUICK_WIDE, h: s.quick.high }, focus: .Activating, visible: s.quick.open && s.quick.placed }, theme: s.shell_theme(), capacity: 1024 })
             }
             shell.every("live", std.time.millis(120), .Tick)
             if s.bleeds() { shell.every("bleed", std.time.millis(16), .Bleed) }
         },
-        { id, s, mut v => if id == Win.Quick { if s.quick.open { draw_quick(s, mut v) } } else { draw(s, mut v) } },
+        { id, s, mut v => if id == Win.Quick { if s.quick.open { draw_quick(s, mut v); ring_focus(mut v) } } else { draw(s, mut v) } },
         { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds, queue, looks) })
     {
         turns += 1
@@ -492,6 +541,8 @@ priv fn run_window(move first: State, assets: str, queue: std.sync.Channel<blood
                 opened = from_top(mut slot.session.scene, state, opened)
                 form = reveal(mut slot.session.scene, state, form)
                 listed = show_bot(mut slot.session.scene, state, listed)
+                if mind_focus(mut state, slot.session.scene) { changed = true }
+                let to = keep_within(mut state, slot.session.scene)
                 state.adrift = state.page == .Talk && !state.palette && state.menu is .None && state.draft is .None && state.skill is .None && state.source is .None && state.gallery is .None && state.rewind == 0 && state.remark is .None && state.renames.is_empty() && state.voice.card.is_empty() && slot.session.scene.focused() == ui.Id.none()
                 let next = clear_places(slot.session.scene, state)
                 if next != clear { keep_clear(window, next); clear = move next }
@@ -504,6 +555,7 @@ priv fn run_window(move first: State, assets: str, queue: std.sync.Channel<blood
                 if (log_high - state.log_high).abs() > 0.5 { state.log_high = log_high; changed = true }
                 if changed { slot.session.invalidate() }
                 runner.restore_slot(ix, move slot)
+                if to is .Some(id) { let _ = runner.send(mut state, Win.Main, .FocusOn { id }, { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds, queue, looks) }); changed = true }
             }
         }
         if changed { runner.wake_now() }

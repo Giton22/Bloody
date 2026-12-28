@@ -144,7 +144,7 @@ foreach ($action in $Actions) {
     'hold' { Mouse 0x200 0 @a; Mouse 0x201 1 @a }
     'move' { Mouse 0x200 1 @a }
     'letgo' { Mouse 0x202 0 @a; Start-Sleep -m 150 }
-    'down' { [W]::Held($h, [int[]]@(), 0x100, [IntPtr]$codes[$rest], [IntPtr]1); [void][W]::PostMessageW($h, 0x102, [IntPtr]$codes[$rest], 1); Start-Sleep -m 60 }
+    'down' { [W]::Held($h, [int[]]@(), 0x100, [IntPtr]$codes[$rest], [IntPtr]1); if ($rest -ne 'Space') { [void][W]::PostMessageW($h, 0x102, [IntPtr]$codes[$rest], 1) }; Start-Sleep -m 60 }
     'up' { [W]::Held($h, [int[]]@(), 0x101, [IntPtr]$codes[$rest], [IntPtr]0xC0000001L); Start-Sleep -m 100 }
     'double' { Mouse 0x200 0 @a; Mouse 0x201 1 @a; Mouse 0x202 0 @a; Mouse 0x203 1 @a; Mouse 0x202 0 @a; Start-Sleep -m 150 }
     'right' { Mouse 0x200 0 @a; Mouse 0x204 2 @a; Mouse 0x205 0 @a; Start-Sleep -m 150 }
@@ -158,7 +158,7 @@ foreach ($action in $Actions) {
       $parts = $rest -split '\+'; $last = $parts[-1]; $held = @(foreach ($p in $parts[0..($parts.Count - 2)]) { if ($parts.Count -gt 1) { @{ ctrl = 0x11; shift = 0x10; alt = 0x12 }[$p] } })
       $code = if ($codes.ContainsKey($last)) { $codes[$last] } else { [int][char]$last.ToUpper() }
       [W]::Held($h, [int[]]$held, 0x100, [IntPtr]$code, [IntPtr]1)
-      if (!$held.Count -and $last -in 'Enter', 'Tab', 'Back', 'Space', 'Escape') { [void][W]::PostMessageW($h, 0x102, [IntPtr]$code, 1) }
+      if (!$held.Count -and $last -in 'Enter', 'Tab', 'Back', 'Escape') { [void][W]::PostMessageW($h, 0x102, [IntPtr]$code, 1) }
       [W]::Held($h, [int[]]$held, 0x101, [IntPtr]$code, [IntPtr]0xC0000001L); Start-Sleep -m 200
     }
     default { "unknown action: $action" }
