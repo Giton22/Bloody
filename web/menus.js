@@ -268,13 +268,13 @@ export function menu() {
   if (!S.menu) return undefined;
   const { kind } = S.menu, list = items(), sheet = phone() && kind !== "mention";
   if (!list.length) return undefined;
-  const agent = S.menu.whose === "bot" && agentOf(), usage = kind !== "model" ? [] : agent ? agent.usage : catalogOf(configOf(openBot())).usage;
+  const scoped = S.menu.whose === "bot" && (kind === "model" || kind === "mode"), agent = S.menu.whose === "bot" && agentOf(), usage = kind !== "model" ? [] : agent ? agent.usage : catalogOf(configOf(openBot())).usage;
   return h("div.over-all", { key: "menu", class: `${sheet ? "sheet" : ""} ${kind === "mention" ? "through" : ""}` },
     kind !== "mention" && h("div.veil", { class: sheet ? "dim" : "", onclick: close, oncontextmenu: (event) => { event.preventDefault(); close(); } }),
-    h("div.menu", { key: `menu-${kind}`, role: "menu", "aria-label": S.menu.title ?? TITLE[kind] ?? "Menu", ref: (node) => { place(node); requestAnimationFrame(() => { if (node.isConnected && S.menu) place(node); }); } },
+    h("div.menu", { key: `menu-${kind}`, role: "menu", "aria-label": S.menu.title ?? TITLE[kind] ?? "Menu", "aria-describedby": scoped ? "menu-scope" : undefined, ref: (node) => { place(node); requestAnimationFrame(() => { if (node.isConnected && S.menu) place(node); }); } },
       sheet && h("div.grip", {}, h("b", {}, S.menu.title ?? TITLE[kind] ?? (kind === "bot" ? bots().find((row) => row.bot.id === S.menu.id)?.bot.name : info(S.menu.id)?.title) ?? "")),
-      S.menu.whose === "bot" && (kind === "model" || kind === "mode") && h("p.scope.cut", {}, `For all of ${openBot().name}’s sessions`),
-      kind === "model" && h("label.find", {}, icon("search", 16), h("input", { value: S.menu.search, placeholder: `Search ${agent ? agent.models.length - 1 : countModels()} models`, "aria-label": "Search models", autocomplete: "off", ref: phone() ? undefined : focused, oninput: (event) => { S.menu.search = event.target.value; S.menu.at = event.target.value ? 0 : -1; render(); } })),
+      scoped && h("p.scope.cut", { id: "menu-scope" }, `For all of ${openBot().name}’s sessions`),
+      kind === "model" && h("label.find", {}, icon("search", 16), h("input", { value: S.menu.search, placeholder: `Search ${agent ? agent.models.length - 1 : countModels()} models`, "aria-label": "Search models", "aria-describedby": scoped ? "menu-scope" : undefined, autocomplete: "off", ref: phone() ? undefined : focused, oninput: (event) => { S.menu.search = event.target.value; S.menu.at = event.target.value ? 0 : -1; render(); } })),
       kind === "goes" && !sheet && h("b.about", {}, TITLE.goes), kind === "goes" && goesLines(),
       h("div.list", {}, itemList(list, S.menu.at, kind === "model" ? S.menu.search.trim() : "", TALL.has(kind), take)),
       usage.length > 0 && h("div.usage", {}, usage.map(usageBar))));

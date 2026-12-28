@@ -22,9 +22,9 @@ const field = (props) => h("input.field", { autocomplete: "off", spellcheck: "fa
 
 // ---------- The sidebar
 
-/** Brings the open bot into view when another one opens. Only this list scrolls. */
+/** Brings the open bot, or the open page of the settings, into view when another one opens. Only this list scrolls. */
 function showOpen(list) {
-  const key = `${S.route.bot} ${bots().length} ${list.clientHeight}`, row = list.querySelector(".on");
+  const key = `${S.route.bot} ${S.route.tab ?? ""} ${bots().length} ${list.clientHeight}`, row = list.querySelector(".on");
   if (list.shown === key || !row || !list.clientHeight) return;
   list.shown = key;
   const above = row.getBoundingClientRect().top - list.getBoundingClientRect().top, below = above + row.offsetHeight - list.clientHeight;
@@ -246,7 +246,7 @@ function models() {
   const said = [where, key.saved ? (key.hint ? `Key ends in ${key.hint}.` : "Key saved.") : key.variable ? `Uses the key in ${key.variable}.` : "", catalog.loading ? "Asking for the models" : catalog.problem ? "It does not work." : catalog.models.length ? `It works${one.yours && !key.saved ? " without a key" : ""}, with ${count(catalog.models.length, "model")}.` : ""].filter(Boolean).join(" ");
   const others = own.filter((p) => (p !== one || a.another) && !(p.plan && !p.added)).map((p) => [p, ...beside(p)]), line = (list) => list.map(([p, side, sign]) => button({ key: p.id + p.base_url, class: "choice provider", onclick: () => showProvider({ provider: p.id, base_url: p.base_url }, true) }, h("b.grow.cut", {}, p.name), h("span.side", {}, side), icon(sign, 15)));
   return [title("Models"), 
-    (countModels() > 0 || hasModel()) && h("div.card.uses", {}, row("New bots use", "Every bot can have its own model", picker(config.model ? modelName(config, config.model) : "Pick a model", (event) => openMenu(event, { kind: "model", whose: "every" }))), row("Titles and summaries use", "Names sessions and sums up long ones. A small model is enough", picker(small2 ? modelName(small1, small2) : "None", (event) => openMenu(event, { kind: "model", whose: "small" })))),
+    (countModels() > 0 || hasModel()) && h("div.card.uses", {}, row("New bots use", "Every bot can have its own model", picker(config.model ? modelName(config, config.model) : "Pick a model", (event) => openMenu(event, { kind: "model", whose: "every" }))), row("Titles and summaries use", small2 ? "Names sessions and sums up long ones. A small model is enough" : "Titles are the first line, and each bot sums up its own", picker(small2 ? modelName(small1, small2) : "None", (event) => openMenu(event, { kind: "model", whose: "small" })))),
     S.settings.plans.length > 0 && [plansLabel(), plansCard(), annexLine()], label("With an API key"), h("div.card.account", {}, h("div.line-1", {}, h("div.about", {}, h("b", {}, a.another ? `Another ${one.kind} account` : one.name), h("span", { class: has && catalog.problem ? "bad" : "" }, has ? said : where || one.note)),
       opened ? small("Cancel", () => showProvider(choice)) : has && small(one.added ? "Change" : key.saved ? "Change key" : "Use another key", () => { a.change = true; a.problem = ""; render(); }), !opened && (one.can_go || (has && key.saved)) && small(S.sure === "key" ? "Really?" : one.can_go ? "Remove" : "Disconnect", disconnect)),
     !has || opened ? keyForm(one) : catalog.problem && h("p.trouble-line", {}, catalog.problem), key.trouble && !opened && h("p.trouble-line", {}, key.trouble), has && catalog.usage.length > 0 && h("div.usage", {}, catalog.usage.map(usageBar)),
@@ -361,7 +361,7 @@ function settings() {
     if (tab) return subPage(TABS.find(([id]) => id === tab)?.[2] ?? "Settings", undefined, h("div.settings-inner", { key: tab }, inner));
     return h("div.sub", { key: "settings" }, h("header.head", {}, iconButton("left", "Back", () => go("/"), 20), h("b", {}, "Settings")), h("div.scroll", {}, tabGroups().map(([name, all]) => [h("h2.tab-group", { key: `group-${name}` }, name), h("div.card", { key: name }, all.map(([id, sign, text]) => button({ class: "choice", onclick: () => goSettings(id) }, icon(sign, 18), h("b.grow", {}, text), icon("right", 15))))])));
   }
-  return h("div.settings", { key: "settings" }, h("nav", { "aria-label": "Settings" }, h("h1", {}, !docked() && iconButton("side", `Show the sidebar, ${CTRL} B`, showSide), "Settings"), h("div.tabs", {}, tabGroups().map(([name, all]) => [h("h2.tab-group", { key: `group-${name}` }, name), all.map(([id, sign, text]) => button({ key: id, class: id === tab ? "on" : "", "aria-current": id === tab ? "page" : undefined, onclick: () => goSettings(id) }, icon(sign, 16), text))]))), h("div.scroll", { key: `${tab}/${S.route.part ?? ""}` }, h("div.settings-inner", {}, inner)));
+  return h("div.settings", { key: "settings" }, h("nav", { "aria-label": "Settings" }, h("h1", {}, !docked() && iconButton("side", `Show the sidebar, ${CTRL} B`, showSide), "Settings"), h("div.tabs", { ref: showOpen }, tabGroups().map(([name, all]) => [h("h2.tab-group", { key: `group-${name}` }, name), all.map(([id, sign, text]) => button({ key: id, class: id === tab ? "on" : "", "aria-current": id === tab ? "page" : undefined, onclick: () => goSettings(id) }, icon(sign, 16), text))]))), h("div.scroll", { key: `${tab}/${S.route.part ?? ""}` }, h("div.settings-inner", {}, inner)));
 }
 
 // ---------- The first start, and a page without its key

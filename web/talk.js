@@ -228,7 +228,7 @@ export function phoneHome() {
 export function phoneBotStart() {
   const row = mate(S.route.bot), some = row.days.slice(-12), days = Math.max(0, ...some) ? some : quiet(12, 7);
   return h("div.phone-start.of-bot", { key: `start-${row.bot.id}` }, drips(S.wide, Math.min(190, S.high * 0.23), days, { shape: row.bot.shape, mood: "idle", size: 76, solid: 56, key: "drips" }),
-    h("div.on-red", {}, iconButton("menu", "Bots and sessions", () => { S.drawer = true; render(); }, 20), h("b.cut", {}, row.bot.name), h("span.grow"), button({ class: "word", onclick: () => goPage(row.bot.id) }, "Edit")),
+    h("div.on-red", {}, iconButton("menu", "Bots and sessions", () => { S.drawer = true; render(); }, 20), h("b.cut", {}, row.bot.name), h("span.grow"), button({ class: "word", "aria-label": `Manage ${row.bot.name}`, onclick: () => goPage(row.bot.id) }, "Manage")),
     h("div.scroll", {}, pickUp(row, 40)), h("div.foot", {}, composer()));
 }
 
