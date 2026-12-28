@@ -66,13 +66,15 @@ export function render() {
 
 class Refusal extends Error { constructor(text, status = 0) { super(text); this.status = status; } }
 
+const GONE = "Cannot reach Bloody. Is it still open on your computer?";
+
 export async function call(path, body, raw) {
   let answer;
   try {
     answer = await fetch(path, { method: body === undefined ? "GET" : "POST", headers: { authorization: `Bearer ${S.token}` }, body: body === undefined ? undefined : raw ? body : JSON.stringify(body) });
   } catch {
     if (!S.away) { S.away = true; render(); }
-    throw new Refusal("Cannot reach Bloody. Is it still open on your computer?");
+    throw new Refusal(GONE);
   }
   if (S.away) { S.away = false; render(); refresh(); }
   if (answer.status === 401) { S.locked = true; render(); throw new Refusal("The key in this address is an old one."); }
@@ -90,7 +92,8 @@ export async function act(what, order = {}) {
 
 /** `undo` is what the button does, and `word` is what it says. */
 export function tell(text, undo, word = "Undo") { toast({ text, undo, word, until: Date.now() + (undo ? 8000 : 2500) }); }
-export function complain(text) { toast({ text, bad: true, until: Date.now() + 8000 }); }
+/** That Bloody cannot be reached stands on top already, for as long as it is true. */
+export function complain(text) { if (text !== GONE) toast({ text, bad: true, until: Date.now() + 8000 }); }
 function toast(next) { S.toast = next; render(); setTimeout(() => { if (S.toast === next) { S.toast = undefined; render(); } }, next.until - Date.now()); }
 
 // ---------- What is where
