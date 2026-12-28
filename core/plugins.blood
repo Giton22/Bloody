@@ -201,6 +201,8 @@ pub struct PluginThing {
     pub kind: str = "", pub name: str = "", pub note: str = "", pub text: str = ""
     /// On the page of a new version "New", "Changed" or "". The text of a changed one has a mark before each line, see `DiffLine`.
     pub change: str = "",
+    /// The look that it is, for a small picture of it.
+    pub look: Option<Skin> = .None,
 }
 
 /// What a person sees before they add one. Bloody makes it from the files, and `about` alone is what the author says.
@@ -264,6 +266,8 @@ fn facts_of(brings: Brings) -> Vec<Fact> {
 
 priv fn key_words(name: str, page: str) -> str { let host = host_words(page); if host.is_empty() { "a key from $name" } else { "a key from $name, made at $host" } }
 
+priv fn shades_text(one: Skin) -> str { let c = one.shades; "${one.words()}\nBack ${c.win}, page ${c.panel}, card ${c.card}, raised ${c.raise}, line ${c.line}\nText ${c.ink}, second ${c.second}, quiet ${c.muted}\nAccent ${c.red}, button ${c.white}" }
+
 /// Everything in a plugin, one by one.
 fn plugin_things(brings: Brings, pack: Pack) -> Vec<PluginThing> {
     let all: Vec<PluginThing> = []
@@ -272,6 +276,7 @@ fn plugin_things(brings: Brings, pack: Pack) -> Vec<PluginThing> {
     for one in brings.servers { all.push(PluginThing { kind: "Program", name: one.name.clone(), note: "Its tools start at Ask", text: one.line() }) }
     for one in brings.actions { all.push(PluginThing { kind: "Quick action", name: one.name.clone(), note: one.note.clone(), text: one.text.clone() }) }
     for one in brings.skills { all.push(PluginThing { kind: "Skill", name: one.name.clone(), note: one.about.clone(), text: plain(skill_body(pack.text(if one.place.is_empty() { "SKILL.md" } else { "${one.place}/SKILL.md" }) ?? "")) }) }
+    for one in brings.looks { all.push(PluginThing { kind: "Look", name: one.name.clone(), note: if one.note.is_empty() { one.words() } else { one.note.clone() }, text: shades_text(one), look: .Some(one.clone()) }) }
     for one in brings.bots {
         let jobs = ["It would like to do this: ${job.text} (${job_when(job)}). That starts switched off" for job in one.jobs]
         all.push(PluginThing { kind: "Bot", name: one.name.clone(), note: one.job.clone(), text: std.text.join([part.clone() for part in [one.soul.clone(), std.text.join(jobs, "\n")] if !part.is_empty()], "\n\n") })
@@ -450,6 +455,7 @@ fn missed_by(home: Home, plugin: Plugin) -> Vec<str> needs { std.sys.Fs } {
         let who = users_of(config, bots, Choice { provider: one.id.clone() })
         if !who.is_empty() { lines.push("$who ${if who.contains(" and ") || who.ends_with("bots") || who.ends_with("jobs") { "use" } else { "uses" }} a model from ${one.name}") }
     }
+    for one in plugin.brings.looks { if one.id == config.day || one.id == config.night { lines.push("You use the look ${one.name}. Ours takes over") } }
     for bot in bots { if bot.plugin == plugin.id { lines.push("${bot.name} stays, with what you talked about") } }
     lines
 }
@@ -471,7 +477,9 @@ fn remove_plugin(home: Home, id: str) -> str needs { std.sys.Fs, Vault } fails {
     for one in plugin.brings.providers { let left = forget_key(home, every.service(Choice { provider: one.id.clone() }))?; if !left.is_empty() { return without_stop(left) } }
     for one in plugin.brings.searches { let left = drop_key(home, every.lookup(one.id).key_name())?; if !left.is_empty() { return without_stop(left) }; forget_source(home, "web", every.lookup(one.id).site()) }
     for server in plugin.servers { drop_server(home, server)? }
-    unchoose_searches(home, config, [one.id.clone() for one in plugin.brings.searches])?
+    let ids = [one.id.clone() for one in plugin.brings.searches]
+    for one in plugin.brings.looks { ids.push(one.id.clone()) }
+    unchoose_searches(home, config, ids)?
     for bot in list_bots(home) {
         let next = Bot { skills_off: [one.clone() for one in bot.skills_off if plugin_of(one) != id], ..bot.clone() }
         if next != bot { write_bot(home, next) catch { _ => fail std.sys.IoError { kind: .Denied, path: home.of(bot.id).bot_path() } } }
@@ -481,10 +489,12 @@ fn remove_plugin(home: Home, id: str) -> str needs { std.sys.Fs, Vault } fails {
     ""
 }
 
-/// Lets nobody search with these any more.
+/// Lets nobody search with these any more, and nobody wear these looks.
 priv fn unchoose_searches(home: Home, config: Config, ids: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let next = config.clone()
     next.own_searches = [one.clone() for one in config.own_searches if !ids.contains(one.like)]
+    if ids.contains(config.day) { next.day = "light" }
+    if ids.contains(config.night) { next.night = "dark" }
     if ids.contains(config.search) { next.search = "" }
     next.save(home)?
     for bot in list_bots(home) { if ids.contains(bot.search) { write_bot(home, Bot { search: "", ..bot.clone() }) catch { _ => fail std.sys.IoError { kind: .Denied, path: home.of(bot.id).bot_path() } } } }
@@ -509,6 +519,8 @@ pub struct PluginRow {
     /// Searches and services of it that still need a key or an address, by their IDs.
     pub wants: Vec<str> = [],
     pub servers: Vec<str> = [],
+    /// The looks that it brought, by their IDs.
+    pub looks: Vec<str> = [],
     /// When something of it was last used, and what is wrong with it, or "".
     pub used: str = "", pub wrong: str = "",
     /// What the way to the other version is called, or "" if there is none.
@@ -538,7 +550,7 @@ pub struct PluginState {
 /// "A search, 2 skills and a bot".
 pub fn Brings.brief(it: Brings) -> str {
     let parts: Vec<str> = []
-    for (n, one, many) in [(it.searches.len(), "a search", "searches"), (it.providers.len(), "models", "services for models"), (it.servers.len(), "a program", "programs"), (it.actions.len(), "a quick action", "quick actions"), (it.skills.len(), "a skill", "skills"), (it.bots.len(), "a bot", "bots")] {
+    for (n, one, many) in [(it.searches.len(), "a search", "searches"), (it.providers.len(), "models", "services for models"), (it.servers.len(), "a program", "programs"), (it.actions.len(), "a quick action", "quick actions"), (it.skills.len(), "a skill", "skills"), (it.bots.len(), "a bot", "bots"), (it.looks.len(), "a look", "looks")] {
         if n == 1 { parts.push(one.clone()) } else if n > 1 { parts.push("$n $many") }
     }
     capital(named(parts))
@@ -561,7 +573,7 @@ pub fn plugin_state(home: Home) -> PluginState needs { std.sys.Fs, std.sys.Env, 
         state.rows.push(PluginRow {
             id: one.id.clone(), name: one.name.clone(), by: one.by.clone(), version: one.version.clone(), about: one.about.clone(), from: one.from.clone(), link: one.page_link()
             brief: one.brings.brief(), on: one.on, bot: one.bot.clone(), bot_name: bot_title(bots, one.bot), scoped: !one.brings.searches.is_empty() || !one.brings.skills.is_empty() || !one.brings.servers.is_empty()
-            facts: facts_of(one.brings), things: plugin_things(one.brings, pack), missed: missed_by(home, one), wants, servers: one.servers.clone(), used: last_used(home, one.id, now, zone), wrong, back: one.way_back(), made: one.from == MADE_HERE
+            facts: facts_of(one.brings), things: plugin_things(one.brings, pack), missed: missed_by(home, one), wants, servers: one.servers.clone(), looks: [look.id.clone() for look in one.brings.looks], used: last_used(home, one.id, now, zone), wrong, back: one.way_back(), made: one.from == MADE_HERE
         })
     }
     state

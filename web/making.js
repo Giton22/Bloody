@@ -1,7 +1,7 @@
 // What the person makes for themselves: a plugin that a bot wrote for them, their own quick actions, and a copy for somebody else.
 import { area, button, focused, h, icon, seen, small } from "/kit.js";
 import { S, bots, call, complain, loadHome, loadSettings, loadTalk, phone, render, saveBlob, send, tell } from "/app.js";
-import { facts, goodFor, things } from "/adding.js";
+import { facts, goodFor, things, told } from "/adding.js";
 import { openMenu } from "/menus.js";
 
 const enter = (act) => (event) => { if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); act(); } };
@@ -24,7 +24,7 @@ async function keep(page, bot) {
     const next = await order({ what: page.update ? "update" : "add", hash: page.hash, bot: page.scoped ? bot : "" }), row = next.rows.find((one) => one.id === next.added);
     // The key is what it still needs, and it goes into the settings.
     const want = next.added && row?.wants.length > 0;
-    tell(page.update ? next.said : want ? `${page.name} is added. It needs your key` : `${page.name} is added`, want ? () => goodFor(row) : undefined, want ? "Finish" : undefined);
+    if (want) tell(`${page.name} is added. It needs your key`, () => goodFor(row), "Finish"); else if (row && !page.update) told(row, `${page.name} is added`); else tell(next.said || `${page.name} is added`);
     await reload();
   } catch (problem) { complain(`${problem.message.replace(/\.$/, "")}.`); }
   S.keeps = ""; render();

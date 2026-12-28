@@ -3,6 +3,7 @@ import { button, h, icon, seen, small, toggle } from "/kit.js";
 import { S, bots, call, complain, goSettings, loadHome, loadSettings, phone, render, tell } from "/app.js";
 import { openShare, shareCard } from "/making.js";
 import { openMenu } from "/menus.js";
+import { mini, wear } from "/pages.js";
 
 const plug = () => (S.plug ??= { text: "", busy: "", bot: "", open: "", read: "", page: undefined, picks: [], problem: "" });
 const nameOf = (bot) => bots().find((row) => row.bot.id === bot)?.bot.name ?? bot;
@@ -55,13 +56,18 @@ async function swap(plugin) {
   tell(next.said, () => swap({ what: "back", id: next.added }));
   render();
 }
+/** Says that it is here. A look can be put on right away. */
+export function told(row, text) {
+  const look = row.things.find((one) => one.look)?.look;
+  tell(text, look && !row.wants.length ? () => wear(look) : undefined, "Use it");
+}
 async function add(page) {
   const at = plug(), next = await change({ what: "add", hash: page.hash, bot: page.scoped ? at.bot : "" });
   if (!next) return;
   Object.assign(at, { page: undefined, picks: [], open: "" });
   const row = next.rows.find((one) => one.id === next.added);
   if (!row) { render(); return; }
-  tell(`${row.name} is added${row.bot_name ? ` for ${row.bot_name}` : ""}`);
+  told(row, `${row.name} is added${row.bot_name ? ` for ${row.bot_name}` : ""}`);
   // The key is the next thing that a person wants to do.
   const want = S.settings.search.rows.find((one) => row.wants.includes(one.id));
   if (want) S.seek = { open: want.id, address: want.address, key: "", busy: false, problem: "" };
@@ -95,7 +101,7 @@ export function things(of, all) {
   const at = plug();
   return h("div.things", {}, all.map((one, i) => {
     const key = `${of}/${i}`, open = at.read === key, inside = [h("span.kind", {}, one.kind), h("b", {}, one.name), h("span.cut.note", {}, one.note), one.text && icon("down", 14)];
-    return h("div.thing", { key }, one.text ? button({ class: "line", "aria-expanded": String(open), onclick: () => { at.read = open ? "" : key; render(); } }, inside) : h("div.line", {}, inside), open && h("pre", {}, one.change === "Changed" ? one.text.split("\n").map((text, k) => h("span", { key: `${k}`, class: text.startsWith("+") ? "add" : text.startsWith("-") ? "del" : "" }, `${text}\n`)) : one.text));
+    return h("div.thing", { key }, one.text ? button({ class: "line", "aria-expanded": String(open), onclick: () => { at.read = open ? "" : key; render(); } }, inside) : h("div.line", {}, inside), one.look && h("div.frame", {}, mini(one.look)), open && h("pre", {}, one.change === "Changed" ? one.text.split("\n").map((text, k) => h("span", { key: `${k}`, class: text.startsWith("+") ? "add" : text.startsWith("-") ? "del" : "" }, `${text}\n`)) : one.text));
   }));
 }
 

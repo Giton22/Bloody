@@ -113,7 +113,8 @@
 
 - Red is for the drips, for a bot that works or waits, and for the button that says yes. Everything else is grey.
 - The start page shows 28 days as drips, with the bot at the end of today's. A bot is one flat shape with two eyes: the shape says who, the colour says busy or not, the eyes say what.
-- The colours are in `desktop/theme.blood` and at the top of `web/style.css`, with the same values. Do not add others, and no gradients.
+- The colours of the dark and the light look are in `desktop/theme.blood` and at the top of `web/style.css`, with the same values. The other looks are twelve values each in `core/looks.blood`, and `read_skin` checks ours and those of plugins alike: can it be read, can its controls be seen, does only the accent say yes. On a screen, use the colours by their names (`Ink`, `var(--card)`), never a value. Do not add others, and no gradients.
+- In a look with clear lines (`Ink.clear`, `data-lines="clear"`) everything that takes a press has a line. `press` and `edge` do that in the window, and a list at the end of `web/style.css` in the browser. The height of a row goes through `Ink.row`, so that it also stands closer. Look at a new page in High contrast and in Compact.
 - `tools/fonts.py` makes the typefaces, the icons and the bots of the window. A new icon goes there and into `web/kit.js`.
 - Words on screen are short and plain, without a full stop at the end of a label. Whatever can be undone gets an Undo instead of a question.
 

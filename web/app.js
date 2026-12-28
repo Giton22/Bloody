@@ -1308,15 +1308,30 @@ export function back() {
 
 // ---------- The page itself
 
-let title = "";
-function look() {
-  const { theme, text_size: size, motion } = S.home.config, night = matchMedia("(prefers-color-scheme: dark)").matches;
-  const dark = theme === "dark" || (theme === "system" && night), root = document.documentElement;
-  root.dataset.theme = dark ? "dark" : "light";
-  root.dataset.motion = motion ? "on" : "off";
-  root.style.setProperty("--zoom", { small: 0.92, large: 1.14 }[size] ?? 1);
-  document.querySelector("meta[name=theme-color]").content = dark ? "#121214" : "#ffffff";
+let title = "", worn = "";
+/** The colours of a look by their names in the style sheet, which knows those of the dark and the light one itself. A page with the colour of what is
+    around it gets a line, else nobody sees where it ends. */
+export const shadesOf = ({ shades: all = {} }) => [["--edge", all.win && all.win === all.panel ? "1px" : "0"], ...Object.entries(all).filter(([, value]) => value).map(([name, value]) => [`--${name.replaceAll("_", "-")}`, value])];
+/** The look for the dark or for the light, with ours in the place of one that is gone. */
+export const skinFor = (dark) => S.home.looks.find((one) => one.dark === dark && one.id === S.home.config[dark ? "night" : "day"]) ?? { id: dark ? "dark" : "light", dark };
+function dress({ dark, clear, compact, motion, size, shades }) {
+  const root = document.documentElement;
+  root.removeAttribute("style");
+  Object.assign(root.dataset, { theme: dark ? "dark" : "light", motion: motion ? "on" : "off", lines: clear ? "clear" : "", density: compact ? "compact" : "" });
+  for (const [name, value] of [["--zoom", { small: 0.92, large: 1.14 }[size] ?? 1], ...shades]) root.style.setProperty(name, value);
+  document.querySelector("meta[name=theme-color]").content = Object.fromEntries(shades)["--panel"] ?? (dark ? "#121214" : "#ffffff");
 }
+function look() {
+  const { theme, text_size: size, density, motion } = S.home.config, night = matchMedia("(prefers-color-scheme: dark)").matches;
+  const one = skinFor(theme === "dark" || (theme === "system" && night));
+  const next = JSON.stringify({ dark: one.dark, clear: one.clear, compact: density === "compact", motion, size, shades: shadesOf(one) });
+  if (next === worn) return;
+  worn = next;
+  dress(JSON.parse(next));
+  write("look", worn);
+}
+// The next visit starts in the same colours, before the first answer is here.
+try { dress(JSON.parse(read("look"))); } catch { /* the first visit */ }
 
 /** Runs after each drawing: keeps the end of a session in view, and names the tab. */
 let high = 0;
