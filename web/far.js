@@ -38,8 +38,9 @@ export function serverPage(title, label, row, toggle) {
   const { server, since_ms, now, allowed, answers } = S.settings.link, mine = form();
   const about = title("Home server", "A Bloody that runs all the time, such as on a NAS. Connected with it, this computer can ask you on your phone, and the bots there can ask the ones here.");
   if (!server) return [about, connectCard(), h("p.hint", {}, "This computer calls the server. Nothing is opened here.")];
-  return [about,
-    h("div.card", {}, h("div.setting.place", {}, icon("home", 18), h("div.about", {}, h("b.cut", {}, server), h("span", { class: now.problem ? "plain" : "" }, now.problem ? `${now.problem}` : now.up ? `Connected ${agoWords(since_ms)}` : "Calling it")), small(S.sure === "server" ? "Really?" : "Disconnect", () => tend("drop"))), mine.problem && h("p.bad", { role: "alert" }, `${mine.problem}.`)),
+  const top = h("div.card", { key: "server" }, h("div.setting.place", {}, icon("home", 18), h("div.about", {}, h("b.cut", {}, server), h("span", { class: now.problem ? "plain" : "" }, now.problem ? `${now.problem}` : now.up ? `Connected ${agoWords(since_ms)}` : "Calling it")), small(S.sure === "server" ? "Really?" : "Disconnect", () => tend("drop"))), mine.problem && !now.lost && h("p.bad", { role: "alert" }, `${mine.problem}.`));
+  if (now.lost) return [about, top, label("Connect it again"), connectCard(), h("p.hint", {}, "The phones and bots that you chose stay as they are.")];
+  return [about, top,
     label("May answer for this computer"),
     h("div.card", {}, now.phones.length ? now.phones.map((one) => row(one.name, `${allowed.includes(one.id) ? "Sees what a bot here asks, and can answer" : "Sees nothing of this computer"} · on the server ${agoWords(one.seen_ms)}`, toggle(one.name, allowed.includes(one.id), () => tend(allowed.includes(one.id) ? "no-phone" : "phone", one.id))))
       : h("p.none", {}, now.up ? "No phone is paired with your server yet" : "Your phones show up here once the server answers")),
