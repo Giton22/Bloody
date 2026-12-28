@@ -522,6 +522,8 @@ async function sync() {
   await loadHome();
   if (S.route.page === "bot") await loadBot();
   if (S.route.page === "settings") { await loadSettings(); if (S.route.tab === "skills" && S.route.part) await tendTrial(); }
+  // The first screen has the plans too.
+  else if (S.settings && !hasModel()) await loadSettings();
   if (S.route.id) await loadTalk(S.talk?.from);
 }
 function refresh() { loadHome().catch(() => {}); if (S.route.id) loadTalk(); }
