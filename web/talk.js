@@ -164,6 +164,8 @@ const IDEAS = {
   "Finds things out": ["What is new in the tools that this project uses", "Compare two ways to do the same thing", "Find out who depends on this folder"],
   "Checks while I am away": ["Run the tests and tell me what fails", "Look for files that grew a lot", "Check that every link in the docs works"],
 };
+/** On a server no command runs. */
+const ideas = (job) => IDEAS[job]?.map((idea) => (S.home.server && idea.startsWith("Run the tests") ? "Tell me what changed in this folder this week" : idea));
 const quiet = (n, long) => Array.from({ length: n }, (_, i) => 30 + ((i * 37) % 23) + (i === long ? 46 : 0));
 
 /** What a session is about right now, and when. */
@@ -185,7 +187,7 @@ function away(news, shown) {
 
 function pickUp(row, most, told = []) {
   const others = helps(row.bot.id), goals = (row.goals ?? []).filter((one) => one.goal.state === "open"), goalIn = (id) => goals.find((one) => one.goal.session === id);
-  if (!row.sessions.length && !others.length) return h("div.again", {}, h("div.over", {}, h("span.grow", {}, "Something to begin with"), !row.agent && button({ class: "word", onclick: askFirst }, "Set up one useful thing")), (IDEAS[row.bot.job] ?? ["Look around this folder and tell me what is in it", "Find files that I can delete", row.agent ? "Write tests for what changed last" : "Remember how I like to work"]).map((idea) => button({ class: "pick", onclick: () => suggest(idea) }, h("b", {}, idea))));
+  if (!row.sessions.length && !others.length) return h("div.again", {}, h("div.over", {}, h("span.grow", {}, "Something to begin with"), !row.agent && button({ class: "word", onclick: askFirst }, "Set up one useful thing")), (ideas(row.bot.job) ?? ["Look around this folder and tell me what is in it", "Find files that I can delete", row.agent ? "Write tests for what changed last" : "Remember how I like to work"]).map((idea) => button({ class: "pick", onclick: () => suggest(idea) }, h("b", {}, idea))));
   const steps = row.days.reduce((a, b) => a + b, 0), fresh = row.sessions.filter((one) => !told.includes(one.id)), quietOnes = fresh.filter((one) => !turnOf(one.id)), order = [...fresh.filter((one) => turnOf(one.id)), ...goals.map(({ goal }) => quietOnes.find((one) => one.id === goal.session)).filter(Boolean), ...quietOnes.filter((one) => !goalIn(one.id))];
   if (!order.length && !others.length) return undefined;
   return h("div.again", {}, h("div.over", {}, h("span.grow", {}, "Pick up again"), steps > 0 && `28 days, ${count(steps, "step")}`),
