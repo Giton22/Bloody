@@ -313,7 +313,8 @@ const plan = (messages) => {
   if (/^look for a tool: /.test(text) && done === 1) { const [first] = JSON.parse(results[0]).tools ?? []; return first ? { calls: [call(first.name, {})] } : { say: "There is no such tool." }; }
   if (/^(read|mail): /.test(text) && results.length) return { say: results.map((one) => { try { const { text, link_to_a_page } = JSON.parse(one); return `${link_to_a_page ?? ""} begins with: ${text.slice(0, 200).replace(/\s+/g, " ")}`; } catch { return one.slice(0, 300); } }).join("\n\n") };
   if (/^(web: |pages: |github[:?!] )/.test(text) && results.length && !results.at(-1).includes('"error"')) {
-    const pages = JSON.parse(results.at(-1)).text.split(/^# /m).filter((page) => /^Link to cite: /m.test(page)).map((page) => { const [, link, words] = /^Link to cite: (.+?)\n+([\s\S]*)/m.exec(page); const quote = (words.replace(/^\[Part.+$/m, "").match(/[A-Za-z ]{25,60}\b/) ?? [""])[0].trim(); return { link: link.replace("a few exact words from there", quote), quote }; });
+    const pages = (JSON.parse(results.at(-1)).text ?? '').split(/^# /m).filter((page) => /^Link to cite: /m.test(page)).map((page) => { const [, link, words] = /^Link to cite: (.+?)\n+([\s\S]*)/m.exec(page); const quote = (words.replace(/^\[Part.+$/m, "").match(/[A-Za-z ]{25,60}\b/) ?? [""])[0].trim(); return { link: link.replace("a few exact words from there", quote), quote }; });
+    if (!pages.length) return { say: "Then I leave it as it is." };
     return { say: `This is what ${text.startsWith("github") ? "GitHub" : "the web"} says:\n\n${pages.map((page) => `- ${page.quote || "Nothing much"} ${page.link}`).join("\n")}\n\nThe first one is the best place to start ${pages[0].link}.` };
   }
   if (text === "markdown") return { say: sample };
