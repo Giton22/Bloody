@@ -625,7 +625,7 @@ export function session() {
   if (S.sent && S.sent.id === S.route.id) turns.push({ id: `turn-${(talk?.from ?? 0) + turns.length}`, text: S.sent.text, files: S.sent.files, at_ms: S.sent.at_ms, work: [], answer: [], state: "live", took: "", error: "" });
   return h("div.session", { key: `session-${S.route.id}` },
     h("div.main", {}, head(),
-      h("div.log", { id: "log", key: "log", class: ask ? "asked" : "", tabindex: "-1", onscroll: (event) => scrolled(event.target) }, h("div.column", {},
+      h("div.log", { id: "log", key: "log", class: `${ask ? "asked" : ""} ${S.find ? "sought" : ""}`, tabindex: "-1", onscroll: (event) => scrolled(event.target) }, h("div.column", {},
         talk?.from > 0 && h("div.earlier", {}, small(`Show ${Math.min(talk.from, 30)} earlier messages`, earlier)), turns.map((turn, i) => turnView(turn, i === turns.length - 1)), talk && !busy() && (writes ? goalForm() : goal && goal.goal.state !== "offered" && goalCard(goal, turns.at(-1)?.ended_ms ?? 0)),
         !busy() && eventInTalk(talk?.event),
         !busy() && (talk?.far ?? []).map((line, i) => h("p.far-wait", { key: `far-${i}`, role: "status" }, icon("home", 14), line)))),
