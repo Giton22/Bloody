@@ -101,6 +101,7 @@
 - `quick.blood` is the bar over other programs, a second window with its own scene. The loop in `main.blood` makes it hidden, puts it on the right screen, shows it and only then gives it the keyboard. It says how high it is with `quick_high`, since a window cannot grow with what is in it.
 - `bloody-desktop` has no terminal, so printed text is lost. Show a start-up error with `report`.
 - A home has one Bloody at a time. The window and the gateway take it with `Home.claim`, and only the owner can look into the folder. On Linux open signals before any thread, and write no key where it may be a log.
+- `core/devices.blood` has the devices that may come in: a code works once, a key is kept only as its hash. The gateway never trusts "localhost" or what a proxy says about where a request comes from. `Host` has to be a known name and `Origin` has to fit on every change.
 - `porch.blood` runs the gateway inside the window while Web access is on. After a change in the window call `touch`, so that browsers hear of it.
 
 ## The browser

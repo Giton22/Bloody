@@ -8,13 +8,15 @@ pub struct Door {
     pub wanted: bool = false,
     /// Other devices in the same network may knock too.
     pub wide: bool = false,
+    /// There is no key for the address. Every device has one of its own, see `core/devices.blood`.
+    pub paired: bool = false,
     pub open: bool = false,
     pub port: u16 = 0,
     pub problem: str = "",
 }
 
 pub shareable service Porch {
-    fn set(wanted: bool, wide: bool, port: u16)
+    fn set(wanted: bool, wide: bool, port: u16, paired: bool)
     fn door() -> Door
     /// Says what became of the wish.
     fn mark(open: bool, problem: str)
@@ -22,7 +24,7 @@ pub shareable service Porch {
 
 pub layer Porch.Memory: Porch {
     let state: std.sync.Mutex<Door> = std.sync.Mutex.new(Door {})
-    fn set(wanted: bool, wide: bool, port: u16) { state.with { mut door => door = Door { wanted, wide, port, open: door.open } } }
+    fn set(wanted: bool, wide: bool, port: u16, paired: bool) { state.with { mut door => door = Door { wanted, wide, port, paired, open: door.open } } }
     fn door() -> Door { state.with { door => door.clone() } }
     fn mark(open: bool, problem: str) { state.with { mut door => door.open = open; door.problem = problem.clone(); if !problem.is_empty() { door.wanted = false } } }
 }
@@ -75,6 +77,28 @@ priv fn serve(site: Site, door: Door, queue: std.sync.Channel<bloody.Turn>, look
     }
 }
 
+/// The names behind which others find this computer, such as "bloody.example.ts.net" with the setting BLOODY_HOSTS.
+pub fn known_hosts() -> Vec<str> needs { std.sys.Env } {
+    [std.text.ascii_lower_str(one.trim()) for one in (std.sys.Env.var("BLOODY_HOSTS") ?? "").split(",") if !one.trim().is_empty()]
+}
+
+/// The host without its port.
+pub fn bare_host(host: str) -> str {
+    let low = std.text.ascii_lower_str(host.trim())
+    if low.starts_with("[") { let end = low.find("]") catch { NotFound { .. } => return low }; return low[0..end + 1].clone() }
+    let end = low.find(":") catch { NotFound { .. } => return low }
+    low[0..end].clone()
+}
+
+/// Whether Bloody answers to this name. A page on the web can point a name of its own to this computer and then talk to it
+/// as if it were its own server. It cannot do that with a number, with a name without a dot, or with one ending in ".local".
+pub fn knows_host(hosts: Vec<str>, host: str) -> bool {
+    let name = bare_host(host)
+    if name.is_empty() { return false }
+    if name.starts_with("[") || !name.contains(".") || name.ends_with(".local") || hosts.contains(name) { return true }
+    name.split(".").len() == 4 && std.bytes.of_str(name).all({ b => b == '.' || (b >= '0' && b <= '9') })
+}
+
 /// Opens and closes the door as `Porch` says, until the board closes. Start one.
 pub fn keep_porch(home: bloody.Home, workspace: str, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, bloody.Board, Porch, bloody.Vault, std.sys.Dns }
@@ -83,7 +107,7 @@ pub fn keep_porch(home: bloody.Home, workspace: str, queue: std.sync.Channel<blo
         let door = Porch.door()
         if !door.wanted { std.sys.Clock.sleep(std.time.millis(TICK_MS)); continue }
         let problem = try {
-            serve(Site { home: home.clone(), token: read_token(home)?, workspace: workspace.clone(), web: bloody.find_web(), began: std.sys.Clock.wall().ns / 1000000, wide_port: if door.wide { door.port } else { 0 } }, door, queue, looks)?
+            serve(Site { home: home.clone(), token: if door.paired { "" } else { read_token(home)? }, hosts: known_hosts(), workspace: workspace.clone(), web: bloody.find_web(), began: std.sys.Clock.wall().ns / 1000000, wide_port: if door.wide { door.port } else { 0 } }, door, queue, looks)?
             ""
         } catch {
             std.sys.IoError { path, .. } => if path.is_empty() || path == "bind" || path == "listen" { "Something else already uses port ${door.port}. Is another Bloody running?" } else { "Could not use $path." },

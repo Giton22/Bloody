@@ -1,10 +1,19 @@
 /// `bloody-gateway [--network] [folder]`: the web client without a window, for a computer that nobody sits at.
 namespace bloody.gateway
 
-priv const HELP: str = "Usage: bloody-gateway [--network] [folder]
+priv const HELP: str = "Usage: bloody-gateway [--network] [--devices] [folder]
+       bloody-gateway pair
+       bloody-gateway forget
 
 Serves the web client on this computer. The folder is where sessions start.
   --network   Let other devices in your network reach it too.
+  --devices   Only let devices in that you paired. It is always like that
+              where nobody reads what this program writes.
+  pair        Make a code that lets one device in, for a few minutes.
+  forget      Take the key from every device.
+
+BLOODY_HOME is the folder where everything is kept, and BLOODY_HOSTS has the
+names behind which your devices find this computer, with commas between them.
 "
 
 pub fn main() -> u8 {
@@ -25,9 +34,11 @@ priv fn run() -> u8
 {
     let folder = "."
     let wide = false
+    if bloody.typed_args().get_cloned(0) is .Some(what) && (what == "pair" || what == "forget") { return tend_devices(what == "pair") }
     for arg in bloody.typed_args() {
         match arg {
             "--network" => wide = true,
+            "--devices" => {},
             "help" | "--help" | "-h" => { let _ = try std.sys.Stdio.write_out(HELP); return 0 },
             _ => folder = arg.clone(),
         }
@@ -55,7 +66,7 @@ priv fn run() -> u8
         let work = fork { bloody.work(queue, home) }
         let four = fork { bloody.look_up(looks, home) }
         let porch = fork { keep_porch(home, workspace, queue, looks) }
-        Porch.set(true, wide, config.port)
+        Porch.set(true, wide, config.port, only_devices())
         problem = watch(home, workspace, wide, queue, signals)
         bloody.Board.close()
         queue.close()
@@ -69,6 +80,28 @@ priv fn run() -> u8
     std.sync.Channel.release(move queue)
     std.sync.Channel.release(move looks)
     if problem.is_empty() { 0 } else { fail_with(problem) }
+}
+
+priv fn only_devices() -> bool needs { std.sys.Fs, std.sys.Env } { bloody.typed_args().contains("--devices") || !somebody_reads() }
+
+/// Works beside the server that runs, because both read the same file.
+priv fn tend_devices(more: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let home = bloody.Home.locate() catch { bloody.NoHome { .. } => return fail_with("Set BLOODY_HOME to a folder.") }
+    try { home.prepare()? } catch { std.sys.IoError { path, .. } => return fail_with("Could not create $path.") }
+    if !more {
+        bloody.drop_device(home, "") catch { std.sys.IoError { path, .. } => return fail_with("Could not write $path.") }
+        let _ = try std.sys.Stdio.write_out("No device has a key any more.\n")
+        return 0
+    }
+    let config = bloody.Config.load(home) catch { e => return fail_with(e.explain()) }
+    let code = bloody.invite_device(home, std.sys.Clock.wall().ns / 1000000) catch { std.sys.IoError { path, .. } => return fail_with("Could not write $path."), _ => return fail_with("Could not make a code.") }
+    let hosts = known_hosts()
+    let at = if hosts.is_empty() { "http://127.0.0.1:${config.port}" } else { "https://${hosts[0]}" }
+    let address = pair_address(at, code)
+    let picture = if hosts.is_empty() { "" } else if qr.encode_str(address) is .Some(square) { "\n${square.to_terminal()}\n" } else { "" }
+    let how = if hosts.is_empty() { "Open Bloody on the device and type this code: $code\nOn this computer you can open $address" } else { "Read this with the camera of your phone, or open\n$address" }
+    let _ = try std.sys.Stdio.write_out("$picture$how\n\nThe code is $code. It works once, for the next ${bloody.CODE_MS / 60000} minutes.\n")
+    0
 }
 
 /// Whether a person sees what is written. Elsewhere it lands in a log. On Windows it is started by hand.
@@ -89,13 +122,11 @@ priv fn watch(home: bloody.Home, workspace: str, wide: bool, queue: std.sync.Cha
         if !door.problem.is_empty() { return door.problem }
         if door.open && !told {
             told = true
-            let token = read_token(home) catch { _ => return "Could not read the key for the address." }
-            // Nobody reads along in a log, so the key does not go there.
-            let seen = somebody_reads()
-            let key = if seen { "#$token" } else { "" }
+            // Nobody reads along in a log, so no key goes there.
+            let key = if door.paired { "" } else { "#${read_token(home) catch { _ => return "Could not read the key for the address." }}" }
             let there = if wide { network_address() } else { "" }
             let more = if there.is_empty() { "" } else { "In your network: http://$there:${door.port}/$key\n" }
-            let care = if seen { "Keep the address private. It gives access to this computer." } else { "The key for it is in ${home.token_path()}, behind a # at the end of the address." }
+            let care = if !door.paired { "Keep the address private. It gives access to this computer." } else if bloody.list_devices(home).is_empty() { "No device may come in yet. Run: bloody-gateway pair" } else { "Your devices may come in. For one more run: bloody-gateway pair" }
             let _ = try std.sys.Stdio.write_out("Bloody is at http://127.0.0.1:${door.port}/$key\n${more}Sessions start in $workspace\n$care\n")
         }
         if turns % 100 == 0 && told { bloody.start_jobs(queue, home, workspace) }

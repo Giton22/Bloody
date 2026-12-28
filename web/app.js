@@ -71,7 +71,10 @@ export function render() {
 
 class Refusal extends Error { constructor(text, status = 0) { super(text); this.status = status; } }
 
-const GONE = "Cannot reach Bloody. Is it still open on your computer?";
+/** Where Bloody runs: a server that only lets paired devices in, or the computer with the window. */
+export const paired = () => S.settings?.paired ?? S.paired;
+export const yours = () => (paired() ? "your server" : "your computer");
+const lost = () => (paired() ? "Cannot reach Bloody. Does your server run?" : "Cannot reach Bloody. Is it still open on your computer?");
 
 export async function call(path, body, raw) {
   let answer;
@@ -79,13 +82,13 @@ export async function call(path, body, raw) {
     answer = await fetch(path, { method: body === undefined ? "GET" : "POST", headers: { authorization: `Bearer ${S.token}` }, body: body === undefined ? undefined : raw ? body : JSON.stringify(body) });
   } catch {
     if (!S.away) { S.away = true; render(); }
-    throw new Refusal(GONE);
+    throw new Refusal(lost());
   }
   if (S.away) { S.away = false; render(); refresh(); }
-  if (answer.status === 401) { S.locked = true; render(); throw new Refusal("The key in this address is an old one."); }
   const text = await answer.text();
   let value;
   try { value = text ? JSON.parse(text) : {}; } catch { value = {}; }
+  if (answer.status === 401) { S.paired = value.code === "pair"; S.locked = true; render(); throw new Refusal(S.paired ? "This device has no key any more." : "The key in this address is an old one."); }
   if (!answer.ok) throw new Refusal(value.message ?? value.error?.message ?? "That did not work.", answer.status);
   return value;
 }
@@ -98,7 +101,7 @@ export async function act(what, order = {}) {
 /** `undo` is what the button does, and `word` is what it says. */
 export function tell(text, undo, word = "Undo") { toast({ text, undo, word, until: Date.now() + (undo ? 8000 : 2500) }); }
 /** That Bloody cannot be reached stands on top already, for as long as it is true. */
-export function complain(text) { if (text !== GONE) toast({ text, bad: true, until: Date.now() + 8000 }); }
+export function complain(text) { if (text !== lost()) toast({ text, bad: true, until: Date.now() + 8000 }); }
 /** What a bot says waits until the message of another one is gone. Its button must not change below a finger. */
 let waiting = [];
 function toast(next) {
@@ -367,7 +370,7 @@ export async function tendPlan(plan, what = plan.act) {
   await loadSettings();
   if (what === "know") return;
   if (what === "sign-in") {
-    tell(phone() ? `${plan.runs} opened on your computer. Sign in there` : `Sign in where ${plan.runs} opened`);
+    tell(phone() ? `${plan.runs} opened on ${yours()}. Sign in there` : `Sign in where ${plan.runs} opened`);
     for (let i = 0; i < 40 && S.settings.plans.find((one) => one.id === plan.id)?.state !== "ready"; i++) { await new Promise((done) => setTimeout(done, 3000)); await checkPlans(); }
     return;
   }
@@ -491,7 +494,7 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 let since = 0;
 const strange = new Set();
 async function pulse() {
-  if (S.locked || !S.token) return;
+  if (S.locked) return;
   const next = await call(`/api/pulse/${S.news}`);
   // Another start of Bloody counts its news from the beginning, and knows no models yet.
   if (S.began && next.began !== S.began) { Object.assign(S, { news: 0, began: next.began, touches: next.touches }); await sync(); wantAllModels(); return; }
@@ -1392,7 +1395,27 @@ function keys(event) {
   if (!mod && !event.altKey && event.key.length === 1 && event.key !== " " && S.route.page === "talk" && !S.menu && !S.palette && !S.draft && !S.skill && !S.quick && !S.share && !S.source && !S.shown && !S.rewind && !S.ask && !/^(input|textarea|select)$/i.test(document.activeElement?.tagName ?? "")) document.getElementById("write")?.focus();
 }
 
+/** What this is, for the list of devices. */
+function deviceName() {
+  const says = navigator.userAgent, what = /iPhone/.test(says) ? "iPhone" : /iPad/.test(says) || (/Macintosh/.test(says) && navigator.maxTouchPoints > 1) ? "iPad" : /Android/.test(says) ? (/Mobile/.test(says) ? "Android phone" : "Android tablet") : /Windows/.test(says) ? "Windows PC" : /Mac OS/.test(says) ? "Mac" : /CrOS/.test(says) ? "Chromebook" : /Linux/.test(says) ? "Linux PC" : "Browser";
+  const browser = /Edg/.test(says) ? "Edge" : /Firefox|FxiOS/.test(says) ? "Firefox" : /OPR/.test(says) ? "Opera" : /Chrome|CriOS/.test(says) ? "Chrome" : /Safari/.test(says) ? "Safari" : "";
+  return browser && what !== "Browser" ? `${what}, ${browser}` : what;
+}
+/** Asks for a key of its own. The browser keeps it where no script can read it. */
+export async function pairWith(code) {
+  S.pairing = true; S.badKey = ""; render();
+  try {
+    const answer = await fetch("/api/pair", { method: "POST", body: JSON.stringify({ code, name: deviceName() }) }), said = await answer.json().catch(() => ({}));
+    if (!answer.ok) throw new Refusal(said.message ?? "That did not work.");
+    S.token = ""; localStorage.removeItem("bloody.token"); S.locked = false;
+    await begin();
+    if (S.locked) S.badKey = isSecureContext ? "This browser did not keep its key. Let it keep cookies for this address." : "The key needs a safe address. Open Bloody with https:// at the beginning.";
+  } catch (problem) { S.badKey = problem instanceof Refusal ? problem.message : lost(); S.paired = true; S.locked = true; }
+  S.pairing = false; render();
+}
 export function unlock(text) {
+  const code = /(?:^|#pair=)([2-9A-Z]{4}-?[2-9A-Z]{4})\s*$/i.exec(text.trim())?.[1];
+  if (code) { pairWith(code); return true; }
   const token = /([0-9a-f]{64})\s*$/.exec(text.trim())?.[1];
   if (!token) return false;
   S.token = token; S.locked = false;
@@ -1409,11 +1432,11 @@ async function begin() {
   if (!begun) { begun = true; keepUp(); if (hasModel()) wantAllModels(); }
 }
 
-const token = /^#([0-9a-f]{64})$/.exec(location.hash)?.[1];
+const token = /^#([0-9a-f]{64})$/.exec(location.hash)?.[1], invited = /^#pair=([\w-]{8,9})$/.exec(location.hash)?.[1];
+if (invited) { history.replaceState(null, "", "#/"); held = false; }
 // The key leaves the address at once, so that it is not in a picture of the screen or a copied link.
 if (token) { write("token", token); history.replaceState(null, "", "#/"); held = false; }
 S.token = token ?? read("token", "");
-S.locked = !S.token;
 addEventListener("popstate", popped);
 // A message that was taken from the queue to change it goes back there when the page closes.
 addEventListener("pagehide", () => {
@@ -1424,7 +1447,7 @@ addEventListener("pagehide", () => {
   if (S.redo) { S.text = S.redo.text; S.files = S.redo.files; S.folder = S.redo.folder; S.redo = undefined; }
   if (S.route.page === "talk" || S.route.page === "home") keepDraft();
 });
-addEventListener("hashchange", () => { const key = /^#([0-9a-f]{64})$/.exec(location.hash)?.[1]; if (key) { history.replaceState(null, "", "#/"); unlock(key); } });
+addEventListener("hashchange", () => { const key = /^#(?:([0-9a-f]{64})|pair=[\w-]{8,9})$/.test(location.hash) && location.hash; if (key) { history.replaceState(null, "", "#/"); unlock(key); } });
 addEventListener("keydown", keys);
 addEventListener("resize", () => { const was = phone(); S.wide = innerWidth; S.high = innerHeight; if (was !== phone()) arrive(); render(); });
 addEventListener("focus", () => { if (S.route.id) see(S.route.id); });
@@ -1437,4 +1460,4 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if
 // The times on the page go on by themselves.
 setInterval(() => { if (S.running.length && !document.hidden) render(); }, 1000);
 setInterval(render, 30000);
-if (S.locked) render(); else begin();
+if (invited) { S.locked = S.paired = true; pairWith(invited); } else begin();

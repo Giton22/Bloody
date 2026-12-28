@@ -23,6 +23,8 @@ priv const LOOK: u32 = 20
 priv const FIND: u32 = 21
 /// The picture of the page that is open in the browser of the bot.
 priv const SIGHT: u32 = 22
+/// A browser asks for a key of its own. It is the only order that needs none.
+priv const PAIR: u32 = 23
 /// Asset `i` has the route `ASSET + i`.
 priv const ASSET: u32 = 100
 
@@ -57,9 +59,42 @@ priv fn asset(site: Site, name: str) -> http.Response needs { std.sys.Fs } {
         .with_header("Cache-Control", "max-age=86400")
 }
 
-priv fn allowed(site: Site, req: http.Request) -> bool {
-    let .Some(given) = req.bearer() else { return false }
-    std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(site.token))
+/// Only a page of the same address can read this, no script can, and no other site makes the browser send it.
+priv const COOKIE: str = "__Host-bloody"
+
+/// Who asks: the ID of a device, "" for somebody with the key of the address, or nobody.
+priv fn who_asks(site: Site, req: http.Request) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if !site.token.is_empty() && req.bearer() is .Some(given) && std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(site.token)) { return .Some("") }
+    let .Some(key) = http.Cookie.get(req.header("Cookie") ?? "", COOKIE) else { return .None }
+    let .Some(device) = bloody.device_with(site.home, key, std.sys.Clock.wall().ns / 1000000) else { return .None }
+    .Some(device.id.clone())
+}
+
+/// Whether a page of this address sent that. Browsers say so with everything that changes something. A program with the
+/// key of the address says nothing.
+priv fn from_here(req: http.Request, needs_origin: bool) -> bool {
+    let .Some(origin) = req.header("Origin") else { return !needs_origin }
+    let host = std.text.ascii_lower_str(req.header("Host") ?? "")
+    let low = std.text.ascii_lower_str(origin)
+    !host.is_empty() && (low == "https://$host" || low == "http://$host")
+}
+
+/// Wrong keys and codes come from somebody who tries. After a few in a minute they only hear that they have to wait.
+/// Whoever has a right one never waits.
+priv const WRONG_A_MINUTE: u64 = 20
+struct WrongKeys { minute: i64 = 0, count: u64 = 0 }
+
+priv fn pair(site: Site, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock, bloody.Board } fails { Refused, std.sys.IoError } {
+    let ask = std.json.decode<PairAsk>(std.bytes.to_str(req.body_bytes()) ?? "") catch { _ => fail Refused { why: "Send a JSON object." } }
+    let (device, key) = bloody.admit_device(site.home, ask.code, ask.name, std.sys.Clock.wall().ns / 1000000) catch {
+        bloody.Refused { why } => fail Refused { why: "$why.", status: 403 }
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        _ => fail Refused { why: "Could not make a key.", status: 500 }
+    }
+    // The page that shows the code hears of it.
+    bloody.Board.touch()
+    let .Some(cookie) = http.Cookie.format(COOKIE, key, http.CookieOptions { same_site: .Strict, max_age: .Some(31536000) }) else { fail Refused { why: "Could not make a key.", status: 500 } }
+    http.Response.json(200, Outcome { id: device.id.clone() }).with_header("Set-Cookie", cookie).with_header("Cache-Control", "no-store")
 }
 
 priv fn read_order(req: http.Request) -> Option<Order> {
@@ -134,6 +169,8 @@ priv fn answer(site: Site, req: http.Request) -> http.Response
 }
 
 pub layer Api(site: Site): http.App needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, bloody.Board, Turns, bloody.Vault, std.sys.Dns } {
+    let wrong: std.sync.Mutex<WrongKeys> = std.sync.Mutex.new(WrongKeys {})
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", PAGE)?
         b.add(.Get, "/app.js", SCRIPT)?
@@ -151,6 +188,7 @@ pub layer Api(site: Site): http.App needs { std.sys.Fs, std.sys.Process, std.sys
         b.add(.Post, "/api/bots/{bot}/sessions/{id}/find", FIND)?
         b.add(.Get, "/api/bots/{bot}/sessions/{id}/changes", CHANGES)?
         b.add(.Get, "/api/bots/{bot}/sessions/{id}/page", SIGHT)?
+        b.add(.Post, "/api/pair", PAIR)?
         b.add(.Post, "/api/do/{what}", DO)?
         b.add(.Post, "/api/bots/{bot}/files/{name}", FILE)?
         b.add(.Post, "/api/bots/{bot}/look", LOOK)?
@@ -158,6 +196,8 @@ pub layer Api(site: Site): http.App needs { std.sys.Fs, std.sys.Process, std.sys
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(answer) { return answer.clone() }
+        let host = req.header("Host") ?? ""
+        if !knows_host(site.hosts, host) { return http.Response.text(421, "Bloody does not know the name ${bloody.one_line(bloody.plain(bare_host(host)), 100)}. Add it to BLOODY_HOSTS where Bloody is started, and start it again.\n") }
         match req.route_id {
             PAGE => return web_file(site, "index.html", "text/html; charset=utf-8"),
             SCRIPT => return web_file(site, "app.js", "text/javascript; charset=utf-8"),
@@ -167,8 +207,24 @@ pub layer Api(site: Site): http.App needs { std.sys.Fs, std.sys.Process, std.sys
         }
         if req.route_id >= PARTS && req.route_id < ASSET { return web_file(site, SCRIPTS[(req.route_id - PARTS).to_u64()], "text/javascript; charset=utf-8") }
         if req.route_id >= ASSET { return asset(site, ASSETS[(req.route_id - ASSET).to_u64()]) }
-        if !allowed(site, req) { return problem(401, "This address has no key, or an old one.") }
-        answer(site, req) catch {
+        let minute = std.sys.Clock.wall().ns / 60000000000
+        let tried = wrong.with { now => if now.minute == minute { now.count } else { 0 } }
+        let late = http.Response.error_json(429, "wait", "Too many wrong tries. Wait a minute.")
+        if req.route_id == PAIR {
+            if !from_here(req, true) { return problem(403, "Open Bloody at its own address.") }
+            if tried >= WRONG_A_MINUTE { return late }
+            return pair(site, req) catch {
+                Refused { why, status } => { if status == 403 { wrong.with { mut now => now = WrongKeys { minute, count: tried + 1 } } }; problem(status, why) },
+                std.sys.IoError { path, .. } => problem(500, "Could not use $path."),
+            }
+        }
+        let .Some(device) = who_asks(site, req) else {
+            wrong.with { mut now => now = WrongKeys { minute, count: tried + 1 } }
+            if tried >= WRONG_A_MINUTE { return late }
+            return http.Response.error_json(401, if site.token.is_empty() { "pair" } else { "key" }, "This address has no key, or an old one.")
+        }
+        if req.method() == .Post && !from_here(req, !device.is_empty()) { return problem(403, "Open Bloody at its own address.") }
+        answer(Site { device, ..site.clone() }, req) catch {
             Refused { why, status } => problem(status, why),
             std.sys.IoError { path, .. } => problem(500, "Could not use $path."),
         }

@@ -1,0 +1,129 @@
+/// The phones and computers that may open Bloody on a server. A code that works once lets a device in, and from then on it
+/// has a key of its own. Neither the code nor a key is kept, only what tells whether one is right.
+namespace bloody
+
+@derive(std.Json, Eq)
+pub struct Device {
+    pub id: str,
+    /// What it is, such as "iPhone".
+    pub name: str,
+    pub hash: str,
+    pub since_ms: i64,
+    pub seen_ms: i64 = 0,
+}
+
+/// A code that waits for its device.
+@derive(std.Json, Eq)
+priv struct Invite { hash: str, until_ms: i64, tries: u64 = 0 }
+
+@derive(std.Json, Eq)
+priv struct Devices { all: Vec<Device> = [], invite: Option<Invite> = .None }
+
+/// How long a code works, and how often somebody may get it wrong.
+pub const CODE_MS: i64 = 300000
+priv const CODE_TRIES: u64 = 5
+priv const MOST_DEVICES: u64 = 40
+/// No letters that look like others.
+priv const CODE_LETTERS: str = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
+/// A device that comes by all the time is written down only now and then.
+priv const SEEN_MS: i64 = 600000
+
+pub fn Home.devices_path(home: Home) -> str { "${home.root}/devices.json" }
+
+priv fn hash_key(key: str) -> str { std.text.to_hex(std.crypto.sha256(std.bytes.of_str(key)).to_vec()) }
+
+priv fn read_devices(home: Home) -> Devices needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = read_or_empty(home.devices_path())?
+    if text.trim().is_empty() { return Devices {} }
+    // Whoever cannot be read is not let in.
+    std.json.decode<Devices>(text) catch { std.json.Bad { .. } => fail std.sys.IoError { kind: .Invalid, path: home.devices_path() } }
+}
+
+/// Two programs can write here, the server and the one that makes a code.
+priv fn hold_devices(home: Home) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.lock_path(home.devices_path())? }
+
+/// Every device, the one that was here last first.
+pub fn list_devices(home: Home) -> Vec<Device> needs { std.sys.Fs } {
+    let all = (read_devices(home) catch { std.sys.IoError { .. } => Devices {} }).all.clone()
+    all.sort_by { a, b => if a.seen_ms > b.seen_ms { std.Ordering.Less } else if a.seen_ms < b.seen_ms { std.Ordering.Greater } else { std.Ordering.Equal } }
+    all
+}
+
+/// A new code, such as "K7QF-3MXP". The one before it does not work any more.
+pub fn invite_device(home: Home, now_ms: i64) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let code = ""
+    while code.len() < 8 {
+        for byte in std.sys.Random.bytes(16)? {
+            // The rest would make some letters more likely than others.
+            if byte < 240u8 && code.len() < 8 { let at = (byte % 30u8).to_u64(); code.push(CODE_LETTERS[at..at + 1]) }
+        }
+    }
+    let lock = hold_devices(home)?
+    defer (move lock).release()
+    let now = read_devices(home)?
+    now.invite = .Some(Invite { hash: hash_key(code), until_ms: now_ms + CODE_MS })
+    save_json(home.devices_path(), now)?
+    "${code[0..4]}-${code[4..8]}"
+}
+
+/// The code as it was made, whatever a person typed around it.
+priv fn clean_code(typed: str) -> str {
+    let code = ""
+    let text = std.text.ascii_upper_str(typed)
+    for i in 0..text.len() { if text.byte(i) < 128u8 && CODE_LETTERS.contains(text[i..i + 1]) { code.push(text[i..i + 1]) } }
+    code
+}
+
+/// Lets a device in for its code. The key is only ever said here.
+pub fn admit_device(home: Home, code: str, name: str, now_ms: i64) -> (Device, str) needs { std.sys.Fs, std.sys.Random } fails { Refused, std.sys.IoError, std.os.Errno } {
+    let given = hash_key(clean_code(code))
+    let key = std.text.to_hex(std.sys.Random.bytes(32)?)
+    let called = one_line(plain(name), 40)
+    let device = Device { id: std.text.to_hex(std.sys.Random.bytes(6)?), name: if called.is_empty() { "A browser" } else { called }, hash: hash_key(key), since_ms: now_ms, seen_ms: now_ms }
+    let lock = hold_devices(home)?
+    defer (move lock).release()
+    let now = read_devices(home)?
+    let why = "This code does not work any more. Make a new one"
+    let invite = now.invite ?? Invite { hash: "", until_ms: 0 }
+    if invite.until_ms >= now_ms && invite.tries < CODE_TRIES && !invite.hash.is_empty() {
+        if !std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(invite.hash)) {
+            why = "That is not the code"
+            now.invite = .Some(Invite { tries: invite.tries + 1, ..invite })
+        } else if now.all.len() >= MOST_DEVICES { why = "There are $MOST_DEVICES devices already. Remove one first" }
+        else { why = ""; now.invite = .None; now.all.push(device.clone()) }
+    } else { now.invite = .None }
+    save_json(home.devices_path(), now)?
+    if !why.is_empty() { fail Refused { why } }
+    (device, key)
+}
+
+/// The device that this key belongs to.
+pub fn device_with(home: Home, key: str, now_ms: i64) -> Option<Device> needs { std.sys.Fs } {
+    if key.len() < 32 { return .None }
+    let given = hash_key(key)
+    let found: Option<Device> = .None
+    let now = read_devices(home) catch { std.sys.IoError { .. } => return .None }
+    for one in now.all { if std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(one.hash)) { found = .Some(one.clone()) } }
+    if found is .Some(one) && now_ms - one.seen_ms > SEEN_MS {
+        note_seen(home, one.id, now_ms) catch { std.sys.IoError { .. } => {} }
+    }
+    found
+}
+
+priv fn note_seen(home: Home, id: str, now_ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock = hold_devices(home)?
+    defer (move lock).release()
+    let now = read_devices(home)?
+    for i in 0..now.all.len() { if now.all[i].id == id { now.all[i].seen_ms = now_ms } }
+    save_json(home.devices_path(), now)?
+}
+
+/// Takes the key from one device, or from all of them for "".
+pub fn drop_device(home: Home, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock = hold_devices(home)?
+    defer (move lock).release()
+    // Whatever is in the file, nobody has a key afterwards.
+    let now = if id.is_empty() { Devices {} } else { read_devices(home)? }
+    now.all = [one.clone() for one in now.all if one.id != id]
+    save_json(home.devices_path(), now)?
+}
