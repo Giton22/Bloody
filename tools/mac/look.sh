@@ -23,6 +23,8 @@ swiftc -O tools/mac/click.swift -o "$TRY/click"
 "$TRY/click" 100 236; press 'keystroke "tour"'; press 'key code 36'; shot asks 6
 press 'keystroke "b" using command down'; shot aside 2; press 'keystroke "b" using command down'
 press 'keystroke "," using command down'; shot settings 2
+press 'key code 53'; press 'keystroke "n" using command down'; press 'keystroke "use: open_page {\\"address\\":\\"https://example.com\\"}"'; press 'key code 36'; shot page 8
+press 'key code 36 using command down'; shot opened 12
 pkill -x Bloody; sleep 2; mkdir -p "$TRY/empty" "$TRY/work"
 start "$TRY/empty" "$TRY/work"; shot first 8
 pgrep -x Bloody >/dev/null && echo "It runs" || { echo "It does not run"; cat "$OUT/app.txt"; ls ~/Library/Logs/DiagnosticReports; cp ~/Library/Logs/DiagnosticReports/Bloody* "$OUT/" 2>/dev/null; FAILED=1; }
