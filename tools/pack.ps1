@@ -1,4 +1,4 @@
-# Makes a folder to use or to give away on Windows: Bloody.exe with its icon and its name, and the web folder.
+# Makes a folder to use or to give away on Windows: Bloody.exe with its icon and its name, and the web client in the folder client.
 #   pwsh tools/pack.ps1 [FOLDER]     from dist/bloody-desktop.exe, into dist/Bloody by default
 param([string]$To)
 $ErrorActionPreference = 'Stop'
@@ -48,7 +48,7 @@ Move-Item -Force $fresh (Join-Path $To 'Bloody.exe')
 # Only what changed, because Windows locks the typefaces of a Bloody that runs.
 $web = Join-Path $repo 'web'
 foreach ($file in Get-ChildItem -Recurse -File $web) {
-  $there = Join-Path $To "web/$([IO.Path]::GetRelativePath($web, $file.FullName))"
+  $there = Join-Path $To "client/$([IO.Path]::GetRelativePath($web, $file.FullName))"
   if ((Test-Path $there) -and (Get-FileHash $there).Hash -eq (Get-FileHash $file.FullName).Hash) { continue }
   [void](New-Item -ItemType Directory -Force (Split-Path $there)); Copy-Item -Force $file.FullName $there
 }

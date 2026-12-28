@@ -66,7 +66,7 @@ blood build bloody.gateway.main -o dist/bloody-gateway.exe
 blood build bloody.cli.main -o dist/bloody.exe
 ```
 
-The window and the gateway need the `web` folder, which has the typefaces and the web client. They look for it next to the program, one folder above it, and in `BLOODY_WEB`.
+The window and the gateway need the `web` folder, which has the typefaces and the web client. They look for it next to the program (a packed Bloody has it as `client`), one folder above it, and in `BLOODY_WEB`. The client is read once at the start: after a change in `web`, start the gateway again.
 On Windows, `pwsh tools/pack.ps1` then makes `dist/Bloody`, a folder with `Bloody.exe` that you can put anywhere and start with a click.
 Leave out `.exe` on macOS and Linux. The requests to a model go through `curl`, which has to be on your `PATH`.
 
