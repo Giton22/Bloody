@@ -9,6 +9,8 @@ export const CHOICE = { away: ["Always", "Without a question, also while you are
 /** How many tools a card shows before somebody asks for the rest. */
 const FIRST = 7;
 
+/** Brings the card into view that somebody came here for. */
+const found = (server) => (node, fresh) => { const at = S.sought; if (at?.text === server.name && at.at === location.hash && (fresh || !at.seen)) { at.seen = true; requestAnimationFrame(() => node.scrollIntoView({ block: "nearest" })); } };
 const page = () => (S.reach ??= { paste: "", problem: "", busy: "", whose: "", values: {}, whole: new Set(), seen: new Set() });
 export const servers = () => S.home?.servers ?? [];
 /** What the person chose for one bot, or "" if it does what every bot does. */
@@ -136,7 +138,7 @@ function service(server) {
   // A sign-in takes the place of a token that does not count.
   const values = server.env.filter((one) => !(wants && one.name === "Authorization")), asks = wants && server.problem === "It asks you to sign in";
   const note = waits ? "Waits for you in the browser" : looks ? "Looking at it" : server.problem || `Switched off${server.tools.length ? ` · ${server.tools.length === 1 ? "1 tool" : `${server.tools.length} tools`}` : ""}`;
-  return h("section.card.reach.server", { key: server.id, "aria-label": server.name },
+  return h("section.card.reach.server", { key: server.id, "aria-label": server.name, ref: found(server) },
     h("div.setting.place", {}, icon("globe", 18), h("div.about", {}, h("b", {}, server.name), h("span", { class: server.problem && !waits && !looks && !asks ? "plain" : "" }, note)), !waits && button({ class: "small", onclick: () => remove(server) }, S.sure === `server-${server.id}` ? "Really?" : "Remove"),
       !waits && !looks && (wants ? small("Sign in", () => signIn(server), true) : server.problem && !empty && !values.length ? small("Try again", () => tend({ what: "look", id: server.id }), true) : button({ class: "small main", disabled: empty, onclick: () => switchOn(server) }, "Switch on"))),
     h("div.runs", {}, h("p", {}, "This is a service on the web"), h("pre", {}, server.line), !waits && values.length > 0 && h("div.values", {}, values.map((one) => value(server, one))),
@@ -151,7 +153,7 @@ const origin = (server) => (server.plugin ? ` · from the plugin ${server.plugin
 /** What starts, and what it gets. Nothing of it has run before. */
 function resting(server) {
   const at = page(), waits = server.env.some((one) => !one.ready && !(at.values[`${server.id} ${one.name}`] ?? "").trim());
-  return h("section.card.reach.server", { key: server.id, "aria-label": server.name },
+  return h("section.card.reach.server", { key: server.id, "aria-label": server.name, ref: found(server) },
     h("div.setting.place", {}, icon("link", 18), h("div.about", {}, h("b", {}, server.name), h("span", { class: server.problem ? "plain" : "" }, server.problem || (server.rests ? "Its plugin is switched off" : `Switched off${origin(server)}`))), server.plugin ? small("Its plugin", () => goSettings("plugins")) : button({ class: "small", onclick: () => remove(server) }, S.sure === `server-${server.id}` ? "Really?" : "Remove"), !server.rests && button({ class: "small main", disabled: waits, onclick: () => switchOn(server) }, "Switch on")),
     h("div.runs", {}, h("p", {}, `This starts on ${thatPlace()}`), h("pre", {}, server.line), server.folder && h("p.where", {}, "In ", h("code", {}, server.folder)), server.env.length > 0 && h("div.values", {}, server.env.map((one) => value(server, one))),
       // Whoever switched it on before has read this.
@@ -174,7 +176,7 @@ function running(server) {
   const list = [...server.tools.filter((tool) => tool.change), ...server.tools.filter((tool) => !tool.change)], open = whole.has(server.id) || list.length <= FIRST + 1, shown = open ? list : list.slice(0, FIRST);
   const looks = server.tools.filter((tool) => tool.reads && !tool.trouble && !tool.change && choiceOf(whose, server, tool) === "ask"), mine = bot && (bot.tools ?? []).some((one) => one.server === server.id), off = bot && server.tools.every((tool) => choiceOf(whose, server, tool) === "off");
   const note = waits ? "Waits for you in the browser" : starting ? (server.host ? "Looking at it" : "Starting") : bad ? [server.problem, server.checked_ms && `It last worked ${agoWords(server.checked_ms)}`].filter(Boolean).join(". ") : `${server.tools.length === 1 ? "1 tool" : `${server.tools.length} tools`} · checked ${agoWords(server.checked_ms)}${origin(server)}`;
-  return h("section.card.reach.server", { key: server.id, "aria-label": server.name },
+  return h("section.card.reach.server", { key: server.id, "aria-label": server.name, ref: found(server) },
     h("div.setting.place", {}, icon(server.host ? "globe" : "link", 18), h("div.about", {}, h("b", {}, server.name), h("span", { class: bad ? "plain" : "", role: bad ? "alert" : undefined }, note)), button({ class: "small", onclick: () => tend({ what: "off", id: server.id }).then((done) => done && tell(`${server.name} is off`, () => tend({ what: "on", id: server.id }))) }, "Switch off"), bad && (again ? small(server.login === "wanted" ? "Sign in" : "Sign in again", () => signIn(server), true) : small("Try again", () => tend({ what: "on", id: server.id }), true))),
     signing(server), bad && again && at.token !== server.id && h("div.more-tools", {}, tokenWord(server)),
     shown.length > 0 && h("div.tool-list", {}, shown.map((tool) => toolRow(server, tool))),

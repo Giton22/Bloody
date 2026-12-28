@@ -3,7 +3,7 @@ import { ends, slide } from "/slide.js";
 import { ago, agoWords, area, bleeding, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
 import { asker } from "/far.js";
 import { eventInTalk } from "/events.js";
-import { tell, ownReply, refuse, agentOf, askAgentFolder, goOnLater, signIn, toBook, go, settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
+import { tell, ownReply, refuse, agentOf, askAgentFolder, goOnLater, signIn, toBook, go, settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goConnection, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
 import { askFirst, firsts, wantsFirst } from "/firsts.js";
@@ -475,7 +475,7 @@ function proof(turn, last) {
   return h("section.proof", { key: "proof", "aria-label": "What was checked" },
     looked.length > 0 && [h("h3", {}, turn.proven_ms ? `Checked again ${agoWords(turn.proven_ms)}` : "Checked"), looked.map(row)],
     left.length + missed.length > 0 && [h("h3", {}, "Not checked"), left.map(row), missed.map((one) => h("div.proof-row", { key: `${one.kind} ${one.id}` }, icon("dots", 15), h("p", {}, h("b", {}, one.name), h("span", {}, one.problem)),
-      one.kind === "site" && one.address ? h("a.word", { href: one.address, target: "_blank", rel: "noopener noreferrer" }, "Open it") : button({ class: "word", onclick: () => goSettings("connections") }, "Connections")))],
+      one.kind === "site" && one.address ? h("a.word", { href: one.address, target: "_blank", rel: "noopener noreferrer" }, "Open it") : button({ class: "word", onclick: () => goConnection(one.name) }, "Connections")))],
     (ask || again) && h("div.acts", {}, ask && small(turn.next_label, () => send(turn.next_ask, []), true), again && h("button.small", { type: "button", disabled: at, onclick: () => checkAgain(turn.at_ms) }, at ? "Checking" : "Check again")));
 }
 

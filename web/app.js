@@ -206,6 +206,8 @@ export const goBot = (id) => go(`/${id}`);
 export const goSession = (bot, id) => go(`/${bot}/s/${id}`);
 export const goPage = (id, part = "") => go(`/${id}/page${part ? `/${part}` : ""}`);
 export const goSettings = (tab = phone() ? "" : "models") => go(`/settings${tab ? `/${tab}` : ""}`);
+/** Opens the page where this service is. */
+export function goConnection(name) { goSettings("connections"); S.sought = { text: name, at: location.hash }; }
 /** Opens the page with that line of the memory, which stays lit until another page opens. */
 export function goMemory(hit) {
   if (hit.bot) goPage(hit.bot, phone() ? "notes" : ""); else goSettings("memory");
