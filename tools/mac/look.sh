@@ -17,8 +17,11 @@ node tools/fake-model.mjs 11999 & MODEL=$!
 node tools/fake-maker.mjs install "$TRY/programs"
 start() { open -n dist/Bloody.app --stdout "$OUT/app.txt" --stderr "$OUT/app.txt" --env BLOODY_KEYS=file --env BLOODY_BROWSER_WINDOW=none --env "BLOODY_HOME=$1" --env "PATH=$TRY/programs:$PATH" --args "$2"; }
 start "$TRY/home" "$TRY/bloody"; shot window 8
-press 'keystroke "tour"'; press 'key code 36'; shot asks 6
-press 'keystroke "k" using command down'; shot search 2; press 'key code 53'
+swiftc -O tools/mac/click.swift -o "$TRY/click"
+"$TRY/click" 194 52; shot search 2; press 'key code 53'
+"$TRY/click" 100 236 right; shot menu 2; press 'key code 53'
+"$TRY/click" 100 236; press 'keystroke "tour"'; press 'key code 36'; shot asks 6
+press 'keystroke "b" using command down'; shot aside 2; press 'keystroke "b" using command down'
 press 'keystroke "," using command down'; shot settings 2
 pkill -x Bloody; sleep 2; mkdir -p "$TRY/empty" "$TRY/work"
 start "$TRY/empty" "$TRY/work"; shot first 8
