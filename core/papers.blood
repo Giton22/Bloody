@@ -19,6 +19,12 @@ pub struct Paper {
     pub charset: str = "",
     /// Pages without text, counted from 1. They are pictures.
     pub blank: Vec<u64> = [],
+    /// Pages whose words were read from a picture, so they may have mistakes.
+    pub seen: Vec<u64> = [],
+    /// Those of the blank ones that nobody looked at yet, because there are many.
+    pub left: Vec<u64> = [],
+    /// Somebody tried to read the pages that are pictures.
+    pub looked: bool = false,
 }
 
 /// Why a document cannot be read, in a few words for the person.
@@ -55,6 +61,18 @@ priv fn kept_paper(home: Home, id: str) -> Option<Paper> needs { std.sys.Fs } {
     (try std.json.decode<Paper>(read_or_empty(paper_file(home, id)) ?? "")).ok()
 }
 
+/// Whether it has pages that are pictures, and nobody looked at them.
+fn Paper.unlooked(paper: Paper) -> bool { !paper.looked && !paper.blank.is_empty() && can_scan() }
+
+/// What a person hears about the pages of a document.
+fn Paper.about(paper: Paper) -> str {
+    let all = count_of(paper.pages.len(), "page", "pages")
+    if paper.blank.is_empty() && paper.seen.is_empty() { return all }
+    if paper.seen.is_empty() && paper.blank.len() == paper.pages.len() { return "$all, only pictures" }
+    if paper.blank.len() > paper.left.len() { return "${paper.pages.len() - paper.blank.len()} of ${paper.pages.len()} pages have text" }
+    if paper.seen.len() + paper.left.len() == paper.pages.len() { "$all, read from pictures" } else { "$all, ${paper.seen.len() + paper.left.len()} read from pictures" }
+}
+
 /// The text of a document. It is kept in the home of the bot, so a second look costs nothing, and a source
 /// can be opened when the document itself is gone.
 pub fn read_paper(home: Home, path: str, charset: str) -> Paper needs { std.sys.Fs, std.sys.Process } fails { Unread } {
@@ -64,7 +82,7 @@ pub fn read_paper(home: Home, path: str, charset: str) -> Paper needs { std.sys.
     if stat.len > PAPER_LIMIT { fail Unread { why: "Too large, over ${PAPER_LIMIT / 1000000} MB" } }
     let id = paper_id(path)
     let stamp = "${stat.len}-${stat.modified.ns}${if charset.is_empty() { "" } else { "-$charset" }}"
-    if kept_paper(home, id) is .Some(old) { if old.stamp == stamp { return old.clone() } }
+    if kept_paper(home, id) is .Some(old) { if old.stamp == stamp && !old.unlooked() { return old.clone() } }
     let bytes = std.sys.Fs.read(path) catch { _ => fail Unread { why: "Cannot be opened" } }
     let paper = Paper { id: id.clone(), path: path.replace("\\", "/"), kind, stamp }
     // The other kinds say themselves how their letters are kept.
@@ -81,7 +99,17 @@ pub fn read_paper(home: Home, path: str, charset: str) -> Paper needs { std.sys.
                 paper.pages.push(text.clone())
                 if text.is_empty() { paper.blank.push(paper.pages.len()) }
             }
-            if paper.blank.len() == paper.pages.len() { fail Unread { why: "Only pictures of pages, without text" } }
+            if can_scan() && !paper.blank.is_empty() {
+                paper.left = paper.blank.clone()
+                paper.looked = look_closer(mut paper, 1)
+                // The rest of a long one waits until somebody wants it.
+                if paper.looked { let _ = look_closer(mut paper, 1) }
+            }
+            if paper.blank.len() == paper.pages.len() && !paper.looked {
+                // What did not work now is tried again when somebody asks for this document, but not in every search.
+                let _ = try keep_paper(home, paper)
+                fail Unread { why: "Only pictures of pages, without text" }
+            }
         },
         "Mail" => paper.pages = parts_of(mail_text(bytes)),
         "Calendar" => {
@@ -147,7 +175,7 @@ pub fn check_file(home: Home, file: Attached) -> Attached needs { std.sys.Fs, st
         else if !paper_kind(file.path).is_empty() {
             let paper = read_paper(home, file.path, file.charset)?
             charset = paper.charset.clone()
-            ("ready", if !paper.paged { read_as(charset) } else if paper.blank.is_empty() { count_of(paper.pages.len(), "page", "pages") } else { "${paper.pages.len() - paper.blank.len()} of ${paper.pages.len()} pages have text" })
+            ("ready", if paper.paged { paper.about() } else { read_as(charset) })
         } else {
             let words = read_words(file.path, file.charset)?
             charset = words.charset.clone()
@@ -176,6 +204,8 @@ pub struct Source {
     pub found: bool = true,
     /// The document was changed or moved after the bot read it.
     pub old: bool = false,
+    /// The words of this page were read from a picture.
+    pub seen: bool = false,
 }
 
 /// Stands in a link to a source where a model puts its quote.
@@ -200,7 +230,7 @@ pub fn open_source(home: Home, to: str) -> Option<Source> needs { std.sys.Fs } {
     if !found { found = fold_words(std.text.join([passage.text.clone() for passage in shown], " ")).0.contains(fold_words(words).0) }
     .Some(Source {
         id: paper.id.clone(), name: if is_page(paper.id) { paper.title.clone() } else { name_of(paper.path) }, path: paper.path.clone(), page, count: paper.pages.len(), paged: paper.paged, passages: shown
-        words, found, old: !is_page(paper.id) && (stamp_of(paper.path) ?? "") != paper.stamp
+        words, found, seen: paper.seen.contains(page), old: !is_page(paper.id) && (stamp_of(paper.path) ?? "") != paper.stamp
     })
 }
 

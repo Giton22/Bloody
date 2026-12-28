@@ -34,7 +34,7 @@ priv layer Relay(branch: str): genai.Observer needs { Front } {
 }
 
 /// Looks after what the calls of one bot use, and gives it what the person says in the meantime.
-priv layer Watch(desk: Desk, config: Config): genai.Middleware needs { std.sys.Fs, std.sys.Clock, Front } {
+priv layer Watch(desk: Desk, config: Config): genai.Middleware needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front } {
     fn prepare(_step: u64, mut _history: Vec<genai.Message>, mut _options: genai.Options) fails { genai.Error } {
         mind_limits(desk.reins, desk.branch)?
         Front.on_call()
@@ -53,7 +53,7 @@ priv layer Watch(desk: Desk, config: Config): genai.Middleware needs { std.sys.F
 }
 
 /// What a person says in the middle of a turn, for the model. Keys in it are asked about like in any other message.
-priv fn told_message(desk: Desk, message: Waiting) -> genai.SteeringMessage needs { std.sys.Fs, Front } {
+priv fn told_message(desk: Desk, message: Waiting) -> genai.SteeringMessage needs { std.sys.Fs, std.sys.Process, Front } {
     let text = sift_all(desk, with_files(Entry { speaker: .User, text: message.text.clone(), files: message.files.clone() }), "your message", true)
     let left = PICTURES
     let parts = picture_parts(desk.base, message.files, mut left, desk.blind)
@@ -158,11 +158,16 @@ pub fn picture_problem(files: Vec<Attached>) -> str {
 }
 
 /// The pictures among these files for the model, as many as `left` says, and a word about each that it does not see.
-priv fn picture_parts(home: Home, files: Vec<Attached>, mut left: u64, blind: bool = false) -> Vec<genai.Part> needs { std.sys.Fs } {
+priv fn picture_parts(home: Home, files: Vec<Attached>, mut left: u64, blind: bool = false) -> Vec<genai.Part> needs { std.sys.Fs, std.sys.Process } {
     let parts: Vec<genai.Part> = []
     for file in files {
         if file.picture.is_empty() { continue }
-        if blind { parts.push(.Text { text: "[You do not see ${file.name}, because your model takes no pictures. Say so, and that the person can choose another model.]" }); continue }
+        if blind {
+            let read = read_picture(home, file.path)
+            if !read.seen.is_empty() { parts.push(.Text { text: "[You do not see ${file.name}, because your model takes no pictures. These are the words in it, $FROM_PICTURE:]\n${clip(read.pages[0], READ_LIMIT / 4)}" }); continue }
+            parts.push(.Text { text: "[You do not see ${file.name}, because your model takes no pictures. Say so, and that the person can choose another model.]" })
+            continue
+        }
         if left == 0 { parts.push(.Text { text: "[You do not see ${file.name} here, because only the latest $PICTURES pictures are shown.]" }); continue }
         let size = if (try std.sys.Fs.stat(file.path)) is .Ok(stat) { stat.len } else { 0 }
         if size > PICTURE_LIMIT { parts.push(.Text { text: "[You do not see ${file.name}, because it is larger than ${PICTURE_LIMIT / 1000000} MB. Say so if it matters.]" }); continue }
@@ -175,7 +180,7 @@ priv fn picture_parts(home: Home, files: Vec<Attached>, mut left: u64, blind: bo
 }
 
 /// Puts the pictures of the latest messages into the history, where they still exist, and says which are missing.
-priv fn add_pictures(home: Home, entries: Vec<Entry>, mut messages: Vec<genai.Message>, blind: bool = false) needs { std.sys.Fs } {
+priv fn add_pictures(home: Home, entries: Vec<Entry>, mut messages: Vec<genai.Message>, blind: bool = false) needs { std.sys.Fs, std.sys.Process } {
     let left = PICTURES
     let at = messages.len()
     let i = entries.len()
@@ -254,7 +259,7 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
     if !turn.job.is_empty() { for job in load_jobs(home)? { if job.id == turn.job && may_offer(job, turn.text) { run = .Some(job.clone()) } } }
     let tries = trial_of(whole)
     let desk = Desk {
-        home: home.clone(), workspace: turn.workspace.clone(), mode: if tries.is_empty() { config.approvals.clone() } else { "auto" }, trial: if tries.is_empty() { "" } else { "${trials_dir(home)}/$tries" }, bin: if tries.is_empty() { "" } else { "${trials_dir(home)}/$tries/.bin" }, given, hub: hub_for(home, bot), post: postman_for(home, bot), linked: linked_for(home, bot), browser: browser_for(bot), forgets: bot.forgets || terms_of(whole).brief, no_web: bot.no_web, blind: Front.blind(config.choice(), config.model), finder: finder_for(home, config), goal: goal is .Some(open) && open.state == "open", job: if run is .Some(job) { job.id.clone() } else { "" }
+        home: home.clone(), workspace: turn.workspace.clone(), mode: if tries.is_empty() { config.approvals.clone() } else { "auto" }, trial: if tries.is_empty() { "" } else { "${trials_dir(home)}/$tries" }, bin: if tries.is_empty() { "" } else { "${trials_dir(home)}/$tries/.bin" }, given, hub: hub_for(home, bot), post: postman_for(home, bot), linked: linked_for(home, bot), browser: browser_for(bot), forgets: bot.forgets || terms_of(whole).brief, no_web: bot.no_web, blind: Front.blind(config.choice(), config.model), sees: Front.sees(config.choice(), config.model), finder: finder_for(home, config), goal: goal is .Some(open) && open.state == "open", job: if run is .Some(job) { job.id.clone() } else { "" }
         session: turn.session.clone(), base: home.clone(), turn: asked.at_ms
         to: leaves_for(config), secrets: own_keys(home, config), alone: turn.by_itself, terms: terms_of(whole), reins: reins_of(home, config)
         named: std.text.ascii_lower_str("${soul_text(home)?} ${std.text.join([entry.text.clone() for entry in whole if entry.speaker is .User], " ")}")
@@ -274,6 +279,8 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
     let others = [other.clone() for other in list_bots(home) if other.id != bot.id]
     let system = sift_all(desk, "${system_prompt(home, bot, turn.workspace, local_now(), others, desk.terms)?}${goal_words(goal, asked.at_ms, zone_ms())}${more_tools(home, desk.linked)}${trial_words(tries)}", "your notes and instructions", false)
     if Front.cancelled("") { fail .Cancelled }
+    // A turn that ends in between leaves no pages behind.
+    defer drop_drawn(desk.base, Front.to_show(desk.branch))
     let run = provide { DeskTools(desk), Watch(desk.clone(), config.clone()) } { genai.stream_agent(model, history, agent_options(home, config, turn.session, system, true, desk))? }
     check_run(run)?
     append_entries(home, turn.session, from_messages(run.history, history.len(), std.sys.Clock.wall().ns / 1000000, Front.all_told()))?
@@ -335,12 +342,13 @@ priv fn help_once(home: Home, desk: Desk, id: str, errand: Errand) -> str
         let model = config.model(own) catch { e => fail CallFailed { why: e.explain() } }
         let system = "${system_prompt(own, bot, desk.workspace, local_now(), [], desk.terms)?}\n\nAnother bot asks you for help with a task for the person. It gets your last message, so put the whole result in there.${more_tools(own, linked_for(own, bot))}"
         let inner = Desk {
-            home: own, workspace: desk.workspace.clone(), mode: if desk.trial.is_empty() { stricter(desk.mode, config.approvals) } else { "auto" }, given: desk.given.clone(), hub: hub_for(own, bot), post: postman_for(own, bot), linked: linked_for(own, bot), browser: browser_for(bot), forgets: bot.forgets || desk.terms.brief, no_web: bot.no_web, blind: Front.blind(config.choice(), config.model), finder: finder_for(own, config)
+            home: own, workspace: desk.workspace.clone(), mode: if desk.trial.is_empty() { stricter(desk.mode, config.approvals) } else { "auto" }, given: desk.given.clone(), hub: hub_for(own, bot), post: postman_for(own, bot), linked: linked_for(own, bot), browser: browser_for(bot), forgets: bot.forgets || desk.terms.brief, no_web: bot.no_web, blind: Front.blind(config.choice(), config.model), sees: Front.sees(config.choice(), config.model), finder: finder_for(own, config)
             session: desk.session.clone(), base: desk.base.clone(), turn: desk.turn, branch: id.clone(), helper: bot.id.clone(), trial: desk.trial.clone(), bin: desk.bin.clone()
             to: leaves_for(config), secrets: own_keys(own, config), alone: desk.alone, terms: desk.terms.clone(), reins: desk.reins.clone(), named: desk.named.clone(), unclear: desk.unclear
         }
         let ask: Vec<genai.Message> = [genai.Message { role: .User, text: sift_all(inner, errand.task, "the task for ${bot.name}", true) }]
         let options = agent_options(home, config, desk.session, sift_all(inner, system, "your notes and instructions", false), false, inner)
+        defer drop_drawn(inner.base, Front.to_show(inner.branch))
         let run = provide { Relay(id.clone()), NoOthers } { provide { genai.StreamCurl, DeskTools(inner), Watch(inner.clone(), config.clone()) } { genai.stream_agent(model, ask, options)? } }
         check_run(run)?
         answer_in(run)

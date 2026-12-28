@@ -1,0 +1,171 @@
+/// Pages that are only pictures. Windows draws the pages of a PDF and reads the words in pictures, in a helper process
+/// of its own, so that a damaged file cannot take Bloody down. Elsewhere such pages stay what they are.
+namespace bloody
+
+/// Behind words that come from a picture, for the bot.
+priv const FROM_PICTURE: str = "read from a picture, may have mistakes"
+/// How many pages one helper reads. Ten take about two seconds.
+priv const SCANNED: u64 = 10
+/// How many pages a model gets as pictures at once.
+priv const DRAWN: u64 = 3
+/// A drawing that nobody picked up in this time goes.
+priv const DRAWN_NS: i64 = 86400000000000
+
+/// What the helper found on one page: the words, or the page as a JPEG.
+priv struct Scanned { page: u64, words: str = "", drawn: Vec<u8> = [] }
+
+/// Whether this computer can look at pages.
+fn can_scan() -> bool { std.os.target() is .Windows }
+
+/// `$file` and `$pages` come before it. No pages mean that the file is a picture itself. It uses only what is a part of
+/// the language, because the modules of a newer PowerShell do not load in this one. It ends by itself when a file takes
+/// too long or too much memory, and what it said until then counts.
+priv const SCAN: str = r#"$ErrorActionPreference = 'Stop'
+$out = [IO.StreamWriter]::new([Console]::OpenStandardOutput(), [Text.ASCIIEncoding]::new()); $out.AutoFlush = $true
+$self = [Diagnostics.Process]::GetCurrentProcess(); $clock = [Diagnostics.Stopwatch]::StartNew()
+function Watch { $self.Refresh(); if ($clock.Elapsed.TotalSeconds -gt 25) { throw 'late' }; if ($self.PrivateMemorySize64 -gt 1500MB) { throw 'large' } }
+try {
+  $null = [Reflection.Assembly]::LoadWithPartialName('System.Runtime.WindowsRuntime')
+  $null = [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType = WindowsRuntime]
+  $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+  $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
+  $null = [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+  $all = @(foreach ($one in [System.WindowsRuntimeSystemExtensions].GetMethods()) { if ($one.Name -eq 'AsTask' -and $one.GetParameters().Count -eq 1) { $one } })
+  foreach ($one in $all) { if ($one.IsGenericMethod) { if ($one.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1') { $get = $one } } else { $do = $one } }
+  function Hold($task) { while (!$task.Wait(100)) { Watch } }
+  function Ask($wish, $type) { $task = $get.MakeGenericMethod($type).Invoke($null, @($wish)); Hold $task; $task.Result }
+  function Open-Picture($stream) { Ask ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder]) }
+  function Fit($wide, $high, $most) { $k = [Math]::Min(1.0, $most / [Math]::Max($wide, $high)); [Math]::Max(1, [int]($wide * $k)); [Math]::Max(1, [int]($high * $k)) }
+  $engine = $null; if (!$draw) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }
+  $most = [Math]::Min(2400, [Windows.Media.Ocr.OcrEngine]::MaxImageDimension)
+  # Lines in their order, and an empty one where the gap is larger than a line. A few words to the right of a line belong
+  # to it, such as an amount. Longer ones are another column.
+  function Read-Words($picture, $size) {
+    if (!$engine) { return '' }
+    $turn = [Windows.Graphics.Imaging.BitmapTransform]::new(); $turn.ScaledWidth = $size[0]; $turn.ScaledHeight = $size[1]
+    $bits = Ask ($picture.GetSoftwareBitmapAsync([Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8, [Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied, $turn, [Windows.Graphics.Imaging.ExifOrientationMode]::RespectExifOrientation, [Windows.Graphics.Imaging.ColorManagementMode]::DoNotColorManage)) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $read = Ask ($engine.RecognizeAsync($bits)) ([Windows.Media.Ocr.OcrResult]); $bits.Dispose(); $end = -1; $text = [Text.StringBuilder]::new()
+    $rows = @(foreach ($line in $read.Lines) {
+      $words = @($line.Words); $first = $words[0].BoundingRect; $last = $words[-1].BoundingRect
+      @{ text = $line.Text; count = $words.Count; left = $first.X; right = $last.X + $last.Width; top = $first.Y; high = $first.Height; more = [Collections.Generic.SortedDictionary[double, string]]::new(); used = $false }
+    })
+    foreach ($row in $rows) {
+      if ($row.count -gt 4) { continue }
+      $near = $null
+      foreach ($one in $rows) { if ($one -ne $row -and $one.right -le $row.left -and [Math]::Abs($one.top + $one.high / 2 - $row.top - $row.high / 2) -lt $row.high * 0.6 -and (!$near -or $one.left -lt $near.left)) { $near = $one } }
+      if ($near) { $row.used = $true; $near.more[$row.left] = $row.text }
+    }
+    foreach ($row in $rows) {
+      if ($row.used) { continue }
+      if ($end -ge 0 -and $row.top - $end -gt $row.high * 1.6) { [void]$text.Append("`n") }
+      [void]$text.Append($row.text + $(foreach ($part in $row.more.Values) { '   ' + $part }) + "`n"); $end = $row.top + $row.high
+    }
+    [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($text.ToString().Trim()))
+  }
+  $source = [IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream([IO.File]::Open($file, 'Open', 'Read', 'ReadWrite, Delete'))
+  if (!$pages.Count) {
+    $picture = Open-Picture $source
+    $out.WriteLine('page 1 ' + (Read-Words $picture (Fit $picture.PixelWidth $picture.PixelHeight $most)))
+  } else {
+    $paper = Ask ([Windows.Data.Pdf.PdfDocument]::LoadFromStreamAsync($source)) ([Windows.Data.Pdf.PdfDocument])
+    foreach ($n in $pages) {
+      Watch
+      $page = $paper.GetPage($n - 1); $size = Fit ($page.Size.Width * 100) ($page.Size.Height * 100) 2000
+      $how = [Windows.Data.Pdf.PdfPageRenderOptions]::new(); $how.DestinationWidth = $size[0]; $how.DestinationHeight = $size[1]
+      if ($draw) { $how.BitmapEncoderId = [Windows.Graphics.Imaging.BitmapEncoder]::JpegEncoderId }
+      $stream = [Windows.Storage.Streams.InMemoryRandomAccessStream]::new(); Hold $do.Invoke($null, @($page.RenderToStreamAsync($stream, $how))); $page.Dispose(); $stream.Seek(0)
+      if ($draw) {
+        $held = [IO.MemoryStream]::new(); [IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($stream).CopyTo($held)
+        $out.WriteLine("drawn $n " + [Convert]::ToBase64String($held.ToArray()))
+      } else { $out.WriteLine("page $n " + (Read-Words (Open-Picture $stream) $size)) }
+      $stream.Dispose()
+    }
+  }
+} catch { $out.WriteLine('failed') }
+"#
+
+/// Asks the helper about some pages of a PDF, or about a picture without `pages`. It gives back what it got done.
+priv fn scan(path: str, pages: Vec<u64>, draw: bool) -> Vec<Scanned> needs { std.sys.Process } {
+    if !can_scan() { return [] }
+    // In these letters no name can be read as an order, whatever is in it.
+    let name = std.enc.base64_str(std.bytes.of_str(path.replace("/", "\\")), .Standard)
+    let command = std.sys.command("powershell.exe")
+    command.args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "$$file = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$name'))\n$$pages = @(${std.text.join(["$page" for page in pages], ", ")})\n$$draw = $$${draw}\n$SCAN"]
+    command.timeout_ns = 40000000000
+    let out = std.sys.Process.run_status(command) catch { std.sys.IoError { .. } => return [] }
+    scanned_in(out.stdout)
+}
+
+priv fn scanned_in(said: str) -> Vec<Scanned> {
+    let found: Vec<Scanned> = []
+    for line in said.replace("\r", "").split("\n") {
+        let parts = line.split(" ")
+        if parts.len() != 3 { continue }
+        let page = std.num.parse_u64(parts[1]) ?? 0
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(parts[2]), .Standard) catch { _ => continue }
+        if parts[0] == "page" { found.push(Scanned { page, words: plain(std.text.from_utf8_lossy(bytes)).trim() }) }
+        if parts[0] == "drawn" && !bytes.is_empty() { found.push(Scanned { page, drawn: bytes }) }
+    }
+    found
+}
+
+/// Reads the words on the next pages that nobody looked at yet, from `first` on. False if that did not work.
+priv fn look_closer(mut paper: Paper, first: u64) -> bool needs { std.sys.Process } {
+    let next = [page for page in paper.left if page >= first].slice(0, std.num.min([page for page in paper.left if page >= first].len(), SCANNED))
+    if next.is_empty() { return false }
+    let found = [one.clone() for one in scan(paper.path, next, false) if next.contains(one.page)]
+    for one in found {
+        if one.words.is_empty() { continue }
+        paper.pages[one.page - 1] = one.words.clone()
+        paper.seen.push(one.page)
+    }
+    // One that stopped the helper is not tried again, or the others would never get their turn.
+    let done = [one.page for one in found]
+    for page in next { if !done.contains(page) { done.push(page); break } }
+    paper.left = [page for page in paper.left if !done.contains(page)]
+    paper.blank = [page for page in paper.blank if !paper.seen.contains(page)]
+    !found.is_empty()
+}
+
+/// Looks at the pages from `page` on, if nobody did yet, and keeps what it finds.
+priv fn read_on(home: Home, mut paper: Paper, page: u64) needs { std.sys.Fs, std.sys.Process } {
+    if !paper.left.contains(page) { return }
+    let _ = look_closer(mut paper, page)
+    try { keep_paper(home, paper)? } catch { std.sys.IoError { .. } => {} }
+}
+
+/// The words in a picture, kept like a document. It has no words if there are none, or if nobody can look.
+priv fn read_picture(home: Home, path: str) -> Paper needs { std.sys.Fs, std.sys.Process } {
+    let paper = Paper { id: paper_id(path), path: path.replace("\\", "/"), kind: "Picture", pages: [""], blank: [1], looked: true }
+    paper.stamp = stamp_of(path) catch { _ => return paper }
+    if kept_paper(home, paper.id) is .Some(old) { if old.stamp == paper.stamp { return old.clone() } }
+    let found = scan(path, [], false)
+    if found.is_empty() { return paper }
+    if !found[0].words.is_empty() { paper.pages = [found[0].words.clone()]; paper.seen = [1]; paper.blank = [] }
+    try { keep_paper(home, paper)? } catch { std.sys.IoError { .. } => {} }
+    paper
+}
+
+/// Puts pages where the next message for the model takes them from, and says how many.
+priv fn draw_pages(desk: Desk, home: Home, paper: Paper, pages: Vec<u64>) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front } {
+    if pages.is_empty() { return 0 }
+    let folder = home.drawn_dir()
+    let now = std.sys.Clock.wall().ns
+    let files: Vec<Attached> = []
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        for entry in std.sys.Fs.list(folder)? { if now - std.sys.Fs.stat("$folder/${entry.name}")?.modified.ns > DRAWN_NS { std.sys.Fs.remove("$folder/${entry.name}")? } }
+        for one in scan(paper.path, pages, true) {
+            let path = "$folder/${paper.id}-$now-${one.page}.jpg"
+            std.sys.Fs.write(path, one.drawn)?
+            files.push(Attached { path, name: "${title_of(paper.path)} · p. ${one.page}", picture: "image/jpeg" })
+        }
+    } catch { std.sys.IoError { .. } => {} }
+    if !files.is_empty() { Front.show(desk.branch, files) }
+    files.len()
+}
+
+/// A page is drawn for one look, and nothing of it stays.
+priv fn drop_drawn(home: Home, files: Vec<Attached>) needs { std.sys.Fs } {
+    for file in files { if file.path.starts_with("${home.drawn_dir()}/") { let _ = try std.sys.Fs.remove(file.path) } }
+}

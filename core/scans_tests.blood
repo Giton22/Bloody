@@ -1,0 +1,86 @@
+namespace bloody
+
+/// A computer whose helper finds the same words on every page, and nothing on those in `empty`. It stops at `bad`.
+priv layer Reader(words: str, empty: Vec<u64>, bad: u64): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let script = cmd.args[cmd.args.len() - 1]
+        let from = (script.find("$$pages = @(") ?? 0) + 11
+        let list = script[from..script.find_from(")", from) ?? from].clone()
+        let pages: Vec<u64> = if list.is_empty() { [1] } else { [std.num.parse_u64(part) ?? 0 for part in list.split(", ")] }
+        let said = ""
+        for page in pages {
+            if page == bad { said.push("failed\r\n"); break }
+            let what = if script.contains("$$draw = $$true") { "drawn" } else { "page" }
+            said.push("$what $page ${std.enc.base64_str(std.bytes.of_str(if what == "page" && empty.contains(page) { "" } else { "$words $page" }), .Standard)}\r\n")
+        }
+        std.sys.Output { status: .Code(0), stdout: said, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+priv fn scanned(count: u64) -> Vec<u8> { let pages: Vec<Vec<str>> = []; for _ in 0..count { pages.push([]) }; sample_pdf(pages) }
+
+priv fn way_of(value: std.json.Value) -> str { (value.get("way") ?? .Null).as_str() ?? "" }
+
+test "the words on scanned pages can be read, found and pointed to, and say where they come from" {
+    if !can_scan() { return }
+    provide { std.sys.MemFs, std.sys.Dns.Memory, Reader("The deposit is 500", [], 0), std.sys.Clock.Fixed, Watching, NoOthers } {
+        let home = test_home()
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.write("/work/Lease [1].pdf", scanned(3))?
+        std.sys.Fs.write("/work/Mixed.pdf", sample_pdf([["Typed words."], [], ["More of them."]]))?
+        assert check_file(home, Attached { path: "/work/Lease [1].pdf", name: "a" }).about == "3 pages, read from pictures"
+        assert check_file(home, Attached { path: "/work/Mixed.pdf", name: "b" }).about == "3 pages, 1 read from pictures"
+        let desk = Desk { home: home.clone(), workspace: "/work", session: "s-1", base: home.clone() }
+        let text = at_place(desk, "read_document", r#"{"path":"Mixed.pdf"}"#)
+        assert text.contains("[Page 1 of 3]") && text.contains("[Page 2 of 3, read from a picture, may have mistakes]") && text.contains("The deposit is 500 2") && text.contains("look: true")
+        assert at_place(desk, "search_notes", r#"{"query":"deposit"}"#).contains("Page 2, read from a picture, may have mistakes]")
+        let id = paper_id("/work/Mixed.pdf")
+        let .Some(source) = open_source(home, "$id#2#deposit is") else { assert false; return }
+        assert source.found && source.seen && !(open_source(home, "$id#1#Typed") ?? source.clone()).seen
+        // A line below an answer says it, too, and does not call something wrong that Windows only could not read.
+        let looks = [look_into(home, Check { kind: "text", path: "/work/Mixed.pdf", text: words.clone() }) for words in ["deposit is", "Typed words", "Kaution"]]
+        assert looks[0].text.ends_with("read from a picture") && looks[1].text == "Mixed.pdf says “Typed words”" && looks[2].state == "open" && next_ask(looks).0.is_empty()
+    }
+}
+
+test "a long scan is read a part at a time, and one bad page does not hide the others" {
+    if !can_scan() { return }
+    provide { std.sys.MemFs, Reader("Words", [3], 25) } {
+        let home = test_home()
+        std.sys.Fs.write("/long.pdf", scanned(34))?
+        let paper = read_paper(home, "/long.pdf", "")?
+        assert paper.seen.len() == 19 && paper.left.len() == 14 && paper.blank.contains(3)
+        for from in [21u64, 26] { read_on(home, mut paper, from) }
+        assert paper.left.is_empty() && paper.blank == [3, 25] && paper.pages[33] == "Words 34" && read_paper(home, "/long.pdf", "")? == paper
+    }
+}
+
+test "pages go as pictures only to a model that sees them, a few at a time, and nothing of them stays" {
+    if !can_scan() { return }
+    provide { std.sys.MemFs, std.sys.Dns.Memory, Reader("Words", [2], 0), std.sys.Clock.Fixed, NoOthers, Board.Memory } { provide { BoardFront(test_home(), "s-1") } {
+        let home = test_home()
+        fill([("/work/b.png", "x")])?
+        std.sys.Fs.write("/work/a.pdf", scanned(5))?
+        assert Board.begin("bloody", "s-1", 1)
+        let desk = Desk { home: home.clone(), base: home.clone(), workspace: "/work", session: "s-1", mode: "auto", sees: true }
+        let read = genai.ToolCall { id: "c", name: "read_document", arguments: r#"{"path":"a.pdf"}"# }
+        let got = run_tool(desk, read)?
+        assert way_of(got) == "sent 3 pages as pictures" && ((got.get("next_page") ?? .Null).as_u64() ?? 0) == 4
+        assert std.sys.Fs.list(home.drawn_dir())?.len() == 3
+        let .Some(sight) = sight_message(desk) else { assert false; return }
+        assert (sight.message ?? .Null).encode().contains("a · p. 3") && std.sys.Fs.list(home.drawn_dir())?.is_empty()
+        // Without it, the words have to do.
+        let blind = Desk { sees: false, blind: true, ..desk.clone() }
+        assert way_of(run_tool(blind, read)?) == "from pictures" && sight_message(blind) is .None
+        let seen = run_tool(blind, genai.ToolCall { id: "d", name: SEE.clone(), arguments: r#"{"paths":["b.png"]}"# })?.encode()
+        assert seen.contains("b.png, read from a picture") && seen.contains("Words 1") && sight_message(blind) is .None
+        let left = PICTURES
+        let parts = picture_parts(home, [Attached { path: "/work/b.png", name: "b.png", picture: "image/png" }], mut left, true)
+        match parts[0] { .Text { text } => assert text.contains("takes no pictures") && text.ends_with("Words 1"), _ => assert false }
+    } }
+}

@@ -338,7 +338,7 @@ function sourceDialog() {
   if (!d) return undefined;
   const shut = () => { S.source = undefined; render(); }, quote = d.words.trim();
   const page = /^https?:/.test(d.path);
-  const note = d.old ? "The file changed or moved since the bot read it. This is what the bot read." : !d.found ? `The bot quotes “${quote}”, which is not word for word on this ${d.paged ? "page" : "part"}.` : "";
+  const note = d.old ? "The file changed or moved since the bot read it. This is what the bot read." : !d.found ? `The bot quotes “${quote}”, which is not word for word on this ${d.paged ? "page" : "part"}.${d.seen ? " It was read from a picture, so there may be mistakes." : ""}` : d.seen ? "Read from a picture, so there may be mistakes" : "";
   return h("div.over-all.top", { key: "source" }, h("div.veil.dim", { onclick: shut }), h("div.dialog.source-page", { role: "dialog", "aria-label": d.name },
     h("header", {}, icon(page ? "globe" : "file", 16), h("h2.cut", { title: d.path }, d.name), h("span.grow"), page && h("a.word", { href: d.path, target: "_blank", rel: "noopener noreferrer" }, "Open the page"), iconButton("x", "Close", shut)),
     note && h("p.note", {}, note),

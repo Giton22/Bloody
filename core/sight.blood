@@ -16,8 +16,7 @@ priv fn see_tool() -> genai.Tool {
     }
 }
 
-priv fn look_at_pictures(desk: Desk, input: SeeInput) -> std.json.Value needs { std.sys.Fs, Front } fails { Refused } {
-    if desk.blind { fail Refused { why: "Your model cannot see pictures. Tell the person, so that they can choose another one." } }
+priv fn look_at_pictures(desk: Desk, input: SeeInput) -> std.json.Value needs { std.sys.Fs, std.sys.Process, Front } fails { Refused } {
     if input.paths.is_empty() || input.paths.len() > PICTURES { fail Refused { why: "Name 1 to $PICTURES pictures." } }
     let files: Vec<Attached> = []
     for path in input.paths {
@@ -28,6 +27,16 @@ priv fn look_at_pictures(desk: Desk, input: SeeInput) -> std.json.Value needs { 
         if stat.len > PICTURE_LIMIT { fail Refused { why: "$path is larger than ${PICTURE_LIMIT / 1000000} MB." } }
         files.push(Attached { path: full, name: name_of(path), picture: kind })
     }
+    if desk.blind {
+        let home = if desk.base.root.is_empty() { desk.home.clone() } else { desk.base.clone() }
+        let read = [paper.clone() for paper in [read_picture(home, file.path) for file in files] if !paper.seen.is_empty()]
+        if read.is_empty() { fail Refused { why: "Your model cannot see pictures${if can_scan() { ", and no words were found in ${if files.len() == 1 { "this one" } else { "these" }}" } else { "" }}. Tell the person, so that they can choose another one." } }
+        let out = std.json.object()
+        out.push("text", text_value(std.text.join(["[${name_of(paper.path)}, $FROM_PICTURE]\n${sift_clip(desk, paper.pages[0], READ_LIMIT / 4, name_of(paper.path))}\nLink to it: [${title_of(paper.path)}](source:${paper.id}#1 \"$HERE\")" for paper in read], "\n\n")))
+        out.push("note", text_value("Your model cannot see pictures, so these are only the words that Windows found in them.${if read.len() < files.len() { " In ${count_of(files.len() - read.len(), "picture", "pictures")} it found none." } else { "" }} Say so if it matters."))
+        out.push("way", text_value("read the words in ${if files.len() == 1 { "it" } else { "them" }}"))
+        return out.finish()
+    }
     Front.show(desk.branch, files)
     let out = std.json.object()
     out.push("ok", .Bool(true))
@@ -36,15 +45,17 @@ priv fn look_at_pictures(desk: Desk, input: SeeInput) -> std.json.Value needs { 
 }
 
 /// The message that brings the pictures, or `.None` if the bot asked for none.
-priv fn sight_message(desk: Desk) -> Option<genai.SteeringMessage> needs { std.sys.Fs, std.sys.Clock, Front } {
+priv fn sight_message(desk: Desk) -> Option<genai.SteeringMessage> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front } {
     let files = Front.to_show(desk.branch)
     if files.is_empty() { return .None }
+    let home = if desk.base.root.is_empty() { desk.home.clone() } else { desk.base.clone() }
     let parts: Vec<genai.Part> = [.Text { text: SEEN_HERE.clone() }]
     for file in files {
         parts.push(.Text { text: file.name.clone() })
         let left: u64 = 1
-        for part in picture_parts(if desk.base.root.is_empty() { desk.home.clone() } else { desk.base.clone() }, [file.clone()], mut left) { parts.push(part.clone()) }
+        for part in picture_parts(home, [file.clone()], mut left) { parts.push(part.clone()) }
     }
+    drop_drawn(home, files)
     .Some(genai.SteeringMessage { id: "see-${desk.branch}-${std.sys.Clock.wall().ns}", text: SEEN_HERE.clone(), message: .Some(message_of(parts)) })
 }
 

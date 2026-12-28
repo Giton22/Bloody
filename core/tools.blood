@@ -119,6 +119,7 @@ pub shareable service Front {
     fn to_show(_branch: str) -> Vec<Attached> { [] }
     /// Whether this model is known to see no pictures.
     fn blind(_choice: Choice, _model: str) -> bool { false }
+    fn sees(_choice: Choice, _model: str) -> bool { false }
     /// What the bot heard since the turn began, in that order.
     fn all_told() -> Vec<Waiting> { [] }
     /// What the person said about a key on its way to a provider, if somebody asked. An earlier "no" does not count for `fresh`.
@@ -175,6 +176,8 @@ pub struct Desk {
     pub job: str = "",
     /// Its model sees no pictures.
     pub blind: bool = false,
+    /// It is known to see them.
+    pub sees: bool = false,
     /// It has no search and reads no pages.
     pub no_web: bool = false,
     pub finder: Finder = Finder {},
@@ -217,7 +220,7 @@ priv struct ListInput { path: str = ".", deep: bool = false }
 @derive(std.Json)
 priv struct ReadInput { path: str, offset: u64 = 0, charset: str = "" }
 @derive(std.Json)
-priv struct PaperInput { path: str, page: u64 = 1, charset: str = "" }
+priv struct PaperInput { path: str, page: u64 = 1, charset: str = "", look: bool = false }
 @derive(std.Json)
 priv struct FindInput { text: str, path: str = "." }
 @derive(std.Json)
@@ -267,7 +270,7 @@ pub fn tool_list(others: bool, hub: Hub = Hub {}, linked: Vec<Linked> = [], brow
         },
         genai.Tool {
             name: "read_document", description: "Read a PDF, a text document, a spreadsheet, slides, a book, a saved mail, a calendar file or a table as text, from one page on. The person can check what you take from it if a link stands right behind it, as the result shows: the page, and a few exact words from it.",
-            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"page":{"type":"integer","minimum":1,"description":"The first page that you want, 1 at first"},"charset":{"type":"string","description":"Only for an old CSV table whose letters came out wrong, such as windows-1250"}},"required":["path"],"additionalProperties":false}"#,
+            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"page":{"type":"integer","minimum":1,"description":"The first page that you want, 1 at first"},"look":{"type":"boolean","description":"Also see up to 3 pages of a PDF as pictures, for drawings, forms or handwriting"},"charset":{"type":"string","description":"Only for an old CSV table whose letters came out wrong, such as windows-1250"}},"required":["path"],"additionalProperties":false}"#,
         },
         see_tool()
         genai.Tool {
@@ -662,24 +665,40 @@ priv fn read_document(desk: Desk, input: PaperInput) -> std.json.Value needs { s
     path = permit_read(desk, "read_file", path)?
     if paper_kind(path).is_empty() { fail Refused { why: "Bloody cannot open this kind of document. Use read_file for text." } }
     let paper = read_paper(if desk.base.root.is_empty() { desk.home.clone() } else { desk.base.clone() }, path, input.charset) catch { Unread { why } => fail Refused { why: "$why: $path" } }
-    show_paper(desk, paper, path, input.page)
+    show_paper(desk, paper, path, input.page, input.look)
 }
 
 /// As much of a document as a bot gets at once, from `page` on, and how to point to it.
-priv fn show_paper(desk: Desk, paper: Paper, path: str, page: u64) -> std.json.Value needs { Front } {
+priv fn show_paper(desk: Desk, read: Paper, path: str, page: u64, look: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front } {
+    let paper = read.clone()
+    let home = if desk.base.root.is_empty() { desk.home.clone() } else { desk.base.clone() }
     let first = std.num.clamp(page, 1, paper.pages.len())
+    read_on(home, mut paper, first)
+    // Pictures go only to a model that is known to see them, or that asks for them.
+    let sees = paper.kind == "PDF" && can_scan() && !desk.blind && (look || desk.sees)
+    let drawn: Vec<u64> = []
     let word = if paper.paged { "Page" } else { "Part" }
     let text = ""
     let next = first
-    while next <= paper.pages.len() && (next == first || text.len() + paper.pages[next - 1].len() < READ_LIMIT) {
+    while next <= paper.pages.len() && (next == first || (text.len() + paper.pages[next - 1].len() < READ_LIMIT && !paper.left.contains(next) && drawn.len() < DRAWN)) {
         let page = paper.pages[next - 1]
-        text.push("[$word $next of ${paper.pages.len()}]\n${if page.is_empty() { "This page is a picture without text." } else { sift_clip(desk, page, READ_LIMIT, name_of(path)) }}\n\n")
+        let scanned = paper.seen.contains(next)
+        let shown = sift_clip(desk, page, READ_LIMIT, name_of(path))
+        text.push("[$word $next of ${paper.pages.len()}${if scanned { ", $FROM_PICTURE" } else { "" }}]\n${if page.is_empty() { "This page is a picture without text." } else { shown.clone() }}\n\n")
+        // What the person keeps to themselves would stand in the picture, too.
+        if sees && shown == page && (look || scanned || paper.blank.contains(next)) { drawn.push(next) }
         next += 1
     }
     let out = std.json.object()
     out.push("text", text_value(text.trim()))
     if !paper.charset.is_empty() { out.push("charset", text_value(paper.charset)) }
     if next <= paper.pages.len() { out.push("next_page", count_value(next)) }
+    let sent = draw_pages(desk, home, paper, drawn)
+    let scans = [n for n in first..next if paper.seen.contains(n) || paper.blank.contains(n)].len()
+    if sent > 0 { out.push("note", text_value("You see ${count_of(sent, "page", "pages")} as pictures in the next message. Where they differ from the text, the picture is right.")) }
+    else if scans > 0 && can_scan() && !desk.blind { out.push("note", text_value("Pass look: true to see these pages as pictures.")) }
+    if sent > 0 { out.push("way", text_value("sent ${count_of(sent, "page", "pages")} as ${if sent == 1 { "a picture" } else { "pictures" }}")) }
+    else if scans > 0 { out.push("way", text_value(if [n for n in first..next if paper.seen.contains(n)].is_empty() { if desk.blind { "this model can’t see pictures" } else { "only pictures" } } else { "from ${if scans == 1 { "a picture" } else { "pictures" }}" })) }
     let name = title_of(path)
     out.push("link_to_a_page", text_value("[$name${if paper.paged { " · p. $first" } else { "" }}](source:${paper.id}#$first \"$HERE\")"))
     out.finish()
@@ -1045,6 +1064,7 @@ pub layer DeskTools(desk: Desk): genai.Tools needs { std.sys.Fs, std.sys.Dns, st
         if call.name == "remember" && !failed && value.get_view("known") is .None { let input = std.json.decode<NoteInput>(call.arguments) ?? NoteInput { text: "" }; step.note = clean_note(input.text); step.book = input.book.clone() }
         // Only the page knows what was pressed, and only the mail what it is about.
         if is_browser_tool(call.name) || is_mail_tool(call.name) { if value.get_view("did") is .Some(did) { step.label = one_line(plain(did.as_str() ?? step.label), 160) } }
+        if value.get_view("way") is .Some(way) { step.label = "${step.label}, ${way.as_str() ?? ""}" }
         if call.name == "check_work" && !failed {
             let input = std.json.decode<WorkInput>(call.arguments) ?? WorkInput {}
             step.checks = [Check { path: desk.full(check.path), ..check.clone() } for check in input.checks]
