@@ -1,6 +1,6 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { yours, shadesOf, skinFor, capOf, mayUse, checkPlans, tendPlan, pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, settleCheaper, disconnect, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, loadSettings, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, shutToast, takeOffer, saveFold, tell, tendHub, tryCommand, turnOf, turnPage, unlock } from "/app.js";
+import { yours, shadesOf, skinFor, capOf, mayUse, checkPlans, tendPlan, pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, settleCheaper, disconnect, farTime, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, loadSettings, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, shutToast, takeOffer, saveFold, tell, tendHub, tryCommand, turnOf, turnPage, unlock } from "/app.js";
 import { inbox, inboxRow } from "/inbox.js";
 import { DAYS, HUB, TABS, askFolder, browserOf, chosen, countModels, dayAfter, folderDialog, callsOf, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { goTools, serverCards, sourceCard, toolsLine } from "/servers.js";
@@ -104,7 +104,8 @@ function jobs() {
     list.map(({ job, when, ran, cheap }) => edit === job.id ? jobForm(cheap) : h("div.entry.job", { key: job.id, class: [!job.on && "off", ran && "has-run"].filter(Boolean).join(" ") }, button({ class: "open", onclick: () => editJob(job, when) }, h("span", {}, job.text), h("small", {}, `${when}${cheap?.state === "taken" ? ", without a model" : job.folder ? ` in ${folderName(job.folder)}` : ""}`)),
       ran && button({ class: `ran ${ran.stuck ? "stuck" : ""}`, disabled: !ran.session, onclick: () => goSession(S.route.bot, ran.session) }, h("span.cut", {}, ran.text), h("small", {}, agoWords(ran.at_ms)), ran.session && icon("right", 12)), h("div.on-hover", {}, small("Run now", () => runJob(job))), toggle(job.on ? "On" : "Off", job.on, () => saveJob({ ...job, on: !job.on })))), edit === "" && jobForm()),
     S.bot.stalls && h("p.hint.stalls", {}, icon("shield", 14), S.bot.stalls),
-    list.some(({ job }) => job.on) && h("p.hint", {}, S.home.server ? "Your server is always on, so they go on without you. They read, search and write down what they would change" : S.home.config.tray ? "Bloody stays next to the clock when its window is closed, so jobs go on" : "Only while Bloody is open")];
+    list.some(({ job }) => job.on) && h("p.hint", {}, S.home.server ? "Your server is always on, so they go on without you. They read, search and write down what they would change" : S.home.config.tray ? "Bloody stays next to the clock when its window is closed, so jobs go on" : "Only while Bloody is open"),
+    (list.length > 0 || edit !== undefined) && farTime() && h("p.hint", {}, farTime())];
 }
 
 async function saveSoul() { const { bot } = S.route, { text } = S.edit; if (!(await act("save-soul", { bot, text }))) return; S.edit = undefined; await loadBot(); tell("Saved"); }
@@ -251,7 +252,7 @@ async function notify() {
 const clock = (at) => `${String(Math.floor(at / 60)).padStart(2, "0")}:${String(at % 60).padStart(2, "0")}`;
 function quietHours() {
   const { quiet, quiet_from: from, quiet_to: to } = S.home.config, time = (name, at, says) => field({ class: "clock", type: "time", value: clock(at), "aria-label": says, onchange: (event) => { if (event.target.value) setting(name, event.target.value); } });
-  return row("Quiet hours", quiet ? "No notifications, except for what you send then" : "Off, so a notification can come at any time", h("div.quiet-hours", {}, quiet && [time("quiet_from", from, "Quiet from"), h("span", {}, "to"), time("quiet_to", to, "Quiet until")], toggle("Quiet hours", quiet, () => setting("quiet", quiet ? "off" : "on"))));
+  return row("Quiet hours", quiet ? ["No notifications, except for what you send then", farTime()].filter(Boolean).join(". ") : "Off, so a notification can come at any time", h("div.quiet-hours", {}, quiet && [time("quiet_from", from, "Quiet from"), h("span", {}, "to"), time("quiet_to", to, "Quiet until")], toggle("Quiet hours", quiet, () => setting("quiet", quiet ? "off" : "on"))));
 }
 /** Like `site_of` in the core. */
 const siteName = (text) => { const site = text.trim().toLowerCase().replace(/^[a-z]+:\/\//, "").split(/[/?#:]/)[0].replace(/^\*\./, "").replace(/^www\./, ""); return site === "*" || /^[^\s@*.][^\s@*]*\.[^\s@*]*[^\s@*.]$/.test(site) ? site : ""; };

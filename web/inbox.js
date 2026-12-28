@@ -1,7 +1,7 @@
 // The page with everything that waits for the person, from every bot.
 import { ends, slide } from "/slide.js";
 import { ago, button, count, face, folderName, h, icon, iconButton, small } from "/kit.js";
-import { showSide, docked, S, answerMatter, bots, dropHeld, goSession, goSettings, mate, matters, modelName, phone, render, replyTo, retry, seeAll, seeMatter, sendHeld } from "/app.js";
+import { showSide, docked, S, answerMatter, bots, dropHeld, goSession, goSettings, mate, matters, modelName, phone, render, replyTo, retry, runMissed, seeAll, seeMatter, sendHeld, skipMissed } from "/app.js";
 import { answers, diffView, haltActs, itemList } from "/talk.js";
 
 const word = (text, act, title) => button({ class: "word", onclick: act, title }, text);
@@ -19,11 +19,11 @@ function wants({ question: q }) {
 /** What happened, in a few words that begin with the bot. */
 export function matterTitle(one) {
   const { name } = mate(one.bot).bot;
-  return { approval: () => `${name} ${wants(one.ask)}`, question: () => `${name} asks you`, failed: () => one.halt ? (one.halt.kind === "limit" ? `${name} reached a usage limit` : `${name} needs you to sign in`) : `${name} could not finish`, paused: () => `${name} ran out of steps`, cut: () => `${name} was cut short`, held: () => `Your message to ${name} was not sent` }[one.kind]?.() ?? one.title;
+  return { approval: () => `${name} ${wants(one.ask)}`, question: () => `${name} asks you`, failed: () => one.halt ? (one.halt.kind === "limit" ? `${name} reached a usage limit` : `${name} needs you to sign in`) : `${name} could not finish`, paused: () => `${name} ran out of steps`, cut: () => `${name} was cut short`, held: () => `Your message to ${name} was not sent`, missed: () => `${name} missed a job` }[one.kind]?.() ?? one.title;
 }
 
-const row = (one, sign, name, about, ...kids) => h("article.matter", { key: `${one.kind}-${one.session}-${one.ask?.id ?? one.number}`, class: one.kind },
-  h("div.sign-of", {}, sign), h("div.inside", {}, h("header", {}, h("h3.cut", {}, name), h("small.cut", {}, [about, one.at_ms && ago(one.at_ms)].filter(Boolean).join(" · "))), kids));
+const row = (one, sign, name, about, ...kids) => h("article.matter", { key: `${one.kind}-${one.session || one.job}-${one.ask?.id ?? one.number}`, class: one.kind },
+  h("div.sign-of", {}, sign), h("div.inside", {}, h("header", {}, h("h3.cut", {}, name), h("small.cut", {}, [about, one.at_ms && one.kind !== "missed" && ago(one.at_ms)].filter(Boolean).join(" · "))), kids));
 const open = (one) => button({ class: "word open", onclick: () => goSession(one.owner, one.session) }, "Open", icon("right", 13));
 
 function approval(one, first) {
@@ -55,9 +55,11 @@ const paused = (one) => row(one, face(mate(one.bot).bot.shape, 30, one.kind === 
 
 const held = (one) => row(one, face(mate(one.bot).bot.shape, 30, "idle"), matterTitle(one), one.title, h("p.said-so", {}, one.text), h("div.acts", {}, small("Send now", () => sendHeld(one), true), small("Leave it out", () => dropHeld(one)), h("span.grow"), open(one)));
 
+const missed = (one) => row(one, icon("clock", 22), matterTitle(one), one.title, h("p", {}, one.text), h("div.acts", {}, small("Run now", () => runMissed(one), true), small("Skip", () => skipMissed(one))));
+
 const done = (one) => row(one, one.by_itself ? icon("clock", 22) : face(mate(one.bot).bot.shape, 30, "done"), one.title, one.by_itself ? `${mate(one.bot).bot.name}, by itself` : mate(one.bot).bot.name, one.text && h("p", {}, one.text), h("div.acts", {}, small("Open", () => goSession(one.owner, one.session)), word("Mark seen", () => seeMatter(one))));
 
-const KINDS = { approval, question, failed, paused, cut: paused, held, done };
+const KINDS = { approval, question, failed, paused, cut: paused, held, missed, done };
 
 export function summary() {
   const all = matters(), mine = all.filter((one) => one.kind !== "done").length, over = all.length - mine;

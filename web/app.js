@@ -142,7 +142,7 @@ export function modelName(choice, id) {
   return (id ?? "").split("/").pop();
 }
 /** Everything that waits for the person, without what they look at right now. */
-export const matters = () => (S.home?.matters ?? []).filter((one) => !(S.route.page === "talk" && one.session === S.route.id && !document.hidden && one.kind !== "held"));
+export const matters = () => (S.home?.matters ?? []).filter((one) => !(S.route.page === "talk" && one.session && one.session === S.route.id && !document.hidden && one.kind !== "held"));
 const ended = () => matters().filter((one) => one.kind !== "approval" && one.kind !== "held");
 export const isUnseen = (id) => ended().some((one) => one.session === id);
 export function moodOf(row) {
@@ -520,9 +520,15 @@ export async function loadChanges() { const { bot, id } = S.route; try { const n
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 let since = 0;
 const strange = new Set();
+/** The version of the scripts that this page runs. */
+let built = "";
+const inForm = () => { const at = document.activeElement; return Boolean(at?.matches("input, textarea") && at.value && !at.closest(".composer")); };
 async function pulse() {
   if (S.locked) return;
   const next = await call(`/api/pulse/${S.news}`);
+  // After an update the old scripts would ask for what is not there any more. Words in a form wait until they are saved.
+  if (built && next.built !== built && !inForm()) { if (S.route.page === "talk" || S.route.page === "home") keepDraft(); location.reload(); return; }
+  built ||= next.built;
   // Another start of Bloody counts its news from the beginning, and knows no models yet.
   if (S.began && next.began !== S.began) { Object.assign(S, { news: 0, began: next.began, touches: next.touches }); await sync(); wantAllModels(); return; }
   const touched = S.touches !== undefined && next.touches !== S.touches;
@@ -858,6 +864,12 @@ async function work(one, what, order, said) {
   loadHome().catch(() => {});
   return outcome;
 }
+/** What time it is where Bloody runs, if that is another time than here. Jobs and quiet hours go by it. */
+export function farTime() {
+  const zone = S.home?.zone_ms;
+  if (zone === undefined || zone === -new Date().getTimezoneOffset() * 60000) return "";
+  return `These are times of your ${S.home.server ? "server" : "computer"}, where it is ${new Date(Date.now() + zone).toISOString().slice(11, 16)} now`;
+}
 const folderOf = (one) => info(one.session)?.folder || S.home.workspace;
 /** What to say after an answer about the work itself, and not about one step of it. */
 const saidTo = (name, kind, choice) => (choice === "no" ? `${name} stops here` : choice === "another" ? `${name} tries another way` : kind === "stuck" ? `It is yours now, ${name} waits` : `${name} goes on`);
@@ -892,6 +904,12 @@ export async function signIn(id) {
 }
 export const seeMatter = (one) => work(one, "seen", {});
 export async function seeAll() { S.home.matters = S.home.matters.filter((one) => one.kind !== "done"); render(); await act("seen"); loadHome().catch(() => {}); }
+/** A job that nobody ran while Bloody was off. */
+export const runMissed = (one) => work(one, "missed-job", { job: { id: one.job }, choice: "run" }, `${mate(one.bot).bot.name} works on it now`);
+export async function skipMissed(one) {
+  const outcome = await work(one, "missed-job", { job: { id: one.job }, choice: "skip" });
+  if (outcome?.text) tell("Skipped", async () => { await act("missed-job", { bot: one.owner, job: { id: one.job }, choice: "back", text: outcome.text }); loadHome().catch(() => {}); });
+}
 export async function dropHeld(one) {
   const message = await work(one, "unqueue", { number: one.number });
   if (message) tell("Left out", async () => { await act("put-back", waited(one.session, one.number, message)); loadHome().catch(() => {}); });

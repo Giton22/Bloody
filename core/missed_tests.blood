@@ -1,0 +1,48 @@
+namespace bloody
+
+test "a job that nobody ran for days asks, unless its next time is near" {
+    let weekly = Job { text: "x", days: "mon", at: 480, last: "2026-12-21 08:00" }
+    // It is due on Monday the 28th, runs late by itself until 02:00, and asks from then on.
+    assert !was_missed(weekly, at("2026-12-28T07:00")?) && !was_missed(weekly, at("2026-12-28T20:00")?) && was_missed(weekly, at("2026-12-29T09:00")?)
+    assert !was_missed(weekly, at("2027-01-04T06:00")?)
+    assert !was_missed(Job { on: false, ..weekly.clone() }, at("2026-12-29T09:00")?) && !was_missed(Job { last: "", ..weekly.clone() }, at("2026-12-29T09:00")?)
+    // What comes every day is due again before anybody could miss it.
+    for hour in ["02:00", "05:00", "12:00", "23:00"] { assert !was_missed(Job { text: "x", at: 480, last: "2026-12-20 08:00" }, at("2026-12-29T$hour")?) }
+    assert was_missed(Job { text: "x", days: "weekdays", at: 480, last: "2026-12-24 08:00" }, at("2026-12-27T09:00")?)
+}
+
+test "a missed job is on the list until the person runs it or leaves it out" {
+    provide { std.sys.MemFs, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        let own = home.of(FIRST_BOT)
+        save_job(own, Job { text: "Read the news\nof the week", days: "mon", at: 480 }, at("2026-12-22T09:00")?, "one")?
+        assert load_jobs(own)?[0].last == "2026-12-21 08:00"
+        let later = at("2026-12-30T09:00")?
+        let list = missed_matters(home, list_bots(home), later, 0)
+        assert list.len() == 1 && list[0].job == "one" && list[0].session == "" && list[0].title == "Monday at 08:00" && list[0].text == "Read the news of the week" && list[0].needs_you()
+        assert missed_matters(home, list_bots(home), at("2026-12-29T09:00")?, 0)[0].title == "Yesterday at 08:00"
+        let was = skip_missed(own, "one", later)?
+        assert was == "2026-12-21 08:00" && missed_matters(home, list_bots(home), later, 0).is_empty() && skip_missed(own, "one", later)? == ""
+        miss_again(own, "one", was)?
+        assert missed_matters(home, list_bots(home), later, 0).len() == 1
+        // While all bots rest, nothing is asked.
+        pause_all(home, 5)?
+        assert missed_matters(home, list_bots(home), later, 0).is_empty()
+    }
+}
+
+test "a job that is not missed does not start twice" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        let queue = std.sync.Channel.new<Turn>(8)
+        defer std.sync.Channel.release(move queue)
+        // The clock stands on Thursday, 1 January 1970.
+        let jobs: Vec<Job> = [Job { id: "one", text: "Say hello", days: "tue", at: 0, last: "1969-12-23 00:00" }]
+        save_json(home.of(FIRST_BOT).jobs_path(), jobs)?
+        assert [one.kind.clone() for one in list_matters(home)] == ["missed"]
+        assert run_missed(home, FIRST_BOT, "one", "/work", { turn => send(queue, home, turn) })? == "" && Board.running().len() == 1 && list_matters(home).is_empty()
+        assert run_missed(home, FIRST_BOT, "one", "/work", { turn => send(queue, home, turn) })? != "" && Board.running().len() == 1
+    }
+}
