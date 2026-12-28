@@ -7,7 +7,8 @@ import { keepItems, madeItems } from "/making.js";
 import { toolItems, whoseItems } from "/servers.js";
 import { approvalsName, approvalsNote, name, request } from "/talk.js";
 
-export const TABS = [["models", "cpu", "Models"], ["permissions", "shield", "Permissions"], ["connections", "link", "Connections"], ["plugins", "plug", "Plugins"], ["memory", "note", "Shared memory"], ["skills", "skill", "Skills"], ["look", "sun", "Look"], ["web", "globe", "Web access"], ["server", "home", "Home server"], ["copies", "copy", "Copies"], ["deleted", "bin", "Recently deleted"]];
+/** The pages of the settings, and the heading that each one stands under, like `tabs` and `tab_group` in the window. */
+export const TABS = [["models", "cpu", "Models", "Bots"], ["permissions", "shield", "Permissions", "Bots"], ["memory", "note", "Shared memory", "Bots"], ["skills", "skill", "Skills", "Bots"], ["connections", "link", "Connections", "Tools"], ["plugins", "plug", "Plugins", "Tools"], ["general", "gear", "General", "App"], ["look", "sun", "Look", "App"], ["web", "globe", "Web access", "Devices"], ["server", "home", "Home server", "Devices"], ["copies", "copy", "Backups", "Data"], ["deleted", "bin", "Recently deleted", "Data"]];
 /** A home server has no other home server. */
 export const tabs = () => TABS.filter(([id]) => id !== "server" || !S.home?.server);
 /** What a bot may do on GitHub, like `hub_choices` in the core. */
@@ -187,7 +188,7 @@ const ITEMS = {
     phone() && S.route.id === id && { icon: "shield", title: "Permissions", side: agentOf()?.mode.name ?? approvalsName(configOf(openBot()).approvals), stays: true, act: () => { S.menu = { ...S.menu, kind: "mode", whose: "bot", at: -1 }; } },
     S.route.id === id && S.route.page === "talk" && { icon: "search", title: "Find in it", act: () => { S.drawer = false; findHere(); } },
     { icon: "pen", title: "Rename", act: () => { S.edit = { kind: "rename", id, bot, text: info(id)?.title ?? "" }; S.drawer = phone() ? false : S.drawer; } }, ...(agentOf(bot) ? [] : goalItems(bot, id)), { icon: "bin", title: "Delete", act: () => deleteSession(bot, id) }].filter(Boolean),
-  bot: ({ id }) => [!(S.route.page === "bot" && S.route.bot === id) && { icon: "gear", title: "Open its page", act: () => goPage(id) }, { icon: "copy", title: "Copy", act: () => copyBot(id) }, id !== "bloody" && { icon: "bin", title: "Delete", act: () => deleteBot(id) }].filter(Boolean),
+  bot: ({ id }) => [!(S.route.page === "bot" && S.route.bot === id) && { icon: "gear", title: "Manage", act: () => goPage(id) }, { icon: "copy", title: "Copy", act: () => copyBot(id) }, id !== "bloody" && { icon: "bin", title: "Delete", act: () => deleteBot(id) }].filter(Boolean),
   skills: () => {
     const bot = openBot();
     return (S.bot?.skills ?? []).map((skill) => { const on = !bot.skills_off.includes(skill.name); return { title: skill.title, note: skill.description, on, stays: true, act: () => { const { menu } = S; saveBot(bot.id, { skills_off: on ? [...bot.skills_off, skill.name] : bot.skills_off.filter((one) => one !== skill.name) }); S.menu = menu; } }; });
@@ -216,7 +217,7 @@ const ITEMS = {
   },
 };
 const WIDTH = { list: 340, cap: 360, model: 340, goes: 420, mode: 456, limits: 456, calls: 480, browser: 420, folder: 420, always: 480, skills: 420, place: 380, hub: 360, seek: 360, instead: 400, tool: 380, whose: 260, "rule-action": 360, "rule-folder": 380, mention: 340, later: 300, keep: 340, letters: 460, days: 180, session: 190, bot: 190 };
-const TITLE = { cap: "How often it may use the plan", model: "Model", goes: "Where this goes", mode: "Permissions", limits: "Limits", calls: "When it works by itself", browser: "What it may do in its browser", folder: "Works in", always: "Always allow", skills: "Skills", days: "When", later: "Come back to this", keep: "Keep for next time", made: "Who gets it", plug: "Who gets it", letters: "Which line looks right?", place: "What it may do there", hub: "What it may do on GitHub", seek: "Looks things up with", instead: "If it does not answer", tool: "What a bot may do with it", whose: "Whose choices", "rule-action": "What happens", "rule-folder": "Where it counts" };
+const TITLE = { cap: "How often it may use the plan", model: "Model", goes: "Where this goes", mode: "Permissions", limits: "Limits", calls: "Notifications", browser: "What it may do in its browser", folder: "Works in", always: "Always allow", skills: "Skills", days: "When", later: "Come back to this", keep: "Keep for next time", made: "Who gets it", plug: "Who gets it", letters: "Which line looks right?", place: "What it may do there", hub: "What it may do on GitHub", seek: "Looks things up with", instead: "If it does not answer", tool: "What a bot may do with it", whose: "Whose choices", "rule-action": "What happens", "rule-folder": "Where it counts" };
 const TALL = new Set(["calls", "browser", "mode", "limits", "goes", "skills", "place", "hub", "seek", "instead", "tool", "rule-action"]);
 
 const items = () => ITEMS[S.menu.kind]?.(S.menu) ?? [];
@@ -272,6 +273,7 @@ export function menu() {
     kind !== "mention" && h("div.veil", { class: sheet ? "dim" : "", onclick: close, oncontextmenu: (event) => { event.preventDefault(); close(); } }),
     h("div.menu", { key: `menu-${kind}`, role: "menu", "aria-label": S.menu.title ?? TITLE[kind] ?? "Menu", ref: (node) => { place(node); requestAnimationFrame(() => { if (node.isConnected && S.menu) place(node); }); } },
       sheet && h("div.grip", {}, h("b", {}, S.menu.title ?? TITLE[kind] ?? (kind === "bot" ? bots().find((row) => row.bot.id === S.menu.id)?.bot.name : info(S.menu.id)?.title) ?? "")),
+      S.menu.whose === "bot" && (kind === "model" || kind === "mode") && h("p.scope.cut", {}, `For all of ${openBot().name}’s sessions`),
       kind === "model" && h("label.find", {}, icon("search", 16), h("input", { value: S.menu.search, placeholder: `Search ${agent ? agent.models.length - 1 : countModels()} models`, "aria-label": "Search models", autocomplete: "off", ref: phone() ? undefined : focused, oninput: (event) => { S.menu.search = event.target.value; S.menu.at = event.target.value ? 0 : -1; render(); } })),
       kind === "goes" && !sheet && h("b.about", {}, TITLE.goes), kind === "goes" && goesLines(),
       h("div.list", {}, itemList(list, S.menu.at, kind === "model" ? S.menu.search.trim() : "", TALL.has(kind), take)),
@@ -293,6 +295,7 @@ function paletteItems() {
     S.route.page === "talk" && S.route.id && { icon: "search", title: "Find in this session", side: phone() ? "" : `${CTRL} F`, act: findHere },
     S.route.id && !agentOf() && goalOf(S.route.id)?.goal.state !== "done" && { icon: "flag", title: ["open", "aside"].includes(goalOf(S.route.id)?.goal.state) ? "Change the goal" : "Keep this as a goal", act: () => writeGoal(S.route.bot, S.route.id) },
     S.route.id && S.talk?.changed.length && { icon: "file", title: "See this session’s changes", act: () => { S.showChanges = true; loadChanges(); } },
+    { icon: "gear", title: `Manage ${bot.name}`, act: () => goPage(bot.id) },
     !agentOf() && mode !== "auto" && { icon: "shield", title: `Never ask in ${bot.name}’s sessions`, act: () => setMode("bot", "auto") }, !agentOf() && mode !== "ask" && { icon: "shield", title: `Ask first in ${bot.name}’s sessions`, act: () => setMode("bot", "ask") },
     { icon: "sun", title: dark ? "Use the light look" : "Use the dark look", act: () => setting("theme", dark ? "light" : "dark") },
     { icon: "link", title: "What your bots can reach", act: () => goSettings("connections") },

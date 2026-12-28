@@ -77,7 +77,7 @@ It shows a code for the camera of your phone, an address and a short code to typ
 
 Then connect a model under Settings, Models. For an Ollama on the same server, take the address of the server in your home network and not `localhost`, which is the inside of the container.
 
-When a bot waits for you, Bloody can send a push to your phone: Settings, Permissions, Reach my phone.
+When a bot waits for you, Bloody can send a push to your phone: Settings, General, Reach my phone.
 
 ## Your phone answers for your PC
 
@@ -137,7 +137,7 @@ A bot on your server can review a pull request as soon as somebody opens it, als
    - **`compose.tailscale.yml`, as on TrueNAS:** open the shell of `bloody-tailscale` and run `tailscale funnel --https=8443 http://127.0.0.1:7718` once. It shows that page if you have to allow it first. Stop it with Ctrl C, take the longer `serve` part at the end of the file, and start the app again.
    - **A proxy or a tunnel of your own:** a name that leads to port 7718 and nowhere else. Whoever runs a tunnel that ends its https, such as Cloudflare, can read what GitHub sends.
 3. Paste the address in the same place, such as `https://server.tail1234.ts.net:8443`. Bloody tries it and tells GitHub. A new name can take ten minutes until everybody knows it.
-4. Open the page of a bot, "When something happens", and say what it waits for.
+4. Open the page of a bot, "Event triggers", and say what it waits for.
 
 GitHub keeps what it could not deliver for three days. Bloody asks for it after a restart, then compares the lists, and says so if something is lost.
 
@@ -149,7 +149,7 @@ Discord needs no address. In Settings, Connections, choose Connect a bot at Disc
 
 **Update.** Read what changed, then build the version that you want and start it. In a Docker folder, change what follows `#` in the file and run `docker compose up -d --build`. On TrueNAS, run the `docker build` line again with the new version after `#`, then stop and start the app. If the new version keeps its files in another way, it first puts a copy of yours into `data/copies`.
 
-**Back up.** Everything but the sign-ins of Claude Code and Codex is in the `data` folder, also the keys, so treat the copy like a password. A snapshot of the dataset is enough. Settings, Copies makes a copy without keys.
+**Back up.** Everything but the sign-ins of Claude Code and Codex is in the `data` folder, also the keys, so treat the copy like a password. A snapshot of the dataset is enough. Settings, Backups makes a copy without keys.
 
 **Take a device away.** Settings, Web access. A PC is on that list too. "Remove all devices" ends every device at once, and `bloody-gateway pair` lets you in again.
 

@@ -50,15 +50,15 @@ function lookInside(title, label) {
 
 export function copiesPage(title, label, row, word) {
   const p = page(), { state } = p;
-  if (!state) return [title("Copies"), h("div.card", {}, h("p.none", {}, "Looking"))];
+  if (!state) return [title("Backups"), h("div.card", {}, h("p.none", {}, "Looking"))];
   if (p.look) return lookInside(title, label);
   const busy = Boolean(p.busy), act = (text, what, about, main) => button({ class: `small ${main ? "main" : ""}`, disabled: busy, onclick: () => tendCopies(what, about) }, text);
-  return [title("Copies", "Everything of Bloody in one file, to keep somewhere safe or to take to another computer."),
+  return [title("Backups", "A copy of everything in one file, to keep somewhere safe or to take to another computer."),
     h("div.card", {},
       row("Save a copy", "Bots, memory, skills, jobs, settings and sessions. Never passwords or keys", act(p.busy.startsWith("save") ? "Saving" : "Save one now", "save", "", true)),
       row("Every week", state.late ? "The last one is more than a week old. Is the folder still there?" : state.weekly ? "Bloody keeps the last four" : "Off, so you save them yourself", toggle("A copy every week", state.weekly, () => tendCopies("weekly", state.weekly ? "off" : "on"))),
       row("Folder", h("span.path", { title: state.folder }, state.folder, state.cloud && h("em", {}, ` · also goes to ${state.cloud}`)), small("Change", () => askFolder(state.folder, (folder) => tendCopies("folder", folder), "Keep the copies in this folder")), "whole")),
-    label("Your copies"),
+    label("Your backups"),
     h("div.card", {}, state.rows.length ? state.rows.map((one) => h("div.setting", { key: one.path }, h("div.about", {}, h("b", {}, dayTime(one.made_ms)), h("span", {}, [size(one.size), WHY[one.why]].filter(Boolean).join(" · "))), act(p.busy === `look ${one.path}` ? "Checking" : "Look inside", "look", one.path))) : h("p.none", {}, "None yet")),
     h("p.hint", {}, `One from another computer shows up here once its file lies in the folder “${folderName(state.folder)}”`),
     !S.home.server && [label("Move in from another assistant"),
