@@ -1,6 +1,7 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
 import { yours, shadesOf, skinFor, capOf, mayUse, checkPlans, tendPlan, pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, settleCheaper, disconnect, farTime, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, loadSettings, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, shutToast, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock, thatPlace } from "/app.js";
+import { chatCard } from "/discord.js";
 import { hubCard } from "/hub.js";
 import { doorCard, eventsPage, openRule, ruleLines } from "/events.js";
 import { inbox, inboxRow } from "/inbox.js";
@@ -111,7 +112,7 @@ function jobs() {
     (list.length > 0 || edit !== undefined) && farTime() && h("p.hint", {}, farTime())];
 }
 
-const events = () => h("div.card", { key: "events" }, S.bot.events.length ? ruleLines(S.bot.events, openRule) : h("p.none", {}, "Nothing. A pull request or an issue on GitHub can start it"));
+const events = () => h("div.card", { key: "events" }, S.bot.events.length ? ruleLines(S.bot.events, openRule) : h("p.none", {}, "Nothing. Something on GitHub or Discord can start it"));
 
 async function saveSoul() { const { bot } = S.route, { text } = S.edit; if (!(await act("save-soul", { bot, text }))) return; S.edit = undefined; await loadBot(); tell("Saved"); }
 function soul() {
@@ -344,7 +345,7 @@ const deleted = () => [title("Recently deleted", "Bots, sessions and skills stay
 
 /** What the bots can reach outside of that computer, and when they last could. */
 function connections() {
-  return [title("Connections", "What your bots can reach, and when they last could."), asleep(row), sourceCard(), mailCard(), mailRest(label, row, picker, word), hubCard(label, row, picker, word, doorCard()), serverCards(), h("div.known-links", { key: "known-links" }, word(S.known ? "Close" : "What each one can do", undefined, () => { S.known = !S.known; render(); }),
+  return [title("Connections", "What your bots can reach, and when they last could."), asleep(row), sourceCard(), mailCard(), mailRest(label, row, picker, word), hubCard(label, row, picker, word, [doorCard(), chatCard()]), serverCards(), h("div.known-links", { key: "known-links" }, word(S.known ? "Close" : "What each one can do", undefined, () => { S.known = !S.known; render(); }),
     S.known && h("div.card", {}, S.settings.known.map((one) => h("div.setting.known-link", { key: one.name }, h("b", {}, one.name), h("dl", {}, [["Reads", one.reads], ["Changes", one.changes], ["Events", one.events], ["Sign-in", one.signs]].map(([what, text]) => [h("dt", {}, what), h("dd", {}, text)]))))))];
 }
 

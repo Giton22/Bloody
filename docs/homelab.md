@@ -141,6 +141,10 @@ A bot on your server can review a pull request as soon as somebody opens it, als
 
 GitHub keeps what it could not deliver for three days. Bloody asks for it after a restart, then compares the lists, and says so if something is lost.
 
+## Discord starts a bot
+
+Discord needs no address. In Settings, Connections, choose Connect a bot at Discord and follow the three steps. The server then holds the line, so people get an answer while your PC is off. Connect the same Discord bot only in one Bloody, or both answer.
+
 ## Later
 
 **Update.** Read what changed, then build the version that you want and start it. In a Docker folder, change what follows `#` in the file and run `docker compose up -d --build`. On TrueNAS, run the `docker build` line again with the new version after `#`, then stop and start the app. If the new version keeps its files in another way, it first puts a copy of yours into `data/copies`.

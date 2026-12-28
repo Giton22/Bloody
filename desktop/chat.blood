@@ -1,0 +1,171 @@
+/// Discord on the page of the connections: a bot that the person made there. See discord.blood in the core.
+namespace bloody.desktop
+
+pub enum ChatMove { Show { what: str }, Token { text: str }, Reads, Leave, Tend { what: str } }
+
+pub struct ChatForm {
+    pub state: bloody.ChatState = bloody.ChatState {},
+    /// What Bloody does about it right now, or "".
+    pub busy: str = "",
+    /// "make", "drop" or "".
+    pub open: str = "",
+    /// It is gone once it is saved.
+    pub token: str = "",
+    /// The bot also sees what people write to each other.
+    pub reads: bool = true,
+    /// Leaving also takes the bot out of the servers.
+    pub leave: bool = true,
+    pub read_ms: i64 = 0,
+    pub problem: str = "",
+}
+
+pub fn chat_form_id() -> ui.Id { panel_id().child("settings").child("page").child("inner").child("discord").child("form") }
+pub fn chat_token_id() -> ui.Id { chat_form_id().child("typed").child("token") }
+
+/// The page follows what happens on the line, for example when somebody invited the bot.
+pub fn mind_chat(mut s: State) needs { std.sys.Fs } {
+    if s.page != .Settings || s.tab != .Connections || !s.chat.busy.is_empty() || s.now_ms < s.chat.read_ms + 1500 { return }
+    s.chat.read_ms = s.now_ms
+    s.chat.state = bloody.chat_state(s.home)
+}
+
+priv fn tend_line(mut s: State, what: str) {
+    if !s.chat.busy.is_empty() { return }
+    s.chat.busy = what.clone()
+    s.chat.problem = ""
+    s.wants.push(.Chat { what: what.clone(), token: if what == "connect" { s.chat.token.trim().clone() } else { "" }, reads: s.chat.reads })
+}
+
+pub fn got_chat(mut s: State, next: bloody.ChatState, problem: str) needs { bloody.Board } {
+    let what = std.mem.take(mut s.chat.busy)
+    s.chat.state = next.clone()
+    s.chat.problem = problem.clone()
+    if !problem.is_empty() || !(what == "connect" || what == "drop" || what == "leave") { return }
+    s.chat.open = ""
+    s.chat.token = ""
+    tell(mut s, if what != "connect" { "Discord is disconnected" } else if next.link.servers.is_empty() { "${next.link.name} is connected. Invite it to a server" } else { "Your bots can answer on Discord now" })
+    touch(mut s)
+}
+
+pub fn on_chat(mut s: State, step: ChatMove, mut cmds: ui.Cmds<Msg>) {
+    match step {
+        .Show(what) => {
+            s.chat.open = if s.chat.open == what { "" } else { what.clone() }
+            s.chat.problem = ""
+            s.chat.token = ""
+            if s.chat.open == "make" { cmds.focus(chat_token_id()) }
+        },
+        .Token(text) => { s.chat.token = text.clone(); s.chat.problem = "" },
+        .Reads => s.chat.reads = !s.chat.reads,
+        .Leave => s.chat.leave = !s.chat.leave,
+        .Tend(what) => if what != "connect" || !s.chat.token.trim().is_empty() { tend_line(mut s, what) },
+    }
+}
+
+priv fn chat_note(s: State) -> str {
+    let one = s.chat.state
+    let name = one.link.name.clone()
+    if one.state == "off" { return "Somebody calls your bot in a channel, and it answers" }
+    if !one.link.problem.is_empty() { return one.problem.clone() }
+    if one.state == "invite" { return "$name is on no server yet" }
+    if one.state == "tries" { return if one.problem.is_empty() { "$name is on its way there" } else { "${one.problem}. Bloody tries again by itself" } }
+    let servers = one.link.servers
+    let heard = if one.heard_ms > 0 { " · last heard ${bloody.ago_words(s.now_ms, one.heard_ms, s.zone_ms)}" } else { "" }
+    "$name · ${if servers.len() < 3 { std.text.join([server.name.clone() for server in servers], " and ") } else { "${servers.len()} servers" }}$heard"
+}
+
+pub fn draw_chat(mut v: ui.View<Msg>, s: State, t: Ink, room: f32) {
+    let one = s.chat.state.clone()
+    let on = one.state != "off"
+    let bad = !one.link.problem.is_empty()
+    let open = s.chat.open.clone()
+    let free = s.chat.busy.is_empty()
+    gap(mut v, "gap-discord", 12.0)
+    v.col("discord", ui.Box { style: v.style(card(t, 14.0, sides(0.0))) }) { mut v =>
+        let note = chat_note(s)
+        let main = if !open.is_empty() { "" } else if !on { "Connect a bot" } else if bad { "Paste a new token" } else if one.state == "invite" { "Invite it" } else { "Add a server" }
+        let side = if on && open != "drop" { "Disconnect" } else { "" }
+        let ways: Vec<Way> = []
+        if !side.is_empty() { ways.push(Way { key: "drop", label: side, does: .Chat(.Show("drop")) }) }
+        if !main.is_empty() { ways.push(Way { key: "use", label: main, main: !on || bad || one.state == "invite", does: if !on || bad { .Chat(.Show("make")) } else { .Visit(one.invite.clone()) } }) }
+        reach_row(mut v, "row", .Chat, "Discord", note, bad || (one.state == "tries" && !one.problem.is_empty()), t, room, ways, free)
+        if !open.is_empty() {
+            rule(mut v, "edge-form", t)
+            v.col("form", ui.Box { pad: around(20.0, 16.0, 16.0, 16.0) }) { mut v => if open == "make" { draw_chat_make(mut v, s, on, t, room) } else { draw_chat_drop(mut v, s, t, room) } }
+        }
+        if on && !bad && open.is_empty() && one.state != "invite" {
+            rule(mut v, "edge-reads", t)
+            v.row("reads", ui.Box { h: .Fixed(if one.link.reads { 52.0 } else { 62.0 }), align: .Center, pad: around(52.0, 0.0, 16.0, 0.0) }) { mut v =>
+                v.col("about", ui.Box { w: .Hug }) { mut v =>
+                    v.text("say", "Reads along in its channels", v.style(words(14.0, REGULAR, t.second)))
+                    if !one.link.reads { v.text("off", "Off, so it only sees what is written to it", v.style(words(13.5, REGULAR, t.muted))) }
+                }
+                v.space()
+                switch(mut v, "switch", "Reads along in its channels", t, one.link.reads, .Chat(.Tend(if one.link.reads { "unread" } else { "read" })))
+            }
+        }
+        if !one.left.name.is_empty() && !on {
+            rule(mut v, "edge-left", t)
+            v.row("left", ui.Box { h: .Fixed(60.0), gap: 8.0, align: .Center, pad: around(52.0, 0.0, 16.0, 0.0) }) { mut v =>
+                v.text("name", one.left.name, v.style(words(14.0, MEDIUM, t.ink)))
+                v.text("say", "still is on Discord. Only you can delete it there", v.style(words(14.0, REGULAR, t.second)))
+                v.space()
+                small_button(mut v, "done", "Done", t, false, .Chat(.Tend("seen")), free)
+                small_button(mut v, "page", "Go to its page", t, false, .Visit(one.left.page.clone()))
+            }
+        }
+        if !s.chat.problem.is_empty() && open != "make" { v.col("problem", ui.Box { pad: around(20.0, 0.0, 20.0, 16.0) }) { mut v => v.text_box("text", s.chat.problem, .Fixed(room - 40.0), .Hug, v.style(words(13.5, MEDIUM, t.del))) } }
+    }
+}
+
+/// One of the things to do. The button of the first opens the page of Discord.
+priv fn draw_chat_step(mut v: ui.View<Msg>, n: u64, title: str, note: str, open: str, t: Ink, room: f32) {
+    let side = if open.is_empty() { 0.0 } else { v.measure_text("Open Discord’s page", font(13.5, MEDIUM)) + 42.0 }
+    let wide = room - 36.0 - 32.0 - side
+    v.row("step-$n", ui.Box { align: .Center, pad: around(0.0, 0.0, 0.0, 14.0) }) { mut v =>
+        v.col("number", ui.Box { w: .Fixed(32.0) }) { mut v => v.text("text", "$n", v.style(words(14.5, MEDIUM, t.muted))) }
+        v.col("about", ui.Box { w: .Fixed(wide) }) { mut v =>
+            v.text("title", title, v.style(words(14.5, MEDIUM, t.ink)))
+            v.text_box("note", note, .Fixed(wide), .Hug, v.style(words(13.5, REGULAR, t.muted)))
+        }
+        if !open.is_empty() { v.space(); small_button(mut v, "open", "Open Discord’s page", t, false, .Visit(open.clone())) }
+    }
+}
+
+priv fn draw_chat_make(mut v: ui.View<Msg>, s: State, again: bool, t: Ink, room: f32) {
+    draw_chat_step(mut v, 1, if again { "Open your bot on Discord" } else { "Make a bot on Discord" }, if again { "Choose it there and open the page “Bot”" } else { "Press “New Application” and give it a name. Your own account stays out of it" }, if again { bloody.CHAT_APPS } else { bloody.CHAT_PAGE }, t, room)
+    draw_chat_step(mut v, 2, "Copy its token", "On its page “Bot”, press “Reset Token”. Discord shows it once", "", t, room)
+    draw_chat_step(mut v, 3, "Paste it here", if s.windows_keeps { "Windows keeps it on this computer" } else { "It stays on this computer" }, "", t, room)
+    gap(mut v, "gap-typed", 4.0)
+    v.row("typed", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        entry(mut v, "token", "Token of the bot", s.chat.token, t, t.panel, 40.0, 14.0, true) { move text => Msg.Chat(ChatMove.Token(move text)) }
+        small_button(mut v, "connect", if s.chat.busy == "connect" { "Asking" } else { "Connect" }, t, true, .Chat(.Tend("connect")), s.chat.busy.is_empty() && !s.chat.token.trim().is_empty())
+    }
+    if !s.chat.problem.is_empty() { v.col("problem", ui.Box { pad: around(0.0, 10.0, 0.0, 0.0) }) { mut v => v.text_box("text", s.chat.problem, .Fixed(room - 36.0), .Hug, v.style(words(13.5, MEDIUM, t.del))) } }
+    v.row("reads", ui.Box { h: .Fixed(66.0), align: .Center }) { mut v =>
+        v.col("about", ui.Box { w: .Fixed(room - 36.0 - 60.0) }) { mut v =>
+            v.text("say", "Let it read along in its channels", v.style(words(14.0, REGULAR, t.ink)))
+            line(mut v, "note", "So it knows what people talk about. Without this it only sees what is written to it", words(13.5, REGULAR, t.muted), room - 36.0 - 60.0)
+        }
+        v.space()
+        switch(mut v, "switch", "Let it read along in its channels", t, s.chat.reads, .Chat(.Reads))
+    }
+    v.row("acts", ui.Box { gap: 8.0 }) { mut v => small_button(mut v, "cancel", "Cancel", t, false, .Chat(.Show("make"))) }
+}
+
+/// What stops and what stays, before the bot goes.
+priv fn draw_chat_drop(mut v: ui.View<Msg>, s: State, t: Ink, room: f32) {
+    let servers = s.chat.state.link.servers
+    hub_says(mut v, "Bloody forgets the token. What the bot wrote on Discord stays${if s.chat.state.rules > 0 { ", and your rules wait" } else { "" }}.", t, room)
+    if servers.is_empty() { gap(mut v, "gap", 14.0) } else {
+        v.row("leave", ui.Box { h: .Fixed(44.0), align: .Center }) { mut v =>
+            v.text("say", if servers.len() == 1 { "Take it out of ${servers[0].name} too" } else { "Take it out of its ${servers.len()} servers too" }, v.style(words(14.0, REGULAR, t.ink)))
+            v.space()
+            switch(mut v, "switch", "Take it out of its servers too", t, s.chat.leave, .Chat(.Leave))
+        }
+    }
+    v.row("acts", ui.Box { gap: 8.0 }) { mut v =>
+        small_button(mut v, "go", if s.chat.busy.is_empty() { "Disconnect" } else { "Disconnecting" }, t, true, .Chat(.Tend(if s.chat.leave && !servers.is_empty() { "leave" } else { "drop" })), s.chat.busy.is_empty())
+        small_button(mut v, "cancel", "Cancel", t, false, .Chat(.Show("drop")))
+    }
+}
