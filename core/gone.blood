@@ -1,12 +1,12 @@
-/// Deleted bots and sessions. They wait in the trash of Bloody until the person brings them back or deletes them for good.
+/// Deleted bots, sessions and skills. They wait in the trash of Bloody until the person brings them back or deletes them for good.
 namespace bloody
 
 /// Something that can come back.
 @derive(std.Json, Eq)
 pub struct Gone {
-    /// "bot" or "session".
+    /// "bot", "session" or "skill".
     pub kind: str,
-    /// The session, or the folder of the bot in the trash.
+    /// The session, or the folder of the bot or the skill in the trash.
     pub id: str,
     pub title: str,
     /// The bot that a session belongs to, or the bot itself.
@@ -62,19 +62,50 @@ priv fn gone_bot(home: Home, place: str) -> Option<Gone> needs { std.sys.Fs } {
     })
 }
 
+/// Puts a skill into the trash, with its sample. Returns where it lies there.
+pub fn delete_skill(home: Home, name: str, now_ms: i64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !valid_skill_name(name) { fail std.sys.IoError { kind: .Invalid, path: name.clone() } }
+    std.sys.Fs.make_dir_all(home.trash_dir())?
+    let place = "skill-$name-$now_ms"
+    std.sys.Fs.rename("${home.skills_dir()}/$name", "${home.trash_dir()}/$place")?
+    place
+}
+
+/// `place` is "skill-NAME-TIME".
+priv fn gone_skill(home: Home, place: str) -> Option<Gone> needs { std.sys.Fs } {
+    let parts = place.split("-")
+    if parts.len() < 3 || parts[0] != "skill" { return .None }
+    let time = parts[parts.len() - 1].clone()
+    let name = std.text.join(parts.slice(1, parts.len() - 1), "-")
+    let at_ms = std.num.parse_i64(time) ?? -1
+    if !valid_skill_name(name) || at_ms < 0 { return .None }
+    if (read_or_empty("${home.trash_dir()}/$place/SKILL.md") ?? "").is_empty() { return .None }
+    .Some(Gone { kind: "skill", id: place.clone(), title: name, bot: "", about: "A skill", at_ms })
+}
+
 /// What was deleted and can still come back, the latest first.
 pub fn list_gone(home: Home) -> Vec<Gone> needs { std.sys.Fs } {
     let list: Vec<Gone> = []
     for file in std.sys.Fs.list(home.trash_dir()) ?? [] {
-        let one = if file.name.ends_with(".jsonl") { gone_session(home, file.name[0..file.name.len() - 6].clone()) } else { gone_bot(home, file.name) }
+        let one = if file.name.ends_with(".jsonl") { gone_session(home, file.name[0..file.name.len() - 6].clone()) } else if file.name.starts_with("skill-") { gone_skill(home, file.name) } else { gone_bot(home, file.name) }
         if one is .Some(found) { list.push(found.clone()) }
     }
     list.sort_by { a, b => b.at_ms.cmp(a.at_ms) }
     list
 }
 
-/// Brings it back. A session whose bot is gone goes to the first bot. Returns the bot and the session to open.
+/// Brings it back. A session whose bot is gone goes to the first bot. Returns the bot and the session to open,
+/// or no bot and the name of the skill.
 pub fn bring_gone(home: Home, id: str) -> (str, str) needs { std.sys.Fs } fails { BotError } {
+    if gone_skill(home, id) is .Some(one) {
+        let folder = "${home.skills_dir()}/${one.title}"
+        if std.sys.Fs.exists(folder) ?? false { fail .Bad("There is a new skill with this name.") }
+        try {
+            std.sys.Fs.make_dir_all(home.skills_dir())?
+            std.sys.Fs.rename("${home.trash_dir()}/$id", folder)?
+        } catch { std.sys.IoError { path, .. } => fail .Io(path.clone()) }
+        return ("", one.title.clone())
+    }
     if gone_bot(home, id) is .Some(one) { restore_bot(home, one.bot, id)?; return (one.bot.clone(), "") }
     if !valid_session_id(id) { fail .Bad("It is not there any more.") }
     let .Some(one) = gone_session(home, id) else { fail .Bad("It is not there any more.") }
@@ -85,7 +116,7 @@ pub fn bring_gone(home: Home, id: str) -> (str, str) needs { std.sys.Fs } fails 
 
 /// Deletes it for good, with the files that belong to nothing else.
 pub fn drop_gone(home: Home, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if gone_bot(home, id) is .Some(_) { std.sys.Fs.remove_tree("${home.trash_dir()}/$id")?; return }
+    if gone_bot(home, id) is .Some(_) || gone_skill(home, id) is .Some(_) { std.sys.Fs.remove_tree("${home.trash_dir()}/$id")?; return }
     if !valid_session_id(id) { return }
     let path = "${home.trash_dir()}/$id.jsonl"
     let owner = if gone_session(home, id) is .Some(one) { one.bot.clone() } else { return }

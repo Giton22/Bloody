@@ -1005,7 +1005,7 @@ export async function bringGone(one) {
   if (!done) return;
   await Promise.all([loadHome(), loadSettings()]);
   tell(`${one.title} is back`);
-  if (done.text) goSession(done.id, done.text); else goBot(done.id);
+  if (!done.id) go(`/settings/skills/${done.text}`); else if (done.text) goSession(done.id, done.text); else goBot(done.id);
 }
 export async function dropGone(one) { S.sure = ""; if (await act("drop-gone", { path: one.id })) loadSettings(); }
 export async function copyBot(id) { S.menu = undefined; const made = await act("copy-bot", { bot: id }); if (made) { await loadHome(); goPage(made.id); tell(`Made ${mate(made.id).bot.name}`); } }
@@ -1039,9 +1039,17 @@ export async function takeOffer(offer, { name, description, body } = offer) {
     const { saved } = S.skill ?? {};
     S.skill = undefined;
     if (saved) { tell("Skill saved"); render(); tendTrial(); return; }
-    tell(`Saved the skill ${done.id}${done.now ? ", with a sample to try it again" : ""}`);
+    const bot = S.route.bot;
+    tell(`Saved the skill ${done.id}${done.now ? ", with a sample to try it again" : ""}`, done.text ? undefined : async () => { await act("delete-skill", { text: done.id }); await act("put-offer", { bot, skill: { ...offer, name: offer.name, description, body } }); loadTalk(S.talk?.from); });
     loadTalk(S.talk?.from);
   } catch (problem) { if (S.skill) { S.skill.problem = problem.message; render(); } else complain(problem.message); }
+}
+export async function deleteSkill(name) {
+  const gone = await act("delete-skill", { text: name });
+  if (!gone) return;
+  go("/settings/skills", true);
+  loadSettings();
+  tell(`The skill ${name} is deleted`, async () => { if (await act("bring-gone", { path: gone.id })) { await loadSettings(); go(`/settings/skills/${name}`); } });
 }
 /** Saves the summary that a bot reads instead of the older messages. */
 export async function saveFold() {
