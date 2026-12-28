@@ -1,14 +1,14 @@
 # Bloody for a server at home that runs all the time, for amd64 and arm64. How to use it: docs/homelab.md
 FROM debian:trixie-slim AS build
-ARG BLOOD=0.0.23
-ARG BLOOD_AMD64=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
-ARG BLOOD_ARM64=d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
+ARG BLOOD=0.0.26
+ARG BLOOD_AMD64=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+ARG BLOOD_ARM64=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev lld && rm -rf /var/lib/apt/lists/*
 RUN set -e; case "$(uname -m)" in x86_64) host=linux-x86_64 sum=$BLOOD_AMD64 ;; aarch64) host=linux-arm64 sum=$BLOOD_ARM64 ;; *) echo "Only amd64 and arm64." >&2; exit 1 ;; esac; \
     curl -fsSLo /tmp/blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-$host.tar.gz"; \
     echo "$sum  /tmp/blood.tar.gz" | sha256sum -c -; mkdir /opt/blood; tar -xzf /tmp/blood.tar.gz -C /opt/blood; rm /tmp/blood.tar.gz
 WORKDIR /src
-COPY package.lock workspace.blood ./
+COPY package.lock package.blood workspace.blood ./
 COPY core core
 COPY gateway gateway
 COPY cli cli

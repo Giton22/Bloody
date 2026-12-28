@@ -69,7 +69,7 @@ There is no download for macOS yet, and it has never been tried there. For Linux
 
 ## Build
 
-You need Blood 0.0.23 and Clang 16 or newer. On Windows, see Blood's own notes on Visual C++ and the Windows SDK.
+You need Blood 0.0.26 and Clang 16 or newer. On Windows, see Blood's own notes on Visual C++ and the Windows SDK.
 
 ```sh
 blood pkg fetch
