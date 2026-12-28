@@ -32,11 +32,14 @@ export const toolItems = ({ server, tool }) => {
 };
 export const whoseItems = () => [{ title: "Every bot", on: !page().whose, act: () => { page().whose = ""; } }, ...bots().map(({ bot }) => ({ title: bot.name, side: (bot.tools ?? []).length ? "Has its own" : "", on: page().whose === bot.id, act: () => { page().whose = bot.id; } }))];
 
+/** Whether this bot can have it at all. Every bot is "". */
+const fits = (server, bot) => !bot || !server.owner || server.owner === bot;
+
 /** Opens the page with the choices of one bot. */
 export function goTools(bot) { page().whose = bot; goSettings("connections"); }
 /** What stands on the page of a bot, or nothing if no program is on. */
 export function toolsLine(bot) {
-  const on = servers().filter((one) => one.on);
+  const on = servers().filter((one) => one.on && fits(one, bot.id));
   if (!on.length) return undefined;
   const uses = on.filter((server) => server.tools.some((tool) => choiceOf(bot.id, server, tool) !== "off")).map((one) => one.name);
   return [uses.length ? uses.join(", ") : "It uses none of them", (bot.tools ?? []).length ? "Its own" : "Like every bot"];
@@ -79,11 +82,14 @@ function value(server, one) {
     : [h("span.grow.cut", {}, one.secret ? (S.settings?.windows_keeps ? "Windows keeps it" : "Kept with your keys") : one.value), button({ class: "word", onclick: () => { at.values[key] = one.value; render(); } }, "Change")]);
 }
 
+/** Who brought it, and the only bot that may use it. */
+const origin = (server) => (server.plugin ? ` · from the plugin ${server.plugin}${server.only ? `, for ${server.only}` : ""}` : "");
+
 /** What starts, and what it gets. Nothing of it has run before. */
 function resting(server) {
   const at = page(), waits = server.env.some((one) => !one.ready && !(at.values[`${server.id} ${one.name}`] ?? "").trim());
   return h("section.card.reach.server", { key: server.id, "aria-label": server.name },
-    h("div.setting.place", {}, icon("link", 18), h("div.about", {}, h("b", {}, server.name), h("span", { class: server.problem ? "plain" : "" }, server.problem || "Switched off")), button({ class: "small", onclick: () => remove(server) }, S.sure === `server-${server.id}` ? "Really?" : "Remove"), button({ class: "small main", disabled: waits, onclick: () => switchOn(server) }, "Switch on")),
+    h("div.setting.place", {}, icon("link", 18), h("div.about", {}, h("b", {}, server.name), h("span", { class: server.problem ? "plain" : "" }, server.problem || (server.rests ? "Its plugin is switched off" : `Switched off${origin(server)}`))), server.plugin ? small("Its plugin", () => goSettings("plugins")) : button({ class: "small", onclick: () => remove(server) }, S.sure === `server-${server.id}` ? "Really?" : "Remove"), !server.rests && button({ class: "small main", disabled: waits, onclick: () => switchOn(server) }, "Switch on")),
     h("div.runs", {}, h("p", {}, "This starts on that computer"), h("pre", {}, server.line), server.folder && h("p.where", {}, "In ", h("code", {}, server.folder)), server.env.length > 0 && h("div.values", {}, server.env.map((one) => value(server, one))),
       // Whoever switched it on before has read this.
       !server.checked_ms && h("p.rights", {}, "It is a program like any other and can do everything that you can. Only switch on what you trust")));
@@ -104,7 +110,7 @@ function running(server) {
   const { whose, whole } = page(), bot = whose && mate(whose).bot, starting = server.state === "starting" || (!server.checked_ms && !server.problem), bad = server.problem && !starting;
   const list = [...server.tools.filter((tool) => tool.change), ...server.tools.filter((tool) => !tool.change)], open = whole.has(server.id) || list.length <= FIRST + 1, shown = open ? list : list.slice(0, FIRST);
   const looks = server.tools.filter((tool) => tool.reads && !tool.trouble && !tool.change && choiceOf(whose, server, tool) === "ask"), mine = bot && (bot.tools ?? []).some((one) => one.server === server.id), off = bot && server.tools.every((tool) => choiceOf(whose, server, tool) === "off");
-  const note = starting ? "Starting" : bad ? [server.problem, server.checked_ms && `It last worked ${agoWords(server.checked_ms)}`].filter(Boolean).join(". ") : `${server.tools.length === 1 ? "1 tool" : `${server.tools.length} tools`} · checked ${agoWords(server.checked_ms)}`;
+  const note = starting ? "Starting" : bad ? [server.problem, server.checked_ms && `It last worked ${agoWords(server.checked_ms)}`].filter(Boolean).join(". ") : `${server.tools.length === 1 ? "1 tool" : `${server.tools.length} tools`} · checked ${agoWords(server.checked_ms)}${origin(server)}`;
   return h("section.card.reach.server", { key: server.id, "aria-label": server.name },
     h("div.setting.place", {}, icon("link", 18), h("div.about", {}, h("b", {}, server.name), h("span", { class: bad ? "plain" : "", role: bad ? "alert" : undefined }, note)), button({ class: "small", onclick: () => tend({ what: "off", id: server.id }).then((done) => done && tell(`${server.name} is off`, () => tend({ what: "on", id: server.id }))) }, "Switch off"), bad && small("Try again", () => tend({ what: "on", id: server.id }), true)),
     shown.length > 0 && h("div.tool-list", {}, shown.map((tool) => toolRow(server, tool))),
@@ -139,7 +145,7 @@ export function sourceCard() {
 export function serverCards() {
   const at = page(), all = servers(), on = all.some((one) => one.on), bot = at.whose && mate(at.whose).bot;
   return [h("div.group-label.whose", {}, h("h2", {}, "Programs with more tools"), on && button({ class: "picker", "aria-label": "Whose choices", onclick: (event) => openMenu(event, { kind: "whose" }) }, h("span.cut", {}, bot ? `For ${bot.name}` : "For every bot"), icon("down", 13))),
-    all.map((one) => (one.on ? running(one) : resting(one))),
+    all.filter((one) => fits(one, at.whose)).map((one) => (one.on ? running(one) : resting(one))),
     h("form.card.add-server", { key: "add-server", onsubmit: add }, icon("plus", 18), area({ value: at.paste, placeholder: "Paste a command or a config, such as npx some-mcp-server", "aria-label": "Command or config of an MCP server", autocapitalize: "off", autocomplete: "off", spellcheck: "false", oninput: (event) => { at.paste = event.target.value; at.problem = ""; render(); }, onkeydown: (event) => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) add(event); } }), button({ class: "small main", type: "submit", disabled: !at.paste.trim() || Boolean(at.busy) }, "Add")),
     at.problem ? h("p.hint.bad", { role: "alert" }, at.problem) : h("p.hint", {}, "Any MCP server that runs on that computer. It stays off until you have seen what it starts")];
 }

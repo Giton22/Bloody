@@ -7,6 +7,7 @@ import { step as showNext } from "/shown.js";
 import { checkMail } from "/mail.js";
 import { openCopies } from "/copies.js";
 import { openSkill, tendTrial } from "/trials.js";
+import { later, offers } from "/adding.js";
 import { lookAround } from "/servers.js";
 
 const read = (name, or) => { try { return JSON.parse(localStorage.getItem(`bloody.${name}`)) ?? or; } catch { return or; } };
@@ -1286,6 +1287,7 @@ export function back() {
   if (closeTop()) { /* one thing at a time */ }
   else if (S.account?.change || S.account?.another) Object.assign(S.account, { change: false, another: false, key: "", problem: "" });
   else if (S.route.tab === "plugins" && S.seek?.open) S.seek = undefined;
+  else if (S.route.tab === "plugins" && offers()) later();
   else if (S.route.tab === "connections" && S.mail?.open) S.mail = undefined;
   else if (S.route.tab === "connections" && S.hub?.open) Object.assign(S.hub, { open: false, token: "", problem: "" });
   else if (S.route.page === "bot" || S.route.page === "settings" || S.route.page === "waiting") { history.length > 1 ? history.back() : fresh(); return true; }

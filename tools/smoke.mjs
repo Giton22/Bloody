@@ -61,7 +61,7 @@ try {
   const page = await call("/");
   assert.equal(page.status, 200);
   assert.match(page.headers.get("content-security-policy"), /default-src 'self'/);
-  for (const file of ["app.js", "kit.js", "bleed.js", "talk.js", "pages.js", "menus.js", "inbox.js", "shown.js", "servers.js", "firsts.js", "mail.js", "copies.js", "trials.js", "plugins.js", "style.css", "manifest.webmanifest"]) assert.equal((await call(`/${file}`)).status, 200, file);
+  for (const file of ["app.js", "kit.js", "bleed.js", "talk.js", "pages.js", "menus.js", "inbox.js", "shown.js", "servers.js", "firsts.js", "mail.js", "copies.js", "trials.js", "plugins.js", "adding.js", "style.css", "manifest.webmanifest"]) assert.equal((await call(`/${file}`)).status, 200, file);
   const font = await call("/assets/HostGrotesk.woff2");
   assert.deepEqual([font.headers.get("content-type"), (await font.arrayBuffer()).byteLength], ["font/woff2", statSync(join(root, "web/assets/HostGrotesk.woff2")).size]);
   assert.equal((await call("/assets/HostGrotesk-OFL.txt")).status, 404);

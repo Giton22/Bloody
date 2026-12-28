@@ -1,0 +1,63 @@
+namespace bloody
+
+priv const COMMIT: str = "0123456789abcdef0123456789abcdef01234567"
+
+/// A repository on GitHub, with a file that may arrive as another one.
+priv layer Hosted(files: Vec<(str, str, str)>, spoiled: str): Runner {
+    fn run(command: std.sys.Command, input: str) -> Ran fails { std.sys.IoError } {
+        let out = std.bytes.Bytes.new()
+        let url = command.args[command.args.len() - 1].clone()
+        if url.contains("/commits/") { out.push_str("HTTP/2 200\r\ncontent-type: text/plain\r\n\r\n$COMMIT") }
+        else if url.contains("/git/trees/") {
+            let rows = ["{\"path\":\"${file.0}\",\"mode\":\"${file.1}\",\"type\":\"${if file.1 == "160000" { "commit" } else { "blob" }}\",\"sha\":\"${blob_sha(std.bytes.of_str(file.2))}\",\"size\":${file.2.len()}}" for file in files]
+            out.push_str("HTTP/2 200\r\ncontent-type: application/json\r\n\r\n{\"tree\":[${std.text.join(rows, ",")}],\"truncated\":false}")
+        } else {
+            for line in input.lines() {
+                for file in files { if line.contains("/$COMMIT/${url_path(file.0)}\"") { out.push_str(if file.0 == spoiled { file.2.replace("a", "b") } else { file.2.clone() }) } }
+            }
+        }
+        Ran { code: .Some(0), stdout: move out, stderr: std.bytes.Bytes.new() }
+    }
+}
+
+test "an address on GitHub is read in the ways that people copy it" {
+    assert git_place("https://github.com/ada/tools/") == .Some(GitPlace { owner: "ada", repo: "tools" }) && git_place("ada/tools") == git_place("github.com/ada/tools.git")
+    assert git_place("https://github.com/ada/tools/tree/main/plugins/brave?tab=readme") == .Some(GitPlace { owner: "ada", repo: "tools", at: "main", path: "plugins/brave" })
+    for odd in ["C:/plugins/x", "/me/x", "ada", "https://evil.example/ada/tools", "github.com/ada/tools/tree/main/../..", "github.com/ada/tools/issues/3", "ada/to ols", "github.com/ada/..", "plugins/a/b"] { assert git_place(odd) is .None }
+}
+
+test "one commit comes from GitHub, and every file is what it was there" {
+    let files: Vec<(str, str, str)> = [
+        ("README.md", "100644", "Tools"), ("plugins/brave/${with_ours(",\"searches\":[\"brave\"]").0}", "100644", with_ours(",\"searches\":[\"brave\"]").1), ("plugins/brave/$PLUGIN_SPACE/searches/brave.json", "100644", FINDER.clone())
+        ("plugins/brave/LICENSE", "120000", "NOTICE"), ("plugins/brave/NOTICE", "100644", "Made by Ada")
+    ]
+    let place = git_place("github.com/ada/tools") ?? GitPlace {}
+    provide { std.sys.MemFs } {
+        let home = Home { root: "/me/.bloody" }
+        home.prepare()?
+        provide { Hosted(files.clone(), "") } {
+            let (page, picks) = look_at_github(home, place, 5)?
+            let one = page ?? PluginPage {}
+            assert picks.is_empty() && one.from == "github.com/ada/tools/plugins/brave" && one.commit == COMMIT && one.link == "https://github.com/ada/tools/tree/$COMMIT/plugins/brave"
+            assert (std.sys.Fs.read_text("${waiting_dir(home)}/${one.hash}/LICENSE") ?? "") == "Made by Ada" && !(std.sys.Fs.exists("${waiting_dir(home)}/${one.hash}/README.md") ?? true)
+        }
+        provide { Hosted(files.clone(), "plugins/brave/NOTICE") } {
+            assert (try look_at_github(home, place, 5)) is .Err(problem) && problem.why == "What GitHub sent for plugins/brave/NOTICE is not what it says that it is"
+        }
+        let more = files.clone()
+        more.push(("plugins/other/.claude-plugin/plugin.json", "100644", "{\"name\":\"other\"}"))
+        provide { Hosted(more, "") } {
+            let (page, picks) = look_at_github(home, place, 5)?
+            assert page is .None && picks == [PluginPick { name: "Brave", address: "https://github.com/ada/tools/tree/$COMMIT/plugins/brave" }, PluginPick { name: "Other", address: "https://github.com/ada/tools/tree/$COMMIT/plugins/other" }]
+        }
+        for (path, kind, text, why) in [
+            ("plugins/brave/out", "120000", "../../README.md", "It has a link that leads out of its folder, or to a folder: plugins/brave/out")
+            ("plugins/brave/part", "160000", "", "A part of it lies in another repository, which Bloody does not follow")
+            ("plugins/brave/a:b", "100644", "x", "It has a file with a name that does not work everywhere: plugins/brave/a:b")
+        ] {
+            let bad = files.clone()
+            bad.push((path.clone(), kind.clone(), text.clone()))
+            provide { Hosted(bad, "") } { assert (try look_at_github(home, place, 5)) is .Err(problem) && problem.why == why }
+        }
+    }
+}

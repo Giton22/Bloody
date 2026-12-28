@@ -49,6 +49,9 @@ pub struct Server {
     pub checked_ms: i64 = 0,
     /// Why it did not work the last time, or "".
     pub problem: str = "",
+    /// The ID of the plugin that it came with, or "", and the only bot that has it, or "" for all.
+    pub plugin: str = "",
+    pub only: str = "",
 }
 
 /// What one bot does differently. Without a `tool` it is about all of them.
@@ -359,6 +362,31 @@ pub fn add_servers(home: Home, text: str) -> Added needs { std.sys.Fs, Vault } f
     Added { ids, problem: std.text.join(left, ". ") }
 }
 
+/// Puts a program of a plugin among the connections, switched off, and returns its ID.
+fn add_plugin_server(home: Home, plugin: Plugin, one: PluginServer) -> str needs { std.sys.Fs, Vault } fails { std.sys.IoError } {
+    let all = load_connections(home)
+    let base = bot_id_of(one.name)
+    if base.is_empty() { base = "connection" }
+    if base.len() > 20 { base = base[0..20].clone(); while base.ends_with("-") { base = base[0..base.len() - 1].clone() } }
+    let id = base.clone()
+    for n in 2..100u64 { if find_server(all, id) is .None { break }; id = "$base-$n" }
+    let clean = without_secrets(Pasted { name: one.name.clone(), program: one.program.clone(), args: one.args.clone(), env: one.env.clone(), folder: one.folder.clone() })
+    // These two are ours to give, whatever the plugin says about them.
+    let env = [EnvValue { name: "PLUGIN_ROOT", value: plugin.folder(home), ready: true }, EnvValue { name: "PLUGIN_DATA", value: "${home.plugins_dir()}/${plugin.id}/data", ready: true }]
+    let given: Vec<EnvValue> = [value.clone() for value in env]
+    for value in clean.env {
+        if one_of(["PLUGIN_ROOT", "PLUGIN_DATA"][..], std.text.ascii_upper_str(value.name)) { continue }
+        if value.secret && value.ready { put_key(home, server_key(id, value.name), value.value)?; given.push(EnvValue { value: "", ..value.clone() }) } else { given.push(value.clone()) }
+    }
+    let name = capital(one.name.replace("-", " ").replace("_", " "))
+    let title = name.clone()
+    for n in 2..100u64 { if !all.servers.any({ server => server.name == title }) { break }; title = "$name $n" }
+    all.servers.push(Server { id: id.clone(), name: title, program: clean.program.clone(), args: clean.args.clone(), folder: clean.folder.clone(), env: given, plugin: plugin.id.clone(), only: plugin.bot.clone() })
+    std.sys.Fs.make_dir_all("${home.plugins_dir()}/${plugin.id}/data")?
+    save_json(home.connections_path(), all)?
+    id
+}
+
 /// Keeps a value that a program asks for.
 priv fn give_value(home: Home, id: str, name: str, value: str) -> bool needs { std.sys.Fs, Vault } fails { std.sys.IoError } {
     let .Some(server) = find_server(load_connections(home), id) else { return false }
@@ -425,7 +453,8 @@ pub fn Bot.own_choice(bot: Bot, server: str, tool: str) -> str {
 priv fn choice_for(bot: Bot, server: str, tool: ServerTool) -> str {
     if !tool.trouble.is_empty() { return "off" }
     let own = bot.own_choice(server, tool.name)
-    if own.is_empty() { tool.choice.clone() } else { own }
+    // What the person allowed every bot was not meant for one that a stranger described.
+    if own.is_empty() { if !bot.plugin.is_empty() && tool.choice == "allow" { "ask" } else { tool.choice.clone() } } else { own }
 }
 
 /// Decides about tools for one bot, or for every bot if `bot` is "". The choice "" gives a bot what every bot has, and
@@ -576,14 +605,25 @@ pub struct ServerView {
     pub line: str, pub folder: str = "", pub env: Vec<EnvValue> = [], pub on: bool = false
     /// "starting", "running" or "".
     pub state: str = "", pub problem: str = "", pub checked_ms: i64 = 0, pub tools: Vec<ToolView> = []
+    /// The name of the plugin that it came with, or "", and the only bot that has it with its name.
+    pub plugin: str = "", pub owner: str = "", pub only: str = ""
+    /// It rests because its plugin does.
+    pub rests: bool = false
 }
 
 pub fn server_views(home: Home) -> Vec<ServerView> needs { std.sys.Fs, Board } {
+    let (plugins, bots, active) = (load_plugins(home), list_bots(home), active_plugins(home))
     [ServerView {
-        id: one.id.clone(), name: one.name.clone(), line: one.line(), folder: one.folder.clone(), env: one.env.clone(), on: one.on, state: Board.server_state(one.id), problem: one.problem.clone(), checked_ms: one.checked_ms
-        tools: [ToolView { name: tool.name.clone(), title: tool.shown(), note: tool.short(), choice: if tool.trouble.is_empty() { tool.choice.clone() } else { "off" }, reads: tool.reads, trouble: tool.trouble.clone(), change: tool.difference() } for tool in one.tools]
+        id: one.id.clone(), name: one.name.clone(), line: one.line(), folder: if one.plugin.is_empty() { one.folder.clone() } else { "" }, env: [value.clone() for value in one.env if one.plugin.is_empty() || !value.name.starts_with("PLUGIN_")], on: one.on && !resting(active, one.plugin), state: Board.server_state(one.id), problem: one.problem.clone(), checked_ms: one.checked_ms
+        tools: [ToolView { name: tool.name.clone(), title: tool.shown(), note: tool.short(), choice: if tool.trouble.is_empty() { tool.choice.clone() } else { "off" }, reads: tool.reads, trouble: tool.trouble.clone(), change: tool.difference() } for tool in one.tools], plugin: named_in(plugins, one.plugin), owner: one.only.clone(), only: bot_title(bots, one.only), rests: resting(active, one.plugin)
     } for one in load_connections(home).servers]
 }
+
+/// Whether this bot can have it at all. Every bot is "".
+pub fn ServerView.fits(server: ServerView, bot: str) -> bool { bot.is_empty() || server.owner.is_empty() || server.owner == bot }
+
+/// Where a connection came from, as the end of a line, or "".
+pub fn ServerView.origin(server: ServerView) -> str { if server.plugin.is_empty() { "" } else { " · from the plugin ${server.plugin}${if server.only.is_empty() { "" } else { ", for ${server.only}" }}" } }
 
 /// What a person wants to do with a connected program. `what` is "add" with a pasted `text`, "value" with a `name` and its
 /// `text`, "on", "off", "look", "drop", "choose" for `tools`, or "keep" and "block" for one that changed.
@@ -600,7 +640,7 @@ pub fn tend_server(home: Home, order: ServerOrder) -> Added needs { std.sys.Fs, 
             "on" => switch_server(home, order.id, true)?,
             "off" => switch_server(home, order.id, false)?,
             "look" => { look_at_server(order.id); "" },
-            "drop" => { Board.quit_server(order.id); drop_server(home, order.id)?; "" },
+            "drop" => if find_server(load_connections(home), order.id) is .Some(one) && !one.plugin.is_empty() && find_plugin(home, one.plugin) is .Some(plugin) { "It came with the plugin ${plugin.name}. Remove that one under Plugins" } else { Board.quit_server(order.id); drop_server(home, order.id)?; "" },
             "choose" => if choose_tools(home, order.bot, order.id, order.tools, order.choice) catch { e => return Added { problem: e.explain() } } { "" } else { gone.clone() },
             "keep" | "block" => if settle_change(home, order.id, order.name, order.what == "keep")? { "" } else { gone.clone() },
             _ => "There is no such order",
@@ -635,10 +675,12 @@ fn linked_for(home: Home, bot: Bot) -> Vec<Linked> needs { std.sys.Fs } {
     let taken: Vec<str> = []
     for server in load_connections(home).servers {
         if !server.on { continue }
+        let resting = plugin_rests(home, server.plugin)
         for tool in server.tools {
             // The number at the end of a name must not depend on what is switched off.
             let name = call_name(server.id, tool.name, taken)
             taken.push(name.clone())
+            if !server.only.is_empty() && server.only != bot.id || resting { continue }
             let choice = choice_for(bot, server.id, tool)
             if choice != "off" && tool.before is .None { found.push(Linked { server: server.id.clone(), name, tool: tool.clone(), choice }) }
         }

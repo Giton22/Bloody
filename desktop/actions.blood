@@ -26,6 +26,7 @@ pub fn load_mates(mut s: State) needs { std.sys.Fs } {
     let mates: Vec<Mate> = []
     for bot in bloody.list_bots(s.home) { mates.push(Mate { bot: bot.clone(), sessions: bloody.list_sessions(s.home.of(bot.id)) ?? [], goals: bloody.goal_views(s.home.of(bot.id), s.now_ms, s.zone_ms) }) }
     s.mates = move mates
+    s.actions = bloody.list_actions(s.home)
     let known = false
     for mate in s.mates { if mate.bot.id == s.bot { known = true } }
     if known { return }
@@ -148,7 +149,7 @@ pub fn load_bot_page(mut s: State) needs { std.sys.Fs, bloody.Board } {
     s.post.boxes = bloody.load_connections(s.home).mail
     load_servers(mut s)
     s.place_notes = [bloody.place_note(s.home, bot.name, place.folder) for place in bot.places]
-    s.skills = bloody.list_skills(s.home) ?? []
+    s.skills = bloody.skills_for(s.home, bot.id) ?? []
     s.soul_text = bloody.soul_text(s.own()) ?? ""
 }
 
@@ -531,6 +532,7 @@ pub fn pick_folder(mut s: State, path: str, whose: Works) needs { std.sys.Fs, bl
         .Place => set_place(mut s, s.bot.clone(), bloody.Place { folder: path.clone() }),
         .First => look_first(mut s, path),
         .Copies => tend_copies(mut s, "folder", path),
+        .Plug => { s.plug.text = path.clone(); s.plug.busy = "look"; s.wants.push(.Plug(bloody.PluginOrder { what: "look", text: path.clone() })) },
         .Job => if s.job is .Some(open) { s.job = .Some(JobEdit { job: bloody.Job { folder: path.clone(), ..open.job.clone() }, ..open.clone() }) },
     }
 }
@@ -750,10 +752,10 @@ pub fn State.with_area(mut s: State, spot: Spot, change: |mut Area| -> ()) {
     }
 }
 
-/// Opens the list of bots after an "@", and closes it again.
+/// Opens the list after an "@" or a "/", and closes it again.
 priv fn follow_mention(mut s: State) {
     let open = if s.menu is .Some(menu) { menu is .Mention } else { false }
-    let found = if s.composer.mention() is .Some(at) { !mention_items(s, at.1).is_empty() } else { false }
+    let found = !writing_items(s, s.composer).is_empty()
     if found && s.menu is .None { s.menu = .Some(.Mention); s.menu_at = composer_id(s); s.menu_box = .None; s.cursor = 0 }
     if !found && open { close_menu(mut s) }
 }
@@ -901,6 +903,7 @@ priv fn back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.C
     else if s.soul is .Some(_) { s.soul = .None }
     else if s.account.change || s.account.another { s.account.change = false; s.account.another = false; s.account.key = ""; s.account.problem = ""; s.account.keys = bloody.key_state(s.home, s.config, s.account.choice) ?? bloody.KeyState {} }
     else if s.page == .Settings && s.tab == .Plugins && !s.seek.open.is_empty() { cmds.send(.Seek(.Close)) }
+    else if s.page == .Settings && s.tab == .Plugins && (s.plug.state.page is .Some(_) || !s.plug.state.picks.is_empty()) { cmds.send(.Plug(.Later)) }
     else if s.page == .Settings && s.tab == .Connections && s.post.open { cmds.send(.Post(.Close)) }
     else if s.page == .Settings && s.tab == .Connections && s.hub.open { cmds.send(.HubOpen) }
     else if s.page == .Talk && s.wants_first() && (if s.first is .Some(open) { !open.id.is_empty() } else { false }) { first_back(mut s) }
@@ -1030,6 +1033,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             if std.mem.take(mut s.called) { if s.alerted is .Some(item) { if item.kind == "hushed" { cmds.send(.GoWaiting) } else if s.matters.any({ one => one.session == item.session }) { cmds.send(.GoSession { bot: item.bot.clone(), id: item.session.clone() }) } } }
             if s.adrift { s.adrift = false; cmds.focus(if s.aim is .Some(_) && !s.live.busy { aim_id() } else if s.question() is .Some(_) && !s.typing { instead_id() } else if s.has_model() { composer_id(s) } else { key_id(s) }) }
             if std.mem.take(mut s.seek.aim) { focus_seek(s.seek, mut cmds) }
+            if std.mem.take(mut s.plug.aim) && s.page == .Settings && s.tab == .Plugins { cmds.focus(plug_field()) }
             if !s.post.aim.is_empty() { cmds.focus(post_id(std.mem.take(mut s.post.aim))) }
             if s.palette || s.menu is .Some(_) { s.items = items(s) }
             return
@@ -1046,6 +1050,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .QuickSend => send_quick(mut s, queue),
         .QuickBack => leave_quick(mut s),
         .QuickBot(id) => { pick_quick(mut s, id); cmds.focus(quick_id()) },
+        .QuickAction(id) => { ask_quick(mut s, id); cmds.focus(quick_id()) },
         .QuickClip => { s.wants.push(.QuickClip); cmds.focus(quick_id()) },
         .QuickShot => { s.wants.push(.QuickShot); cmds.focus(quick_id()) },
         .QuickFocus => cmds.focus(quick_id()),
@@ -1100,6 +1105,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             want_all_models(mut s, queue, looks)
             if tab == .Copies { change_copies(mut s, .Close); if s.copies.busy.is_empty() { tend_copies(mut s, "", "") } }
             s.seek = SeekForm { state: s.seek.state.clone() }
+            if tab == .Plugins && s.plug.busy.is_empty() { s.plug.busy = "read"; s.wants.push(.Plug(bloody.PluginOrder {})) }
             if tab == .Connections { s.hub.state.link = bloody.load_connections(s.home).github; s.hub.open = false; s.hub.token = ""; tend_hub(mut s, "check"); s.post = MailForm { boxes: bloody.load_connections(s.home).mail }; if !s.post.boxes.is_empty() { s.wants.push(.Mail { what: "check", address: "", key: "", server: "" }) }; s.wants.push(.Sources { what: "", one: .None }) }
         },
         .GoWaiting => {
@@ -1156,7 +1162,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
                 else if s.post.open && s.post.ready() { cmds.send(.Post(.Connect)) }
                 else if s.hub.open && !s.hub.token.trim().is_empty() { cmds.send(.TendHub("token")) }
             }
-            else if s.page == .Settings && s.tab == .Plugins { if s.seek.ready() { cmds.send(.Seek(.Connect)) } }
+            else if s.page == .Settings && s.tab == .Plugins { if s.seek.ready() { cmds.send(.Seek(.Connect)) } else if s.plug.state.page is .None && !s.plug.text.trim().is_empty() { cmds.send(.Plug(.Look)) } }
             else if s.page == .Settings && s.tab != .Models {}
             else if s.page == .Settings || !s.has_model() { if !s.account.key.is_empty() || !s.is_connected() && (s.shown_service().about.free || s.account.keys.present()) || s.account.change { connect(mut s, queue, looks) } }
             else if s.page == .Talk && s.wants_first() { if s.first is .Some(open) { if open.id == "prices" { cmds.send(.First(if (if open.found is .Some(look) { look.ready } else { false }) { .Go } else { .Look })) } } }
@@ -1384,6 +1390,15 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .Mention(name) => {
             if s.composer.mention() is .Some(at) { s.composer.anchor = at.0; s.composer.insert("@$name ", s.now_ms) }
             close_menu(mut s)
+        },
+        .Action(id) => {
+            close_menu(mut s)
+            s.palette = false
+            if s.page != .Talk { go_talk(mut s, s.bot.clone(), "", mut cmds) }
+            let now = s.now_ms
+            if bloody.is_open_request(s.actions, s.composer.text) { s.composer.anchor = 0; s.composer.caret = s.composer.text.len(); s.composer.insert("", now) }
+            for one in s.actions { if one.id == id { s.composer.request(one, now); break } }
+            cmds.focus(composer_id(s))
         },
         .ReloadModels => for choice in ready_choices(s) { want_models(mut s, choice, true, queue, looks) },
         .Palette => {
@@ -1700,6 +1715,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .Post(what) => change_post(mut s, what, sure, mut cmds),
         .Copies(what) => change_copies(mut s, what),
         .Seek(what) => change_seek(mut s, what, sure, mut cmds),
+        .Plug(what) => change_plug(mut s, what, sure, mut cmds),
         .SetMail { bot, to } => {
             close_menu(mut s)
             let next = s.mate(bot).bot

@@ -47,6 +47,8 @@ pub struct Search {
     pub list: str = "results",
     pub title: str = "title",
     pub link: str = "url",
+    /// What stands before that, if it is only the end of an address.
+    pub link_before: str = "",
     pub text: str = "content",
     /// A list with more pieces of the page.
     pub more: str = "",
@@ -88,6 +90,9 @@ pub fn find_search(id: str) -> Option<Search> {
     .None
 }
 
+/// The same with what plugins brought.
+pub fn Config.searches(config: Config) -> Vec<Search> { let all = searches(); for one in config.brought_searches { all.push(one.clone()) }; all }
+
 /// Where a search of the person's own is.
 @derive(std.Json, Eq)
 pub struct OwnSearch { pub like: str = "", pub address: str = "" }
@@ -97,7 +102,9 @@ pub struct OwnSearch { pub like: str = "", pub address: str = "" }
 pub struct Lookup { pub about: Search = Search {}, pub address: str = "" }
 
 fn Config.lookup(config: Config, id: str) -> Lookup {
-    let .Some(about) = find_search(id) else { return Lookup {} }
+    let known = find_search(id)
+    for one in config.brought_searches { if one.id == id { known = .Some(one.clone()) } }
+    let .Some(about) = known else { return Lookup {} }
     if !about.yours { return Lookup { address: about.address.clone(), about } }
     for own in config.own_searches { if own.like == id { return Lookup { about, address: own.address.clone() } } }
     Lookup { about }
@@ -108,12 +115,13 @@ fn Config.looks_with(config: Config) -> Lookup {
     let id = config.search.clone()
     if id.is_empty() || id == "model" { id = if finds_itself(config.this()) { "model" } else { "exa" } }
     let found = config.lookup(id)
-    // One that a newer Bloody knows.
-    if found.about.id.is_empty() { Lookup { about: Search { id: id.clone(), name: id }, address: "" } } else { found }
+    // One that a newer Bloody knows, or that went with its plugin.
+    if found.about.id.is_empty() { Lookup { about: Search { id: id.clone(), name: capital(skill_title(id).replace("-", " ")) }, address: "" } } else { found }
 }
 
-/// The name in front of its key. The address of one's own is a part of it, so that a key never goes to another one.
-fn Lookup.key_name(one: Lookup) -> str { if one.about.yours { "search-${one.about.id} ${one.address}" } else { "search-${one.about.id}" } }
+/// The name in front of its key. An address that Bloody did not bring itself is a part of it, so that a key never goes to
+/// another one.
+fn Lookup.key_name(one: Lookup) -> str { if one.about.yours || is_brought(one.about.id) { "search-${one.about.id} ${one.address}" } else { "search-${one.about.id}" } }
 
 fn search_key(home: Home, one: Lookup) -> str needs { std.sys.Fs, std.sys.Env, Vault } fails { std.sys.IoError } {
     if one.about.key_header.is_empty() { return "" }
@@ -178,7 +186,7 @@ priv fn lookup_command(address: str, host: str) -> std.sys.Command {
 
 /// What it still needs before anything can be sent, or "".
 fn search_lacks(one: Lookup, key: str) -> str {
-    if one.about.path.is_empty() { "needs a newer Bloody" } else if one.address.is_empty() { "has no address yet" } else if key.is_empty() && !one.about.free { "has no key yet" } else { "" }
+    if one.about.path.is_empty() { if is_brought(one.about.id) { "came with a plugin that is off or gone" } else { "needs a newer Bloody" } } else if one.address.is_empty() { "has no address yet" } else if key.is_empty() && !one.about.free { "has no key yet" } else { "" }
 }
 
 /// Asks a search. What is wrong comes as the rest of a sentence after its name, and never has a word of the answer in
@@ -226,6 +234,7 @@ fn read_found(about: Search, value: std.json.Value) -> Vec<Paper> {
     for i in 0..list.len() {
         let row = list.at(i) ?? .Null
         let address = (deep(row, about.link).as_str() ?? "").trim()
+        if !about.link_before.is_empty() && !address.is_empty() { address = "${about.link_before}${url_path(address)}" }
         if hits.len() == HITS { break }
         if !(address.starts_with("http://") || address.starts_with("https://")) || address.contains(" ") || site_of(address).is_empty() { continue }
         let text = in_plain(deep(row, about.text).as_str() ?? "")
@@ -271,6 +280,8 @@ pub struct SearchRow {
     pub yours: bool = false, pub free: bool = false, pub keys_page: str = ""
     /// It can be used now, and new bots use it.
     pub ready: bool = false, pub on: bool = false
+    /// The plugin that it came with, or "".
+    pub plugin: str = "",
     pub keys: KeyState = KeyState {}
 }
 
@@ -294,13 +305,14 @@ pub fn search_state(home: Home) -> SearchState needs { std.sys.Fs, std.sys.Env, 
     let config = Config.load(home) ?? Config {}
     let state = SearchState { instead: config.search_instead.clone() }
     let used = if config.search.is_empty() { "model" } else { config.search.clone() }
-    for about in searches() {
+    let plugins = active_plugins(home)
+    for about in config.searches() {
         let one = config.lookup(about.id)
         let keys = if about.key_header.is_empty() { KeyState {} } else { look_at_key(home, one.key_name()) ?? KeyState {} }
         // A key that only lies around is offered, and used once the person chose this search.
         if !keys.saved && !about.variable.is_empty() && std.sys.Env.var_non_empty(about.variable) is .Some(_) { keys.variable = about.variable.clone() }
         let ready = if about.yours { !one.address.is_empty() } else { about.free || keys.saved || !keys.variable.is_empty() && used == about.id }
-        state.rows.push(SearchRow { id: about.id.clone(), name: about.name.clone(), note: about.note.clone(), brief: about.brief.clone(), place: if one.address.is_empty() { "" } else { host_in(one.address) }, address: if about.yours { one.address.clone() } else { "" }, site: one.site(), about: if about.path.is_empty() { "" } else { search_about(about, host_in(one.address)) }, yours: about.yours, free: about.free, keys_page: about.keys_page.clone(), ready, on: used == about.id, keys })
+        state.rows.push(SearchRow { id: about.id.clone(), name: about.name.clone(), note: about.note.clone(), brief: about.brief.clone(), place: if one.address.is_empty() { "" } else { host_in(one.address) }, address: if about.yours { one.address.clone() } else { "" }, site: one.site(), about: if about.path.is_empty() { "" } else { search_about(about, host_in(one.address)) }, yours: about.yours, free: about.free, keys_page: about.keys_page.clone(), ready, on: used == about.id, keys, plugin: named_in(plugins, plugin_of(about.id)) })
         if ready && !about.path.is_empty() { state.helped = true }
     }
     if used == "model" && (finds_itself(config.this()) || list_bots(home).any({ bot => finds_itself(config.for_bot(bot).this()) })) { state.helped = true }
@@ -375,9 +387,10 @@ priv fn connect_search(home: Home, id: str, address: str, key: str) -> str needs
     if one.about.yours {
         config.own_searches = [own.clone() for own in config.own_searches if own.like != id]
         config.own_searches.push(OwnSearch { like: id.clone(), address: one.address.clone() })
+        config.save(home)?
     }
-    config.search = id.clone()
-    config.save(home)?
+    // One that came for a single bot is for that one first.
+    take_search(home, id, if find_plugin(home, plugin_of(id)) is .Some(plugin) { plugin.bot.clone() } else { "" })?
     ""
 }
 
@@ -408,7 +421,7 @@ pub fn search_choices(state: SearchState) -> Vec<(str, str, str)> {
 /// Looks whether a search works again, for the page of the sources.
 fn check_search(desk: Desk, site: str) needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process, std.sys.Clock, Vault, Front } {
     let config = Config.load(desk.home) catch { _ => return }
-    for about in searches() {
+    for about in config.searches() {
         let one = config.lookup(about.id)
         if one.is_public() || one.site() != site { continue }
         let problem = try { let _ = ask_lookup("", one, search_key(desk.home, one)?, "open source", "")?; "" } catch { Refused { why } => "It $why", std.sys.IoError { .. } => "It has a key that cannot be read" }

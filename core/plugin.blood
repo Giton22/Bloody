@@ -1,0 +1,576 @@
+/// What is in the folder of a plugin. A plugin is text that describes something new: it brings descriptions and never
+/// rights. The format is Agent Plugins 1.1.0 (agent-plugins.org), with what only Bloody has in a folder of its own, and
+/// the folders of Claude Code and Codex are understood too. Everything here reads: no file of a plugin is run, opened with
+/// another program or loaded from the net. `plugins.blood` keeps the ones that a person added.
+namespace bloody
+
+/// The name of our own part, in plugin.json and as a folder.
+pub const PLUGIN_SPACE: str = "io.github.giton22.bloody"
+priv const PLUGIN_SCHEMA: str = "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json"
+priv const SERVER_SCHEMA: str = "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json"
+priv const PLUGIN_FILES: u64 = 200
+priv const PLUGIN_BYTES: u64 = 5000000
+/// So many of one kind a person can still look through.
+priv const PLUGIN_MOST: u64 = 40
+
+// ---------- The files
+
+/// One file, with its path below the folder.
+priv struct Leaf { path: str, bytes: Vec<u8> }
+
+/// All files of a plugin in the order of their paths.
+pub struct Pack { leaves: Vec<Leaf> }
+
+/// The text of a file, or `.None` if there is none or it is no text.
+fn Pack.text(pack: Pack, path: str) -> Option<str> {
+    for leaf in pack.leaves { if leaf.path == path { return .Some((std.text.from_utf8(leaf.bytes.clone()) catch { std.Malformed { .. } => return .None }).replace("\r\n", "\n")) } }
+    .None
+}
+
+/// Whether something lies in this folder.
+fn Pack.holds(pack: Pack, folder: str) -> bool { pack.leaves.any({ leaf => leaf.path.starts_with("$folder/") }) }
+
+/// The names right below a folder: files, or folders that have something in them.
+fn Pack.below(pack: Pack, folder: str, folders: bool) -> Vec<str> {
+    let start = if folder.is_empty() { "" } else { "$folder/" }
+    let names: Vec<str> = []
+    for leaf in pack.leaves {
+        if !leaf.path.starts_with(start) { continue }
+        let rest = leaf.path[start.len()..leaf.path.len()].clone().split("/")
+        if (rest.len() > 1) == folders && !names.contains(rest[0]) { names.push(rest[0].clone()) }
+    }
+    names
+}
+
+/// A print of all of it, that is another one as soon as one letter is.
+fn Pack.mark(pack: Pack) -> str {
+    let all = std.bytes.Bytes.new()
+    for leaf in pack.leaves { all.push_str("${leaf.path.len()} ${leaf.path} ${leaf.bytes.len()}\n"); all.push_bytes(leaf.bytes.view_of()) }
+    std.enc.hex_32(std.hash.blake3(all.view_of()))[0..32].clone()
+}
+
+/// A part of a path that is a name everywhere and leads nowhere else.
+priv fn plain_part(name: str) -> bool {
+    if name.starts_with(".") { let rest = name[1..name.len()].clone(); return plain_file(rest) && plain_part(rest) }
+    let low = std.text.ascii_lower_str(name.split(".")[0])
+    plain_file(name) && !one_of(["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"][..], low)
+}
+
+fn safe_path(path: str) -> bool { !path.is_empty() && path.len() <= 300 && path.split("/").all({ part => plain_part(part) }) }
+
+/// Reads a folder into memory, and nothing outside of it, whatever its links say.
+fn read_pack(folder: str) -> Pack needs { std.sys.Fs } fails { Refused } {
+    let real = std.sys.Fs.resolve(folder) catch { std.sys.IoError { .. } => fail Refused { why: "There is no folder $folder" } }
+    let found: Vec<Leaf> = []
+    let bytes: u64 = 0
+    let todo: Vec<str> = [""]
+    while !todo.is_empty() {
+        let place = todo.pop() ?? ""
+        let below = if place.is_empty() { "" } else { "$place/" }
+        for entry in std.sys.Fs.list("$folder/$place") catch { std.sys.IoError { .. } => fail Refused { why: "Bloody cannot read ${if place.is_empty() { folder } else { place }}" } } {
+            let path = "$below${entry.name}"
+            if place.is_empty() && entry.name == ".git" { continue }
+            if !plain_part(entry.name) || path.len() > 300 { fail Refused { why: "It has a file with a name that does not work everywhere: ${one_line(plain(path), 120)}" } }
+            let whole = "$folder/$path"
+            let there = std.sys.Fs.resolve(whole) catch { std.sys.IoError { .. } => fail Refused { why: "It has a link that leads nowhere: $path" } }
+            if !inside(real, there) { fail Refused { why: "It has a link that leads out of its folder: $path" } }
+            let stat = std.sys.Fs.stat(there) catch { std.sys.IoError { .. } => fail Refused { why: "Bloody cannot read $path" } }
+            if stat.kind == .Dir {
+                if entry.kind != .Dir { fail Refused { why: "It has a link to a folder: $path. Bloody takes plain folders only" } }
+                todo.push(path)
+                if todo.len() > PLUGIN_FILES { fail Refused { why: too_many() } }
+                continue
+            }
+            bytes += stat.len
+            if found.len() >= PLUGIN_FILES { fail Refused { why: too_many() } }
+            if bytes > PLUGIN_BYTES { fail Refused { why: too_big() } }
+            found.push(Leaf { path, bytes: std.sys.Fs.read(there) catch { std.sys.IoError { .. } => fail Refused { why: "Bloody cannot read $whole" } } })
+        }
+    }
+    pack_of(found)?
+}
+
+priv fn too_many() -> str { "It has more than $PLUGIN_FILES files, which is too much for a plugin" }
+priv fn too_big() -> str { "It is larger than ${PLUGIN_BYTES / 1000000} MB, which is too much for a plugin" }
+
+priv fn pack_of(move leaves: Vec<Leaf>) -> Pack fails { Refused } {
+    leaves.sort_by { a, b => a.path.cmp(b.path) }
+    let seen: Set<str> = Set.new()
+    // Two that differ only in large letters are one file on Windows.
+    for leaf in leaves { if !seen.insert(std.text.ascii_lower_str(leaf.path)) { fail Refused { why: "It has two files with nearly the same name: ${leaf.path}" } } }
+    if leaves.is_empty() { fail Refused { why: "This folder is empty" } }
+    Pack { leaves }
+}
+
+/// Writes all of it into a folder that is not there yet.
+fn write_pack(pack: Pack, folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for leaf in pack.leaves {
+        let path = "$folder/${leaf.path}"
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? folder)?
+        std.sys.Fs.write(path, leaf.bytes.clone())?
+    }
+}
+
+// ---------- What it brings
+
+/// A saved request, with blanks such as "[language]".
+@derive(std.Json, Eq)
+pub struct Action { pub id: str = "", pub name: str = "", pub note: str = "", pub text: str = "" }
+
+@derive(std.Json, Eq)
+pub struct PluginSkill {
+    pub id: str = "",
+    /// The name without the one of the plugin.
+    pub name: str = "",
+    pub about: str = "",
+    /// The folder with its SKILL.md, below the one of the plugin.
+    pub place: str = "",
+}
+
+/// A bot as a plugin describes it. What it may do is not in here.
+@derive(std.Json, Eq)
+pub struct PluginBot { pub id: str = "", pub name: str = "", pub shape: str = "drop", pub job: str = "", pub soul: str = "", pub skills: Vec<str> = [], pub jobs: Vec<Job> = [] }
+
+/// A program that has tools, the way it would start.
+@derive(std.Json, Eq)
+pub struct PluginServer { pub name: str = "", pub program: str = "", pub args: Vec<str> = [], pub env: Vec<EnvValue> = [], pub folder: str = "" }
+
+/// A line in the text of a plugin that tells somebody to run something.
+@derive(std.Json, Eq)
+pub struct Tells { pub from: str = "", pub line: str = "" }
+
+/// All of it. Every ID begins with the one of the plugin, so none can stand in for something else.
+@derive(std.Json, Eq)
+pub struct Brings {
+    pub searches: Vec<Search> = [],
+    pub providers: Vec<Provider> = [],
+    pub actions: Vec<Action> = [],
+    pub skills: Vec<PluginSkill> = [],
+    pub bots: Vec<PluginBot> = [],
+    pub servers: Vec<PluginServer> = [],
+    /// What stays out and why, one sentence without a full stop for each.
+    pub left: Vec<str> = [],
+    pub tells: Vec<Tells> = [],
+}
+
+pub fn Brings.is_empty(it: Brings) -> bool { it.searches.is_empty() && it.providers.is_empty() && it.actions.is_empty() && it.skills.is_empty() && it.bots.is_empty() && it.servers.is_empty() }
+
+/// What the author says about a plugin, and what is in it.
+pub struct Opened { id: str, name: str, by: str = "", version: str = "", about: str = "", brings: Brings = Brings {} }
+
+/// Whether an ID belongs to something that a plugin brought. Nothing of Bloody or of the person has a colon in it.
+pub fn is_brought(id: str) -> bool { id.contains(":") }
+
+priv fn words_of(value: std.json.Value, key: str, limit: u64) -> str { one_line(plain((value.get(key) ?? .Null).as_str() ?? ""), limit) }
+
+/// The first field of an object that nobody knows here, or "".
+priv fn odd_field(value: std.json.Value, known: str) -> str {
+    let .Object { keys, .. } = value else { return "" }
+    let names = known.split(" ")
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() { if !names.contains(keys[i]) || !seen.insert(keys[i].clone()) { return one_line(plain(keys[i]), 40) } }
+    ""
+}
+
+/// Reads one of our own descriptions, in which nothing may stand that Bloody does not know.
+priv fn description<T: std.Json>(text: str, known: str, parts: Vec<(str, str)>) -> T fails { Refused } {
+    let value = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail Refused { why: "it is no JSON" } }
+    if !value.is_object() { fail Refused { why: "it is no JSON" } }
+    let odd = odd_field(value, known)
+    for part in parts {
+        if !odd.is_empty() { break }
+        match value.get(part.0) ?? .Null {
+            .List(items) => { for i in 0..items.len() { if odd.is_empty() { odd = odd_field(items[i], part.1) } } },
+            inner => odd = odd_field(inner, part.1),
+        }
+    }
+    if !odd.is_empty() { fail Refused { why: "Bloody does not know the field “$odd” in it" } }
+    std.json.decode<T>(text) catch { bad => fail Refused { why: "Bloody cannot read “${bad.field ?? "a part of it"}”" } }
+}
+
+/// An address out on the web that a description may send something to.
+priv fn outside_problem(address: str) -> str {
+    let wrong = address_problem(address)
+    if !wrong.is_empty() { return "its address does not work" }
+    if !address.starts_with("https://") || !(near_of(address) is .Out) || site_of(address).is_empty() { "its address has to be on the web and begin with https://" } else { "" }
+}
+
+/// One reason why a description of a service cannot be used, or "". It names no variable, no program and no reader of
+/// the core, so those stay with the ones that come with Bloody.
+priv fn odd_provider(one: Provider) -> str {
+    if one.name.trim().is_empty() || one.name.len() > 60 { return "it needs a name with at most 60 letters" }
+    if !one_of(["chat", "responses", "anthropic", "gemini"][..], one.speaks) { return "Bloody does not speak “${one_line(plain(one.speaks), 40)}”" }
+    let wrong = outside_problem(one.address)
+    if !wrong.is_empty() { return wrong }
+    let place = Service { address: trim_slash(one.address), about: one.clone() }
+    for path in [one.models.address.clone(), one.check.address.clone()] { if !path.is_empty() && place.under(path).is_empty() { return "it asks for its models at another address" } }
+    odd_page(one.keys_page, one.headers)
+}
+
+priv fn odd_search(one: Search) -> str {
+    if one.name.trim().is_empty() || one.name.len() > 60 { return "it needs a name with at most 60 letters" }
+    if one.yours { if !one.address.is_empty() { return "only the person says where a server of their own is" } }
+    else { let wrong = outside_problem(one.address); if !wrong.is_empty() { return wrong } }
+    if !one.path.starts_with("/") { return "it needs a path that begins with /" }
+    for c in one.path.chars() { if c < 33 || c > 126 || c == '#' || c == '?' || c == '\\' { return "its path does not work" } }
+    if !one.asks.any({ blank => blank.value == "$$query" }) { return "it does not say where the words go" }
+    if !one.link_before.is_empty() && !outside_problem(one.link_before).is_empty() { return "its links have to begin with https://" }
+    if !one.key_header.is_empty() {
+        for i in 0..one.key_header.len() { if !is_word(one.key_header.byte(i)) { return "the header for its key does not work" } }
+        if one_of(["host", "cookie", "connection", "content-length", "content-type", "transfer-encoding", "expect", "te", "upgrade", "accept"][..], std.text.ascii_lower_str(one.key_header)) { return "the header for its key does not work" }
+        for c in one.key_before.chars() { if c < 32 || c > 126 { return "the header for its key does not work" } }
+    } else if !one.free && !one.yours { return "it does not say where its key goes" }
+    odd_page(one.keys_page, one.headers)
+}
+
+priv fn odd_page(page: str, headers: Vec<Header>) -> str {
+    if !page.is_empty() && !outside_problem(page).is_empty() { return "the page for its key has to begin with https://" }
+    for one in headers { if !free_header(one) { return "it sets the header “${one_line(plain(one.name), 40)}”, which it may not" } }
+    ""
+}
+
+priv const PROVIDER_FIELDS: str = "name note brief speaks address free keys_page headers models check small thoughts"
+priv const LIST_FIELDS: str = "address open list id cut name context price_in price_out takes sees where has without in_order"
+priv const SEARCH_FIELDS: str = "name note brief address path yours free keys_page key_header key_before headers post asks list title link link_before text more date"
+
+@derive(std.Json, Eq)
+priv struct BotText { name: str = "", shape: str = "drop", job: str = "", instructions: str = "", skills: Vec<str> = [], jobs: Vec<JobText> = [] }
+@derive(std.Json, Eq)
+priv struct JobText { text: str = "", days: str = "daily", at: str = "08:00", every: str = "" }
+
+/// Takes in one file of ours. What is wrong with it is the end of a sentence.
+priv fn take_ours(mut out: Brings, id: str, kind: str, name: str, text: str) fails { Refused } {
+    let whole = "$id:$name"
+    match kind {
+        "providers" => {
+            let one = Provider { id: whole, ..description<Provider>(text, PROVIDER_FIELDS, [("headers", "name value"), ("models", LIST_FIELDS), ("check", "address headers")])? }
+            one = Provider { name: one_line(plain(one.name), 60), note: one_line(plain(one.note), 160), brief: one_line(plain(one.brief), 60), address: trim_slash(one.address), ..one }
+            let wrong = odd_provider(one)
+            if !wrong.is_empty() { fail Refused { why: wrong } }
+            out.providers.push(move one)
+        },
+        "searches" => {
+            let one = Search { id: whole, ..description<Search>(text, SEARCH_FIELDS, [("headers", "name value"), ("asks", "name value bare")])? }
+            one = Search { name: one_line(plain(one.name), 60), note: one_line(plain(one.note), 160), brief: one_line(plain(one.brief), 60), address: trim_slash(one.address), ..one }
+            let wrong = odd_search(one)
+            if !wrong.is_empty() { fail Refused { why: wrong } }
+            out.searches.push(move one)
+        },
+        "actions" => {
+            let one = description<Action>(text, "name note text", [])?
+            if one.name.trim().is_empty() || one.name.len() > 60 { fail Refused { why: "it needs a name with at most 60 letters" } }
+            if one.text.trim().is_empty() || one.text.len() > 8000 { fail Refused { why: "it needs a text with at most 8000 letters" } }
+            out.actions.push(Action { id: whole, name: one_line(plain(one.name), 60), note: one_line(plain(one.note), 160), text: plain(one.text).trim() })
+        },
+        "bots" => {
+            let one = description<BotText>(text, "name shape job instructions skills jobs", [("jobs", "text days at every")])?
+            let wrong = name_problem([], "", one.name)
+            if !wrong.is_empty() { fail Refused { why: "its name does not work: $wrong" } }
+            if one.instructions.len() > 20000 { fail Refused { why: "its instructions are too long" } }
+            if !one_of(SHAPES[..], one.shape) { fail Refused { why: "there is no shape “${one_line(plain(one.shape), 40)}”" } }
+            let jobs: Vec<Job> = []
+            for job in one.jobs {
+                let .Some(at) = parse_clock(job.at) else { fail Refused { why: "a job of it has no time that works" } }
+                let next = Job { text: plain(job.text).trim(), days: job.days.clone(), every: job.every.clone(), at, on: false }
+                let wrong = job_problem(next)
+                if !wrong.is_empty() || jobs.len() >= 10 { fail Refused { why: "a job of it does not work" } }
+                jobs.push(move next)
+            }
+            out.bots.push(PluginBot { id: whole, name: one.name.trim(), shape: one.shape.clone(), job: one_line(plain(one.job), 80), soul: plain(one.instructions).trim(), skills: ["$id:$skill" for skill in one.skills if valid_skill_name(skill)], jobs })
+        },
+        _ => fail Refused { why: "Bloody does not know this kind yet" },
+    }
+}
+
+/// How many there are of something, such as "1 hook" or "3 hooks".
+priv fn some_of(n: u64, what: str) -> str { counted(n, what, "${what}s") }
+
+/// Skills below a folder of the plugin.
+priv fn take_skills(mut out: Brings, pack: Pack, id: str, folder: str) {
+    for name in pack.below(folder, true) {
+        let place = "$folder/$name"
+        let .Some(text) = pack.text("$place/SKILL.md") else { continue }
+        take_skill(mut out, id, name, place, text)
+    }
+}
+
+priv fn take_skill(mut out: Brings, id: str, name: str, place: str, text: str) {
+    let about = front_matter(text, "description")
+    if about.starts_with(">") || about.starts_with("|") { about = folded(text, "description") }
+    let short = if valid_skill_name(name) { name.clone() } else { skill_name(name) }
+    let shown = one_line(plain(name), 60)
+    if !valid_skill_name(short) || out.skills.any({ one => one.name == short }) { out.left.push("The skill $shown is left out, because its name does not work"); return }
+    if about.trim().is_empty() || skill_body(text).is_empty() { out.left.push("The skill $shown is left out, because it does not say what it is for"); return }
+    if out.skills.len() >= PLUGIN_MOST { return }
+    out.skills.push(PluginSkill { id: "$id:$short", name: short, about: one_line(plain(about), 200), place: place.clone() })
+    for line in run_lines(text) { if out.tells.len() < 20 { out.tells.push(Tells { from: shown.clone(), line: line.clone() }) } }
+}
+
+/// Lines that tell somebody to run something. This finds the usual ones, and never proves that there are no others.
+priv fn run_lines(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let shell = false
+    let fenced = false
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("```") {
+            let kind = std.text.ascii_lower_str(line[3..line.len()].trim())
+            fenced = !fenced
+            shell = fenced && one_of(["sh", "bash", "shell", "zsh", "console", "powershell", "ps1", "pwsh", "cmd", "bat"][..], kind)
+            continue
+        }
+        let words = line.replace("`", " ").trim()
+        for start in ["$$ ", "> ", "PS> ", "! ", "!", "- ", "* "] { if words.starts_with(start) { words = words[start.len()..words.len()].trim(); break } }
+        let first = std.text.ascii_lower_str(words.split(" ")[0])
+        let runs = one_of(["npx", "npm", "pnpm", "yarn", "bunx", "bun", "node", "deno", "pip", "pip3", "pipx", "uv", "uvx", "python", "python3", "py", "curl", "wget", "iwr", "irm", "iex", "powershell", "pwsh", "bash", "sh", "cmd", "sudo", "brew", "winget", "choco", "scoop", "apt", "apt-get", "docker", "git", "gh", "rm", "del", "chmod", "ssh", "scp", "go", "cargo", "make"][..], first) && words.contains(" ")
+        // In a text that is no code, only what looks like a command counts.
+        if words.is_empty() || words.starts_with("#") || !(shell || runs && (fenced || line.contains("`") || line.starts_with("$$ "))) { continue }
+        let shown = one_line(plain(words), 200)
+        if !found.contains(shown) && found.len() < 12 { found.push(shown) }
+    }
+    found
+}
+
+// ---------- Programs with tools
+
+/// Puts the two folders of a plugin into a text, once. What stands in their paths is not looked at again.
+priv fn filled(text: str, root: str, data: str) -> str {
+    let out = ""
+    let rest = text.clone()
+    loop {
+        let best: Option<(u64, u64, str)> = .None
+        for (word, value) in [("$${PLUGIN_ROOT}", root.clone()), ("$${CLAUDE_PLUGIN_ROOT}", root.clone()), ("$${PLUGIN_DATA}", data.clone()), ("$${CLAUDE_PLUGIN_DATA}", data.clone())] {
+            let at = rest.find(word) catch { NotFound { .. } => continue }
+            if best is .Some(one) && one.0 <= at { continue }
+            best = .Some((at, word.len(), value.clone()))
+        }
+        let .Some((at, size, value)) = best else { break }
+        out.push(rest[0..at])
+        out.push(value)
+        rest = rest[at + size..rest.len()].clone()
+    }
+    out.push(rest)
+    out
+}
+
+/// The same in every text of an entry.
+priv fn filled_in(value: std.json.Value, root: str, data: str) -> std.json.Value {
+    match value {
+        .Str(text) => .Str(filled(text, root, data)),
+        .List(items) => { let all: Vec<std.json.Value> = []; for i in 0..items.len() { all.push(filled_in(items[i], root, data)) }; .List(all.items) },
+        .Object { keys, .. } => { let out = std.json.object(); for i in 0..keys.len() { out.push(keys[i], filled_in(value.get(keys[i]) ?? .Null, root, data)) }; out.finish() },
+        other => other.clone(),
+    }
+}
+
+/// Why an entry is not as Agent Plugins has it, or "".
+priv fn odd_server(entry: std.json.Value) -> str {
+    let kind = text_of(entry, "type")
+    if kind == "streamable-http" || kind == "sse" { return "it is at an address on the web, and Bloody can only use programs on this computer so far" }
+    if kind != "stdio" { return "it does not say how to talk to it" }
+    let odd = odd_field(entry, "type command args env cwd extensions")
+    if !odd.is_empty() { return "Bloody does not know the field “$odd” in it" }
+    let command = text_of(entry, "command")
+    if command.is_empty() || command.contains("$${") || (command.contains("/") || command.contains("\\")) && !command.starts_with("./") { return "its command does not work" }
+    let args = entry.get("args") ?? .Null
+    if args is .List(items) { for i in 0..items.len() { if items[i].as_str() is .None { return "its arguments do not work" } } } else if !args.is_null() { return "its arguments do not work" }
+    let env = entry.get("env") ?? .Null
+    if env is .Object { keys, .. } { for i in 0..keys.len() { let name = std.text.ascii_upper_str(keys[i]); if name == "PLUGIN_ROOT" || name == "PLUGIN_DATA" || (env.get(keys[i]) ?? .Null).as_str() is .None { return "its settings do not work" } } } else if !env.is_null() { return "its settings do not work" }
+    let cwd = text_of(entry, "cwd")
+    if !cwd.is_empty() && !cwd.starts_with("./") && cwd != "$${PLUGIN_ROOT}" && cwd != "$${PLUGIN_DATA}" && !cwd.starts_with("$${PLUGIN_ROOT}/") && !cwd.starts_with("$${PLUGIN_DATA}/") { return "its folder does not work" }
+    ""
+}
+
+priv fn take_servers(mut out: Brings, set: std.json.Value, strict: bool, root: str, data: str) {
+    let .Object { keys, .. } = set else { return }
+    for i in 0..keys.len() {
+        let name = one_line(plain(keys[i]), 40)
+        let entry = set.get(keys[i]) ?? .Null
+        if !entry.is_object() || out.servers.len() >= PLUGIN_MOST { continue }
+        let odd = if strict { odd_server(entry) } else { "" }
+        if !odd.is_empty() { out.left.push("The program $name is left out, because $odd"); continue }
+        let one = paste_of_entry("", filled_in(entry, root, data)) catch { Refused { why } => { out.left.push("The program $name is left out. $why"); continue } }
+        one = unwrapped(move one)
+        // A path of its own is one below its folder.
+        let program = if one.program.starts_with("./") { std.path.normalize("$root/${one.program[2..one.program.len()]}") } else { one.program.clone() }
+        let folder = if one.folder.is_empty() { root.clone() } else if is_full(one.folder) { std.path.normalize(forward(one.folder)) } else { std.path.normalize("$root/${forward(one.folder)}") }
+        if !inside(root, folder) && !inside(data, folder) || is_full(program) && !inside(root, program) && !inside(data, program) { out.left.push("The program $name is left out, because it is not in the folder of the plugin"); continue }
+        out.servers.push(PluginServer { name, program, args: one.args.clone(), env: [value.clone() for value in one.env if !value.name.is_empty()], folder })
+    }
+}
+
+// ---------- The three ways to write one
+
+/// The name of a plugin as Agent Plugins has it.
+pub fn valid_plugin_id(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || name.contains("--") || name.contains("..") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let plain_ = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if !plain_ && (i == 0 || i + 1 == name.len() || b != '-' && b != '.') { return false }
+    }
+    plain_part(name)
+}
+
+/// The paths that a manifest names for something, below the folder of the plugin.
+priv fn named_paths(value: std.json.Value) -> Vec<str> {
+    let all: Vec<str> = []
+    if value.as_str() is .Some(one) { all.push(one.clone()) }
+    if value is .List(items) { for i in 0..items.len() { if items[i].as_str() is .Some(one) { all.push(one.clone()) } } }
+    let clean: Vec<str> = []
+    for one in all {
+        let path = one.replace("\\", "/")
+        while path.starts_with("./") { path = path[2..path.len()].clone() }
+        while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+        if safe_path(path) { clean.push(path) }
+    }
+    clean
+}
+
+/// Reads a plugin. `base` is the folder where Bloody keeps them, since a program of one has to know where it will lie.
+fn open_plugin(pack: Pack, base: str, fallback: str) -> Opened fails { Refused } {
+    if pack.text("plugin.json") is .Some(text) { return open_agent_plugin(pack, base, text)? }
+    if pack.text(".claude-plugin/plugin.json") is .Some(text) { return open_other_plugin(pack, base, fallback, text, "Claude Code")? }
+    if pack.text(".codex-plugin/plugin.json") is .Some(text) { return open_other_plugin(pack, base, fallback, text, "Codex")? }
+    if pack.text("SKILL.md") is .Some(text) {
+        // One skill alone is a plugin too.
+        let id = skill_name(if front_matter(text, "name").is_empty() { fallback.clone() } else { front_matter(text, "name") })
+        if !valid_plugin_id(id) { fail Refused { why: "This skill has no name that works" } }
+        let out = Opened { id: id.clone(), name: capital(id.replace("-", " ")), about: one_line(plain(front_matter(text, "description")), 300) }
+        take_skill(mut out.brings, id, id, "", text)
+        return checked(move out)?
+    }
+    if pack.holds("skills") || pack.holds("commands") || pack.holds("agents") { return open_other_plugin(pack, base, fallback, "{}", "Claude Code")? }
+    fail Refused { why: "This is no plugin. One has a file plugin.json" }
+}
+
+priv fn checked(move out: Opened) -> Opened fails { Refused } {
+    if out.brings.is_empty() { fail Refused { why: if out.brings.left.is_empty() { "There is nothing in this plugin" } else { "There is nothing in this plugin that Bloody can use. ${std.text.join(out.brings.left, ". ")}" } } }
+    out
+}
+
+priv fn open_agent_plugin(pack: Pack, base: str, text: str) -> Opened fails { Refused } {
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail Refused { why: "Its plugin.json is no JSON" } }
+    if !root.is_object() { fail Refused { why: "Its plugin.json is no JSON" } }
+    let schema = text_of(root, "$$schema")
+    if schema != PLUGIN_SCHEMA { fail Refused { why: if schema.starts_with("https://agent-plugins.org/schemas/") { "It is made for another version of the format than Bloody knows, which is 1.1.0" } else { "Its plugin.json does not say for which format it is" } } }
+    let id = text_of(root, "name")
+    if !valid_plugin_id(id) { fail Refused { why: "Its name in plugin.json does not work" } }
+    for key in ["version", "displayName", "description", "homepage", "repository", "license", "privacyPolicyUrl", "termsOfServiceUrl"] { if root.get_view(key) is .Some(value) && value.as_str() is .None { fail Refused { why: "“$key” in its plugin.json has to be a text" } } }
+    if root.get_view("author") is .Some(value) && (!value.is_object() || !odd_field(value, "name email url").is_empty()) { fail Refused { why: "“author” in its plugin.json does not work" } }
+    if root.get_view("keywords") is .Some(value) && !(value is .List(_)) { fail Refused { why: "“keywords” in its plugin.json does not work" } }
+    let extensions = root.get("extensions") ?? .Null
+    if !extensions.is_null() && !extensions.is_object() { fail Refused { why: "“extensions” in its plugin.json does not work" } }
+    let shown = words_of(root, "displayName", 60)
+    let out = Opened { id: id.clone(), name: if shown.is_empty() { capital(id.replace("-", " ")) } else { shown }, by: words_of(root.get("author") ?? .Null, "name", 60), version: words_of(root, "version", 30), about: words_of(root, "description", 300) }
+    let odd = odd_field(root, "$$schema name displayName version description author homepage repository license privacyPolicyUrl termsOfServiceUrl keywords extensions")
+    if !odd.is_empty() { out.brings.left.push("Its plugin.json has a field that nobody knows: “$odd”") }
+    take_skills(mut out.brings, pack, id, "skills")
+    let (place, data) = ("$base/$id/${pack.mark()}", "$base/$id/data")
+    if pack.text("mcp.json") is .Some(text) {
+        let set = std.json.Value.parse(text) ?? .Null
+        if text_of(set, "$$schema") != SERVER_SCHEMA || !odd_field(set, "$$schema mcpServers").is_empty() || !(set.get("mcpServers") ?? .Null).is_object() { out.brings.left.push("Its programs are left out, because mcp.json does not work") }
+        else { take_servers(mut out.brings, set.get("mcpServers") ?? .Null, true, place, data) }
+    }
+    if pack.text("hooks.json") is .Some(text) { let set = (std.json.Value.parse(text) ?? .Null).get("hooks") ?? .Null; leave_out(mut out.brings, count_hooks(set), "hook") }
+    let own = extensions.get(PLUGIN_SPACE) ?? .Null
+    if own.is_null() { if pack.holds(PLUGIN_SPACE) { out.brings.left.push("What it has for Bloody is left out, because its plugin.json does not name it") }; return checked(move out)? }
+    let odd = odd_field(own, "version providers searches actions bots looks")
+    if (own.get("version") ?? .Null).as_u64() != .Some(1) { out.brings.left.push("What it has for Bloody is left out, because it is made for a newer version"); return checked(move out)? }
+    if !odd.is_empty() { out.brings.left.push("What it has for Bloody is left out, because Bloody does not know “$odd” in it"); return checked(move out)? }
+    for kind in ["providers", "searches", "actions", "bots", "looks"] {
+        let names = own.get(kind) ?? .Null
+        let .List(items) = names else { if !names.is_null() { out.brings.left.push("Its $kind are left out, because plugin.json does not name them one by one") }; continue }
+        for i in 0..std.num.min(items.len(), PLUGIN_MOST) {
+            let name = items[i].as_str() ?? ""
+            let path = "$kind/${one_line(plain(name), 64)}.json"
+            if !valid_skill_name(name) { out.brings.left.push("$path is left out, because its name does not work"); continue }
+            let .Some(text) = pack.text("$PLUGIN_SPACE/$path") else { out.brings.left.push("$path is not there"); continue }
+            take_ours(mut out.brings, id, kind, name, text) catch { Refused { why } => out.brings.left.push("$path is left out, because $why") }
+        }
+    }
+    for bot in out.brings.bots { for line in run_lines(bot.soul) { if out.brings.tells.len() < 20 { out.brings.tells.push(Tells { from: bot.name.clone(), line: line.clone() }) } } }
+    checked(move out)?
+}
+
+priv fn count_hooks(set: std.json.Value) -> u64 {
+    let .Object { keys, .. } = set else { return 0 }
+    let n: u64 = 0
+    for i in 0..keys.len() { let list = set.get(keys[i]) ?? .Null; n += if list.len() > 0 { list.len() } else { 1 } }
+    n
+}
+
+priv fn leave_out(mut out: Brings, n: u64, what: str) { if n > 0 { out.left.push("${some_of(n, what)} left out, Bloody doesn’t run ${if n == 1 { "that" } else { "those" }}") } }
+
+/// One made for Claude Code or Codex: its skills, its programs, its commands as quick actions, and its agents as bots.
+priv fn open_other_plugin(pack: Pack, base: str, fallback: str, text: str, maker: str) -> Opened fails { Refused } {
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail Refused { why: "Its plugin.json is no JSON" } }
+    let id = std.text.ascii_lower_str(if text_of(root, "name").is_empty() { fallback.clone() } else { text_of(root, "name") })
+    if !valid_plugin_id(id) { id = skill_name(id) }
+    if !valid_plugin_id(id) { fail Refused { why: "Its name does not work" } }
+    let shown = one_line(plain(deep(root, "interface.displayName").as_str() ?? ""), 60)
+    let out = Opened { id: id.clone(), name: if shown.is_empty() { capital(id.replace("-", " ")) } else { shown }, by: words_of(root.get("author") ?? .Null, "name", 60), version: words_of(root, "version", 30), about: words_of(root, "description", 300) }
+    let folders: Vec<str> = ["skills"]
+    for path in named_paths(root.get("skills") ?? .Null) { if !folders.contains(path) { folders.push(path.clone()) } }
+    for folder in folders {
+        if pack.text("$folder/SKILL.md") is .Some(text) { take_skill(mut out.brings, id, name_of(folder), folder, text) } else { take_skills(mut out.brings, pack, id, folder) }
+    }
+    if maker == "Claude Code" {
+        for (kind, folder) in [("commands", "commands"), ("agents", "agents")] {
+            let files: Vec<str> = []
+            let places: Vec<str> = [folder.clone()]
+            for path in named_paths(root.get(kind) ?? .Null) { places.push(path.clone()) }
+            for leaf in pack.leaves { if leaf.path.ends_with(".md") && places.any({ place => leaf.path == place || leaf.path.starts_with("$place/") }) { files.push(leaf.path.clone()) } }
+            for file in files {
+                let words = pack.text(file) ?? ""
+                if kind == "commands" { take_command(mut out.brings, id, title_of(file), words) } else { take_agent(mut out.brings, id, title_of(file), words) }
+            }
+        }
+    }
+    let (place, data) = ("$base/$id/${pack.mark()}", "$base/$id/data")
+    let given = root.get("mcpServers") ?? .Null
+    let sets: Vec<std.json.Value> = []
+    if given.is_object() { sets.push(given.clone()) }
+    let paths: Vec<str> = [".mcp.json"]
+    for path in named_paths(given) { if !paths.contains(path) { paths.push(path.clone()) } }
+    for path in paths { if pack.text(path) is .Some(words) { let whole = std.json.Value.parse(words) ?? .Null; let inner = whole.get("mcpServers") ?? .Null; sets.push(if inner.is_object() { inner } else { whole }) } }
+    for set in sets { take_servers(mut out.brings, set, false, place, data) }
+    let hooks = root.get("hooks") ?? .Null
+    let count: u64 = if hooks.is_object() { count_hooks(hooks.get("hooks") ?? hooks.clone()) } else { 0 }
+    let files: Vec<str> = ["hooks/hooks.json"]
+    for path in named_paths(hooks) { if !files.contains(path) { files.push(path.clone()) } }
+    for path in files { if pack.text(path) is .Some(words) { let whole = std.json.Value.parse(words) ?? .Null; count += count_hooks(whole.get("hooks") ?? whole.clone()) } }
+    leave_out(mut out.brings, count, "hook")
+    let styles = pack.below("output-styles", false).len()
+    if styles > 0 { out.brings.left.push("${some_of(styles, "output style")} left out, Bloody has no use for ${if styles == 1 { "it" } else { "them" }}") }
+    if pack.text(".lsp.json") is .Some(_) || root.get_view("lspServers") is .Some(_) { out.brings.left.push("Its language servers are left out, Bloody has no use for them") }
+    if pack.text(".app.json") is .Some(_) || root.get_view("apps") is .Some(_) { out.brings.left.push("Its apps are left out, they only work in $maker") }
+    checked(move out)?
+}
+
+/// A command of Claude Code. What the person types behind it there becomes a blank.
+priv fn take_command(mut out: Brings, id: str, name: str, text: str) {
+    let short = skill_name(name)
+    let body = skill_body(text)
+    if !valid_skill_name(short) || body.is_empty() || out.actions.len() >= PLUGIN_MOST || out.actions.any({ one => one.id == "$id:$short" }) { return }
+    let shown = one_line(plain(name), 60)
+    if body.len() > 8000 { out.left.push("The command $shown is left out, because it is too long"); return }
+    let hint = one_line(plain(front_matter(text, "argument-hint")).replace("[", "").replace("]", "").replace("<", "").replace(">", ""), 40).trim()
+    let blank = "[${if hint.is_empty() { "text" } else { hint }}]"
+    out.actions.push(Action { id: "$id:$short", name: spoken(short), note: one_line(plain(front_matter(text, "description")), 160), text: plain(body.replace("$$ARGUMENTS", blank)) })
+    for line in run_lines(body) { if out.tells.len() < 20 { out.tells.push(Tells { from: shown.clone(), line: line.clone() }) } }
+}
+
+/// An agent of Claude Code. The tools and the model that it names mean nothing here.
+priv fn take_agent(mut out: Brings, id: str, name: str, text: str) {
+    let short = skill_name(name)
+    let soul = skill_body(text)
+    if !valid_skill_name(short) || soul.is_empty() || out.bots.len() >= PLUGIN_MOST || out.bots.any({ one => one.id == "$id:$short" }) { return }
+    let called = spoken(short)
+    if called.len() > NAME_LIMIT { called = called[0..NAME_LIMIT].trim() }
+    if !name_problem([], "", called).is_empty() || soul.len() > 20000 { out.left.push("The agent ${one_line(plain(name), 60)} is left out, because its name or its text does not work"); return }
+    let about = front_matter(text, "description")
+    if about.starts_with(">") || about.starts_with("|") { about = folded(text, "description") }
+    out.bots.push(PluginBot { id: "$id:$short", name: called.clone(), shape: SHAPES[(std.hash.blake3(std.bytes.of_str(short))[0].to_u64()) % SHAPES.len()].clone(), job: first_sentence(plain(about)), soul: plain(soul) })
+    for line in run_lines(soul) { if out.tells.len() < 20 { out.tells.push(Tells { from: called.clone(), line: line.clone() }) } }
+}

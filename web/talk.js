@@ -14,10 +14,28 @@ export const approvalsNote = (mode) => ({ edits: "Changes files in its places. A
 
 export const chip = (name, text, menu, more = true, room = "") => button({ class: `chip ${room}`, title: text, "aria-label": more ? undefined : text, onclick: menu }, icon(name, 15), text && h("span.cut", {}, text), more && icon("down", 12));
 
-/** The bot whose name begins before the caret, after an "@". */
+/** The requests that fit what follows a "/" at the start. Their names have spaces. */
+function command(before) {
+  if (!/^\/[^\n]{0,39}$/.test(before)) return undefined;
+  const words = ` ${before.slice(1).trim().toLowerCase()}`, list = S.home.actions.filter((one) => ` ${one.name.toLowerCase()}`.includes(words));
+  return list.length ? { from: before.length, list, asks: true } : undefined;
+}
+/** Puts a request into the field, with the first blank marked. What was written after `from` goes into it. */
+export function request(one, from = 0) {
+  // A request in which nothing was filled in makes room for another one.
+  const open = S.home.actions.some((other) => other.blank && `${other.before}${other.blank}${other.after}`.trim() === S.text.trim());
+  const rest = open ? "" : S.text.slice(from).trim(), text = rest && !one.blank ? `${one.before} ${rest}` : `${one.before}${rest || one.blank}${one.after}`;
+  const next = rest || !one.blank ? /\[[^\]\n]{2,60}\](?!\()/.exec(one.blank ? one.after : "") : undefined, start = rest && one.blank ? one.before.length + rest.length : 0;
+  const mark = !rest && one.blank ? [one.before.length, one.before.length + one.blank.length] : next ? [start + next.index, start + next.index + next[0].length] : [text.length, text.length];
+  S.menu = undefined; S.text = text;
+  render();
+  requestAnimationFrame(() => { const node = document.getElementById("write"); node?.focus(); node?.setSelectionRange(...mark); });
+}
+/** The bot whose name begins before the caret, after an "@", or a request after a "/". */
 function mention(node) {
   const before = node.value.slice(0, node.selectionStart), found = /(^|\s)@([^\s@]{0,24})$/.exec(before);
-  if (!found || node.selectionStart !== node.selectionEnd) return undefined;
+  if (node.selectionStart !== node.selectionEnd) return undefined;
+  if (!found) return command(before);
   const list = bots().filter((row) => row.bot.id !== S.route.bot && row.bot.name.toLowerCase().startsWith(found[2].toLowerCase()) && row.bot.name.toLowerCase() !== found[2].toLowerCase());
   return list.length ? { from: before.length - found[2].length - 1, list } : undefined;
 }
@@ -43,7 +61,7 @@ function typed(event) {
     const n = S.menu.list.length;
     if (event.key === "ArrowUp") S.menu.at = (S.menu.at + n - 1) % n;
     else if (event.key === "ArrowDown") S.menu.at = (S.menu.at + 1) % n;
-    else { name(S.menu.list[S.menu.at].bot, S.menu.from); return; }
+    else if (S.menu.asks) { request(S.menu.list[S.menu.at], S.menu.from); return; } else { name(S.menu.list[S.menu.at].bot, S.menu.from); return; }
     render();
     return;
   }

@@ -1,0 +1,169 @@
+/// Gets a plugin from GitHub, without a login and without anything of the person: exactly one commit, as files in memory.
+/// GitHub says a print for each file, and what does not match it is refused.
+namespace bloody
+
+/// A place on GitHub that a person typed.
+@derive(Eq)
+priv struct GitPlace { owner: str = "", repo: str = "", at: str = "", path: str = "" }
+
+priv fn git_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 100 || name == "." || name == ".." { return false }
+    std.bytes.of_str(name).all({ b => is_word(b) || b == '-' || b == '.' || b == '_' })
+}
+
+/// Reads "github.com/ada/tools", "ada/tools", or an address with "/tree/main/plugins/brave" behind it.
+priv fn git_place(typed: str) -> Option<GitPlace> {
+    let text = trim_slash(typed.trim())
+    for start in ["https://", "http://", "www."] { if text.starts_with(start) { text = text[start.len()..text.len()].clone() } }
+    let whole = text.starts_with("github.com/")
+    if whole { text = text[11..text.len()].clone() }
+    for end in ["?", "#"] { if (try text.find(end)) is .Ok(at) { text = text[0..at].clone() } }
+    let parts = text.split("/")
+    if parts.len() < 2 || !whole && parts.len() != 2 || text.contains("\\") || text.contains(":") { return .None }
+    let place = GitPlace { owner: parts[0].clone(), repo: if parts[1].ends_with(".git") { parts[1][0..parts[1].len() - 4].clone() } else { parts[1].clone() } }
+    if !git_name(place.owner) || !git_name(place.repo) { return .None }
+    if parts.len() > 3 && (parts[2] == "tree" || parts[2] == "commit") {
+        place.at = parts[3].clone()
+        place.path = std.text.join(parts.slice(4, parts.len()), "/").replace("%20", " ")
+        if !git_name(place.at) || !place.path.is_empty() && !safe_path(place.path) { return .None }
+    } else if parts.len() > 2 { return .None }
+    .Some(place)
+}
+
+/// One of several plugins in a repository, with the address that leads to it alone.
+@derive(std.Json, Eq)
+pub struct PluginPick { pub name: str = "", pub address: str = "" }
+
+/// A file as GitHub lists it.
+priv struct GitFile { path: str, sha: str, size: u64, link: bool = false }
+
+priv fn ask_github(home: Home, path: str, accept: str) -> HubReply needs { Runner } fails { Refused } {
+    let ran = Runner.run(curl_command(home, HubCall { path: path.clone(), accept: accept.clone() }), "") catch { std.sys.IoError { .. } => fail Refused { why: "curl did not start" } }
+    if ran.truncated || ran.code == .Some(63) { fail Refused { why: "This repository is too large to look through" } }
+    let .Some(reply) = read_hub_reply(std.text.from_utf8_lossy(ran.stdout)) else { fail Refused { why: "GitHub does not answer. This computer may be offline" } }
+    match reply.status {
+        200 => {},
+        404 | 409 | 422 | 451 => fail Refused { why: "GitHub has nothing there that everybody can see" },
+        403 | 429 => fail Refused { why: "GitHub allows only some requests an hour without a login. Try it again in a while" },
+        _ => fail Refused { why: "GitHub has a problem of its own (${reply.status})" },
+    }
+    reply
+}
+
+priv fn is_sha(text: str) -> bool { text.len() == 40 && std.bytes.of_str(text).all({ b => b >= '0' && b <= '9' || b >= 'a' && b <= 'f' }) }
+
+/// The print that Git has of a file.
+priv fn blob_sha(bytes: [u8]) -> str {
+    let hash = std.crypto.Sha1.new()
+    hash.update(std.bytes.of_str("blob ${bytes.len()}"))
+    hash.update([0u8])
+    hash.update(bytes)
+    let out = hash.finish()
+    let wide = [0u8; 32]
+    for i in 0..20 { wide[i] = out[i] }
+    std.enc.hex_32(wide)[0..40].clone()
+}
+
+fn pick_name(path: str) -> str { capital(name_of(path).replace("-", " ")) }
+
+/// The folders in a repository that are plugins. One that is a plugin itself has no others.
+fn plugin_places(files: Vec<str>, path: str) -> Vec<str> {
+    let start = if path.is_empty() { "" } else { "$path/" }
+    for mark in ["plugin.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json", "SKILL.md"] { if files.any({ file => file == "$start$mark" }) { return [path.clone()] } }
+    let found: Vec<str> = []
+    for file in files {
+        if !file.starts_with(start) { continue }
+        for end in ["/plugin.json", "/.claude-plugin/plugin.json", "/.codex-plugin/plugin.json"] {
+            if !file.ends_with(end) { continue }
+            let folder = file[0..file.len() - end.len()].clone()
+            if !folder.ends_with(".claude-plugin") && !folder.ends_with(".codex-plugin") && !found.contains(folder) { found.push(folder) }
+        }
+    }
+    if found.is_empty() { for file in files { if file.starts_with("${start}skills/") && file.ends_with("/SKILL.md") { return [path.clone()] } } }
+    found
+}
+
+/// Where a link in a repository leads to, or "" if that is outside of the plugin.
+priv fn link_target(from: str, to: str, start: str) -> str {
+    if to.is_empty() || to.starts_with("/") || to.contains("\\") || to.contains(":") { return "" }
+    let parts = from.split("/")
+    let _ = parts.pop() ?? ""
+    for part in to.split("/") {
+        if part == "." || part.is_empty() { continue }
+        if part == ".." { if parts.is_empty() { return "" }; let _ = parts.pop() ?? ""; continue }
+        parts.push(part.clone())
+    }
+    let path = std.text.join(parts, "/")
+    if path.starts_with(start) { path } else { "" }
+}
+
+/// The contents of these files, in their order. Each one has to be what GitHub said it is.
+priv fn get_blobs(place: GitPlace, commit: str, files: Vec<GitFile>) -> Vec<Vec<u8>> needs { Runner } fails { Refused } {
+    let all: Vec<Vec<u8>> = []
+    while all.len() < files.len() {
+        let some = files.slice(all.len(), std.num.min(all.len() + 40, files.len()))
+        let cmd = std.sys.command("curl")
+        cmd.args = [
+            "-q", "--silent", "--globoff", "--fail", "--proto", "=https", "--proto-redir", "=https", "--location", "--max-redirs", "3", "--connect-timeout", "8", "--max-time", "28", "--max-filesize", "$PLUGIN_BYTES"
+            "--user-agent", "Mozilla/5.0 (compatible; reader)", "--config", "-"
+        ]
+        let input = ""
+        for file in some { input.push(quoted_line("url", "https://raw.githubusercontent.com/${place.owner}/${place.repo}/$commit/${url_path(file.path)}")) }
+        let ran = Runner.run(cmd, input) catch { std.sys.IoError { .. } => fail Refused { why: "curl did not start" } }
+        let bytes = std.bytes.Bytes.into_vec(ran.stdout)
+        let at: u64 = 0
+        for file in some {
+            if at + file.size > bytes.len() { fail Refused { why: "GitHub did not send all of its files. Try it again" } }
+            let one = bytes.slice(at, at + file.size)
+            at += file.size
+            if blob_sha(one.view_of()) != file.sha { fail Refused { why: "What GitHub sent for ${file.path} is not what it says that it is" } }
+            all.push(one)
+        }
+    }
+    all
+}
+
+/// The plugin at a place on GitHub, ready to be looked at, or the ones to choose from if there are several.
+fn look_at_github(home: Home, place: GitPlace, now_ms: i64) -> (Option<PluginPage>, Vec<PluginPick>) needs { std.sys.Fs, Runner } fails { Refused } {
+    let repo = "${place.owner}/${place.repo}"
+    let commit = ask_github(home, "/repos/$repo/commits/${if place.at.is_empty() { "HEAD" } else { escaped(place.at) }}", "application/vnd.github.sha")?.body.trim()
+    if !is_sha(commit) { fail Refused { why: "GitHub sent something that Bloody cannot read" } }
+    let listed = ask_github(home, "/repos/$repo/git/trees/$commit?recursive=1", "application/vnd.github+json")?.body
+    let tree = std.json.Value.parse(listed) catch { std.json.Bad { .. } => fail Refused { why: "GitHub sent something that Bloody cannot read" } }
+    if (tree.get("truncated") ?? .Null).as_bool() ?? false { fail Refused { why: "This repository is too large to look through. Download it, and choose the folder of the plugin" } }
+    let files: Vec<GitFile> = []
+    let others: Vec<str> = []
+    for row in rows_of(tree, "tree") {
+        let (path, kind, mode) = (text_of(row, "path"), text_of(row, "type"), text_of(row, "mode"))
+        if kind == "blob" { files.push(GitFile { path, sha: text_of(row, "sha"), size: (row.get("size") ?? .Null).as_u64() ?? 0, link: mode == "120000" }) } else if kind == "commit" { others.push(path) }
+    }
+    let places = plugin_places([file.path.clone() for file in files], place.path)
+    let from = "github.com/$repo"
+    if places.is_empty() { fail Refused { why: "There is no plugin in ${if place.path.is_empty() { from.clone() } else { place.path.clone() }}" } }
+    if places.len() > 1 { return (.None, [PluginPick { name: pick_name(path), address: "https://$from/tree/$commit/${path}" } for path in places.slice(0, std.num.min(places.len(), 60))]) }
+    let root = places[0].clone()
+    let start = if root.is_empty() { "" } else { "$root/" }
+    let mine = [GitFile { path: file.path.clone(), sha: file.sha.clone(), size: file.size, link: file.link } for file in files if file.path.starts_with(start)]
+    let size: u64 = 0
+    for file in mine { size += file.size }
+    if mine.len() > PLUGIN_FILES { fail Refused { why: too_many() } }
+    if size > PLUGIN_BYTES { fail Refused { why: too_big() } }
+    if others.any({ path => path.starts_with(start) }) { fail Refused { why: "A part of it lies in another repository, which Bloody does not follow" } }
+    for file in mine { if !safe_path(file.path) { fail Refused { why: "It has a file with a name that does not work everywhere: ${one_line(plain(file.path), 120)}" } } }
+    let found = get_blobs(place, commit, mine)?
+    let leaves: Vec<Leaf> = []
+    for i in 0..mine.len() {
+        let bytes = found[i].clone()
+        if mine[i].link {
+            let to = link_target(mine[i].path, std.text.from_utf8_lossy(bytes), start)
+            let which = mine.len()
+            for k in 0..mine.len() { if mine[k].path == to && !mine[k].link { which = k } }
+            if which == mine.len() { fail Refused { why: "It has a link that leads out of its folder, or to a folder: ${mine[i].path}" } }
+            bytes = found[which].clone()
+        }
+        leaves.push(Leaf { path: mine[i].path[start.len()..mine[i].path.len()].clone(), bytes })
+    }
+    let fallback = std.text.ascii_lower_str(if root.is_empty() { place.repo.clone() } else { name_of(root) })
+    let origin = Origin { from: if root.is_empty() { from.clone() } else { "$from/$root" }, link: "https://$from/tree/$commit${if root.is_empty() { "" } else { "/${url_path(root)}" }}", commit: commit.clone(), fallback }
+    (.Some(hold_pack(home, pack_of(move leaves)?, origin, now_ms)?), [])
+}

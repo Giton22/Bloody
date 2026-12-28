@@ -2,6 +2,7 @@
 import { button, focused, h, icon, seen, toggle } from "/kit.js";
 import { S, act, call, complain, goSettings, loadHome, loadSettings, phone, render, tell } from "/app.js";
 import { openMenu } from "/menus.js";
+import { addedCards } from "/adding.js";
 
 const seek = () => (S.seek ??= { open: "", address: "", key: "", busy: false, problem: "" });
 const isMine = (one) => one.keys.saved || Boolean(one.address);
@@ -80,7 +81,7 @@ export function asleep(row) {
 
 export function plugins(title, label, row, picker) {
   const { search, insteads } = S.settings, instead = insteads.find((one) => one.name === search.instead) ?? insteads[0];
-  return [title("Plugins", "What your bots work with, besides their model."), label("Comes with Bloody"), h("div.card.parts", {}, S.settings.parts.map((one) => row(one.name, one.note, control(one)))), h("p.hint", {}, "What is off, no bot can use. That also saves tokens"),
+  return [title("Plugins", "What your bots work with, besides their model."), addedCards(label), label("Comes with Bloody"), h("div.card.parts", {}, S.settings.parts.map((one) => row(one.name, one.note, control(one)))), h("p.hint", {}, "What is off, no bot can use. That also saves tokens"),
     !isOff("web") && [label("Search with"), h("div.card.searches", {}, search.rows.map(line)),
     search.helped && h("div.card.uses", {}, row("If it does not answer", instead.note, picker(instead.title, (event) => openMenu(event, { kind: "instead" })))),
     h("p.hint", {}, "A bot can have another one, on its page")]];

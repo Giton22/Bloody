@@ -3,8 +3,9 @@ import { ago, face, focused, folderName, h, icon, small } from "/kit.js";
 import { agentOf, setAgentFolder, capOf, goMemory, dropGoal, goalOf, writeGoal, S, act, pauseAll, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, dropPlace, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, openSource, phone, readAs, remind, render, sameChoice, serviceName, saveBot, saveRules, search, setPlace, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
 import { askFirst } from "/firsts.js";
 import { settleSearch } from "/plugins.js";
+import { whoItems } from "/adding.js";
 import { toolItems, whoseItems } from "/servers.js";
-import { approvalsName, approvalsNote, name } from "/talk.js";
+import { approvalsName, approvalsNote, name, request } from "/talk.js";
 
 export const TABS = [["models", "cpu", "Models"], ["permissions", "shield", "Permissions"], ["connections", "link", "Connections"], ["plugins", "plug", "Plugins"], ["memory", "note", "Shared memory"], ["skills", "skill", "Skills"], ["look", "sun", "Look"], ["web", "globe", "Web access"], ["copies", "copy", "Copies"], ["deleted", "bin", "Recently deleted"]];
 /** What a bot may do on GitHub, like `hub_choices` in the core. */
@@ -172,7 +173,7 @@ function changeRule(at, change) { saveRules(S.settings.rules.map((rule, i) => (i
 
 const ITEMS = {
   model: modelItems, goes: goesItems, mode: modeItems, limits: limitItems, cap: capItems, calls: callItems, browser: browserItems, folder: folderItems, always: alwaysItems, tool: toolItems, whose: whoseItems,
-  mention: ({ list, from }) => list.map(({ bot }) => ({ title: bot.name, note: bot.job, shape: bot.shape, aside: true, act: () => name(bot, from) })),
+  mention: ({ list, from, asks }) => asks ? list.map((one) => ({ id: one.id, title: one.name, note: one.note, aside: true, act: () => request(one, from) })) : list.map(({ bot }) => ({ title: bot.name, note: bot.job, shape: bot.shape, aside: true, act: () => name(bot, from) })),
   session: ({ id, bot }) => [
     phone() && S.route.id === id && { icon: "cpu", title: "Model", side: agentOf()?.model ?? modelName(configOf(openBot()), configOf(openBot()).model), stays: true, act: () => { S.menu = { ...S.menu, kind: "model", whose: "bot", at: -1, search: "" }; wantAllModels(); } },
     phone() && S.route.id === id && { icon: "shield", title: "Permissions", side: agentOf()?.mode.name ?? approvalsName(configOf(openBot()).approvals), stays: true, act: () => { S.menu = { ...S.menu, kind: "mode", whose: "bot", at: -1 }; } },
@@ -181,8 +182,9 @@ const ITEMS = {
   bot: ({ id }) => [!(S.route.page === "bot" && S.route.bot === id) && { icon: "gear", title: "Open its page", act: () => goPage(id) }, { icon: "copy", title: "Copy", act: () => copyBot(id) }, id !== "bloody" && { icon: "bin", title: "Delete", act: () => deleteBot(id) }].filter(Boolean),
   skills: () => {
     const bot = openBot();
-    return (S.bot?.skills ?? []).map((skill) => { const on = !bot.skills_off.includes(skill.name); return { title: skill.name, note: skill.description, on, stays: true, act: () => { const { menu } = S; saveBot(bot.id, { skills_off: on ? [...bot.skills_off, skill.name] : bot.skills_off.filter((one) => one !== skill.name) }); S.menu = menu; } }; });
+    return (S.bot?.skills ?? []).map((skill) => { const on = !bot.skills_off.includes(skill.name); return { title: skill.title, note: skill.description, on, stays: true, act: () => { const { menu } = S; saveBot(bot.id, { skills_off: on ? [...bot.skills_off, skill.name] : bot.skills_off.filter((one) => one !== skill.name) }); S.menu = menu; } }; });
   },
+  plug: whoItems,
   days: () => [...DAYS, ["once", "Once"], ...(S.edit?.job?.every ? [["other", S.edit.when]] : [])].map(([id, title]) => ({ title, on: S.edit?.job?.days === id, act: () => { const { job } = S.edit; job.days = id; if (id === "once") job.day ||= dayAfter(1); } })),
   letters: ({ file, list }) => list.map((one) => ({ title: one.sample, side: one.letters, on: file.charset === one.charset, act: () => readAs(file, one.charset) })),
   later: ({ turn }) => (S.talk?.later ?? []).map((day) => ({ title: day.title, side: day.when, act: () => remind({ session: S.route.id, turn, kind: "reminder", title: S.talk.title, day: day.day }) })),
@@ -288,6 +290,7 @@ function paletteItems() {
   const does = todo.filter(Boolean).map((item) => ({ found: item.title, group: "Do", ...item }));
   if (!query) return [...sessions.slice(0, 6), ...does.slice(0, 4)];
   const who = bots().map(({ bot: one }) => ({ found: `${one.name} ${one.job}`, group: "Bots", id: one.id, shape: one.shape, title: one.name, note: one.job, act: () => goBot(one.id) }));
+  const asks = S.home.actions.map((one) => ({ found: one.name, group: "Quick actions", id: one.id, icon: "right", title: one.name, note: one.note, side: one.plugin, act: () => { if (S.route.page !== "talk") fresh(); request(one); } }));
   // One line for each session is enough to find it.
   // A guess from scattered letters helps only if the word was not said anywhere.
   const guess = S.palette.hits.length + S.palette.notes.length + (S.palette.memory ?? []).length > 0;
@@ -296,7 +299,7 @@ function paletteItems() {
   if (query.length > 1) said.push(...S.palette.notes.map((hit) => ({ group: "In your notes", id: hit.to, icon: "file", title: `“${hit.text}”`, spans: hit.spans, note: hit.part, side: hit.name.length > 30 ? `${hit.name.slice(0, 30)}…` : hit.name, wide: true, act: () => openSource(hit.to, hit) })));
   const goals = bots().flatMap((row) => (row.goals ?? []).filter(({ goal }) => goal.state === "open" && info(goal.session)?.title !== goal.title).map(({ goal }) => ({ found: goal.title, group: "Sessions", id: `goal-${goal.session}`, icon: "flag", title: goal.title, note: row.bot.name, side: ago(info(goal.session)?.updated_ms ?? goal.made_ms), act: () => goSession(row.bot.id, goal.session) })));
   const list = [];
-  for (const item of best(S.palette, query, [...sessions, ...goals, ...who, ...does])) {
+  for (const item of best(S.palette, query, [...sessions, ...goals, ...who, ...asks, ...does])) {
     if (guess && item.fit.far > 4) continue;
     // What was said comes before what can be done, unless that is what was typed.
     if (item.group === "Do" && item.fit.far > 3 && !list.some((one) => one.group === "Do")) { list.push(...said); said = []; }

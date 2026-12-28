@@ -57,11 +57,14 @@ pub fn toggle_quick(mut s: State, window: u64, sh: ui.Window) needs { ui.WindowH
 
 pub fn hide_quick(mut s: State) { s.quick.open = false; s.quick.placed = false; s.quick.had = false }
 
-/// The bots for what is typed after an "@".
-priv fn quick_bots(s: State) -> Vec<bloody.Bot> {
-    let .Some((_, typed)) = s.quick.area.mention() else { return [] }
-    let words = std.text.ascii_lower_str(typed)
-    let found = [mate.bot.clone() for mate in s.mates if std.text.ascii_lower_str(mate.bot.name).starts_with(words)]
+/// The bots for what is typed after an "@", or the requests after a "/".
+priv fn quick_items(s: State) -> Vec<Item> {
+    let found: Vec<Item> = if s.quick.area.mention() is .Some((_, typed)) {
+        let words = std.text.ascii_lower_str(typed)
+        [Item { title: mate.bot.name.clone(), note: mate.bot.job.clone(), shape: mate.bot.shape.clone(), msg: .QuickBot(mate.bot.id.clone()) } for mate in s.mates if std.text.ascii_lower_str(mate.bot.name).starts_with(words)]
+    } else if s.quick.area.command() is .Some(typed) {
+        [Item { title: one.name.clone(), note: one.note.clone(), msg: .QuickAction(one.id.clone()) } for one in bloody.fitting_actions(s.actions, typed)]
+    } else { [] }
     if found.len() > 6 { [found[i].clone() for i in 0..6u64] } else { found }
 }
 
@@ -77,14 +80,13 @@ pub fn follow_quick(mut s: State) {
         next.anchor = next.caret
         s.quick.area = move next
     }
-    let bots = quick_bots(s).len()
-    if s.quick.cursor >= bots { s.quick.cursor = 0 }
+    if s.quick.cursor >= quick_items(s).len() { s.quick.cursor = 0 }
 }
 
 pub fn move_quick(mut s: State, down: bool) -> bool {
-    let bots = quick_bots(s).len()
-    if bots == 0 { return false }
-    s.quick.cursor = (s.quick.cursor + (if down { 1 } else { bots - 1 })) % bots
+    let count = quick_items(s).len()
+    if count == 0 { return false }
+    s.quick.cursor = (s.quick.cursor + (if down { 1 } else { count - 1 })) % count
     true
 }
 
@@ -99,17 +101,33 @@ pub fn pick_quick(mut s: State, id: str) {
     s.quick.cursor = 0
 }
 
+/// Puts a request into the bar. A text that goes along is what it is about.
+pub fn ask_quick(mut s: State, id: str) {
+    for one in s.actions {
+        if one.id != id { continue }
+        let area = s.quick.area.clone()
+        area.request(one, s.now_ms)
+        s.quick.area = move area
+    }
+    s.quick.cursor = 0
+}
+
+priv fn take_quick(mut s: State) {
+    let found = quick_items(s)
+    match found[std.num.min(s.quick.cursor, found.len() - 1)].msg { .QuickBot(id) => pick_quick(mut s, id), .QuickAction(id) => ask_quick(mut s, id), _ => {} }
+}
+
 /// Escape: first the list, then the bar.
 pub fn leave_quick(mut s: State) {
-    if !quick_bots(s).is_empty() && s.quick.area.text.trim() != "@" { let area = s.quick.area.clone(); area.insert(" ", s.now_ms); s.quick.area = move area; return }
+    if s.quick.area.command() is .Some(_) && !quick_items(s).is_empty() { s.quick.area = Area { wide: s.quick.area.wide, focused: s.quick.area.focused, touched_ms: s.now_ms }; return }
+    if !quick_items(s).is_empty() && s.quick.area.text.trim() != "@" { let area = s.quick.area.clone(); area.insert(" ", s.now_ms); s.quick.area = move area; return }
     hide_quick(mut s)
 }
 
 /// Enter: the bot in the list, or off it goes.
 pub fn send_quick(mut s: State, queue: std.sync.Channel<bloody.Turn>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
     if !s.quick.sent.is_empty() { hide_quick(mut s); return }
-    let bots = quick_bots(s)
-    if !bots.is_empty() { pick_quick(mut s, bots[std.num.min(s.quick.cursor, bots.len() - 1)].id); return }
+    if !quick_items(s).is_empty() { take_quick(mut s); return }
     let text = s.quick.area.text.trim()
     if s.quick.shot == "…" { s.quick.problem = "The screenshot is not ready yet"; return }
     let bot = s.mate(s.quick.bot).bot
@@ -147,7 +165,7 @@ priv fn quick_folder(s: State) -> str {
 pub fn quick_high(s: State, sh: ui.Window) -> f32 needs { ui.WindowHost } {
     if !s.quick.sent.is_empty() { return 72.0 }
     let lines = break_lines(s.quick.area.text, if s.quick.area.wide > 0.0 { s.quick.area.wide } else { QUICK_WIDE - 36.0 }) { text => sh.measure_text(text, 17.0, REGULAR, "") }
-    let bots = quick_bots(s).len()
+    let bots = quick_items(s).len()
     106.0 + std.num.clamp(lines.len(), 1, ROWS_SEEN).to_f32() * 26.0 + (if bots > 0 { 10.0 + bots.to_f32() * 38.0 } else { 0.0 })
 }
 
@@ -172,16 +190,16 @@ pub fn draw_quick(s: State, mut v: ui.View<Msg>) {
         }
         gap(mut v, "gap-1", 10.0)
         v.col("write", ui.Box {}) { mut v => draw_area(mut v, "area", q.area, .Quick, "Ask ${bot.name}, or @ for another bot", t, 17.0, inner, 1, ROWS_SEEN, s.now_ms) }
-        let bots = quick_bots(s)
+        let bots = quick_items(s)
         if !bots.is_empty() {
             gap(mut v, "gap-bots", 10.0)
             for i in 0..bots.len() {
                 let one = bots[i]
                 v.row_at("bot", i, ui.Box { h: .Fixed(38.0), gap: 11.0, align: .Center, style: v.style(press(t, if i == q.cursor { .Some(t.raise) } else { .None }, t.raise, 9.0, 10.0)) }) { mut v =>
-                    v.on_click(.QuickBot(one.id.clone()))
-                    face(mut v, "face", t, 20.0, one.shape, .Idle)
-                    v.text("name", one.name, v.style(words(14.5, MEDIUM, t.ink)))
-                    line(mut v, "job", one.job, words(13.0, REGULAR, t.muted), inner - 60.0 - v.measure_text(one.name, font(14.5, MEDIUM)))
+                    v.on_click(one.msg.clone())
+                    if !one.shape.is_empty() { face(mut v, "face", t, 20.0, one.shape, .Idle) }
+                    v.text("name", one.title, v.style(words(14.5, MEDIUM, t.ink)))
+                    line(mut v, "job", one.note, words(13.0, REGULAR, t.muted), inner - 60.0 - v.measure_text(one.title, font(14.5, MEDIUM)))
                 }
             }
         }

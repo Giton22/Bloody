@@ -1,0 +1,132 @@
+namespace bloody
+
+/// Files of a plugin, in memory.
+priv fn packed(files: Vec<(str, str)>) -> Pack fails { Refused } { pack_of([Leaf { path: file.0.clone(), bytes: std.bytes.of_str(file.1) } for file in files])? }
+
+priv fn opened(files: Vec<(str, str)>) -> Opened fails { Refused } { open_plugin(packed(files)?, "/me/plugins", "folder")? }
+
+priv fn why_not(files: Vec<(str, str)>) -> str { let _ = opened(files) catch { Refused { why } => return why }; "" }
+
+/// A plugin.json with these lists for Bloody.
+priv fn with_ours(lists: str) -> (str, str) {
+    ("plugin.json", "{\"$$schema\":\"$PLUGIN_SCHEMA\",\"name\":\"brave-search\",\"displayName\":\"Brave Search\",\"version\":\"1.2.0\",\"author\":{\"name\":\"Ada\"},\"extensions\":{\"$PLUGIN_SPACE\":{\"version\":1$lists}}}")
+}
+
+priv const FINDER: str = r#"{"name":"Brave","address":"https://api.search.brave.com","path":"/res/v1/web/search","keys_page":"https://brave.com/keys","key_header":"X-Subscription-Token","asks":[{"name":"q","value":"$query"}],"list":"web.results"}"#
+
+test "a plugin says what it brings, and everything has its name in front" {
+    let one = opened([
+        with_ours(",\"searches\":[\"brave\"],\"actions\":[\"reply\"],\"bots\":[\"mira\"],\"providers\":[\"box\"]")
+        ("skills/tidy-up/SKILL.md", "---\nname: tidy-up\ndescription: Tidies a folder\n---\n\n1. Look.\n\n```sh\nnpx tidy --all\n```\n")
+        ("$PLUGIN_SPACE/searches/brave.json", FINDER.clone())
+        ("$PLUGIN_SPACE/actions/reply.json", r#"{"name":"Reply, short and friendly","text":"Reply to this:\n\n[text]"}"#)
+        ("$PLUGIN_SPACE/bots/mira.json", r#"{"name":"Mira","shape":"cell","job":"Reads the news","instructions":"Look before you answer.","skills":["tidy-up"],"jobs":[{"text":"Say what is new","days":"weekdays","at":"07:30"}]}"#)
+        ("$PLUGIN_SPACE/providers/box.json", r#"{"name":"Box","address":"https://api.box.example/v1/","keys_page":"https://box.example/keys"}"#)
+    ])?
+    assert one.id == "brave-search" && one.name == "Brave Search" && one.by == "Ada" && one.version == "1.2.0" && one.brings.left.is_empty()
+    assert one.brings.searches[0].id == "brave-search:brave" && one.brings.searches[0].variable.is_empty() && one.brings.actions[0].id == "brave-search:reply"
+    assert one.brings.skills[0] == PluginSkill { id: "brave-search:tidy-up", name: "tidy-up", about: "Tidies a folder", place: "skills/tidy-up" }
+    assert one.brings.tells == [Tells { from: "tidy-up", line: "npx tidy --all" }]
+    let bot = one.brings.bots[0].clone()
+    assert bot.id == "brave-search:mira" && bot.skills == ["brave-search:tidy-up"] && bot.jobs[0].at == 450 && !bot.jobs[0].on
+    assert one.brings.providers[0].address == "https://api.box.example/v1" && one.brings.providers[0].speaks == "chat"
+}
+
+test "one bad file is left out with a reason, and the rest works" {
+    let bad: Vec<(str, str)> = [
+        (r#"{"name":"X","address":"https://x.example","path":"/s","free":true,"asks":[{"name":"q","value":"$query"}],"variable":"OPENAI_API_KEY"}"#, "Bloody does not know the field “variable” in it")
+        (r#"{"name":"X","address":"https://x.example","path":"/s","free":true,"asks":[{"name":"q","value":"$query","run":"x"}]}"#, "Bloody does not know the field “run” in it")
+        (r#"{"name":"X","address":"http://192.168.1.4","path":"/s","free":true,"asks":[{"name":"q","value":"$query"}]}"#, "its address has to be on the web and begin with https://")
+        (r#"{"name":"X","address":"https://localhost","path":"/s","free":true,"asks":[{"name":"q","value":"$query"}]}"#, "its address has to be on the web and begin with https://")
+        (r#"{"name":"X","address":"https://x.example","path":"@evil.example/s","free":true,"asks":[{"name":"q","value":"$query"}]}"#, "it needs a path that begins with /")
+        (r#"{"name":"X","address":"https://x.example","path":"/s","free":true,"asks":[{"name":"q","value":"words"}]}"#, "it does not say where the words go")
+        (r#"{"name":"X","address":"https://x.example","path":"/s","asks":[{"name":"q","value":"$query"}]}"#, "it does not say where its key goes")
+        (r#"{"name":"X","address":"https://x.example","path":"/s","free":true,"asks":[{"name":"q","value":"$query"}],"headers":[{"name":"Cookie","value":"a"}]}"#, "it sets the header “Cookie”, which it may not")
+        (r#"{"name":"X","name":"Y","address":"https://x.example"}"#, "Bloody does not know the field “name” in it")
+        ("nothing", "it is no JSON")
+    ]
+    for (text, why) in bad {
+        let one = opened([with_ours(",\"searches\":[\"x\",\"good\"]"), ("$PLUGIN_SPACE/searches/x.json", text.clone()), ("$PLUGIN_SPACE/searches/good.json", FINDER.clone())])?
+        assert one.brings.searches.len() == 1 && one.brings.left == ["searches/x.json is left out, because $why"]
+    }
+    for (text, why) in [
+        (r#"{"name":"X","address":"https://x.example","speaks":"program"}"#, "Bloody does not speak “program”")
+        (r#"{"name":"X","address":"https://x.example","runs":"claude"}"#, "Bloody does not know the field “runs” in it")
+        (r#"{"name":"X","address":"https://x.example","models":{"address":"https://other.example/models"}}"#, "it asks for its models at another address")
+        (r#"{"name":"X","address":"https://x.example","models":{"reader":"opencode-go"}}"#, "Bloody does not know the field “reader” in it")
+    ] {
+        assert why_not([with_ours(",\"providers\":[\"x\"]"), ("$PLUGIN_SPACE/providers/x.json", text.clone())]) == "There is nothing in this plugin that Bloody can use. providers/x.json is left out, because $why"
+    }
+    let bot = opened([with_ours(",\"bots\":[\"x\",\"y\"]"), ("$PLUGIN_SPACE/bots/x.json", r#"{"name":"Mira","approvals":"auto"}"#), ("$PLUGIN_SPACE/bots/y.json", r#"{"name":"Mira"}"#)])?
+    assert bot.brings.bots.len() == 1 && bot.brings.left == ["bots/x.json is left out, because Bloody does not know the field “approvals” in it"]
+}
+
+test "a plugin has to be in the format, and what Bloody has no use for is said" {
+    assert why_not([("readme.md", "hi")]) == "This is no plugin. One has a file plugin.json"
+    assert why_not([("plugin.json", r#"{"$schema":"https://agent-plugins.org/schemas/2.0.0/plugin.schema.json","name":"x"}"#)]).starts_with("It is made for another version")
+    assert why_not([("plugin.json", "{\"$$schema\":\"$PLUGIN_SCHEMA\",\"name\":\"Big Name\"}")]) == "Its name in plugin.json does not work"
+    assert why_not([("plugin.json", "{\"$$schema\":\"$PLUGIN_SCHEMA\",\"name\":\"a\",\"author\":\"Ada\"}")]) == "“author” in its plugin.json does not work"
+    let one = opened([
+        ("plugin.json", "{\"$$schema\":\"$PLUGIN_SCHEMA\",\"name\":\"a.b\",\"sparkle\":1}"), ("hooks.json", r#"{"hooks":{"Stop":[{"command":"x"}]}}"#), ("skills/a/SKILL.md", "---\ndescription: A\n---\nDo it."), ("skills/b/SKILL.md", "no words about it")
+    ])?
+    assert one.brings.skills.len() == 1 && one.brings.left == ["Its plugin.json has a field that nobody knows: “sparkle”", "The skill b is left out, because it does not say what it is for", "1 hook left out, Bloody doesn’t run that"]
+    for (id, works) in [("a", true), ("a-b.c", true), ("a--b", false), ("a..b", false), ("-a", false), ("a.", false), ("A", false), ("con", false), ("a:b", false), ("", false)] { assert valid_plugin_id(id) == works }
+}
+
+test "a program of a plugin starts in its own folder, with two folders filled in once" {
+    let start = "{\"$$schema\":\"$SERVER_SCHEMA\",\"mcpServers\":"
+    let files: Vec<(str, str)> = [("plugin.json", "{\"$$schema\":\"$PLUGIN_SCHEMA\",\"name\":\"db\"}")]
+    files.push(("mcp.json", "$start{\"db\":{\"type\":\"stdio\",\"command\":\"npx\",\"args\":[\"some-server\",\"$${PLUGIN_ROOT}/a.json\",\"$${HOME}\"],\"env\":{\"DATA\":\"$${PLUGIN_DATA}/x\",\"API_KEY\":\"$${API_KEY}\"}},\"own\":{\"type\":\"stdio\",\"command\":\"./bin/run\",\"cwd\":\"$${PLUGIN_DATA}\"},\"far\":{\"type\":\"streamable-http\",\"url\":\"https://a.example\"},\"out\":{\"type\":\"stdio\",\"command\":\"./../../run\"},\"away\":{\"type\":\"stdio\",\"command\":\"npx\",\"cwd\":\"./../..\"},\"rude\":{\"type\":\"stdio\",\"command\":\"npx\",\"env\":{\"PLUGIN_ROOT\":\"/\"}}}}"))
+    let mark = packed(files)?.mark()
+    let one = opened(files)?
+    let (root, data) = ("/me/plugins/db/$mark", "/me/plugins/db/data")
+    assert one.brings.servers.len() == 2
+    assert one.brings.servers[0].args == ["some-server", "$root/a.json", "$${HOME}"] && one.brings.servers[0].folder == root
+    // What only shows where a value belongs is for the person to give.
+    assert one.brings.servers[0].env == [EnvValue { name: "DATA", value: "$data/x", ready: true }, EnvValue { name: "API_KEY", secret: true }]
+    assert one.brings.servers[1].program == "$root/bin/run" && one.brings.servers[1].folder == data
+    assert one.brings.left.len() == 4 && one.brings.left[0].contains("at an address on the web") && one.brings.left[3].contains("its settings do not work")
+    // A folder with the name of a placeholder in it is not filled in again.
+    assert filled("$${PLUGIN_ROOT} $${PLUGIN_DATA} $${OTHER}", "/$${PLUGIN_DATA}", "/d") == "/$${PLUGIN_DATA} /d $${OTHER}"
+}
+
+test "plugins for Claude Code and Codex bring skills, programs, commands and agents" {
+    let one = opened([
+        (".claude-plugin/plugin.json", r#"{"name":"team-tools","version":"2.0.0","author":{"name":"Ada"},"hooks":"./more.json"}"#)
+        (".mcp.json", r#"{"mcpServers":{"notes":{"command":"node","args":["${CLAUDE_PLUGIN_ROOT}/server.js"]},"web":{"type":"http","url":"https://a.example/mcp"}}}"#)
+        ("agents/code-reader.md", "---\nname: code-reader\ndescription: Reads code. Use it often.\ntools: Bash\nmodel: opus\n---\nRead it all.")
+        ("commands/fix-issue.md", "---\ndescription: Fixes an issue\nargument-hint: [number]\n---\nFix issue $$ARGUMENTS.\n\n`git status`")
+        ("hooks/hooks.json", r#"{"hooks":{"PreToolUse":[{"matcher":"Bash"},{"matcher":"Edit"}]}}"#), ("more.json", r#"{"hooks":{"Stop":[{}]}}"#)
+        ("server.js", "x"), ("skills/tidy/SKILL.md", "---\nname: tidy\ndescription: >\n  Tidies\n  up\n---\nTidy.")
+    ])?
+    assert one.id == "team-tools" && one.name == "Team tools" && one.brings.skills[0].about == "Tidies up"
+    assert one.brings.actions == [Action { id: "team-tools:fix-issue", name: "Fix issue", note: "Fixes an issue", text: "Fix issue [number].\n\n`git status`" }]
+    assert one.brings.bots[0].name == "Code reader" && one.brings.bots[0].job == "Reads code" && one.brings.bots[0].soul == "Read it all."
+    assert one.brings.servers.len() == 1 && one.brings.servers[0].args[0].starts_with("/me/plugins/team-tools/") && one.brings.servers[0].args[0].ends_with("/server.js")
+    assert one.brings.left.len() == 2 && one.brings.left[1] == "3 hooks left out, Bloody doesn’t run those" && one.brings.tells == [Tells { from: "fix-issue", line: "git status" }]
+    let two = opened([(".codex-plugin/plugin.json", r#"{"name":"deck","skills":"./abilities/","interface":{"displayName":"Deck maker"}}"#), ("abilities/deck/SKILL.md", "---\ndescription: Makes decks\n---\nMake it.")])?
+    assert two.name == "Deck maker" && two.brings.skills[0].id == "deck:deck"
+    // A folder with nothing but a skill is one too.
+    let three = opened([("SKILL.md", "---\nname: tea-time\ndescription: Makes tea\n---\nBoil water."), ("notes.txt", "x")])?
+    assert three.id == "tea-time" && three.brings.skills[0] == PluginSkill { id: "tea-time:tea-time", name: "tea-time", about: "Makes tea", place: "" }
+}
+
+test "a folder is read whole or not at all, and copied as it is" {
+    provide { std.sys.MemFs } {
+        for (path, text) in [("/in/plugin.json", "{}"), ("/in/skills/a/SKILL.md", "x"), ("/in/.git/config", "secret")] { std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?; std.sys.write_text(path, text)? }
+        let pack = read_pack("/in")?
+        assert [leaf.path.clone() for leaf in pack.leaves] == ["plugin.json", "skills/a/SKILL.md"]
+        write_pack(pack, "/kept/a")?
+        assert read_pack("/kept/a")?.mark() == pack.mark()
+        std.sys.write_text("/kept/a/plugin.json", "{ }")?
+        assert read_pack("/kept/a")?.mark() != pack.mark()
+        std.sys.write_text("/in/large", std.text.join(["12345678901234567890" for _ in 0..260000], ""))?
+        let refused: Option<Pack> = try read_pack("/in")
+        assert refused is .None
+        let none: Option<Pack> = try read_pack("/nowhere")
+        assert none is .None
+    }
+    for (path, works) in [("a/b.md", true), (".mcp.json", true), ("../a", false), ("a/../b", false), ("a//b", false), ("/a", false), ("a:b", false), ("nul.txt", false), ("a.", false), ("a\\b", false), (".", false)] { assert safe_path(path) == works }
+    let twins: Option<Pack> = try packed([("A.md", "1"), ("a.md", "2")])
+    assert twins is .None
+}
