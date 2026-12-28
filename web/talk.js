@@ -1,6 +1,6 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ends, slide } from "/slide.js";
-import { ago, agoWords, area, bleeding, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
+import { ALT, CTRL, ago, agoWords, area, bleeding, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
 import { asker } from "/far.js";
 import { eventInTalk } from "/events.js";
 import { tell, ownReply, refuse, agentOf, askAgentFolder, goOnLater, signIn, toBook, go, settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goConnection, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
@@ -106,9 +106,9 @@ function typed(event) {
     render();
     return;
   }
-  if (event.key === "Tab" && !event.shiftKey && !event.ctrlKey && !event.altKey && fillNext()) { event.preventDefault(); return; }
+  if (event.key === "Tab" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && fillNext()) { event.preventDefault(); return; }
   // On a phone the key on the keyboard makes a new line, and the round button sends.
-  if (event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !matchMedia("(pointer: coarse)").matches) { event.preventDefault(); if (event.altKey) tellNow(); else send(); }
+  if (event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !matchMedia("(pointer: coarse)").matches) { event.preventDefault(); if (event.altKey) tellNow(); else send(); }
   if (event.key === "ArrowUp" && !S.text && !S.redo && S.talk?.queue.length) { event.preventDefault(); unqueue(S.talk.queue.at(-1).id, true); }
 }
 
@@ -145,7 +145,7 @@ function composer(tall) {
     : agent && !S.route.id && h("div.redo.rests.agent", { key: "agent" }, icon("shield", 14), h("span.grow", {}, news ? `${agent.mode.note}. ${agent.note}` : agent.mode.note));
   if (works && ready) {
     // Where it works and with what is settled by now. Only when it hears this is open.
-    const later = button({ class: "later", onclick: () => send() }, innerWidth < 430 ? "After this" : "When this is done", !narrow && h("kbd", {}, "Enter")), now = button({ class: "later now", onclick: tellNow }, "Tell it now", !narrow && h("kbd", {}, "Alt Enter"));
+    const later = button({ class: "later", onclick: () => send() }, innerWidth < 430 ? "After this" : "When this is done", !narrow && h("kbd", {}, "Enter")), now = button({ class: "later now", onclick: tellNow }, "Tell it now", !narrow && h("kbd", {}, `${ALT} Enter`));
     const foot = h("div.tools", { key: "tools" }, chip("clip", narrow ? "" : "Attach", pickFiles, false, "plain"), h("span.grow"), button({ class: "round halt", "aria-label": "Stop", title: "Stop, Esc", onclick: stop }, h("i.square")), later, now);
     return h("div.composer", { key: "composer", onclick: toWrite }, rests, redo, kept, said, fileChips(S.files, true), write, blanks, foot);
   }
@@ -206,7 +206,7 @@ export function start() {
   const days = [...(steps ? row.days : quiet(28, 19)), 0], small = wide < 568;
   const news = asks ? [] : awayNews(), all = high - deep - 104 - 82 - 122 - 70, shown = Math.min(news.length, 3, Math.max(Math.floor(all / 40), 0)), room = all - (shown && 54 + 40 * shown);
   return h("div.start", { key: `start-${row.bot.id}` }, drips(wide, deep, days, { shape: row.bot.shape, mood: "idle", size: 84, key: "drips" }),
-    !docked() && h("div.show-side", {}, iconButton("side", "Show the sidebar, Ctrl B", showSide)),
+    !docked() && h("div.show-side", {}, iconButton("side", `Show the sidebar, ${CTRL} B`, showSide)),
     h("div.column", { style: `padding-top: ${deep + 104}px` }, h("h1", { class: `${small ? "smaller" : ""} ${asks ? "asks" : ""}` }, asks ? "What would save you time this week?" : "What needs doing?"), asks ? firsts() : composer(true), shown > 0 && away(news, shown), !asks && room >= 40 && pickUp(row, Math.min(Math.floor(room / 40), 5), news.slice(0, shown).map((one) => one.session))));
 }
 
@@ -374,7 +374,7 @@ function ending(turn, last) {
       free && h("div.acts", {}, key && small("Change key", () => goSettings("models"), true), did ? [small("Continue from here", () => send("Go on.", []), !key), small("Review what happened", () => review(turn)), small("Start over", again)] : small("Try again", again, !key), model)));
   }
   if (turn.state === "stopped" || turn.state === "cut") return h("div.stopped", {}, h("p", {}, turn.state === "cut" ? turn.error || "Cut short, because Bloody closed" : turn.error || "Stopped by you"), turn.happened && h("p.so-far", {}, turn.happened), free && turn.unclear.map(unclear), free && !turn.ask && h("div.acts", {}, small("Go on", () => send("Go on.", []), !turn.unclear.length), undoOf(turn)));
-  return [turn.error && h("p.quiet", {}, turn.error), turn.unfinished && free && h("div.acts.go-on", {}, small("Go on", () => send("Go on.", []), true), !phone() && h("kbd", {}, "Ctrl Enter")), !turn.answer_text && !turn.error && h("p.quiet", {}, "Done, without a word"),
+  return [turn.error && h("p.quiet", {}, turn.error), turn.unfinished && free && h("div.acts.go-on", {}, small("Go on", () => send("Go on.", []), true), !phone() && h("kbd", {}, `${CTRL} Enter`)), !turn.answer_text && !turn.error && h("p.quiet", {}, "Done, without a word"),
     h("div.after", {}, iconButton("copy", "Copy the answer", () => copyText(turn.answer_text), 15), free && iconButton("retry", "Try again", again, 15), free && iconButton("pen", "Edit your message", () => edit(turn), 15), last && !tries && !turn.plans.some((one) => one.plan.kind === "reminder") && iconButton("clock", "Follow this up", (event) => openMenu(event, { kind: "later", turn: turn.at_ms }), 15), free && turn.text && iconButton("skill", "Keep for next time", (event) => openMenu(event, { kind: "keep", text: turn.text }), 15), h("small.cut", {}, `${turn.model ? `${modelName(configOf(openBot()), turn.model)}, ` : ""}${turn.spent ? `${turn.spent}, ` : ""}${agoWords(turn.ended_ms)}`))];
 }
 
@@ -541,7 +541,7 @@ function askCard(ask) {
     h("div.facts", {}, diff ? [h("span.add", {}, `+${q.diff.added}`), q.diff.removed > 0 && h("span.del", {}, `−${q.diff.removed}`), S.showChanges && !inside ? "Shown on the right" : button({ class: "word", onclick: () => { S.showChanges = true; S.file = ""; loadChanges(); render(); } }, inside ? "Show it larger" : "Show the change")]
       : [q.sum && h("span.sum", {}, q.sum), q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), q.note && h("span", {}, icon(["hand", "press"].includes(q.kind) ? "globe" : "undo", 14), q.note), run && q.shell && h("span", {}, icon("term", 14), `${q.shell}${q.timeout_s ? `, stops after ${span(q.timeout_s)}` : ""}`)], q.because && h("span.because", {}, icon("shield", 14), q.because))),
     narrow ? [h("div.acts", {}, ends(q) && slide({ id: ask.id, question: q, act: () => decide(ask.id, "once") }), button({ class: "big", onclick: () => refuse(ask) }, no), !ends(q) && button({ class: "big yes", onclick: agree }, yes)), ways, always, instead]
-      : [h("div.acts", {}, button({ class: "big yes", onclick: agree }, yes, (own || !saysInstead()) && h("kbd", {}, "Ctrl Enter")), ways.filter((_, i) => near(q.ways[i])), button({ class: "big", onclick: () => refuse(ask) }, no, h("kbd", {}, "Esc")), h("span.grow"), ways.filter((_, i) => !near(q.ways[i])), always), instead]);
+      : [h("div.acts", {}, button({ class: "big yes", onclick: agree }, yes, (own || !saysInstead()) && h("kbd", {}, `${CTRL} Enter`)), ways.filter((_, i) => near(q.ways[i])), button({ class: "big", onclick: () => refuse(ask) }, no, h("kbd", {}, "Esc")), h("span.grow"), ways.filter((_, i) => !near(q.ways[i])), always), instead]);
 }
 
 // ---------- The files that a session changed
@@ -578,7 +578,7 @@ function changesPanel() {
     h("div.names", {}, files.map((file) => h("div.name", { key: file.path, class: `${file === open ? "on" : ""} ${file.to ? "moves" : ""}` }, button({ class: "open", onclick: () => { S.file = file.path; render(); } }, file.waits ? h("i.dot") : icon("check", 13), file.to ? h("span.both", {}, pathOf(file.label), pathOf(`→ ${file.to}`)) : pathOf(file.label), h("span", {}, file.note), file.diff.added > 0 && h("small.add", {}, `+${file.diff.added}`), file.diff.removed > 0 && h("small.del", {}, `−${file.diff.removed}`)), !file.waits && !file.locked && iconButton("undo", `Undo ${file.label}`, () => undo(file.path), 14)))),
     open && h("div.lines", { key: open.path }, plain ? h("p.about", {}, open.about) : diffView(open.diff, open)),
     // The question lies below, so its answers come along.
-    covers && waits && h("div.acts", {}, phone() ? [no, yes()] : [yes(!saysInstead() && h("kbd", {}, "Ctrl Enter")), no, h("span.grow"), small("Back to the question", shut)]));
+    covers && waits && h("div.acts", {}, phone() ? [no, yes()] : [yes(!saysInstead() && h("kbd", {}, `${CTRL} Enter`)), no, h("span.grow"), small("Back to the question", shut)]));
 }
 
 // ---------- The page that the bot has open
@@ -601,7 +601,7 @@ function head() {
   const changes = files.length > 0 && !(S.showChanges && roomy()) && button({ class: "changed", onclick: () => { S.showChanges = true; S.openedChanges = false; loadChanges(); render(); } }, countOf(files), sum("added") > 0 && h("small.add", {}, `+${sum("added")}`), sum("removed") > 0 && h("small.del", {}, `−${sum("removed")}`));
   const page = turn?.page?.whose && !(pageShows() && roomy()) && !(phone() && changes) && button({ class: "changed", title: "Show the page in its browser", onclick: openPage }, icon("globe", 14), !phone() && h("span.cut", {}, turn.page.site || "Its browser"));
   if (phone()) return h("header.head", {}, iconButton("menu", "Bots and sessions", () => { S.drawer = true; render(); }, 20), button({ class: "whose", onclick: () => goPage(bot.id) }, h("b.cut", {}, bot.name), h("span.cut", {}, title)), page, changes, !turn?.trial && iconButton("dots", "More", (event) => openMenu(event, { kind: "session", id: S.route.id, bot: bot.id }), 20));
-  return h("header.head", {}, !docked() && iconButton("side", "Show the sidebar, Ctrl B", showSide), button({ class: "bot", title: `Open ${bot.name}’s page`, onclick: () => goPage(bot.id) }, face(bot.shape, 24, mood), bot.name), h("span.title.cut", {}, title), h("span.grow"), page, changes);
+  return h("header.head", {}, !docked() && iconButton("side", `Show the sidebar, ${CTRL} B`, showSide), button({ class: "bot", title: `Open ${bot.name}’s page`, onclick: () => goPage(bot.id) }, face(bot.shape, 24, mood), bot.name), h("span.title.cut", {}, title), h("span.grow"), page, changes);
 }
 
 const queue = () => (S.talk?.queue ?? []).map((one, i) => h("div.waiting", { key: `waits-${one.id}` }, h("span.cut.grow", {}, one.text), busy() && one.now && !one.held ? h("small", {}, phone() ? "On its way" : `Waiting to tell ${openBot().name}`) : busy() && !one.held ? [button({ class: "word", onclick: () => tellWaiting(one) }, "Tell it now"), h("small", {}, i && !S.talk.queue[i - 1].held ? "Then" : "Next")] : [h("small", {}, "Waiting"), button({ class: "word", onclick: () => sendWaiting(one.id) }, busy() ? "Send next" : "Send now")], iconButton("pen", "Edit this message", () => unqueue(one.id, true), 15), iconButton("x", "Do not send it", () => unqueue(one.id), 15)));

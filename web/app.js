@@ -1,5 +1,5 @@
 // What the page knows, how it talks to Bloody, and what a person can do. The other files only draw.
-import { draw, folderName } from "/kit.js";
+import { ALT, draw, folderName } from "/kit.js";
 import { page } from "/pages.js";
 import { tendHub } from "/hub.js";
 import { loadEvents } from "/events.js";
@@ -1444,7 +1444,8 @@ function keys(event) {
   if (mod && key === "k") { event.preventDefault(); S.menu = undefined; S.palette = S.palette ? undefined : { text: "", at: 0, hits: [], notes: [] }; render(); return; }
   if (mod && key === "g" && S.find) { event.preventDefault(); findNext(event.shiftKey ? -1 : 1); return; }
   if (mod && key === "b" && !phone()) { event.preventDefault(); if (S.wide < 960 ? S.drawer : S.side) hideSide(); else showSide(); return; }
-  if (event.altKey && key === "n") { event.preventDefault(); fresh(); return; }
+  // With Option a Mac writes another letter.
+  if (event.altKey && (key === "n" || (ALT === "Option" && event.code === "KeyN"))) { event.preventDefault(); fresh(); return; }
   if (key === "escape") { if (back()) event.preventDefault(); return; }
   if (S.shown && !mod && !event.altKey && (key === "arrowleft" || key === "arrowright")) { event.preventDefault(); showNext(key === "arrowleft" ? -1 : 1); return; }
   if (mod && key === "enter") {

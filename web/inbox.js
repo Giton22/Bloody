@@ -1,6 +1,6 @@
 // The page with everything that waits for the person, from every bot.
 import { ends, slide } from "/slide.js";
-import { ago, button, count, face, folderName, h, icon, iconButton, small } from "/kit.js";
+import { CTRL, ago, button, count, face, folderName, h, icon, iconButton, small } from "/kit.js";
 import { showSide, docked, S, answerMatter, bots, dropHeld, goSession, goSettings, mate, matters, modelName, ownReply, phone, render, replyTo, retry, runMissed, seeAll, seeMatter, sendHeld, skipMissed } from "/app.js";
 import { answerFar, asker, farNote, open as canAnswer } from "/far.js";
 import { eventMatter } from "/events.js";
@@ -39,7 +39,7 @@ function farApproval(one, first) {
   return h("article.matter.approval.far", { key: far.mark }, h("div.sign-of", {}, face(far.shape, 30, far.awake ? "asks" : "sleep")), h("div.inside", {},
     h("header", {}, h("h3.cut", {}, matterTitle(one)), h("small.cut", {}, [`On ${far.name}`, one.title, ago(one.at_ms)].filter(Boolean).join(" · "))), about(one, q, wants(ask), q.diff.lines.length > 0),
     note ? h("p.far-note", { role: "status" }, note) : [
-      h("div.acts", {}, ends(q) ? slide({ id: far.mark, question: q, act: () => answerMatter(one, "once") }) : button({ class: "small yes", onclick: own ? tellIt : () => answerMatter(one, "once") }, own ? "Send my answer" : answers(ask), first && !phone() && !own && h("kbd", {}, "Ctrl Enter")), small(q.no || "Don’t", () => answerMatter(one, "no")), q.ways.map((way) => word(way.label, () => answerMatter(one, way.choice)))),
+      h("div.acts", {}, ends(q) ? slide({ id: far.mark, question: q, act: () => answerMatter(one, "once") }) : button({ class: "small yes", onclick: own ? tellIt : () => answerMatter(one, "once") }, own ? "Send my answer" : answers(ask), first && !phone() && !own && h("kbd", {}, `${CTRL} Enter`)), small(q.no || "Don’t", () => answerMatter(one, "no")), q.ways.map((way) => word(way.label, () => answerMatter(one, way.choice)))),
       !["key", "limit", "plan"].includes(q.kind) && h("form.reply", { onsubmit: (event) => { event.preventDefault(); tellIt(); } }, h("input", { value: text, placeholder: q.other || "Or say what to do instead", "aria-label": q.other || "Say what to do instead", autocomplete: "off", enterkeyhint: "send", oninput: (event) => { S.replies[far.mark] = event.target.value; render(); } }), text.trim() && !own && button({ class: "small main", type: "submit" }, "Tell it"))]));
 }
 
@@ -47,7 +47,7 @@ function approval(one, first) {
   if (one.far) return farApproval(one, first);
   const { bot } = mate(one.bot), { ask } = one, q = ask.question, diff = q.diff.lines.length > 0, said = wants(ask);
   return row(one, face(bot.shape, 30, "asks"), matterTitle(one), one.title, about(one, q, said, diff),
-    h("div.acts", {}, ends(q) ? slide({ id: ask.id, question: q, act: () => answerMatter(one, "once") }) : button({ class: "small yes", onclick: () => answerMatter(one, "once") }, answers(ask), first && !phone() && h("kbd", {}, "Ctrl Enter")), small(q.no || "Don’t", () => answerMatter(one, "no")), one.like && word(`Always allow “${one.like}” here`, () => answerMatter(one, "like")), q.ways.filter((way) => ["site", "another", "time"].includes(way.choice)).map((way) => word(way.label, () => answerMatter(one, way.choice))), h("span.grow"), open(one)));
+    h("div.acts", {}, ends(q) ? slide({ id: ask.id, question: q, act: () => answerMatter(one, "once") }) : button({ class: "small yes", onclick: () => answerMatter(one, "once") }, answers(ask), first && !phone() && h("kbd", {}, `${CTRL} Enter`)), small(q.no || "Don’t", () => answerMatter(one, "no")), one.like && word(`Always allow “${one.like}” here`, () => answerMatter(one, "like")), q.ways.filter((way) => ["site", "another", "time"].includes(way.choice)).map((way) => word(way.label, () => answerMatter(one, way.choice))), h("span.grow"), open(one)));
 }
 
 function question(one) {
@@ -86,7 +86,7 @@ export function summary() {
 export function inbox() {
   const all = matters(), mine = all.filter((one) => one.kind !== "done"), over = all.filter((one) => one.kind === "done"), first = mine.find(canAnswer);
   return h("div.session", { key: "inbox" }, h("div.main", {},
-    h("header.head", {}, phone() ? iconButton("menu", "Bots and sessions", () => { S.drawer = true; render(); }, 20) : !docked() && iconButton("side", "Show the sidebar, Ctrl B", showSide), h("b", {}, "Waiting on you"), h("span.title.cut", {}, phone() ? "" : summary())),
+    h("header.head", {}, phone() ? iconButton("menu", "Bots and sessions", () => { S.drawer = true; render(); }, 20) : !docked() && iconButton("side", `Show the sidebar, ${CTRL} B`, showSide), h("b", {}, "Waiting on you"), h("span.title.cut", {}, phone() ? "" : summary())),
     h("div.log", { tabindex: "-1" }, all.length ? h("div.column.inbox", {},
       mine.length > 0 && h("h2", {}, "Needs you"), mine.map((one) => KINDS[one.kind](one, one === first)),
       over.length > 0 && h("div.over", {}, h("h2.grow", {}, "Done while you were away"), over.length > 1 && word("Mark all seen", seeAll)), over.map(done))

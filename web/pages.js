@@ -1,5 +1,5 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
-import { ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
+import { ALT, CTRL, ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
 import { yours, shadesOf, skinFor, capOf, mayUse, checkPlans, tendPlan, pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, settleCheaper, disconnect, farTime, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, loadSettings, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, shutToast, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock, thatPlace } from "/app.js";
 import { chatCard } from "/discord.js";
 import { hubCard } from "/hub.js";
@@ -47,12 +47,12 @@ function sessionRow(one, bot) {
 function sidebar() {
   const row = mate(S.route.bot);
   return h("nav.sidebar", { key: "side", "aria-label": "Bots and sessions" },
-    h("div.side-head", {}, phone() ? button({ class: "name", onclick: () => go("/") }, "Bloody") : h("span.name", {}, "Bloody"), h("span.grow"), iconButton("search", "Search, Ctrl K", search), phone() ? iconButton("x", "Close", () => { S.drawer = false; render(); }) : iconButton("side", "Hide the sidebar, Ctrl B", hideSide)),
+    h("div.side-head", {}, phone() ? button({ class: "name", onclick: () => go("/") }, "Bloody") : h("span.name", {}, "Bloody"), h("span.grow"), iconButton("search", `Search, ${CTRL} K`, search), phone() ? iconButton("x", "Close", () => { S.drawer = false; render(); }) : iconButton("side", `Hide the sidebar, ${CTRL} B`, hideSide)),
     inboxRow(goWaiting),
     h("div.group", {}, h("span.grow", {}, S.home.paused ? "Bots, paused" : "Bots"), S.home.paused > 0 && button({ class: "small resume", onclick: () => pauseAll(false) }, "Resume"), iconButton("plus", "New bot", newBot, 15)),
     h("div.bots", { ref: showOpen }, bots().map(botRow)),
     h("div.group.second", {}, h("span.cut", {}, `${row.bot.name}’s sessions`)),
-    button({ class: "row-item", onclick: () => { S.drawer = false; fresh(); } }, icon("plus", 16), h("span.grow", {}, "New session"), !phone() && h("kbd", {}, "Alt N")),
+    button({ class: "row-item", onclick: () => { S.drawer = false; fresh(); } }, icon("plus", 16), h("span.grow", {}, "New session"), !phone() && h("kbd", {}, `${ALT} N`)),
     h("div.sessions", {}, helps(row.bot.id).map(([turn, owner, about]) => h("div.row.session-row", { key: `help-${turn.session}` }, button({ class: "open", title: about, onclick: () => goSession(owner.id, turn.session) }, h("span.cut.grow", {}, `For ${owner.name}`), h("i.dot"), h("small", { class: turn.asks ? "asks" : "" }, turn.asks ? "Asks" : lasts(turn.began_ms))))),
       row.sessions.length || helps(row.bot.id).length ? row.sessions.map((one) => sessionRow(one, row.bot.id)) : h("p", {}, "Nothing yet")),
     button({ class: `row-item ${S.route.page === "settings" ? "on" : ""}`, onclick: () => goSettings() }, icon("gear", 16), "Settings"));
@@ -357,7 +357,7 @@ function settings() {
     if (tab) return subPage(TABS.find(([id]) => id === tab)?.[2] ?? "Settings", undefined, h("div.settings-inner", { key: tab }, inner));
     return h("div.sub", { key: "settings" }, h("header.head", {}, iconButton("left", "Back", () => go("/"), 20), h("b", {}, "Settings")), h("div.scroll", {}, h("div.card", {}, tabs().map(([id, sign, text]) => button({ class: "choice", onclick: () => goSettings(id) }, icon(sign, 18), h("b.grow", {}, text), icon("right", 15))))));
   }
-  return h("div.settings", { key: "settings" }, h("nav", { "aria-label": "Settings" }, h("h1", {}, !docked() && iconButton("side", "Show the sidebar, Ctrl B", showSide), "Settings"), tabs().map(([id, sign, text]) => button({ class: id === tab ? "on" : "", "aria-current": id === tab ? "page" : undefined, onclick: () => goSettings(id) }, icon(sign, 16), text))), h("div.scroll", { key: `${tab}/${S.route.part ?? ""}` }, h("div.settings-inner", {}, inner)));
+  return h("div.settings", { key: "settings" }, h("nav", { "aria-label": "Settings" }, h("h1", {}, !docked() && iconButton("side", `Show the sidebar, ${CTRL} B`, showSide), "Settings"), tabs().map(([id, sign, text]) => button({ class: id === tab ? "on" : "", "aria-current": id === tab ? "page" : undefined, onclick: () => goSettings(id) }, icon(sign, 16), text))), h("div.scroll", { key: `${tab}/${S.route.part ?? ""}` }, h("div.settings-inner", {}, inner)));
 }
 
 // ---------- The first start, and a page without its key
@@ -462,5 +462,5 @@ export function page() {
   const small = phone(), { page: which, id } = S.route, top = [renameDialog(), rewindDialog(), draft(), skillDialog(), actionDialog(), shareDialog(), sourceDialog(), shownDialog(), folderDialog(), palette(), menu(), toast(), S.away && h("div.toast.away", { key: "away", role: "status" }, h("i.dot"), "Cannot reach Bloody. Trying again")];
   if (!hasModel()) { if (!S.settings || !S.account) import("/app.js").then((app) => { if (!S.asking) { S.asking = true; app.loadSettings().finally(() => { S.asking = false; }); } }); return [h("main.panel.alone", { key: "panel" }, setup()), ...top]; }
   const inner = which === "waiting" ? inbox() : which === "settings" ? settings() : which === "bot" ? botPage() : which === "home" ? phoneHome() : id ? session() : small ? phoneBotStart() : start();
-  return [docked() && sidebar(), S.wide < 960 && S.drawer && h("div.drawer", { key: "drawer" }, h("div.veil.dim", { onclick: () => { S.drawer = false; render(); } }), sidebar()), h("main.panel", { key: "panel", class: !small && !docked() ? "alone" : "" }, inner, which === "bot" && !small && !docked() && h("div.show-side.plain", { key: "show-side" }, iconButton("side", "Show the sidebar, Ctrl B", showSide))), ...top];
+  return [docked() && sidebar(), S.wide < 960 && S.drawer && h("div.drawer", { key: "drawer" }, h("div.veil.dim", { onclick: () => { S.drawer = false; render(); } }), sidebar()), h("main.panel", { key: "panel", class: !small && !docked() ? "alone" : "" }, inner, which === "bot" && !small && !docked() && h("div.show-side.plain", { key: "show-side" }, iconButton("side", `Show the sidebar, ${CTRL} B`, showSide))), ...top];
 }

@@ -1,6 +1,10 @@
 // The parts that every page is made of: a small way to draw, the icons, the bots and the drips.
 import { run } from "/bleed.js";
 
+const mac = /Mac/.test(navigator.platform);
+/** What these keys are called on the computer that shows the page. */
+export const CTRL = mac ? "Cmd" : "Ctrl", ALT = mac ? "Option" : "Alt";
+
 /** A piece of the page: h("div.card.big", { onclick }, "text", [more]). `null`, `false` and "" draw nothing. */
 export function h(name, props, ...kids) {
   if (props === null || typeof props !== "object" || Array.isArray(props) || props.tag) { kids.unshift(props); props = {}; }
