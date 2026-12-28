@@ -289,16 +289,18 @@ function undoOf(turn) {
 }
 
 /** What helps most when a plan has nothing left or nobody is signed in, or nothing. */
-export const haltActs = (halt, bot, session) => halt.kind === "limit"
-  ? halt.waits ? small("Don’t go on by itself", () => goOnLater(bot, session, halt, false)) : halt.when && halt.back_ms > Date.now() && small(`Continue ${halt.when}`, () => goOnLater(bot, session, halt), true)
-  : halt.kind === "payer" ? small("Open Models", () => goSettings("models"), true) : small("Sign in", () => signIn(halt.plan), true);
+export const haltActs = (halt, bot, session, main = true) => halt.kind === "limit"
+  ? halt.waits ? small("Don’t go on by itself", () => goOnLater(bot, session, halt, false)) : halt.when && halt.back_ms > Date.now() && small(`Continue ${halt.when}`, () => goOnLater(bot, session, halt), main)
+  : halt.kind === "payer" ? small("Open Models", () => goSettings("models"), main) : small("Sign in", () => signIn(halt.plan), main);
 
 function ending(turn, last) {
   const tries = S.talk?.trial, free = last && !busy() && !tries;
   if (turn.state === "failed" && turn.halt) {
-    const halt = turn.halt, did = turn.happened, here = [S.route.bot, S.route.id, halt], first = haltActs(halt, ...here);
+    const halt = turn.halt, did = turn.happened, here = [S.route.bot, S.route.id], config = configOf(openBot());
+    // Somebody who picked a model from elsewhere does not want to wait any more.
+    const moved = config.model && halt.provider && config.provider !== halt.provider && small(`${did ? "Continue now" : "Try now"} with ${modelName(config, config.model)}`, () => did ? send("Go on.", []) : again(), true), first = haltActs(halt, ...here, !moved);
     return h(`div.trouble${halt.kind === "limit" ? ".calm" : ""}`, {}, icon(halt.kind === "limit" ? "clock" : "x", 18, { heavy: true }), h("div", {}, h("b", {}, halt.title), h("p", {}, halt.line), did && h("p.so-far", {}, did),
-      free && h("div.acts", {}, first, small("Use another model", (event) => openMenu(event, { kind: "model", whose: "bot" }), !first), !halt.waits && (did ? small(first && halt.kind === "limit" ? "Continue now" : "Continue", () => send("Go on.", [])) : small(first && halt.kind === "limit" ? "Try now" : "Try again", again)), did && small("Review what happened", () => review(turn)))));
+      free && h("div.acts", {}, moved, first, small("Use another model", (event) => openMenu(event, { kind: "model", whose: "bot" }), !first && !moved), !halt.waits && !moved && (did ? small(first && halt.kind === "limit" ? "Continue now" : "Continue", () => send("Go on.", [])) : small(first && halt.kind === "limit" ? "Try now" : "Try again", again)), did && small("Review what happened", () => review(turn)))));
   }
   if (turn.state === "failed") {
     const key = /key/i.test(turn.error), did = turn.happened, model = small("Use another model", (event) => openMenu(event, { kind: "model", whose: "bot" }));
@@ -435,7 +437,7 @@ function turnView(turn, last) {
   return h("article.turn", { key: turn.id, id: turn.id, class: `${turn.state} ${helped ? "helped" : ""}` }, turn.fold && foldRow(turn.fold), mine(turn),
     h("div.work", {}, !done && h("i.vein"), live && !helped && h("div.at-end", {}, face(openBot().shape, 26, "live")),
       // What the person said in between is a part of the talk, also when the work is folded.
-      !shows && turn.work.filter((piece) => piece.Do?.did.tool === "told").map((piece) => did(piece.Do.did)),
+      !shows && turn.work.some((piece) => piece.Do?.did.tool === "told") && h("div.steps", {}, pieces(turn.work.filter((piece) => piece.Say?.kept || piece.Do?.did.tool === "told"))),
       done && turn.took && steps !== "full" && button({ class: "took", "aria-expanded": String(shows), onclick: () => unfold(key) }, turn.took, icon(shows ? "down" : "right", 13)),
       shows && turn.work.length > 0 && h("div.steps", {}, pieces(work)),
       h("div.said", {}, passages(turn.answer, true, done)),
@@ -468,7 +470,7 @@ function askCard(ask) {
     h("h2", {}, h("span.grow", {}, q.bot ? `${who.name}: ${q.title}` : q.title), S.talk.asks.length > 1 && h("small", {}, `1 of ${S.talk.asks.length}`)), q.why && h("p", {}, q.why),
     h("div.about-it", {}, q.items.length ? itemList(q) : q.detail && !diff && h("pre", {}, q.detail), inside && diffView(q.diff),
     h("div.facts", {}, diff ? [h("span.add", {}, `+${q.diff.added}`), q.diff.removed > 0 && h("span.del", {}, `−${q.diff.removed}`), S.showChanges && !inside ? "Shown on the right" : button({ class: "word", onclick: () => { S.showChanges = true; S.file = ""; loadChanges(); render(); } }, inside ? "Show it larger" : "Show the change")]
-      : [q.sum && h("span.sum", {}, q.sum), q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), q.note && h("span", {}, icon(["hand", "press"].includes(q.kind) ? "globe" : "undo", 14), q.note), run && h("span", {}, icon("term", 14), `${q.shell}${q.timeout_s ? `, stops after ${span(q.timeout_s)}` : ""}`)], q.because && h("span.because", {}, icon("shield", 14), q.because))),
+      : [q.sum && h("span.sum", {}, q.sum), q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), q.note && h("span", {}, icon(["hand", "press"].includes(q.kind) ? "globe" : "undo", 14), q.note), run && q.shell && h("span", {}, icon("term", 14), `${q.shell}${q.timeout_s ? `, stops after ${span(q.timeout_s)}` : ""}`)], q.because && h("span.because", {}, icon("shield", 14), q.because))),
     narrow ? [h("div.acts", {}, button({ class: "big", onclick: () => decide(ask.id, "no") }, no), button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes)), ways, always, instead]
       : [h("div.acts", {}, button({ class: "big yes", onclick: () => decide(ask.id, "once") }, yes, !saysInstead() && h("kbd", {}, "Ctrl Enter")), ways.filter((_, i) => near(q.ways[i])), button({ class: "big", onclick: () => decide(ask.id, "no") }, no, h("kbd", {}, "Esc")), h("span.grow"), ways.filter((_, i) => !near(q.ways[i])), always), instead]);
 }
