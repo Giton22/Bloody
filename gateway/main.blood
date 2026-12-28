@@ -1,19 +1,27 @@
 /// `bloody-gateway [--network] [folder]`: the web client without a window, for a computer that nobody sits at.
 namespace bloody.gateway
 
-priv const HELP: str = "Usage: bloody-gateway [--network] [--devices] [folder]
+/// Stands between folders, as in PATH.
+priv const BETWEEN: str = if std.os.target() is .Windows { ";" } else { ":" }
+
+priv const HELP: str = "Usage: bloody-gateway [--network] [--server] [folder]
        bloody-gateway pair
        bloody-gateway forget
 
 Serves the web client on this computer. The folder is where sessions start.
   --network   Let other devices in your network reach it too.
-  --devices   Only let devices in that you paired. It is always like that
-              where nobody reads what this program writes.
+  --server    For a computer that runs all the time and that nobody sits at.
+              Only devices that you paired come in, the bots work only in the
+              folders that you name here, and they run no commands. It is
+              always like that where nobody reads what this program writes.
   pair        Make a code that lets one device in, for a few minutes.
   forget      Take the key from every device.
 
-BLOODY_HOME is the folder where everything is kept, and BLOODY_HOSTS has the
-names behind which your devices find this computer, with commas between them.
+BLOODY_HOME is the folder where everything is kept. For a server BLOODY_FOLDERS
+has the folders for work, with : between them (; on Windows), else it is the one
+named here.
+BLOODY_HOSTS has the names behind which your devices find this computer, with
+commas between them.
 "
 
 pub fn main() -> u8 {
@@ -38,21 +46,28 @@ priv fn run() -> u8
     for arg in bloody.typed_args() {
         match arg {
             "--network" => wide = true,
-            "--devices" => {},
+            "--server" => {},
             "help" | "--help" | "-h" => { let _ = try std.sys.Stdio.write_out(HELP); return 0 },
             _ => folder = arg.clone(),
         }
     }
     let home = bloody.Home.locate() catch { bloody.NoHome { .. } => return fail_with("Set BLOODY_HOME to a folder.") }
-    try { home.prepare()? } catch { std.sys.IoError { path, .. } => return fail_with("Could not create $path.") }
+    try { home.prepare()? } catch { std.sys.IoError { path, .. } => return fail_with("Could not write to $path. Everything that Bloody keeps goes into BLOODY_HOME, so it has to be a folder that belongs to you.") }
     home.close_to_others()
     let (claim, free) = home.claim()
     defer bloody.let_go(move claim)
     if !free { return fail_with("${bloody.TAKEN}: ${home.root}") }
+    let workspace = std.path.resolve(folder) catch { std.sys.IoError { .. } => return fail_with("There is no folder $folder.") }
+    if is_server() {
+        let named = std.sys.Env.var_non_empty("BLOODY_FOLDERS") ?? workspace
+        let folders = named.split(BETWEEN)
+        for one in folders { if !one.trim().is_empty() && !(std.sys.Fs.exists(one) ?? false) { return fail_with("There is no folder $one. Look at BLOODY_FOLDERS.") } }
+        home = home.serve(folders)
+        if !home.opens(workspace) && !home.folders.is_empty() { workspace = home.folders[0].clone() }
+    }
     let _ = try bloody.hand_over(home)
     bloody.mind_format(home, bloody.new_session_id())
     let config = bloody.Config.load(home) catch { e => return fail_with(e.explain()) }
-    let workspace = std.path.resolve(folder) catch { std.sys.IoError { .. } => return fail_with("There is no folder $folder.") }
     // Before there are other threads, because on Linux each one takes from here which signals wait for `watch`.
     let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => return fail_with("Could not listen for Ctrl C.") }
     defer signals.close() ?? ()
@@ -66,7 +81,7 @@ priv fn run() -> u8
         let work = fork { bloody.work(queue, home) }
         let four = fork { bloody.look_up(looks, home) }
         let porch = fork { keep_porch(home, workspace, queue, looks) }
-        Porch.set(true, wide, config.port, only_devices())
+        Porch.set(true, wide, config.port, home.server)
         problem = watch(home, workspace, wide, queue, signals)
         bloody.Board.close()
         queue.close()
@@ -82,12 +97,12 @@ priv fn run() -> u8
     if problem.is_empty() { 0 } else { fail_with(problem) }
 }
 
-priv fn only_devices() -> bool needs { std.sys.Fs, std.sys.Env } { bloody.typed_args().contains("--devices") || !somebody_reads() }
+priv fn is_server() -> bool needs { std.sys.Fs, std.sys.Env } { bloody.typed_args().contains("--server") || !somebody_reads() }
 
 /// Works beside the server that runs, because both read the same file.
 priv fn tend_devices(more: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let home = bloody.Home.locate() catch { bloody.NoHome { .. } => return fail_with("Set BLOODY_HOME to a folder.") }
-    try { home.prepare()? } catch { std.sys.IoError { path, .. } => return fail_with("Could not create $path.") }
+    try { home.prepare()? } catch { std.sys.IoError { path, .. } => return fail_with("Could not write to $path. Everything that Bloody keeps goes into BLOODY_HOME, so it has to be a folder that belongs to you.") }
     if !more {
         bloody.drop_device(home, "") catch { std.sys.IoError { path, .. } => return fail_with("Could not write $path.") }
         let _ = try std.sys.Stdio.write_out("No device has a key any more.\n")

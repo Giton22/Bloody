@@ -332,12 +332,13 @@ async function look(path) {
   const found = await act("folders", { text: path });
   if (S.ask !== open) return;
   open.loading = false;
-  if (found) { open.path = found.text || path; open.names = found.left; } else { open.problem = "That folder cannot be read."; S.toast = undefined; }
+  // A server has no folders but its own, and sends those instead of any other.
+  if (found) { open.path = S.home.server ? found.text : found.text || path; open.names = found.left; } else { open.problem = "That folder cannot be read."; S.toast = undefined; }
   render();
   // The end of the path says where one is.
   requestAnimationFrame(() => { const input = document.querySelector(".folders .field"); if (input && !open.typed) { input.scrollLeft = input.scrollWidth; if (document.activeElement === input) input.setSelectionRange(open.path.length, open.path.length); } });
 }
-const within = (path, more) => `${path.replace(/\/+$/, "")}/${more}`;
+const within = (path, more) => !path ? more : `${path.replace(/\/+$/, "")}/${more}`;
 export function folderDialog() {
   const open = S.ask;
   if (!open) return undefined;
@@ -346,10 +347,10 @@ export function folderDialog() {
     h("div.dialog.folders", { role: "dialog", "aria-label": open.why }, h("h2", {}, open.why),
       h("form", { onsubmit: (event) => { event.preventDefault(); look(open.path.trim().replaceAll("\\", "/")); } }, h("input.field", { value: open.path, "aria-label": "Folder", spellcheck: "false", autocomplete: "off", autocapitalize: "off", ref: phone() ? undefined : focused, oninput: (event) => { open.path = event.target.value; open.names = []; open.typed = true; render(); } })),
       h("div.list", {}, open.loading ? h("p.none", {}, "Looking") : open.problem ? h("p.none.bad", {}, open.problem) : [
-        up && h("button.item", { key: "..", type: "button", onclick: () => look(up.includes("/") ? up : `${up}/`) }, icon("up", 16), h("span.title", {}, "The folder above")),
-        open.names.map((one) => h("button.item", { key: one, type: "button", onclick: () => look(within(open.path, one)) }, icon("folder", 16), h("span.title.cut", {}, one), h("span.grow"), icon("right", 14))),
-        !open.names.length && h("p.none", {}, open.typed ? "Press Enter to look into it" : "No folders in here")]),
-      h("div.acts", {}, h("span.grow"), small("Cancel", shut), small(`Use ${folderName(open.path) || "it"}`, () => { const { done } = open, path = open.path.trim().replaceAll("\\", "/").replace(/(?<!:)\/+$/, ""); S.ask = undefined; done(path); render(); }, true))));
+        (up || (S.home.server && open.path)) && h("button.item", { key: "..", type: "button", onclick: () => look(S.home.server || up.includes("/") ? up : `${up}/`) }, icon("up", 16), h("span.title", {}, "The folder above")),
+        open.names.map((one) => h("button.item", { key: one, type: "button", onclick: () => look(within(open.path, one)) }, icon("folder", 16), h("span.title.cut", {}, open.path || !S.home.server ? one : folderName(one)), !open.path && S.home.server && h("span.note.cut", {}, one), h("span.grow"), icon("right", 14))),
+        !open.names.length && h("p.none", {}, open.typed ? "Press Enter to look into it" : S.home.server && !open.path ? "Your server opens no folder yet. Name them where you start it" : "No folders in here")]),
+      h("div.acts", {}, h("span.grow"), small("Cancel", shut), open.path && small(`Use ${folderName(open.path) || "it"}`, () => { const { done } = open, path = open.path.trim().replaceAll("\\", "/").replace(/(?<!:)\/+$/, ""); S.ask = undefined; done(path); render(); }, true))));
 }
 
 // ---------- The keyboard works in every list

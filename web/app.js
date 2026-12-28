@@ -157,11 +157,12 @@ export function moodOf(row) {
 }
 export const folders = () => {
   const known = [];
-  const add = (path) => { const clean = (path ?? "").replaceAll("\\", "/"); if (clean && !known.some((one) => one.toLowerCase() === clean.toLowerCase())) known.push(clean); };
+  const add = (path) => { const clean = opens((path ?? "").replaceAll("\\", "/")); if (clean && !known.some((one) => one.toLowerCase() === clean.toLowerCase())) known.push(clean); };
   add(S.folder);
   for (const one of bots().flatMap((row) => row.sessions).sort((a, b) => b.updated_ms - a.updated_ms)) if (known.length < 8) add(one.folder);
   for (const row of bots()) add(row.bot.folder);
   add(S.home?.workspace);
+  if (S.home?.server) S.home.folders.forEach(add);
   return known;
 };
 export const busy = () => Boolean(S.talk?.busy || (S.sent && S.route.id));
@@ -256,7 +257,7 @@ function arrive() {
       const typed = !was.id && next.id && S.sent?.id === next.id ? { text: S.text, files: S.files } : {};
       if (typed.text !== undefined) saveDraft(draftKey(was), nothing);
       const draft = draftOf(draftKey(next)) ?? nothing;
-      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: draft.instead ?? "", changes: undefined, showChanges: false, showPage: false, sight: undefined, file: "", files: begun && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: draft.folder || pickFolder(next), remarks: draft.remarks ?? [], remark: undefined, terms: typed.text !== undefined ? S.terms : {}, redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
+      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: draft.instead ?? "", changes: undefined, showChanges: false, showPage: false, sight: undefined, file: "", files: begun && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: opens(draft.folder) || pickFolder(next), remarks: draft.remarks ?? [], remark: undefined, terms: typed.text !== undefined ? S.terms : {}, redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
       soon = undefined;
       redos.delete(next.id);
       S.unfolded.clear();
@@ -326,8 +327,10 @@ export function jobOf({ job, clock, minute, cap }) {
 const pickFolder = (at = S.route) => {
   const own = mate(at.bot).bot.folder, open = at.id && info(at.id)?.folder;
   const latest = bots().flatMap((row) => row.sessions).sort((a, b) => b.updated_ms - a.updated_ms)[0]?.folder;
+/** A folder if work may go there, and "" for one outside of those that a server opens. */
+const opens = (path) => (path && S.home?.server && !S.home.folders.some((one) => path === one || path.startsWith(`${one}/`)) ? "" : path);
   if (agentOf(at.bot)) return (open || agentOf(at.bot).folder).replaceAll("\\", "/");
-  return (open || own || read("folder", "") || latest || S.home?.workspace || "").replaceAll("\\", "/");
+  return [open, own, read("folder", ""), latest, S.home?.workspace].map((one) => opens((one || "").replaceAll("\\", "/"))).find(Boolean) ?? "";
 };
 /** The person has seen how the last turn of a session ended, on every device. */
 async function see(id) {

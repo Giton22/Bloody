@@ -61,8 +61,8 @@ export function copiesPage(title, label, row, word) {
     label("Your copies"),
     h("div.card", {}, state.rows.length ? state.rows.map((one) => h("div.setting", { key: one.path }, h("div.about", {}, h("b", {}, dayTime(one.made_ms)), h("span", {}, [size(one.size), WHY[one.why]].filter(Boolean).join(" · "))), act(p.busy === `look ${one.path}` ? "Checking" : "Look inside", "look", one.path))) : h("p.none", {}, "None yet")),
     h("p.hint", {}, `One from another computer shows up here once its file lies in the folder “${folderName(state.folder)}”`),
-    label("Move in from another assistant"),
-    h("div.card", {}, state.movers.length ? state.movers.map((one) => row(one.name, h("span.path", {}, one.root), act(p.busy === `look-in ${one.id}` ? "Looking" : "Look inside", "look-in", one.id), "whole")) : h("p.none", {}, "None found. Bloody looks for Claude Code, Codex and Hermes")),
+    !S.home.server && [label("Move in from another assistant"),
+    h("div.card", {}, state.movers.length ? state.movers.map((one) => row(one.name, h("span.path", {}, one.root), act(p.busy === `look-in ${one.id}` ? "Looking" : "Look inside", "look-in", one.id), "whole")) : h("p.none", {}, "None found. Bloody looks for Claude Code, Codex and Hermes"))],
     state.undo && h("p.hint", {}, "Changed your mind about what came in last? ", word("Take it out again", undefined, () => tendCopies("undo")))];
 }
 

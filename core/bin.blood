@@ -29,14 +29,49 @@ pub fn bin_for(path: str) -> Option<Bin> needs { std.sys.Fs, std.sys.Process } {
         if parts.len() < 4 || !parts[3].starts_with("S-1-") { return .None }
         "${drive[0..2]}\\$$Recycle.Bin\\${parts[3]}"
     } else {
-        let home = said_by("/bin/sh", ["-c", if std.os.target() is .MacOs { "echo \"$$HOME/.Trash\"" } else { "echo \"$${XDG_DATA_HOME:-$$HOME/.local/share}/Trash\"" }])
+        // The bin of the person, and the number that bins on other disks have in their name.
+        let told = said_by("/bin/sh", ["-c", if std.os.target() is .MacOs { "echo \"$$HOME/.Trash\"" } else { "echo \"$${XDG_DATA_HOME:-$$HOME/.local/share}/Trash\"; id -u" }]).split("\n")
+        let home = told[0].trim()
         if !home.starts_with("/") { return .None }
-        if std.os.target() is .Linux { for part in ["files", "info"] { let _ = try std.sys.Fs.make_dir_all("$home/$part") } }
+        if std.os.target() is .Linux {
+            let near = if told.len() > 1 { disk_bin(path, home, ".Trash-${told[1].trim()}") } else { "" }
+            if !near.is_empty() { home = near }
+            for part in ["files", "info"] { let _ = try std.sys.Fs.make_dir_all("$home/$part") }
+        }
         home
     }
     let there = std.sys.Fs.stat(root) catch { std.sys.IoError { .. } => return .None }
     let what = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
     if there.kind == .Dir && there.dev == what.dev { .Some(Bin { root }) } else { .None }
+}
+
+/// On Linux each disk but the one of the person has a bin of its own, at its top. "" if theirs is on the same disk.
+priv fn disk_bin(path: str, home: str, name: str) -> str needs { std.sys.Fs } {
+    let what = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return "" }
+    let near = home.clone()
+    loop {
+        if (try std.sys.Fs.stat(near)) is .Ok(stat) { if stat.dev == what.dev { return "" }; break }
+        let above = std.path.parent(near) ?? ""
+        if above.is_empty() || above == near { break }
+        near = above
+    }
+    let top = std.path.parent(path) ?? ""
+    loop {
+        let above = std.path.parent(top) ?? ""
+        if above.is_empty() || above == top { break }
+        let stat = std.sys.Fs.stat(above) catch { std.sys.IoError { .. } => break }
+        if stat.dev != what.dev { break }
+        top = above
+    }
+    if top.is_empty() { "" } else { std.path.join(top, name) }
+}
+
+/// What the label says about where a thing was: the way from the top of its disk, or the whole path in the bin of the person.
+priv fn labelled(path: str, place: str) -> str {
+    let bin = std.path.parent(std.path.parent(place) ?? "") ?? ""
+    let top = std.path.parent(bin) ?? ""
+    if !name_of(bin).starts_with(".Trash-") || !inside(top, path) || path == top { return path.clone() }
+    path[(if top.ends_with("/") { top.len() } else { top.len() + 1 })..path.len()].clone()
 }
 
 /// The file beside a thing in the bin that says where it was. "" where there is none.
@@ -91,7 +126,7 @@ priv fn free_place(bin: Bin, path: str, now: std.time.Timestamp) -> str needs { 
 /// Moves a file or a folder to `place` in the bin.
 priv fn put_at(path: str, place: str, size: u64, now: std.time.Timestamp) needs { std.sys.Fs } fails { std.sys.IoError } {
     let label = label_path(place)
-    if !label.is_empty() { std.sys.Fs.write_atomic(label, label_for(path, size, now))? }
+    if !label.is_empty() { std.sys.Fs.write_atomic(label, label_for(labelled(path, place), size, now))? }
     std.sys.Fs.rename(path, place) catch {
         failure => {
             if !label.is_empty() { let _ = try std.sys.Fs.remove(label) }

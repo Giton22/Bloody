@@ -144,6 +144,7 @@ export function sourceCard() {
 
 export function serverCards() {
   const at = page(), all = servers(), on = all.some((one) => one.on), bot = at.whose && mate(at.whose).bot;
+  if (S.home.server) return [h("div.group-label", {}, h("h2", {}, "Programs with more tools")), h("div.card", {}, h("p.none", {}, "They do not run on a server yet"))];
   return [h("div.group-label.whose", {}, h("h2", {}, "Programs with more tools"), on && button({ class: "picker", "aria-label": "Whose choices", onclick: (event) => openMenu(event, { kind: "whose" }) }, h("span.cut", {}, bot ? `For ${bot.name}` : "For every bot"), icon("down", 13))),
     all.filter((one) => fits(one, at.whose)).map((one) => (one.on ? running(one) : resting(one))),
     h("form.card.add-server", { key: "add-server", onsubmit: add }, icon("plus", 18), area({ value: at.paste, placeholder: "Paste a command or a config, such as npx some-mcp-server", "aria-label": "Command or config of an MCP server", autocapitalize: "off", autocomplete: "off", spellcheck: "false", oninput: (event) => { at.paste = event.target.value; at.problem = ""; render(); }, onkeydown: (event) => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) add(event); } }), button({ class: "small main", type: "submit", disabled: !at.paste.trim() || Boolean(at.busy) }, "Add")),

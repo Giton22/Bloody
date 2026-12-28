@@ -76,6 +76,8 @@ priv fn start(site: Site, order: Order) -> Outcome needs { std.sys.Fs, std.sys.C
     // A program that is a bot of its own works nowhere that nobody chose, and `send` says so.
     let itself = (bloody.load_bot(site.home.of(order.bot)) ?? bloody.Bot {}).itself() is .Some(_)
     let folder = if order.folder.trim().is_empty() && !itself { site.workspace.clone() } else { order.folder.trim() }
+    let closed = site.home.closed_to(order.bot, folder, [])
+    if !closed.is_empty() { fail Refused { why: closed } }
     if !folder.is_empty() && !(std.sys.Fs.exists(folder) ?? false) { fail Refused { why: "There is no folder $folder on that computer." } }
     // Another device may have deleted it. A reply must not begin it anew without its past.
     if !order.session.is_empty() && !bloody.Board.view(order.session).busy && (bloody.load_entries(site.home.of(order.bot), order.session) ?? []).is_empty() { fail Refused { why: "This session was deleted.", status: 410 } }
@@ -176,19 +178,16 @@ priv fn choose(site: Site, order: Order) needs { std.sys.Fs } fails { Refused, s
     let _ = bloody.choose_model(site.home, choice, order.model) catch { std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }, _ => fail Refused { why: "That model cannot be used." } }
 }
 
-/// The folders inside one, for a browser that cannot open the dialog of that computer.
-priv fn look_into(text: str) -> Outcome needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = text.trim().replace("\\", "/")
-    let names = [entry.name.clone() for entry in std.sys.Fs.list(path)? if entry.kind == .Dir && !entry.hidden && !entry.name.starts_with(".")]
-    names.sort_by { a, b => std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b)) }
-    Outcome { text: path, left: names }
-}
-
 /// Does what `what` names.
 pub fn carry_out(site: Site, what: str, order: Order) -> Outcome
     needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, bloody.Board, Turns, bloody.Vault, std.sys.Dns }
     fails { Refused, std.sys.IoError }
 {
+    // A browser names files and folders, and a server does not take its word for them.
+    for folder in [order.made.folder.clone(), order.job.folder.clone()] {
+        let closed = site.home.closed_to(order.bot, folder, order.files)
+        if !closed.is_empty() { fail Refused { why: closed } }
+    }
     let arranged = arrange_bots(site, what, order) catch { e => fail Refused { why: e.explain(), status: 409 } }
     if arranged is .Some(outcome) { return outcome.clone() }
     let own = site.home.of(order.bot)
@@ -387,7 +386,7 @@ pub fn carry_out(site: Site, what: str, order: Order) -> Outcome
         // Everything about the copies, and about moving in from another assistant.
         "trial" => return Outcome { trial: Turns.trial(order.trial) },
         "copy" => return Outcome { copies: bloody.tend_copies(site.home, order.copy) },
-        "folders" => return look_into(order.text)?,
+        "folders" => { let (text, left) = site.home.folders_in(order.text)?; return Outcome { text, left } },
         // Looks at the place for one of the first things. `text` names it, `folder` is the place or "" for a guess.
         "first" => {
             let person = std.sys.Env.var(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) ?? ""

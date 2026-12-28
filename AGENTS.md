@@ -102,6 +102,8 @@
 - `bloody-desktop` has no terminal, so printed text is lost. Show a start-up error with `report`.
 - A home has one Bloody at a time. The window and the gateway take it with `Home.claim`, and only the owner can look into the folder. On Linux open signals before any thread, and write no key where it may be a log.
 - `core/devices.blood` has the devices that may come in: a code works once, a key is kept only as its hash. The gateway never trusts "localhost" or what a proxy says about where a request comes from. `Host` has to be a known name and `Origin` has to fit on every change.
+- `core/served.blood` has what a server never does, whoever asks: work outside the folders of `BLOODY_FOLDERS`, run a program, or change something while nobody is there. The checks are in the core, so a new way to a path or to a program asks `home.opens` or `home.server` there, not in the web client.
+- `server/` is the container. The image holds the generic build next to the fast one if there is one, and `start.sh` takes what fits the processor. Try it with another user ID, a read-only root and a stop by SIGTERM.
 - `porch.blood` runs the gateway inside the window while Web access is on. After a change in the window call `touch`, so that browsers hear of it.
 
 ## The browser

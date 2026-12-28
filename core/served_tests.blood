@@ -1,0 +1,75 @@
+namespace bloody
+
+/// Patch at a server that opens only the folders of "furnish" named here.
+priv fn at_server(folders: Vec<str>) -> Desk needs { std.sys.Fs } fails { std.sys.IoError, BotError } {
+    let desk = furnish()?
+    Desk { home: desk.home.serve(folders), ..desk.clone() }
+}
+
+test "a server opens only the folders that its owner named, whatever a bot, a yes or a link says" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        let desk = at_server(["/work", "/both", " "])?
+        assert at_place(desk, "read_file", r#"{"path":"a.txt"}"#).contains("apple") && at_place(desk, "write_file", r#"{"path":"/both/new.txt","content":"x"}"#).contains("ok")
+        std.sys.Fs.symlink("/else", "/work/way")?
+        // "/look" is one of the places of Patch, but no place of a bot opens a folder here.
+        for path in ["/look/b.txt", "/else/d.txt", "/work/way/d.txt", "/work/../else/d.txt", "/workshop/x.txt"] {
+            for tool in ["read_file", "write_file", "edit_file"] { assert at_place(desk, tool, "{\"path\":\"$path\",\"content\":\"x\",\"old\":\"a\",\"new\":\"b\"}").contains("opens only /work, /both") }
+        }
+        assert at_place(desk, "move_files", r#"{"moves":[{"from":"a.txt","to":"/else/a.txt"}]}"#).contains("opens only") && at_place(desk, "list_files", r#"{"path":"/"}"#).contains("opens only")
+        assert !at_place(desk, "search_files", r#"{"text":"apple"}"#).contains("else")
+        assert Tally.asked() == 0
+        // Nobody adds one over the web either.
+        assert (try add_place(desk.home, FIRST_BOT, "/else")) is .Err(_) && (try add_place(desk.home, FIRST_BOT, "/work/way")) is .Err(_)
+        add_place(desk.home, FIRST_BOT, "/work/sub", true)?
+        assert desk.home.of("other").server && desk.home.of("other").folders == ["/work", "/both"]
+        // One without any folder opens nothing.
+        assert at_place(Desk { home: test_home().serve([]), ..desk.clone() }, "read_file", r#"{"path":"a.txt"}"#).contains("BLOODY_FOLDERS")
+    }
+}
+
+priv fn sent_file(path: str) -> Attached { Attached { path: path.clone(), name: "x" } }
+
+test "a folder or a file that a browser names is not believed" {
+    provide { std.sys.MemFs } {
+        let home = at_server(["/work", "/both"])?.home
+        let own = home.of("patch").files_dir()
+        std.sys.Fs.make_dir_all(own)?
+        std.sys.write_text("$own/sent.txt", "x")?
+        assert home.closed_to("patch", "/work/sub", [sent_file("$own/sent.txt"), sent_file("/work/a.txt")]) == "" && home.closed_to("patch", "", []) == ""
+        assert home.closed_to("patch", "/else", []).contains("opens only") && home.closed_to("patch", "..", []) != "" && home.closed_to("patch", "/work/..", []) != ""
+        for path in ["/else/d.txt", "$own/../../config.json", "a.txt", home.keys_path()] { assert home.closed_to("patch", "", [sent_file(path)]) != "" }
+        // The files of another bot are not this one's.
+        assert home.closed_to("scout", "", [sent_file("$own/sent.txt")]) != ""
+        // The way through the folders begins with those that are open, and leads to no other one.
+        for path in ["", "/", "/else", "/work/../else", "work"] { assert home.folders_in(path)? == ("", ["/work", "/both"]) }
+        assert home.folders_in("/work")? == ("/work", ["sub"])
+        assert test_home().folders_in("/work")? == ("/work", ["sub"]) && test_home().closed_to("patch", "/else", [sent_file("/else/d.txt")]) == ""
+    }
+}
+
+test "on a server no command runs, and what runs alone changes nothing" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        let desk = at_server(["/work"])?
+        save_rules(desk.home, [Rule { text: "echo", action: "allow" }])?
+        assert !desk_tools(desk, true).any({ tool => tool.name == "run_command" }) && desk_tools(Desk { home: test_home(), ..desk.clone() }, true).any({ tool => tool.name == "run_command" })
+        assert at_place(desk, "run_command", r#"{"command":"echo hello"}"#).contains("do not run on a server")
+        let alone = Desk { alone: true, ..desk.clone() }
+        assert at_place(alone, "read_file", r#"{"path":"a.txt"}"#).contains("apple")
+        assert at_place(alone, "write_file", r#"{"path":"b.txt","content":"x"}"#).contains("Nobody is here") && at_place(alone, "delete_files", r#"{"paths":["a.txt"]}"#).contains("Nobody is here")
+        assert Tally.asked() == 0 && !std.sys.Fs.exists("/work/b.txt")?
+        assert at_place(Desk { home: test_home(), ..alone.clone() }, "write_file", r#"{"path":"b.txt","content":"x"}"#).contains("ok")
+        assert use_plan(desk.home, "claude", true)? == NOT_SERVED && use_plan(desk.home, "claude", false)? == ""
+    }
+}
+
+test "undo does not follow a link out of the open folders" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let home = at_server(["/work"])?.home
+        let id = new_session_id()
+        std.sys.write_text("/else/note.txt", "new")?
+        std.sys.Fs.symlink("/else", "/work/way")?
+        save_changes(home, id, [Change { path: "/work/way/note.txt", before: "old", after: "new", turn: 5 }, Change { path: "/work/a.txt", before: "pear", after: "apple in work", turn: 5 }])?
+        assert undo_changes(home, id, "")? == ["/work/way/note.txt"]
+        assert std.sys.Fs.read_text("/else/note.txt")? == "new" && std.sys.Fs.read_text("/work/a.txt")? == "pear"
+    }
+}
