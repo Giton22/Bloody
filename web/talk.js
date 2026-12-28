@@ -79,8 +79,8 @@ function composer(tall) {
   const now = terms(), kept = (now.brief || now.no_notes) && !S.redo && h("div.redo", { key: "terms" }, icon("shield", 14), h("span.cut.grow", {}, now.brief ? (now.no_notes ? "Keeps nothing, and memory is left out" : narrow ? "Gone when you leave it" : "Keeps nothing, gone when you leave it") : "Memory is left out"), button({ class: "small", onclick: (event) => openMenu(event, { kind: "goes" }) }, "Change"));
   if (works && ready) {
     // Where it works and with what is settled by now. Only when it hears this is open.
-    const later = button({ class: "later", onclick: () => send() }, "When this is done", !narrow && h("kbd", {}, "Enter")), now = button({ class: "later now", onclick: tellNow }, "Tell it now", !narrow && h("kbd", {}, "Alt Enter"));
-    const foot = h("div.tools", { key: "tools" }, chip("clip", narrow ? "" : "Attach", pickFiles, false, "plain"), h("span.grow"), later, now);
+    const later = button({ class: "later", onclick: () => send() }, innerWidth < 430 ? "After this" : "When this is done", !narrow && h("kbd", {}, "Enter")), now = button({ class: "later now", onclick: tellNow }, "Tell it now", !narrow && h("kbd", {}, "Alt Enter"));
+    const foot = h("div.tools", { key: "tools" }, chip("clip", narrow ? "" : "Attach", pickFiles, false, "plain"), h("span.grow"), button({ class: "round halt", "aria-label": "Stop", title: "Stop, Esc", onclick: stop }, h("i.square")), later, now);
     return h("div.composer", { key: "composer", onclick: (event) => { if (event.target === event.currentTarget) focusWrite(); } }, rests, redo, kept, said, fileChips(S.files, true), write, foot);
   }
   // On a phone one line is enough until somebody types more than that.
