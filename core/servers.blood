@@ -22,7 +22,7 @@ pub struct ServerTool {
     pub schema: str = "",
     /// The program says that it only looks. Nobody checks that.
     pub reads: bool = false,
-    /// "ask", "allow" or "off".
+    /// "ask", "allow" or "off". A bot can also have "away", see `tool_choices`.
     pub choice: str = "ask",
     /// Why it has to stay off, or "".
     pub trouble: str = "",
@@ -58,10 +58,11 @@ pub struct ToolChoice { pub server: str, pub tool: str = "", pub choice: str }
 /// A tool that a bot has in its turn.
 pub struct Linked { server: str, name: str, tool: ServerTool, choice: str }
 
-pub fn tool_choices() -> Vec<str> { ["allow", "ask", "off"] }
-pub fn valid_tool_choice(name: str) -> bool { name == "ask" || name == "allow" || name == "off" }
-pub fn choice_title(choice: str) -> str { match choice { "allow" => "Allow", "off" => "Off", _ => "Ask" } }
-pub fn choice_note(choice: str) -> str { match choice { "allow" => "Does it without a question", "off" => "Bots do not know that it is there", _ => "Shows you what goes out and waits for your yes" } }
+/// What a person can choose for a tool. "away" is "allow" for the jobs of one bot too, and only for a tool that says that
+/// it looks and changes nothing. That word alone is never enough, because nobody checks it.
+pub fn tool_choices(bot: str, reads: bool) -> Vec<str> { if reads && !bot.is_empty() { ["away", "allow", "ask", "off"] } else { ["allow", "ask", "off"] } }
+pub fn choice_title(choice: str) -> str { match choice { "away" => "Always", "allow" => "Allow", "off" => "Off", _ => "Ask" } }
+pub fn choice_note(choice: str) -> str { match choice { "away" => "Without a question, also while you are away", "allow" => "Without a question while you are there", "off" => "Bots do not know that it is there", _ => "Shows you what goes out and waits for your yes" } }
 
 /// The most that a bot gets with every message. If there are more, it looks for the right one first.
 priv const PLAIN_TOOLS: u64 = 15
@@ -430,8 +431,10 @@ priv fn choice_for(bot: Bot, server: str, tool: ServerTool) -> str {
 /// Decides about tools for one bot, or for every bot if `bot` is "". The choice "" gives a bot what every bot has, and
 /// no `tools` means all of them. False if there is no such thing.
 pub fn choose_tools(home: Home, bot: str, server: str, tools: Vec<str>, choice: str) -> bool needs { std.sys.Fs } fails { BotError } {
-    if !(valid_tool_choice(choice) || (choice.is_empty() && !bot.is_empty())) { return false }
     let .Some(known) = find_server(load_connections(home), server) else { return false }
+    // One by one only, so that nobody lets a tool loose that they have not seen.
+    let looks = !tools.is_empty() && tools.all({ tool => known.tools.any({ one => one.name == tool && one.reads }) })
+    if !(tool_choices(bot, looks).contains(choice) || (choice.is_empty() && !bot.is_empty())) { return false }
     if !tools.all({ tool => known.tools.any({ one => one.name == tool }) }) { return false }
     if bot.is_empty() {
         return change_server(home, server) { mut one =>
@@ -518,9 +521,11 @@ priv fn prints(tools: Vec<ServerTool>) -> std.json.Value fails { genai.Error } {
     genai.fingerprint_tools(set.finish())?
 }
 
+priv fn changed_tools(old: Vec<ServerTool>, now: Vec<ServerTool>) -> Vec<str> { try { genai.detect_tool_drift(prints(now)?, prints(old)?)?.changed } catch { _ => [tool.name.clone() for tool in now] } }
+
 /// The tools of now with what the person decided before. What changed rests until they have seen it.
 priv fn merged(old: Vec<ServerTool>, now: Vec<ServerTool>) -> Vec<ServerTool> {
-    let changed = try { genai.detect_tool_drift(prints(now)?, prints(old)?)?.changed } catch { _ => [tool.name.clone() for tool in now] }
+    let changed = changed_tools(old, now)
     let out: Vec<ServerTool> = []
     let seen: Set<str> = Set.new()
     for tool in now {
@@ -540,6 +545,13 @@ priv fn merged(old: Vec<ServerTool>, now: Vec<ServerTool>) -> Vec<ServerTool> {
 
 /// Keeps what a program has now.
 fn keep_tools(home: Home, id: str, now: Vec<ServerTool>, at_ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old = if find_server(load_connections(home), id) is .Some(server) { server.tools.clone() } else { [] }
+    let same = [tool.name.clone() for tool in now if old.any({ was => was.name == tool.name && was.reads == tool.reads && !changed_tools([was.clone()], [tool.clone()]).contains(tool.name) })]
+    // Whatever is not what it was needs the person again before it works while they are away.
+    for bot in list_bots(home) {
+        if !bot.tools.any({ one => one.server == id && one.choice == "away" && !same.contains(one.tool) }) { continue }
+        let _ = try write_bot(home, Bot { tools: [if one.server == id && one.choice == "away" && !same.contains(one.tool) { ToolChoice { choice: "allow", ..one.clone() } } else { one.clone() } for one in bot.tools], ..bot.clone() })
+    }
     let _ = change_server(home, id) { mut one => { one.tools = merged(one.tools, now); one.checked_ms = at_ms; one.problem = "" } }?
 }
 
@@ -696,11 +708,13 @@ priv fn use_server(desk: Desk, call: genai.ToolCall) -> std.json.Value needs { s
         genai.Error.InvalidOutput => fail Refused { why: input_words(link.tool.schema, call.arguments) },
         _ => fail Refused { why: "$UNCHECKED." },
     }
-    if link.choice != "allow" {
-        if desk.alone && !link.tool.reads { fail Refused { why: "Nobody is here to say yes, so you only look in ${server.name}. Put what you would do into your answer, ready to use, and the person decides." } }
+    // "Allow" means while the person is there. What changes something stays a draft without them, whatever they chose.
+    if desk.alone && !link.tool.reads { fail Refused { why: "Nobody is here to say yes, so you only look in ${server.name}. Put what you would do into your answer, ready to use, and the person decides." } }
+    if link.choice != "away" && (desk.alone || link.choice != "allow") {
+        let whose = (load_bot(desk.home) ?? Bot { name: "this bot" }).name
         permit(desk, Question {
-            tool: call.name.clone(), kind: "tool", title: "${server.name}: ${link.tool.shown()}?", detail: said_input(call.arguments), because: "You are asked before every use of this", strict: true
-            ways: [Way { label: "Always allow for ${(load_bot(desk.home) ?? Bot { name: "this bot" }).name}", choice: "tool" }], server: server.id.clone(), server_tool: link.tool.name.clone()
+            tool: call.name.clone(), kind: "tool", title: "${server.name}: ${link.tool.shown()}?", detail: said_input(call.arguments), because: if link.choice == "allow" { "Allowed only while you are there" } else { "You are asked before every use of this" }, strict: true
+            ways: [if desk.alone { Way { label: "Always for $whose, also while you are away", choice: "tool-away" } } else { Way { label: "Always for $whose while you are there", choice: "tool" } }], server: server.id.clone(), server_tool: link.tool.name.clone()
         })?
     }
     let back = Front.reach(ServerCall { id: "${desk.session}-${desk.branch}-${call.id}", server: server.id.clone(), tool: link.tool.name.clone(), arguments: if call.arguments.trim().is_empty() { "{}" } else { call.arguments.clone() } }, desk.branch)

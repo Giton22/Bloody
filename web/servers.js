@@ -4,7 +4,7 @@ import { S, act, bots, call, goSettings, loadHome, mate, render, tell } from "/a
 import { openMenu } from "/menus.js";
 
 /** Like `choice_title` and `choice_note` in the core. */
-export const CHOICE = { allow: ["Allow", "Does it without a question"], ask: ["Ask", "Shows you what goes out and waits for your yes"], off: ["Off", "Bots do not know that it is there"] };
+export const CHOICE = { away: ["Always", "Without a question, also while you are away"], allow: ["Allow", "Without a question while you are there"], ask: ["Ask", "Shows you what goes out and waits for your yes"], off: ["Off", "Bots do not know that it is there"] };
 /** How many tools a card shows before somebody asks for the rest. */
 const FIRST = 7;
 
@@ -28,7 +28,7 @@ export async function choose(server, tools, choice, said) {
 }
 export const toolItems = ({ server, tool }) => {
   const { whose } = page(), mine = whose ? own(mate(whose).bot, server.id, tool.name) : tool.choice, pick = (choice) => () => { S.menu = undefined; choose(server, [tool], choice); };
-  return [...(whose ? [{ title: "Like every bot", note: `${CHOICE[tool.choice][0]}, right now`, on: !mine, act: pick("") }] : []), ...Object.entries(CHOICE).map(([choice, [title, note]]) => ({ title, note, on: mine === choice, act: pick(choice) }))];
+  return [...(whose ? [{ title: "Like every bot", note: `${CHOICE[tool.choice][0]}, right now`, on: !mine, act: pick("") }] : []), ...Object.entries(CHOICE).filter(([choice]) => choice !== "away" || (whose && tool.reads)).map(([choice, [title, note]]) => ({ title, note, on: mine === choice, act: pick(choice) }))];
 };
 export const whoseItems = () => [{ title: "Every bot", on: !page().whose, act: () => { page().whose = ""; } }, ...bots().map(({ bot }) => ({ title: bot.name, side: (bot.tools ?? []).length ? "Has its own" : "", on: page().whose === bot.id, act: () => { page().whose = bot.id; } }))];
 
