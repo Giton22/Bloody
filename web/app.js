@@ -13,7 +13,7 @@ import { later, offers } from "/adding.js";
 import { saveAction } from "/making.js";
 import { lookAround } from "/servers.js";
 import { onlyFirst } from "/slide.js";
-import { answerFar, open as canAnswer } from "/far.js";
+import { answerFar, byKeys } from "/far.js";
 import { aboutFiles, wantsBlank } from "/talk.js";
 
 const read = (name, or) => { try { return JSON.parse(localStorage.getItem(`bloody.${name}`)) ?? or; } catch { return or; } };
@@ -145,7 +145,18 @@ export function modelName(choice, id) {
   return (id ?? "").split("/").pop();
 }
 /** Everything that waits for the person, without what they look at right now. */
-export const matters = () => (S.home?.matters ?? []).filter((one) => !(S.route.page === "talk" && one.session && one.session === S.route.id && !document.hidden && one.kind !== "held"));
+/** Where each line of the list stands while somebody looks at it. What is gone may come back to its place. */
+let places = [], moved = 0, seenAs = "";
+const keyOf = (one) => one.event ? (one.event.many ? `crowd-${one.event.state}-${one.event.rule}` : `event-${one.event.id}`) : one.far ? one.far.mark : `${one.kind}-${one.session || one.job}-${one.ask?.id ?? one.number}`;
+/** What is new comes last, so that no button moves away under a finger. */
+function inPlace(all) {
+  if (S.route.page !== "waiting") { places = []; seenAs = ""; return all; }
+  for (const one of all) if (!places.includes(keyOf(one))) places.push(keyOf(one));
+  const list = [...all].sort((a, b) => places.indexOf(keyOf(a)) - places.indexOf(keyOf(b))), now = list.map(keyOf).join();
+  if (now !== seenAs) { seenAs = now; moved = Date.now(); }
+  return list;
+}
+export const matters = () => inPlace((S.home?.matters ?? []).filter((one) => !(S.route.page === "talk" && one.session && one.session === S.route.id && !document.hidden && one.kind !== "held")));
 const ended = () => matters().filter((one) => one.kind !== "approval" && one.kind !== "held");
 export const isUnseen = (id) => ended().some((one) => one.session === id);
 export function moodOf(row) {
@@ -1419,7 +1430,7 @@ let high = 0;
 function after() {
   hold();
   menuShut();
-  const first = S.route.page === "waiting" ? matters().find(canAnswer)?.ask.id ?? 0 : 0;
+  const first = S.route.page === "waiting" ? matters().find(byKeys)?.ask.id ?? 0 : 0;
   if (first !== top.id) Object.assign(top, { id: first, since: Date.now() });
   const log = document.getElementById("log");
   if (log) {
@@ -1454,7 +1465,7 @@ function keys(event) {
     if (S.shown) return;
     const ask = S.route.page === "talk" && S.talk?.asks[0];
     if (S.route.page === "waiting" && !S.palette && !S.menu && !S.ask && !S.drawer && !S.draft) {
-      const one = matters().find(canAnswer);
+      const one = matters().find(byKeys);
       if (/^input$/i.test(document.activeElement?.tagName ?? "")) return;
       event.preventDefault();
       // Two quick presses must not allow something that nobody has read.
@@ -1526,6 +1537,8 @@ addEventListener("pagehide", () => {
 addEventListener("hashchange", () => { const key = /^#(?:([0-9a-f]{64})|pair=[\w-]{8,9})$/.test(location.hash) && location.hash; if (key) { history.replaceState(null, "", "#/"); unlock(key); } });
 addEventListener("keydown", keys);
 // "Really?" is only asked until something else is pressed.
+// After one is gone the next one takes its place, and a second quick tap would answer what nobody has read.
+document.addEventListener("click", (event) => { if (S.route.page === "waiting" && Date.now() - moved < 500 && event.target.closest?.(".matter .acts")) { event.preventDefault(); event.stopPropagation(); } }, true);
 document.addEventListener("click", () => { const { sure } = S; if (sure && !sure.startsWith("slide-")) setTimeout(() => { if (S.sure === sure) { S.sure = ""; render(); } }); }, true);
 addEventListener("resize", () => { const was = phone(); S.wide = innerWidth; S.high = innerHeight; if (was !== phone()) arrive(); render(); });
 addEventListener("focus", () => { if (S.route.id) see(S.route.id); });
