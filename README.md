@@ -5,7 +5,7 @@ The agent and the window are written in [Blood](https://github.com/anomalyco/blo
 
 ![The window with a start page](docs/window.png)
 
-Bloody is young, and has been run on Windows 11 only.
+Bloody is young, and its window has been run on Windows 11 only. [Get it here](#install).
 
 ## What it does
 
@@ -56,6 +56,16 @@ Bloody is young, and has been run on Windows 11 only.
 - **Hold to talk.** Hold the microphone in the message field, speak and let go. Your words land in the field, and you send them when they are right. Letting go beside it or Esc drops them. This needs [Hex](https://anoma.ly/hex/), a free app that turns speech into text on your computer. If it is missing, Bloody offers to install it after you click the microphone, and never by itself.
 - **From any program.** On Windows, Alt Space opens a small bar over whatever you work in. `@` picks a bot, Ctrl V takes the clipboard along and Ctrl S a picture of the window underneath. The answer comes as a notification. Settings has other keys, and “Off”.
 - **Everywhere.** The window, a browser, a phone and the terminal show the same bots and sessions.
+
+## Install
+
+On Windows 11, get `Bloody-Setup.exe` from [the latest release](https://github.com/Giton22/Bloody/releases/latest) and double-click it. It needs no administrator, and Bloody opens a few seconds later. `Bloody.zip` has the same without an installer: unpack it anywhere and start `Bloody.exe`. Nobody has tried it on Windows 10 yet.
+
+- The files are not signed. Windows may say that it protected your PC. "More info", then "Run anyway" starts it.
+- The processor has to know AVX2, which most since 2015 do.
+- To update, run the new installer. Your bots, sessions and settings are in the folder `.bloody` of your user, and they stay, also when you take Bloody out again.
+
+There is no download for macOS yet, and it has never been tried there. For Linux, see [Bloody on a server at home](docs/homelab.md).
 
 ## Build
 
