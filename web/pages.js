@@ -5,7 +5,7 @@ import { chatCard } from "/discord.js";
 import { hubCard } from "/hub.js";
 import { doorCard, eventsPage, openRule, ruleLines } from "/events.js";
 import { inbox, inboxRow } from "/inbox.js";
-import { DAYS, HUB, TABS, tabs, askFolder, browserOf, chosen, countModels, dayAfter, folderDialog, callsOf, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
+import { DAYS, HUB, hubNote, TABS, tabs, askFolder, browserOf, chosen, countModels, dayAfter, folderDialog, callsOf, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { goTools, serverCards, sourceCard, toolsLine } from "/servers.js";
 import { copiesPage, moverLine } from "/copies.js";
 import { skillPage } from "/trials.js";
@@ -143,7 +143,7 @@ function stateOf(mate) {
 const linkRows = (bot) => {
   const tools = toolsLine(bot);
   return [...(boxes().length ? [isOff("mail") ? offRow("Mail") : ["Mail", mailLevel(bot).note, mailLevel(bot).title, { kind: "mail", id: bot.id }]] : []),
-    ...(S.home.github.way ? [isOff("github") ? offRow("GitHub") : ["GitHub", HUB[bot.github || "look"][1], HUB[bot.github || "look"][0], { kind: "hub", id: bot.id }]] : []), ...(tools ? [isOff("programs") ? offRow("Connections") : ["Connections", tools[0], tools[1], () => goTools(bot.id)]] : [])];
+    ...(S.home.github.way ? [isOff("github") ? offRow("GitHub") : ["GitHub", hubNote(bot), HUB[bot.github || "look"][0], { kind: "hub", id: bot.id }]] : []), ...(tools ? [isOff("programs") ? offRow("Connections") : ["Connections", tools[0], tools[1], () => goTools(bot.id)]] : [])];
 };
 const choices = (bot) => {
   const config = configOf(bot), all = S.bot.skills, on = all.filter((skill) => !bot.skills_off.includes(skill.name)), browser = browserOf(bot);

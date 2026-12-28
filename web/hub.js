@@ -1,7 +1,7 @@
 // GitHub on the page of the connections: the person's own bot there, or their login. See hubbot.blood in the core.
 import { agoWords, button, count, focused, h, icon, small, toggle } from "/kit.js";
 import { S, bots, call, copyText, loadHome, render, tell, thatPlace } from "/app.js";
-import { HUB, openMenu } from "/menus.js";
+import { HUB, hubNote, openMenu } from "/menus.js";
 
 const page = () => (S.hub ??= { open: "", token: "", org: "", team: false, leave: true, busy: "", problem: "", go: "", until: 0 });
 const link = () => S.home.github;
@@ -108,5 +108,5 @@ export function hubCard(label, row, picker, word, after) {
       hub.left?.name && h("div.setting.way.hub-left", { key: "hub-left" }, h("div.about", {}, h("p", {}, h("b", {}, hub.left.name), " still is on GitHub. Only you can delete it there")), small("Done", () => tendHub("seen", true)), h("a.small", { href: hub.left.page, target: "_blank", rel: "noopener noreferrer" }, "Go to its page")),
       hub.problem && h("p.bad", { role: "alert" }, hub.problem)),
     !own && !hub.open && hub.gh && h("div.hub-other", { key: "hub-other" }, way ? word("Create my GitHub bot instead", undefined, () => show("make")) : [word("Use my GitHub login", undefined, login), word("Use a token", undefined, () => show("token")), h("span", {}, "Then your bots write as you")]),
-    after, way && [label("What each bot may do on GitHub"), h("div.card", {}, bots().map(({ bot }) => row(bot.name, HUB[bot.github || "look"][1], picker(HUB[bot.github || "look"][0], (event) => openMenu(event, { kind: "hub", id: bot.id })), "whole")))]];
+    after, way && [label("What each bot may do on GitHub"), h("div.card", {}, bots().map(({ bot }) => row(bot.name, hubNote(bot), picker(HUB[bot.github || "look"][0], (event) => openMenu(event, { kind: "hub", id: bot.id })), "whole")))]];
 }

@@ -13,6 +13,12 @@ export const TABS = [["models", "cpu", "Models"], ["permissions", "shield", "Per
 export const tabs = () => TABS.filter(([id]) => id !== "server" || !S.home?.server);
 /** What a bot may do on GitHub, like `hub_choices` in the core. */
 export const HUB = { off: ["Off", "Does nothing there"], look: ["Look", "Searches and reads, and never writes"], write: ["Look and write", "Shows you every text before it goes out"] };
+/** What a bot does on GitHub, with what it writes there after an event. */
+export function hubNote(bot) {
+  const way = S.home.hub_after.find((one) => one.bot === bot.id)?.way, writes = bot.github === "write";
+  if (way === "posts") return writes ? "Shows you its texts, but posts by itself after events" : "Reads, and posts by itself after events";
+  return way === "drafts" && !writes ? "Reads, and drafts something for you after events" : HUB[bot.github || "look"][1];
+}
 export const DAYS = [["daily", "Every day"], ["weekdays", "Weekdays"], ["hourly", "Every hour"], ["mon", "Mondays"], ["tue", "Tuesdays"], ["wed", "Wednesdays"], ["thu", "Thursdays"], ["fri", "Fridays"], ["sat", "Saturdays"], ["sun", "Sundays"]];
 
 
