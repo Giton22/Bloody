@@ -23,12 +23,15 @@ const field = (props) => h("input.field", { autocomplete: "off", spellcheck: "fa
 // ---------- The sidebar
 
 /** Brings the open bot, or the open page of the settings, into view when another one opens. Only this list scrolls. */
-function showOpen(list) {
+function showOpen(list, fresh) {
+  // A new list has no height before it stands on the page.
+  if (fresh) { requestAnimationFrame(() => list.isConnected && showOpen(list)); return; }
   const key = `${S.route.bot} ${S.route.tab ?? ""} ${bots().length} ${list.clientHeight}`, row = list.querySelector(".on");
   if (list.shown === key || !row || !list.clientHeight) return;
   list.shown = key;
   const above = row.getBoundingClientRect().top - list.getBoundingClientRect().top, below = above + row.offsetHeight - list.clientHeight;
-  if (above < 0) list.scrollTop += above; else if (below > 0) list.scrollTop += below;
+  // The first line comes with the heading over it.
+  if (row.contains(list.querySelector("button"))) list.scrollTop = 0; else if (above < 0) list.scrollTop += above; else if (below > 0) list.scrollTop += below;
 }
 function botRow(row) {
   const { bot, sessions } = row, on = bot.id === S.route.bot && S.route.page !== "settings" && S.route.page !== "waiting", mood = moodOf(row), turn = S.running.find((one) => one.bot === bot.id), more = (event) => openMenu(event, { kind: "bot", id: bot.id });
@@ -147,7 +150,7 @@ const choices = (bot) => {
   const config = configOf(bot), all = S.bot.skills, on = all.filter((skill) => !bot.skills_off.includes(skill.name)), browser = browserOf(bot);
   return [["Model", bot.model ? "Its own, whatever the others use" : "The same as new bots", modelName(config, config.model), { kind: "model", whose: "bot" }], ["Permissions", approvalsNote(config.approvals), approvalsName(config.approvals), { kind: "mode", whose: "bot" }],
     ["Limits", limitsOf(config.limits).note + (bot.day_tokens ? `, and after ${S.home.day_limits.find((one) => one.tokens === bot.day_tokens)?.title ?? `${bot.day_tokens} tokens in a day`}` : ""), limitsOf(config.limits).title, { kind: "limits", whose: "bot" }],
-    ["Notifications", callsOf(bot.calls).note, callsOf(bot.calls).title, { kind: "calls" }],
+    ["Background notifications", callsOf(bot.calls).note, callsOf(bot.calls).title, { kind: "calls" }],
     ["Works in", "Where new sessions start", bot.folder ? folderName(bot.folder) : "The last one", { kind: "folder", whose: "bot" }], ["Skills", !all.length ? "Bots save one when something worked and may come up again" : on.length ? on.map((skill) => skill.title).join(", ") : "It uses none of them", all.length ? `${on.length} of ${all.length}` : "None yet", all.length ? { kind: "skills" } : undefined],
     isOff("web") ? offRow("Web search") : ["Web search", mate(bot.id).web, "", undefined, h("div.with-switch", {}, !bot.no_web && picker(S.bot.searches.find((one) => one.name === (bot.search ?? ""))?.title ?? bot.search, (event) => openMenu(event, { kind: "seek" })), toggle("Can search the web", !bot.no_web, () => saveBot(bot.id, { no_web: !bot.no_web })))],
     ...(browser ? [isOff("browser") ? offRow("Browser") : ["Browser", ...browser, { kind: "browser" }]] : []),
@@ -246,7 +249,7 @@ function models() {
   const said = [where, key.saved ? (key.hint ? `Key ends in ${key.hint}.` : "Key saved.") : key.variable ? `Uses the key in ${key.variable}.` : "", catalog.loading ? "Asking for the models" : catalog.problem ? "It does not work." : catalog.models.length ? `It works${one.yours && !key.saved ? " without a key" : ""}, with ${count(catalog.models.length, "model")}.` : ""].filter(Boolean).join(" ");
   const others = own.filter((p) => (p !== one || a.another) && !(p.plan && !p.added)).map((p) => [p, ...beside(p)]), line = (list) => list.map(([p, side, sign]) => button({ key: p.id + p.base_url, class: "choice provider", onclick: () => showProvider({ provider: p.id, base_url: p.base_url }, true) }, h("b.grow.cut", {}, p.name), h("span.side", {}, side), icon(sign, 15)));
   return [title("Models"), 
-    (countModels() > 0 || hasModel()) && h("div.card.uses", {}, row("New bots use", "Every bot can have its own model", picker(config.model ? modelName(config, config.model) : "Pick a model", (event) => openMenu(event, { kind: "model", whose: "every" }))), row("Titles and summaries use", small2 ? "Names sessions and sums up long ones. A small model is enough" : "Titles are the first line, and each bot sums up its own", picker(small2 ? modelName(small1, small2) : "None", (event) => openMenu(event, { kind: "model", whose: "small" })))),
+    (countModels() > 0 || hasModel()) && h("div.card.uses", {}, row("New bots use", "Every bot can have its own model", picker(config.model ? modelName(config, config.model) : "Pick a model", (event) => openMenu(event, { kind: "model", whose: "every" }))), row("Titles and summaries use", small2 ? "Names sessions, sums up long ones and may search the web" : "Titles are the first line, and each bot sums up its own", picker(small2 ? modelName(small1, small2) : "None", (event) => openMenu(event, { kind: "model", whose: "small" })))),
     S.settings.plans.length > 0 && [plansLabel(), plansCard(), annexLine()], label("With an API key"), h("div.card.account", {}, h("div.line-1", {}, h("div.about", {}, h("b", {}, a.another ? `Another ${one.kind} account` : one.name), h("span", { class: has && catalog.problem ? "bad" : "" }, has ? said : where || one.note)),
       opened ? small("Cancel", () => showProvider(choice)) : has && small(one.added ? "Change" : key.saved ? "Change key" : "Use another key", () => { a.change = true; a.problem = ""; render(); }), !opened && (one.can_go || (has && key.saved)) && small(S.sure === "key" ? "Really?" : one.can_go ? "Remove" : "Disconnect", disconnect)),
     !has || opened ? keyForm(one) : catalog.problem && h("p.trouble-line", {}, catalog.problem), key.trouble && !opened && h("p.trouble-line", {}, key.trouble), has && catalog.usage.length > 0 && h("div.usage", {}, catalog.usage.map(usageBar)),
