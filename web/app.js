@@ -172,6 +172,11 @@ export const goBot = (id) => go(`/${id}`);
 export const goSession = (bot, id) => go(`/${bot}/s/${id}`);
 export const goPage = (id, part = "") => go(`/${id}/page${part ? `/${part}` : ""}`);
 export const goSettings = (tab = phone() ? "" : "models") => go(`/settings${tab ? `/${tab}` : ""}`);
+/** Opens the page with that line of the memory, which stays lit until another page opens. */
+export function goMemory(hit) {
+  if (hit.bot) goPage(hit.bot, phone() ? "notes" : ""); else goSettings("memory");
+  S.sought = { text: hit.text, at: location.hash };
+}
 export const goWaiting = () => go("/waiting");
 export const fresh = () => go(`/${S.route.bot || "bloody"}`);
 
@@ -1153,7 +1158,7 @@ export function search(text) {
   const p = S.palette;
   p.text = text; p.at = 0;
   p.seeks = text.trim().length > 1;
-  if (!p.seeks) p.hits = p.notes = [];
+  if (!p.seeks) p.hits = p.notes = p.memory = [];
   render();
   clearTimeout(asked);
   asked = setTimeout(async () => {
@@ -1161,7 +1166,7 @@ export function search(text) {
     if (query.length < 2 || S.palette !== p) return;
     try {
       await call("/api/do/search", { text: query });
-      for (let i = 0; i < 90 && S.palette === p && p.text.trim() === query; i++) { const found = await call("/api/found"); if (!found.loading && found.query === query) { p.hits = found.hits; if (!found.reading) { p.notes = found.notes; p.seeks = false; } render(); if (!found.reading) return; } await new Promise((done) => setTimeout(done, 120)); }
+      for (let i = 0; i < 90 && S.palette === p && p.text.trim() === query; i++) { const found = await call("/api/found"); if (!found.loading && found.query === query) { p.hits = found.hits; p.memory = found.memory; if (!found.reading) { p.notes = found.notes; p.seeks = false; } render(); if (!found.reading) return; } await new Promise((done) => setTimeout(done, 120)); }
     } catch { /* the rest of the list is still there */ }
     if (S.palette === p && p.text.trim() === query && p.seeks) { p.seeks = false; render(); }
   }, 160);

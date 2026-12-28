@@ -61,12 +61,13 @@ const picker = (text, open, more = "") => button({ class: `picker ${more}`, oncl
 const segments = (name, all, now, choose) => h("div.segments", { role: "radiogroup", "aria-label": name }, all.map(([id, text]) => button({ role: "radio", "aria-checked": String(id === now), onclick: () => choose(id) }, text)));
 const shapes = (now, choose, size) => h("div.shapes", { role: "radiogroup", "aria-label": "Shape", class: size }, SHAPE_NAMES.map((shape) => button({ role: "radio", "aria-checked": String(shape === now), "aria-label": `Shape ${shape}`, onclick: () => choose(shape) }, face(shape, size === "eight" ? 36 : 29, "idle", shape === now ? "" : "dull"))));
 
+const sought = (text) => S.sought?.text === text && S.sought.at === location.hash;
 function notes(book, list, empty) {
   const edit = S.edit?.kind === "note" && S.edit.book === book ? S.edit : undefined;
   const open = (old = "") => { S.edit = { kind: "note", book, old, text: old }; render(); }, shut = () => { S.edit = undefined; render(); };
   const form = () => h("div.edit-line", { key: "edit" }, area({ class: "plain", value: edit.text, placeholder: "One fact, in one sentence", "aria-label": "Note", ref: focused, oninput: (event) => { edit.text = event.target.value.replaceAll("\n", " "); render(); }, onkeydown: enter(() => saveNote(book, edit.old, edit.text)) }), small("Save", () => saveNote(book, edit.old, edit.text), true), iconButton("x", "Do not save", shut, 14));
   return { open, card: h("div.card", {}, !list.length && !(edit && !edit.old) && h("p.none", {}, empty),
-    list.map((note) => edit?.old === note.text ? form() : h("div.entry", { key: note.text }, button({ class: "open", onclick: () => open(note.text) }, h("span", {}, note.text), h("small", {}, dayName(note.day))), h("div.on-hover", {}, iconButton("pen", "Change this note", () => open(note.text), 15), iconButton("x", "Forget this", () => forget(book, note), 15)))), edit && !edit.old && form()) };
+    list.map((note) => edit?.old === note.text ? form() : h("div.entry", { key: note.text, class: sought(note.text) ? "lit" : "", ref: (node, fresh) => { if (sought(note.text) && (fresh || !S.sought.seen)) { S.sought.seen = true; requestAnimationFrame(() => node.scrollIntoView({ block: "center" })); } } }, button({ class: "open", onclick: () => open(note.text) }, h("span", {}, note.text), h("small", {}, dayName(note.day))), h("div.on-hover", {}, iconButton("pen", "Change this note", () => open(note.text), 15), iconButton("x", "Forget this", () => forget(book, note), 15)))), edit && !edit.old && form()) };
 }
 
 // ---------- The page of a bot

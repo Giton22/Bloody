@@ -1,6 +1,6 @@
 // Menus, the search over everything, and the picker for a folder. On a phone they come up from the lower edge.
 import { ago, face, focused, folderName, h, icon, small } from "/kit.js";
-import { dropGoal, goalOf, writeGoal, S, act, pauseAll, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, dropPlace, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, openSource, phone, readAs, remind, render, sameChoice, saveBot, saveRules, search, setPlace, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
+import { goMemory, dropGoal, goalOf, writeGoal, S, act, pauseAll, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, dropPlace, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, openSource, phone, readAs, remind, render, sameChoice, saveBot, saveRules, search, setPlace, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
 import { askFirst } from "/firsts.js";
 import { toolItems, whoseItems } from "/servers.js";
 import { approvalsName, approvalsNote, name } from "/talk.js";
@@ -255,8 +255,9 @@ function paletteItems() {
   const who = bots().map(({ bot: one }) => ({ found: `${one.name} ${one.job}`, group: "Bots", id: one.id, shape: one.shape, title: one.name, note: one.job, act: () => goBot(one.id) }));
   // One line for each session is enough to find it.
   // A guess from scattered letters helps only if the word was not said anywhere.
-  const guess = S.palette.hits.length + S.palette.notes.length > 0;
+  const guess = S.palette.hits.length + S.palette.notes.length + (S.palette.memory ?? []).length > 0;
   let said = query.length > 1 ? S.palette.hits.slice(0, 5).map((hit) => ({ group: "In your sessions", id: hit.session, icon: "search", title: `“${hit.text}”`, spans: hit.spans, note: `${info(hit.session)?.title ?? hit.title}, ${mate(hit.bot).bot.name}`, side: info(hit.session) && ago(info(hit.session).updated_ms), wide: true, act: () => goFound(hit, query) })) : [], count = 0;
+  if (query.length > 1) said.push(...(S.palette.memory ?? []).map((hit) => ({ group: "In memory", id: hit.text, icon: "note", title: `“${hit.text}”`, spans: hit.spans, note: hit.bot ? `${mate(hit.bot).bot.name}’s memory` : "Shared memory", wide: true, act: () => goMemory(hit) })));
   if (query.length > 1) said.push(...S.palette.notes.map((hit) => ({ group: "In your notes", id: hit.to, icon: "file", title: `“${hit.text}”`, spans: hit.spans, note: hit.part, side: hit.name.length > 30 ? `${hit.name.slice(0, 30)}…` : hit.name, wide: true, act: () => openSource(hit.to, hit) })));
   const goals = bots().flatMap((row) => (row.goals ?? []).filter(({ goal }) => goal.state === "open" && info(goal.session)?.title !== goal.title).map(({ goal }) => ({ found: goal.title, group: "Sessions", id: `goal-${goal.session}`, icon: "flag", title: goal.title, note: row.bot.name, side: ago(info(goal.session)?.updated_ms ?? goal.made_ms), act: () => goSession(row.bot.id, goal.session) })));
   const list = [];
@@ -276,7 +277,7 @@ export function palette() {
   const list = paletteItems(), query = S.palette.text.trim();
   return h("div.over-all.top", { key: "palette" }, h("div.veil.dim", { onclick: () => { S.palette = undefined; render(); } }),
     h("div.palette", { role: "dialog", "aria-label": "Search" },
-      h("label.find", {}, icon("search", 18), h("input", { value: S.palette.text, placeholder: "Search sessions, notes and commands", "aria-label": "Search", autocomplete: "off", ref: focused, oninput: (event) => search(event.target.value) }), phone() ? small("Close", () => { S.palette = undefined; render(); }) : h("kbd", {}, "Esc")),
+      h("label.find", {}, icon("search", 18), h("input", { value: S.palette.text, placeholder: "Search sessions, memory, notes and commands", "aria-label": "Search", autocomplete: "off", ref: focused, oninput: (event) => search(event.target.value) }), phone() ? small("Close", () => { S.palette = undefined; render(); }) : h("kbd", {}, "Esc")),
       h("hr"), list.length ? h("div.list", {}, itemList(list, S.palette.at, query, false, pick)) : h("p.none", {}, S.palette.seeks ? "Looking through your sessions and notes" : `Nothing found for “${query}”`)));
 }
 
