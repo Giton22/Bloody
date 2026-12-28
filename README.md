@@ -79,6 +79,8 @@ The first start asks for a plan or a key. In a terminal, `bloody setup` asks for
 
 Bloody starts the maker's own program and talks to it. You sign in there, in the program, and Bloody never sees, copies or keeps that sign-in. The program gets the tools of Bloody and none of its own, so your permissions, the list of changes and Undo work like with any other model. Before the first message Bloody checks that it is really your plan that pays. If the program would use an API key instead, or has a tool that Bloody did not give it, nothing is sent and Bloody says why. "Use it as it is set up" is there for people who want the program to pay in another way.
 
+When a plan is used up, Bloody says when it works again. It can go on by itself at that time if you tap "Continue at 15:40", or you use another model. Bloody never changes by itself who pays.
+
 ### With a key
 
 | Provider | Variable that can hold the key |

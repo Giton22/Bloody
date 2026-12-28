@@ -1,6 +1,6 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ago, agoWords, area, bleeding, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
-import { toBook, go, settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
+import { goOnLater, signIn, toBook, go, settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
 import { askFirst, firsts, wantsFirst } from "/firsts.js";
@@ -119,7 +119,7 @@ export const helps = (bot) => S.running.filter((turn) => turn.bot === bot && (in
 const awayNews = () => matters().filter((one) => one.kind !== "held");
 function away(news, shown) {
   return h("div.again.away", { key: "away" }, h("div.over", {}, h("h2.grow", {}, "While you were away"), button({ class: "word", onclick: goWaiting }, news.length > shown ? `See all ${news.length}` : "See all")),
-    news.slice(0, shown).map((one) => { const { bot } = mate(one.bot), mood = { approval: "asks", failed: "stuck", cut: "idle" }[one.kind] ?? "done"; return button({ key: `${one.kind}-${one.session}`, class: "pick", onclick: () => goSession(one.owner, one.session) }, h("span.sign-of", {}, one.by_itself && one.kind === "done" ? icon("clock", 16) : face(bot.shape, 20, mood)), h("b.cut", {}, matterTitle(one)), h("span.what.cut", {}, one.kind === "approval" ? (one.ask.question.kind === "run" ? one.ask.question.detail : one.title) : one.kind === "cut" ? one.title : one.text), one.kind === "approval" && h("i.dot"), h("small", {}, one.at_ms ? ago(one.at_ms) : "")); }));
+    news.slice(0, shown).map((one) => { const { bot } = mate(one.bot), mood = { approval: "asks", failed: one.halt?.kind === "limit" ? "idle" : "stuck", cut: "idle" }[one.kind] ?? "done"; return button({ key: `${one.kind}-${one.session}`, class: "pick", onclick: () => goSession(one.owner, one.session) }, h("span.sign-of", {}, one.by_itself && one.kind === "done" ? icon("clock", 16) : face(bot.shape, 20, mood)), h("b.cut", {}, matterTitle(one)), h("span.what.cut", {}, one.kind === "approval" ? (one.ask.question.kind === "run" ? one.ask.question.detail : one.title) : one.kind === "cut" ? one.title : one.text), one.kind === "approval" && h("i.dot"), h("small", {}, one.at_ms ? ago(one.at_ms) : "")); }));
 }
 
 function pickUp(row, most, told = []) {
@@ -285,8 +285,18 @@ function undoOf(turn) {
   return made.length > 0 && small(`Undo ${made.length === 1 ? made[0].path.replaceAll("\\", "/").split("/").pop() : countOf(made)}`, () => undo("", turn.at_ms));
 }
 
+/** What helps most when a plan has nothing left or nobody is signed in, or nothing. */
+export const haltActs = (halt, bot, session) => halt.kind === "limit"
+  ? halt.waits ? small("Don’t go on by itself", () => goOnLater(bot, session, halt, false)) : halt.when && halt.back_ms > Date.now() && small(`Continue ${halt.when}`, () => goOnLater(bot, session, halt), true)
+  : halt.kind === "payer" ? small("Open Models", () => goSettings("models"), true) : small("Sign in", () => signIn(halt.plan), true);
+
 function ending(turn, last) {
   const tries = S.talk?.trial, free = last && !busy() && !tries;
+  if (turn.state === "failed" && turn.halt) {
+    const halt = turn.halt, did = turn.happened, here = [S.route.bot, S.route.id, halt], first = haltActs(halt, ...here);
+    return h(`div.trouble${halt.kind === "limit" ? ".calm" : ""}`, {}, icon(halt.kind === "limit" ? "clock" : "x", 18, { heavy: true }), h("div", {}, h("b", {}, halt.title), h("p", {}, halt.line), did && h("p.so-far", {}, did),
+      free && h("div.acts", {}, first, small("Use another model", (event) => openMenu(event, { kind: "model", whose: "bot" }), !first), !halt.waits && (did ? small(first && halt.kind === "limit" ? "Continue now" : "Continue", () => send("Go on.", [])) : small(first && halt.kind === "limit" ? "Try now" : "Try again", again)), did && small("Review what happened", () => review(turn)))));
+  }
   if (turn.state === "failed") {
     const key = /key/i.test(turn.error), did = turn.happened, model = small("Use another model", (event) => openMenu(event, { kind: "model", whose: "bot" }));
     return h("div.trouble", {}, icon("x", 18, { heavy: true }), h("div", {}, h("b", {}, "This did not work"), h("p", {}, turn.error ? `${turn.error} Your message is still here.` : "Nobody said why. Your message is still here."),
@@ -512,7 +522,7 @@ function pagePanel() {
 
 function head() {
   const bot = openBot(), turn = S.talk, title = turn?.title || info(S.route.id)?.title || S.sent?.text || "", files = turn?.changed ?? [];
-  const mood = turn?.asks.length ? "asks" : busy() ? "live" : turn?.turns.at(-1)?.state === "failed" ? "stuck" : "idle";
+  const mood = turn?.asks.length ? "asks" : busy() ? "live" : turn?.turns.at(-1)?.state === "failed" && turn.turns.at(-1).halt?.kind !== "limit" ? "stuck" : "idle";
   const sum = (key) => files.reduce((all, file) => all + file[key], 0);
   const changes = files.length > 0 && !(S.showChanges && roomy()) && button({ class: "changed", onclick: () => { S.showChanges = true; S.openedChanges = false; loadChanges(); render(); } }, countOf(files), sum("added") > 0 && h("small.add", {}, `+${sum("added")}`), sum("removed") > 0 && h("small.del", {}, `−${sum("removed")}`));
   const page = turn?.page?.whose && !(pageShows() && roomy()) && !(phone() && changes) && button({ class: "changed", title: "Show the page in its browser", onclick: openPage }, icon("globe", 14), !phone() && h("span.cut", {}, turn.page.site || "Its browser"));

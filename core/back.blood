@@ -1,0 +1,121 @@
+/// What can be done when a plan has nothing left, or when nobody is signed in to its program any more.
+namespace bloody
+
+/// Why a turn could not go on, for the few reasons that a person can do something about.
+@derive(std.Json, Eq)
+pub struct Halt {
+    /// "limit" if the plan has nothing left, "sign-in" if nobody is signed in to its program, "again" if that ran out,
+    /// "payer" if the program would pay in another way, or "" for everything else.
+    pub kind: str = "",
+    pub choice: Choice = Choice {},
+    /// When the plan has something again, or 0 if nobody said.
+    pub back_ms: i64 = 0,
+}
+
+/// The same for the person.
+@derive(std.Json, Eq)
+pub struct HaltView {
+    pub kind: str = "",
+    /// The ID of the plan, to sign in, and the provider that another model should not have.
+    pub plan: str = "",
+    pub provider: str = "",
+    pub title: str = "",
+    pub line: str = "",
+    pub back_ms: i64 = 0,
+    /// Such as "at 15:40", or "" if nobody said when or if that has passed.
+    pub when: str = "",
+    /// The person wants it to go on by itself then.
+    pub waits: bool = false,
+}
+
+/// `unclear` is true if nobody knows how a step ended. Then it goes on only when the person says so.
+pub fn Halt.view(halt: Halt, waits: bool, unclear: bool, now_ms: i64, zone: i64) -> Option<HaltView> {
+    if halt.kind.is_empty() { return .None }
+    let config = Config {}
+    let about = config.service(halt.choice)
+    let (name, plan, runs) = if about.maker() is .Some(maker) { (maker.name.clone(), maker.id.clone(), maker.runs.clone()) } else { (about.name.clone(), "", about.name.clone()) }
+    let when = if halt.back_ms > now_ms { moment_words(halt.back_ms, now_ms, zone) } else { "" }
+    let (title, line) = match halt.kind {
+        "limit" => ("Usage limit reached".clone(), if waits && !when.is_empty() { "This goes on by itself $when, once $name works again. Bloody has to be open." } else if !when.is_empty() { "$name works again $when. Your message is still here." } else if halt.back_ms > 0 { "$name should work again by now. Your message is still here." } else { "$runs did not say when it works again. Your message is still here." }),
+        "sign-in" => ("Sign in to $runs", "Nobody is signed in there, so nothing was sent. Your message is still here."),
+        "again" => ("Sign in again".clone(), "Your sign-in to $runs ran out. Your message is still here."),
+        _ => ("This is not your plan".clone(), "$runs would pay in another way, so nothing was sent. Sign in with your plan there, or allow it under Settings, Models."),
+    }
+    .Some(HaltView { kind: halt.kind.clone(), plan, provider: halt.choice.provider.clone(), title, line, back_ms: halt.back_ms, when: if unclear { "" } else { when }, waits })
+}
+
+/// The kinds that `CallFailed` can have and a person can do something about.
+fn halts(kind: str) -> bool { ["limit", "sign-in", "again", "payer"].any({ one => one == kind }) }
+
+/// Whether a plan that comes with a key says itself that it has nothing left. Too many requests at once look the same otherwise.
+fn used_up_plan(config: Config) -> bool needs { Board } {
+    if !config.this().about.plan { return false }
+    if Board.catalog(config.choice()) is .Some(catalog) { catalog.usage.any({ bar => bar.percent >= 100 }) } else { false }
+}
+
+/// What stopped the last turn of a session, with the time of its message.
+priv fn halt_of(entries: Vec<Entry>) -> Option<(i64, Halt, str)> {
+    let turn: i64 = 0
+    let found: Option<(i64, Halt, str)> = .None
+    for entry in entries {
+        if entry.is_prompt() { turn = entry.at_ms; found = .None }
+        if entry.end is .Some(end) && !end.halt.kind.is_empty() { found = .Some((turn, end.halt.clone(), end.model.clone())) }
+    }
+    found
+}
+
+/// A session that goes on by itself once its plan has something again. The person asked for it.
+@derive(std.Json, Eq)
+pub struct GoesOn {
+    pub session: str = "",
+    /// The time of the message that it is about. If the session goes on before, this counts no more.
+    pub turn: i64 = 0,
+    pub at_ms: i64 = 0,
+    /// The same model again, so that nothing else pays for it.
+    pub once: Once = Once { choice: Choice {}, model: "" },
+}
+
+/// The clocks of two computers are never quite the same.
+priv const BACK_LATE_MS: i64 = 20000
+/// Whoever opens Bloody much later has something else in mind.
+priv const BACK_LATEST_MS: i64 = 12 * 3600000
+
+priv fn back_path(home: Home) -> str { "${home.own()}/goes_on.json" }
+priv fn list_back(home: Home) -> Vec<GoesOn> needs { std.sys.Fs } { std.json.decode<Vec<GoesOn>>(read_or_empty(back_path(home)) ?? "") ?? [] }
+
+priv fn change_back(home: Home, session: str, next: Option<GoesOn>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = list_back(home)
+    if next is .None && !all.any({ one => one.session == session }) { return }
+    std.sys.Fs.with_lock("${back_path(home)}.lock", .Exclusive) {
+        let kept = [one.clone() for one in list_back(home) if one.session != session]
+        if next is .Some(one) { kept.push(one.clone()) }
+        save_json(back_path(home), kept)?
+    }?
+}
+
+/// Whether a session goes on by itself after this message.
+fn waits_for_plan(home: Home, session: str, turn: i64) -> bool needs { std.sys.Fs } { list_back(home).any({ one => one.session == session && one.turn == turn }) }
+
+/// Lets a session go on by itself once its plan has something again, or takes that back. Returns one sentence if it cannot.
+pub fn go_on_later(home: Home, session: str, on: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !on { change_back(home, session, .None)?; return "" }
+    let entries = load_entries(home, session)?
+    let .Some((turn, halt, model)) = halt_of(entries) else { return "This session went on since" }
+    if halt.kind != "limit" || halt.back_ms == 0 { return "Nobody said when it works again" }
+    if unclear_in(entries).any({ one => one.turn == turn && one.say.is_empty() }) { return "Look first how the last step ended" }
+    change_back(home, session, .Some(GoesOn { session: session.clone(), turn, at_ms: halt.back_ms + BACK_LATE_MS, once: Once { choice: halt.choice.clone(), model } }))?
+    ""
+}
+
+/// Takes the sessions out that can go on now. One that went on by hand since is left out.
+priv fn claim_back(home: Home, now_ms: i64) -> Vec<GoesOn> needs { std.sys.Fs } {
+    let ready: Vec<GoesOn> = []
+    for one in list_back(home) {
+        if one.at_ms > now_ms { continue }
+        if !((try change_back(home, one.session, .None)) is .Ok(_)) { continue }
+        let still = if halt_of(load_entries(home, one.session) ?? []) is .Some((turn, _, _)) { turn == one.turn } else { false }
+        if still && now_ms - one.at_ms <= BACK_LATEST_MS { ready.push(one.clone()) }
+        else if still { keep_ended(home, Ended { bot: home.bot_id(), session: one.session.clone(), at_ms: now_ms, kind: "failed", text: "Bloody was closed when this could go on." }) }
+    }
+    ready
+}

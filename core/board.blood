@@ -1007,13 +1007,13 @@ pub fn decide(home: Home, session: str, id: u64, choice: str, instead: str) -> b
 priv fn missed_in(session: str) -> Vec<Attempt> needs { Board } { [one.clone() for one in Board.sources(session) if !one.problem.is_empty()] }
 
 /// Says how a turn ended, and keeps its steps.
-priv fn close_turn(home: Home, session: str, state: str, error: str, unfinished: bool, config: Config) -> Vec<Step> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Board } {
+priv fn close_turn(home: Home, session: str, state: str, error: str, unfinished: bool, config: Config, halt: Halt) -> Vec<Step> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Board } {
     let now = std.sys.Clock.wall().ns / 1000000
     let live = Board.view(session)
     let steps = live.steps.clone()
     end_steps(mut steps, now)
     let end = TurnEnd {
-        state: state.clone(), error: error.clone(), model: config.model.clone(), unfinished, input_tokens: live.input_tokens, output_tokens: live.output_tokens
+        state: state.clone(), error: error.clone(), halt: halt.clone(), model: config.model.clone(), unfinished, input_tokens: live.input_tokens, output_tokens: live.output_tokens
         cost: Board.spent(session, now).cost, steps: steps.clone(), ask: if state == "cut" { late_question([ask.question.clone() for ask in live.asks]) } else { .None }, missed: missed_in(session), proofs: if state == "done" { prove(home, steps) } else { [] }, ms: std.num.max(now - live.began_ms, 0).to_u64()
     }
     if end.ask is .Some(ask) { for i in 0..end.steps.len() { if end.steps[i].id == ask.step { end.steps[i].output = NOT_YET } } }
@@ -1064,6 +1064,7 @@ pub fn run_claimed(home: Home, first: Turn)
         let used = Config {}
         let state = "failed"
         let unfinished = false
+        let halt = Halt {}
         let error = try {
             if turn.by_itself && !(std.sys.Fs.exists(turn.workspace) ?? false) { fail CallFailed { why: "The folder ${turn.workspace} is not there any more." } }
             let config = bot_config(own) catch { e => fail CallFailed { why: e.explain() } }
@@ -1079,7 +1080,8 @@ pub fn run_claimed(home: Home, first: Turn)
         } catch {
             std.sys.IoError { path, .. } => "Could not use $path.",
             genai.Error.Cancelled => { state = "stopped"; "" },
-            CallFailed { why, .. } => why,
+            CallFailed { why, kind, back_ms } => { if halts(kind) { halt = Halt { kind: kind.clone(), choice: used.choice(), back_ms } }; why },
+            genai.Error.Http(429) => if used_up_plan(used) { halt = Halt { kind: "limit", choice: used.choice() }; "Usage limit reached." } else { explain_error(.Http(429)) },
             e => explain_error(e),
         }
         // Whoever closes Bloody can break the connection a moment before the board knows about it.
@@ -1094,7 +1096,7 @@ pub fn run_claimed(home: Home, first: Turn)
         if paused { error = BY_PAUSE } else if state == "stopped" && !cut { error = Board.ended_why(turn.session) }
         let missed = missed_in(turn.session)
         let used_up = Board.view(turn.session).input_tokens + Board.view(turn.session).output_tokens
-        let steps = close_turn(own, turn.session, if cut { "cut" } else { state }, error, unfinished, used)
+        let steps = close_turn(own, turn.session, if cut { "cut" } else { state }, error, unfinished, used, if state == "failed" { halt } else { Halt {} })
         let said = answer_of(steps)
         let quiet = turn.by_itself && std.text.ascii_lower_str(said.trim()).starts_with("nothing to report") && missed.is_empty()
         // An offer is news, even if the rest is not.
@@ -1219,6 +1221,10 @@ pub fn start_jobs(queue: std.sync.Channel<Turn>, home: Home, workspace: str) nee
             let wrong = send(queue, home, Turn { bot: bot.id.clone(), session: if !job.into.is_empty() && has_session(own, job.into) { job.into.clone() } else { new_session_id() }, text: job.text.clone(), workspace: folder, by_itself: true, job: job.id.clone() })
             // It is still due then, so the next look at the clock tries again.
             if !wrong.is_empty() { let _ = try hand_back_job(own, job) }
+        }
+        for one in claim_back(own, std.sys.Clock.wall().ns / 1000000) {
+            let .Some(turn) = retry_turn(home, bot.id, one.session, workspace, .Some(one.once.clone())) else { continue }
+            if !send(queue, home, turn).is_empty() { let _ = try change_back(own, one.session, .Some(one.clone())) }
         }
     }
 }

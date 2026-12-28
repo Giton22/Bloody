@@ -6,6 +6,7 @@
 //   extra     has a tool that nobody gave it, or does not say that it is isolated
 //   crash     ends right after it used a tool, before it answers
 //   limit     the plan has nothing left  expired   the sign-in ran out
+//   limit 60  the same, and it has something again after 60 seconds instead of 90 minutes
 //   late      asks for one more tool after a stop
 // It writes what it heard to FOLDER/log.txt. Messages:
 //   use: TOOL {json}   uses a tool, then says what came back. Several lines are several steps
@@ -30,6 +31,7 @@ if (who === "install") {
 const mode = () => { try { return readFileSync(join(folder, `${who}.txt`), "utf8").trim(); } catch { return "ready"; } };
 const note = (what) => appendFileSync(join(folder, "log.txt"), `${who} ${process.pid} ${what}\n`);
 const say = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
+const again = () => Math.floor(Date.now() / 1000) + Number(/^limit (\d+)/.exec(mode())?.[1] ?? 5400);
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 const paid = Object.keys(process.env).filter((name) => /^(ANTHROPIC|OPENAI|CODEX_API|CLAUDE_CODE)/.test(name));
 note(`starts ${args.join(" ").slice(0, 60)}${paid.length ? ` with ${paid.join(" ")}` : ""}`);
@@ -57,7 +59,7 @@ async function answer(blocks, wire) {
   known.push(text);
   note(`hears ${known.length}: ${text.replaceAll("\n", " | ").slice(0, 3000)}${pictures ? ` with ${pictures} pictures` : ""}`);
   stopped = false;
-  if (mode() === "limit") return wire.limit();
+  if (/^limit/.test(mode())) return wire.limit();
   if (mode() === "expired") return wire.expired();
   // What was said before stands in the messages before the last one.
   const uses = [...(blocks.filter((one) => one.text).at(-1)?.text ?? "").matchAll(/^use: (\S+) (\{.*\})$/gm)];
@@ -112,7 +114,7 @@ if (who === "claude") {
       note(`gets ${JSON.stringify(got).slice(0, 300)}`);
       return got.content.map((one) => one.text ?? "a picture").join(" ");
     },
-    room: (status, share) => say({ type: "rate_limit_event", rate_limit_info: { status, resetsAt: Math.floor(Date.now() / 1000) + 5400, rateLimitType: "five_hour", unifiedWindows: { five_hour: { utilization: share, resetsAt: Math.floor(Date.now() / 1000) + 5400 }, seven_day: { utilization: 0.31, resetsAt: Math.floor(Date.now() / 1000) + 300000 } } } }),
+    room: (status, share) => say({ type: "rate_limit_event", rate_limit_info: { status, resetsAt: again(), rateLimitType: "five_hour", unifiedWindows: { five_hour: { utilization: share, resetsAt: again() }, seven_day: { utilization: 0.31, resetsAt: Math.floor(Date.now() / 1000) + 300000 } } } }),
     done: (result) => { wire.room("allowed", 0.42); say({ type: "result", subtype: "success", is_error: false, result }); },
     stopped: () => say({ type: "result", subtype: "error_during_execution", is_error: true, errors: ["Request was aborted."] }),
     limit: () => { wire.room("rejected", 1); say({ type: "assistant", error: "rate_limit", message: { content: [] } }); say({ type: "result", subtype: "success", is_error: true, result: "You've hit your limit" }); },
@@ -154,7 +156,7 @@ if (who === "codex") {
       waits.set(id, (got) => { note(`gets ${JSON.stringify(got).slice(0, 300)}`); done((got.contentItems ?? []).map((one) => one.text ?? "a picture").join(" ")); });
       say({ id, method: "item/tool/call", params: { threadId: "t1", turnId: turn, callId: `call_${process.pid}_${id}`, tool, arguments: input } });
     }),
-    room: (share) => ({ primary: { usedPercent: share, windowDurationMins: 300, resetsAt: Math.floor(Date.now() / 1000) + 5400 }, secondary: { usedPercent: 31, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 300000 } }),
+    room: (share) => ({ primary: { usedPercent: share, windowDurationMins: 300, resetsAt: again() }, secondary: { usedPercent: 31, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 300000 } }),
     end_with: (status, error) => tell("turn/completed", { threadId: "t1", turn: { id: turn, status, error: error ?? null, items: [] } }),
     done: () => { tell("account/rateLimits/updated", { rateLimits: wire.room(42) }); wire.end_with("completed"); turn = ""; },
     stopped: () => wire.end_with("interrupted"),

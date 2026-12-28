@@ -1,7 +1,7 @@
 // The page with everything that waits for the person, from every bot.
 import { ago, button, count, face, folderName, h, icon, iconButton, small } from "/kit.js";
 import { showSide, docked, S, answerMatter, bots, dropHeld, goSession, goSettings, mate, matters, modelName, phone, render, replyTo, retry, seeAll, seeMatter, sendHeld } from "/app.js";
-import { answers, diffView, itemList } from "/talk.js";
+import { answers, diffView, haltActs, itemList } from "/talk.js";
 
 const word = (text, act, title) => button({ class: "word", onclick: act, title }, text);
 const files = (path) => path.replaceAll("\\", "/").split("/").pop();
@@ -18,7 +18,7 @@ function wants({ question: q }) {
 /** What happened, in a few words that begin with the bot. */
 export function matterTitle(one) {
   const { name } = mate(one.bot).bot;
-  return { approval: () => `${name} ${wants(one.ask)}`, question: () => `${name} asks you`, failed: () => `${name} could not finish`, paused: () => `${name} ran out of steps`, cut: () => `${name} was cut short`, held: () => `Your message to ${name} was not sent` }[one.kind]?.() ?? one.title;
+  return { approval: () => `${name} ${wants(one.ask)}`, question: () => `${name} asks you`, failed: () => one.halt ? (one.halt.kind === "limit" ? `${name} reached a usage limit` : `${name} needs you to sign in`) : `${name} could not finish`, paused: () => `${name} ran out of steps`, cut: () => `${name} was cut short`, held: () => `Your message to ${name} was not sent` }[one.kind]?.() ?? one.title;
 }
 
 const row = (one, sign, name, about, ...kids) => h("article.matter", { key: `${one.kind}-${one.session}-${one.ask?.id ?? one.number}`, class: one.kind },
@@ -41,6 +41,11 @@ function question(one) {
 
 function failed(one) {
   const { bot } = mate(one.bot), key = /key/i.test(one.text), other = one.other, again = one.happened ? "Continue" : "Try again";
+  if (one.halt) {
+    const first = haltActs(one.halt, one.owner, one.session);
+    return row(one, face(bot.shape, 30, one.halt.kind === "limit" ? "idle" : "stuck"), matterTitle(one), one.title, h("p", {}, [one.halt.line.replace(/ Your message is still here\.$/, ""), one.happened].filter(Boolean).join(" ")),
+      h("div.acts", {}, first, other && small(`${again} with ${modelName({ provider: other.choice.provider, base_url: other.choice.base_url }, other.model)}`, () => retry(one, other), !first), !first && small(again, () => retry(one), !other), h("span.grow"), word("Mark seen", () => seeMatter(one)), open(one)));
+  }
   return row(one, face(bot.shape, 30, "stuck"), matterTitle(one), one.title, h("p", {}, [one.text || "Nobody said why.", one.happened].filter(Boolean).join(" ")),
     h("div.acts", {}, key && small("Change key", () => goSettings("models"), true), other && small(`${again} with ${modelName({ provider: other.choice.provider, base_url: other.choice.base_url }, other.model)}`, () => retry(one, other), !key), small(again, () => retry(one), !key && !other), h("span.grow"), word("Mark seen", () => seeMatter(one)), open(one)));
 }

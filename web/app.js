@@ -334,6 +334,7 @@ export async function tendPlan(plan, what = plan.act) {
   if (what === "key") { showProvider(plan.choice, true); return; }
   if (!(await act("plan", { text: plan.id, choice: what }))) return;
   await loadSettings();
+  if (what === "know") return;
   if (what === "sign-in") {
     tell(phone() ? `${plan.runs} opened on your computer. Sign in there` : `Sign in where ${plan.runs} opened`);
     for (let i = 0; i < 40 && S.settings.plans.find((one) => one.id === plan.id)?.state !== "ready"; i++) { await new Promise((done) => setTimeout(done, 3000)); await checkPlans(); }
@@ -807,6 +808,19 @@ export async function ruleStep(bot, session, turn, step, choice) {
 /** The same as `is_late` in core/trace.blood. */
 const isLate = (id) => id >= 1e15;
 export const retry = (one, other) => work(one, "retry", other ? { ...other.choice, model: other.model } : {}, other ? `${one.happened ? "Goes on" : "Trying again"} with ${modelName(other.choice, other.model)}` : one.happened ? `${mate(one.bot).bot.name} goes on` : "Trying again");
+/** Lets a session go on by itself once its plan has something again, or takes that back. */
+export async function goOnLater(bot, session, halt, on = true) {
+  if (!(await act("later", { bot, session, choice: on ? "" : "off" }))) return;
+  tell(on ? `Goes on by itself ${halt.when}` : "It waits for you now", () => goOnLater(bot, session, halt, !on));
+  if (S.route.id === session) loadTalk();
+  loadHome().catch(() => {});
+}
+/** Signs in to the program of a plan, from anywhere. */
+export async function signIn(id) {
+  if (!S.settings) await loadSettings();
+  const plan = S.settings?.plans.find((one) => one.id === id);
+  if (plan) tendPlan(plan, "sign-in");
+}
 export const seeMatter = (one) => work(one, "seen", {});
 export async function seeAll() { S.home.matters = S.home.matters.filter((one) => one.kind !== "done"); render(); await act("seen"); loadHome().catch(() => {}); }
 export async function dropHeld(one) {

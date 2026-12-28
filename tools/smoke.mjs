@@ -210,6 +210,17 @@ try {
   }
   console.log("ok  a plan answers through the program of its maker, with the tools of Bloody only");
 
+  writeFileSync(join(makers, "codex.txt"), "limit");
+  const limited = await send("hi", { provider: "chatgpt-plan", model: "luna" });
+  const halt = async () => last(await talk(limited)).halt;
+  await idle(limited);
+  assert.deepEqual([(await halt()).kind, (await halt()).back_ms > Date.now(), (await halt()).waits], ["limit", true, false], "it does not go on without being asked");
+  await order("later", { session: limited });
+  assert.equal((await halt()).waits, true);
+  await order("later", { session: limited, choice: "off" });
+  assert.equal((await halt()).waits, false);
+  console.log("ok  a used up plan says when it works again, and goes on by itself only if asked");
+
   assert.equal((await call("/api/bots/bloody/sessions/no-such-session")).status, 404);
   // The HTTP library refuses an encoded slash before Bloody sees it.
   assert.equal((await call("/api/bots/bloody/sessions/..%2f..%2fconfig")).status, 400);

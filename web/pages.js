@@ -194,7 +194,8 @@ function plansCard() {
   return h("div.card", {}, S.settings.plans.map((one) => h("div.payer", { key: one.id },
     h("div.setting", {}, h("div.about", {}, h("b", {}, one.name), h("span", {}, one.note)),
       one.act === "get" ? h("a.small", { href: one.page, target: "_blank", rel: "noopener noreferrer" }, one.button) : one.act ? small(one.button, () => tendPlan(one), ["use", "sign-in"].includes(one.act)) : one.used && h("span.side", {}, "Connected")),
-    one.used && one.usage.length > 0 && h("div.usage", {}, one.usage.map(usageBar)))));
+    one.used && one.usage.length > 0 && h("div.usage", {}, one.usage.map(usageBar)),
+    one.more && h("div.more-cost", {}, h("p", {}, one.more, " ", h("a", { href: one.more_page, target: "_blank", rel: "noopener noreferrer" }, "Look there")), word("Got it", undefined, () => tendPlan(one, "know"))))));
 }
 const plansLabel = () => label("Use a plan you already have", word("Check again", undefined, () => checkPlans("check")));
 
