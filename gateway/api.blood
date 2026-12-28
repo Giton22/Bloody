@@ -24,9 +24,10 @@ priv const FIND: u32 = 21
 priv const SIGHT: u32 = 22
 /// A browser asks for a key of its own. It is the only order that needs none.
 priv const PAIR: u32 = 23
-/// A computer with a Bloody of its own comes by, and says how things are there. These two are all that it can do here.
+/// A computer with a Bloody of its own comes by, and says how things are there, or that it goes. These three are all that it can do here.
 priv const HEAR: u32 = 24
 priv const SAY: u32 = 25
+priv const LEAVE: u32 = 26
 /// Asset `i` has the route `ASSET + i`.
 priv const ASSET: u32 = 100
 
@@ -63,7 +64,7 @@ struct WrongKeys { minute: i64 = 0, count: u64 = 0 }
 priv fn pair(site: Site, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock, bloody.Board } fails { Refused, std.sys.IoError } {
     let ask = std.json.decode<PairAsk>(std.bytes.to_str(req.body_bytes()) ?? "") catch { _ => fail Refused { why: "Send a JSON object." } }
     let kind = if ask.kind == bloody.PC { bloody.PC } else { "" }
-    let (device, key) = bloody.admit_device(site.home, ask.code, ask.name, std.sys.Clock.wall().ns / 1000000, kind) catch {
+    let (device, key) = bloody.admit_device(site.home, ask.code, ask.name, std.sys.Clock.wall().ns / 1000000, kind, ask.was) catch {
         bloody.Refused { why } => fail Refused { why: "$why.", status: 403 }
         std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
         _ => fail Refused { why: "Could not make a key.", status: 500 }
@@ -82,6 +83,10 @@ priv fn meet(site: Site, req: http.Request) -> Option<http.Response> needs { std
     let now = std.sys.Clock.wall().ns / 1000000
     let .Some(device) = bloody.device_with(site.home, req.bearer() ?? "", now) else { return .None }
     if device.kind != bloody.PC { return .None }
+    if req.route_id == LEAVE {
+        bloody.part_from(site.home, device.id) catch { std.sys.IoError { .. } => return .Some(problem(500, "Could not save that.")) }
+        return .Some(http.Response.json(200, Outcome {}))
+    }
     let text = if req.route_id == SAY { std.bytes.to_str(req.body_bytes()) ?? "" } else { "" }
     if req.route_id == SAY && text.is_empty() { return .Some(problem(400, "Send a JSON object.")) }
     let says = bloody.hear_pc(site.home, device, text, now) catch { bloody.Refused { why } => return .Some(problem(409, "$why.")) }
@@ -188,6 +193,7 @@ pub layer Api(site: Site): http.App needs { std.sys.Fs, std.sys.Process, std.sys
         b.add(.Post, "/api/pair", PAIR)?
         b.add(.Get, "/api/link/hear/{n}", HEAR)?
         b.add(.Post, "/api/link/say", SAY)?
+        b.add(.Post, "/api/link/leave", LEAVE)?
         b.add(.Post, "/api/do/{what}", DO)?
         b.add(.Post, "/api/bots/{bot}/files/{name}", FILE)?
         b.add(.Post, "/api/bots/{bot}/look", LOOK)?
@@ -217,7 +223,7 @@ pub layer Api(site: Site): http.App needs { std.sys.Fs, std.sys.Process, std.sys
                 std.sys.IoError { path, .. } => problem(500, "Could not use $path."),
             }
         }
-        if req.route_id == HEAR || req.route_id == SAY {
+        if req.route_id == HEAR || req.route_id == SAY || req.route_id == LEAVE {
             if meet(site, req) is .Some(said) { return said }
             wrong.with { mut now => now = WrongKeys { minute, count: tried + 1 } }
             return if tried >= WRONG_A_MINUTE { late } else { http.Response.error_json(401, "pair", "This address has no key, or an old one.") }

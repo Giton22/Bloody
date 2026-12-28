@@ -10,6 +10,10 @@ pub struct Link {
     pub since_ms: i64 = 0,
     /// The phones that may answer for this computer. Nobody may until the person says so here.
     pub phones: Vec<str> = [],
+    /// What is kept of the key for a server that did not hear that this computer left it, and where that is. The computer
+    /// takes its old place there when it comes back.
+    pub was: str = "",
+    pub was_at: str = "",
 }
 
 /// A device that is paired with the server.
@@ -278,8 +282,9 @@ priv fn change_link(home: Home, what: str, text: str, code: str) -> LinkState ne
                 save_json(home.link_path(), link)?
             },
             "drop" => {
+                let left = leave_server(home, link)
                 problem = drop_key(home, LINK_KEY)?
-                if problem.is_empty() { save_json(home.link_path(), Link {})?; Board.set_link_now(LinkNow {}); drop_side(home, AT_SERVER) }
+                if problem.is_empty() { save_json(home.link_path(), left)?; Board.set_link_now(LinkNow {}); drop_side(home, AT_SERVER) }
             },
             "ask" | "no-ask" | "reply" | "no-reply" => set_may_ask(home, AT_SERVER, text, what),
             _ => problem = "There is no such order",
@@ -287,6 +292,14 @@ priv fn change_link(home: Home, what: str, text: str, code: str) -> LinkState ne
     }
     if done is .None && problem.is_empty() { problem = "Could not save that" }
     LinkState { problem, ..link_state(home) }
+}
+
+/// Tells the server that this computer goes, so that nothing of it waits on a phone. Returns what is left to know of it.
+priv fn leave_server(home: Home, link: Link) -> Link needs { std.sys.Fs, std.sys.Env, Vault, Runner } {
+    let key = if link.address.is_empty() { "" } else { get_key(home, LINK_KEY) ?? "" }
+    if key.is_empty() { return Link { was: link.was.clone(), was_at: link.was_at.clone() } }
+    let (status, _) = post_link(link.address, "/api/link/leave", "Authorization: Bearer $key", "{}")
+    if status == 200 || status == 401 { Link {} } else { Link { was: hash_key(key), was_at: link.address.clone() } }
 }
 
 priv fn join_server(home: Home, address: str, code: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Board, Vault, Runner } fails { std.sys.IoError } {
@@ -299,6 +312,9 @@ priv fn join_server(home: Home, address: str, code: str) -> str needs { std.sys.
     ask.push("code", text_value(code))
     ask.push("name", text_value(computer_name()))
     ask.push("kind", text_value(PC))
+    let was = load_link(home)
+    let same = was.address == address
+    ask.push("was", text_value(if same { hash_key(get_key(home, LINK_KEY) ?? "") } else if was.was_at == address { was.was.clone() } else { "" }))
     let (status, said) = post_link(address, "/api/pair", "Origin: $address", ask.finish().encode())
     let name = server_name(address)
     if status != 200 { return link_problem(name, status, said) }
@@ -306,9 +322,7 @@ priv fn join_server(home: Home, address: str, code: str) -> str needs { std.sys.
     let words = key.as_str() ?? ""
     if words.len() != 64 { return link_problem(name, 404, "") }
     // What the person chose for this server still counts when the computer comes back to it, and never for another one.
-    let was = load_link(home)
-    let same = was.address == address
-    if !same { drop_side(home, AT_SERVER) }
+    if !same { let _ = leave_server(home, was); drop_side(home, AT_SERVER) }
     put_key(home, LINK_KEY, words)?
     save_json(home.link_path(), Link { address: address.clone(), since_ms: std.sys.Clock.wall().ns / 1000000, phones: if same { was.phones.clone() } else { [] } })?
     Board.set_link_now(LinkNow {})
