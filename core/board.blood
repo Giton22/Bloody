@@ -959,12 +959,24 @@ pub layer BoardFront(home: Home, session: str): Front needs { Board, std.sys.Fs,
     }
 }
 
+/// Whether the question offers `choice`. What it does not offer is no answer, whoever sends it.
+pub fn offers(question: Question, choice: str) -> bool {
+    match choice {
+        "once" | "no" => true,
+        "command" | "commands" => question.kind == "run" && !question.strict,
+        "like" => question.kind == "run" && !question.strict && !words_like(question.detail).is_empty(),
+        "changes" => question.kind == "change" && !question.strict,
+        _ => question.ways.any({ way => way.choice == choice }),
+    }
+}
+
 /// Answers the question `id` the way a person chose: "once", "no", one of `Question.ways`, or for longer: "command", "like",
-/// "commands" or "changes". "like" and "site" write a rule, and a yes to a site counts for the rest of the session. False if the question is no longer open.
+/// "commands" or "changes". "like" and "site" write a rule, and a yes to a site counts for the rest of the session. False if the question is no longer open or does not offer that.
 pub fn decide(home: Home, session: str, id: u64, choice: str, instead: str) -> bool needs { std.sys.Fs, Board } fails { std.sys.IoError } {
     let open: Option<Question> = .None
     for ask in Board.view(session).asks { if ask.id == id { open = .Some(ask.question.clone()) } }
     let .Some(question) = open else { return false }
+    if !offers(question, choice) { return false }
     match choice {
         "once" => { if question.kind != "site" { return Board.answer(session, id, Verdict { allow: true }) }; Board.grant(session, "site", question) },
         "site" => {
@@ -975,7 +987,7 @@ pub fn decide(home: Home, session: str, id: u64, choice: str, instead: str) -> b
             save_rules(home, rules)?
         },
         "instead" => {
-            if question.strict || !question.ways.any({ way => way.choice == "instead" }) { return false }
+            if question.strict { return false }
             Board.grant(session, "site", question)
             let config = Config.load(home) catch { _ => fail std.sys.IoError { kind: .Invalid, path: home.config_path() } }
             config.search_instead = "always"
@@ -986,19 +998,17 @@ pub fn decide(home: Home, session: str, id: u64, choice: str, instead: str) -> b
             add_place(home, question.asker, question.place) catch { BotError.Io { path } => fail std.sys.IoError { kind: .Denied, path: path.clone() }, BotError.Bad { .. } => return false }
         },
         "tool" | "tool-away" => {
-            if question.server.is_empty() || !question.ways.any({ way => way.choice == choice }) { return false }
+            if question.server.is_empty() { return false }
             let _ = choose_tools(home, question.asker, question.server, [question.server_tool.clone()], if choice == "tool" { "allow" } else { "away" }) catch { BotError.Io { path } => fail std.sys.IoError { kind: .Denied, path: path.clone() }, BotError.Bad { .. } => return false }
         },
         "command" | "commands" | "changes" | "press" => Board.grant(session, choice, question),
         "like" => {
-            let words = words_like(question.detail)
-            if words.is_empty() { return false }
             let rules = load_rules(home)?
-            rules.push(Rule { text: words, folder: question.folder.clone() })
+            rules.push(Rule { text: words_like(question.detail), folder: question.folder.clone() })
             save_rules(home, rules)?
         },
         "no" => return Board.answer(session, id, Verdict { allow: false, instead: instead.trim() }),
-        _ => return Board.answer(session, id, Verdict { allow: question.ways.any({ way => way.choice == choice }), way: choice.clone(), instead: instead.trim() }),
+        _ => return Board.answer(session, id, Verdict { allow: true, way: choice.clone(), instead: instead.trim() }),
     }
     let done = Board.answer(session, id, Verdict { allow: true })
     // Other questions may be covered now too.
