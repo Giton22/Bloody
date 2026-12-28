@@ -47,10 +47,17 @@ priv struct Talk {
     used_ms: i64 = 0,
 }
 
-/// How many of these programs run at once, how long one waits for the next message, and how long it stays in any case.
+/// How many of these programs may run at once: one for each open turn and for each helper, because one whose turn waits for
+/// the person keeps running.
+priv const TALK_SEATS: u64 = OPEN_TURNS * 2
+/// Above this many the ones with nothing to do make room, how long one waits for the next message, and how long it stays in
+/// any case.
 priv const TALKS: u64 = 6
 priv const TALK_IDLE_MS: i64 = 600000
 priv const TALK_LEAST_MS: i64 = 2000
+/// How long a line of a talk may be. All pictures of a message are in one, in letters that make them a third longer, and
+/// Claude Code says every message back.
+priv const TALK_LINE: u64 = PICTURES * (PICTURE_LIMIT / 3 * 4 + 1000) + LONGEST_LINE
 
 // ---------- What the board does with them
 
@@ -86,8 +93,8 @@ priv fn talk_take(mut all: Map<str, Talk>) -> Option<TalkStart> {
 
 priv fn talk_change(mut all: Map<str, Talk>, id: str, change: |mut Talk| -> ()) { if all.lookup(id) is .Some(talk) { change(mut talk); all.insert(id.clone(), move talk) } }
 
-/// Whether the program has to end now: somebody said so, or it had nothing to do for long. If others wait, the one that did
-/// nothing for the longest time makes room.
+/// Whether the program has to end now: somebody said so, or it had nothing to do for long. If there are many, the one that
+/// did nothing for the longest time makes room.
 priv fn talk_quits(all: Map<str, Talk>, id: str, now_ms: i64) -> bool {
     let .Some(talk) = all.get_view(id) else { return true }
     if talk.quits { return true }
@@ -95,14 +102,14 @@ priv fn talk_quits(all: Map<str, Talk>, id: str, now_ms: i64) -> bool {
     let idle = now_ms - talk.used_ms
     if idle > TALK_IDLE_MS { return true }
     if idle < TALK_LEAST_MS { return false }
-    let waits = false
+    let many: u64 = 0
     let longest = true
     for other in all.keys_view() {
         let .Some(one) = all.get_view(other) else { continue }
-        if one.state == "waits" && !one.quits { waits = true }
+        if one.state != "over" && !one.quits { many += 1 }
         if other != id && one.state == "runs" && !one.busy && !one.quits && one.used_ms < talk.used_ms { longest = false }
     }
-    waits && longest
+    many > TALKS && longest
 }
 
 priv fn talk_ended(mut all: Map<str, Talk>, id: str, why: str) {
@@ -144,10 +151,10 @@ layer Lines.Child(move child: std.sys.IoChild): Lines needs { std.sys.Process } 
 
 /// The next line of a program, whatever is in it.
 priv fn read_line(mut s: Piped, wait_ms: u64) -> Option<str> {
-    if take_line(mut s.out) is .Some(line) { return .Some(line.clone()) }
+    if next_line(mut s.out, mut s.looked) is .Some(line) { return .Some(line.clone()) }
     if s.ended { s.out.clear(); return .None }
     draw(mut s, wait_ms)
-    take_line(mut s.out)
+    next_line(mut s.out, mut s.looked)
 }
 
 priv fn how_it_ended(s: Piped) -> str {
@@ -180,7 +187,7 @@ priv fn tend_talk(start: TalkStart) needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     cmd.cwd = start.cwd.clone()
     cmd.env = start.env.clone()
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => { Board.end_talk_run(start.id, "It did not start"); return } }
-    let pipe = Piped { child: move child, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), current: "", why: "", changed: false, ended: false }
+    let pipe = Piped { child: move child, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), most: TALK_LINE, current: "", why: "", changed: false, ended: false }
     while !Board.closing() && !Board.talk_quits(start.id, std.sys.Clock.wall().ns / 1000000) {
         for line in Board.talk_out(start.id) { let _ = try tell_child(mut pipe, line) }
         let busy = false

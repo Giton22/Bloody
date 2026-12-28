@@ -3,6 +3,8 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { randomBytes } from "node:crypto";
+import { crc32 } from "node:zlib";
 import { delimiter, join, resolve } from "node:path";
 import assert from "node:assert/strict";
 
@@ -213,6 +215,34 @@ try {
   const starts = readFileSync(join(makers, "log.txt"), "utf8").split("\n").filter((one) => /^claude \d+ starts/.test(one));
   assert(starts.length && starts.every((one) => one.includes(" starts for bloody ") && !one.includes(" with ")), "Claude Code hears who starts it, and nothing that could change who pays");
   console.log("ok  a plan answers through the program of its maker, with the tools of Bloody only");
+
+  writeFileSync(join(makers, "claude.txt"), "ready");
+  const opus = { provider: "claude-plan", model: "opus" };
+  await order("set", { choice: "approvals", text: "ask" });
+  const many = [];
+  for (let i = 0; i < 8; i++) many.push(await send(`use: run_command {"command":"echo number-${i}"}`, opus));
+  const questions = await Promise.all(many.map((id) => asked(id)));
+  assert.match(last(await idle(await send("and me?", opus))).answer_text, /and me/, "one more answers while eight wait");
+  await Promise.all(many.map((session, i) => order("decide", { session, number: questions[i].id, choice: "once" })));
+  for (const [i, id] of many.entries()) assert.match(last(await idle(id)).answer_text, new RegExp(`number-${i}`));
+  await order("set", { choice: "approvals", text: "auto" });
+  console.log("ok  sessions on a plan that wait for a person do not keep others from starting");
+
+  // Noise, so that it is as large as a screenshot can be. Nobody has to draw it.
+  const chunk = (kind, data) => { const body = Buffer.concat([Buffer.from(kind), data]), ends = Buffer.alloc(8); ends.writeUInt32BE(data.length, 0); ends.writeUInt32BE(crc32(body), 4); return Buffer.concat([ends.subarray(0, 4), body, ends.subarray(4)]); };
+  const files = ["one.png", "two.png", "three.png"].map((name) => {
+    const path = join(home, name);
+    writeFileSync(path, Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", Buffer.from([0, 0, 8, 0, 0, 0, 8, 0, 8, 2, 0, 0, 0])), chunk("IDAT", randomBytes(7_500_000)), chunk("IEND", Buffer.alloc(0))]));
+    return { path, name, picture: "image/png" };
+  });
+  const began = Date.now();
+  for (const more of [opus, { provider: "chatgpt-plan", model: "luna" }]) {
+    writeFileSync(join(makers, "codex.txt"), "ready");
+    const page = last(await idle(await send("What is there?", { ...more, files })));
+    assert.deepEqual([page.state, /I see 3 pictures/.test(page.answer_text)], ["done", true], `${more.provider}: ${page.error} ${page.answer_text}`);
+  }
+  console.log(`ok  large pictures reach a plan (${Date.now() - began} ms)`);
+  writeFileSync(join(makers, "claude.txt"), "out");
 
   const agent = (await order("plan", { text: "google", choice: "chat" })).id;
   assert.equal((await call("/api/do/send", { bot: agent, text: "read: a.txt", folder: "" })).status, 503, "it works nowhere before somebody chose a folder");
