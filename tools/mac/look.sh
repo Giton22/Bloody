@@ -1,0 +1,27 @@
+#!/bin/sh
+# Opens the finished app on a Mac with nothing real in it, and takes pictures into dist/look. For a computer that nobody uses:
+# it presses keys and shows windows.
+set -u
+cd "$(dirname "$0")/../.."
+OUT=dist/look TRY="${RUNNER_TEMP:-/tmp}/bloody-look"
+rm -rf "$OUT" "$TRY"; mkdir -p "$OUT" "$TRY"
+shot() { sleep "$2"; screencapture -x "$OUT/$1.png"; }
+press() { osascript -e "tell application \"System Events\" to $1" || echo "Could not press: $1"; }
+
+echo "What the app needs from the system:"; otool -L dist/Bloody.app/Contents/MacOS/Bloody
+hdiutil attach dist/Bloody.dmg; open /Volumes/Bloody; shot image 4
+osascript -e 'tell application "Finder" to close every window'; hdiutil detach /Volumes/Bloody
+
+node tools/seed.mjs "$TRY" 11999
+node tools/fake-model.mjs 11999 & MODEL=$!
+node tools/fake-maker.mjs install "$TRY/programs"
+start() { open -n dist/Bloody.app --stdout "$OUT/app.txt" --stderr "$OUT/app.txt" --env BLOODY_KEYS=file --env BLOODY_BROWSER_WINDOW=none --env "BLOODY_HOME=$1" --env "PATH=$TRY/programs:$PATH" --args "$2"; }
+start "$TRY/home" "$TRY/bloody"; shot window 8
+press 'keystroke "tour"'; press 'key code 36'; shot asks 6
+press 'keystroke "k" using command down'; shot search 2; press 'key code 53'
+press 'keystroke "," using command down'; shot settings 2
+pkill -x Bloody; sleep 2; mkdir -p "$TRY/empty" "$TRY/work"
+start "$TRY/empty" "$TRY/work"; shot first 8
+pgrep -x Bloody >/dev/null && echo "It runs" || { echo "It does not run"; cat "$OUT/app.txt"; ls ~/Library/Logs/DiagnosticReports; cp ~/Library/Logs/DiagnosticReports/Bloody* "$OUT/" 2>/dev/null; FAILED=1; }
+pkill -x Bloody; kill $MODEL
+exit ${FAILED:-0}

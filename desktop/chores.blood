@@ -59,6 +59,42 @@ elseif ([System.Windows.Forms.Clipboard]::ContainsImage()) {
 }
 "#
 
+priv fn folder_title(whose: Works) -> str { if whose == .Place { "Look into this folder" } else if whose == .First { "Choose the folder" } else if whose == .Copies { "Keep the copies here" } else if whose == .Plug { "The folder of the plugin" } else { "Work in this folder" } }
+
+/// Runs lines of AppleScript with words for them, and returns the lines that come back.
+priv fn ask_mac(script: Vec<str>, words: Vec<str>) -> Vec<str> needs { std.sys.Process } {
+    let command = std.sys.command("/usr/bin/osascript")
+    for line in script { command.args.push("-e"); command.args.push(line.clone()) }
+    for word in words { command.args.push(word.clone()) }
+    let out = std.sys.run_bytes(command, 262144) catch { _ => return [] }
+    [line.clone() for line in std.text.from_utf8_lossy(out.stdout.view_of()).replace("\r", "\n").split("\n") if !line.trim().is_empty()]
+}
+
+/// The dialogs of a Mac, and what lies in its clipboard.
+priv fn mac_dialog(chore: Chore) -> Done needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if chore is .Files { .. } {
+        return .Files(ask_mac(["tell current application to activate", "set out to \"\"", "repeat with one in (choose file with prompt \"Send files along\" with multiple selections allowed)", "set out to out & POSIX path of one & linefeed", "end repeat", "return out"], []))
+    }
+    if chore is .Folder { whose, .. } {
+        let lines = ask_mac(["on run said", "tell current application to activate", "return POSIX path of (choose folder with prompt (item 1 of said))", "end run"], [folder_title(whose)])
+        if lines.is_empty() { return .Nothing }
+        let path = lines[0].clone()
+        if path.len() > 1 && path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+        return .Folder { path, whose }
+    }
+    if chore is .Picture { home, quick } {
+        let copied = ask_mac(["return POSIX path of (the clipboard as «class furl»)"], [])
+        if copied.is_empty() {
+            let folder = home.files_dir()
+            let _ = try std.sys.Fs.make_dir_all(folder)
+            let file = "$folder/Picture ${std.sys.Clock.wall().ns / 1000000}.png"
+            copied = ask_mac(["on run said", "set bytes to (the clipboard as «class PNGf»)", "set out to open for access (POSIX file (item 1 of said)) with write permission", "write bytes to out", "close access out", "return item 1 of said", "end run"], [file])
+        }
+        return if quick { .Clip([small_enough(home, path) for path in copied]) } else { .Files(copied) }
+    }
+    .Nothing
+}
+
 /// The bar has no room to ask, so a picture that is too large for a model goes as a smaller copy.
 priv fn small_enough(home: bloody.Home, path: str) -> str needs { std.sys.Process, std.sys.Fs } {
     let file = bloody.check_file(home, bloody.Attached { path: path.clone(), name: folder_name(path), picture: bloody.picture_type(path) })
@@ -92,11 +128,12 @@ priv fn run_chore(chore: Chore) -> Done needs { std.sys.Random, WinPicture, std.
         return match try bloody.keep_shot(home, w, h, move pixels) { .Ok(path) => .Shot { path, problem: "" }, .Err(bad) => .Shot { path: "", problem: bad.why.clone() } }
     }
     if chore is .Address(rest) { let there = bloody.gateway.network_address(); return .Address(if there.is_empty() { "" } else { "http://$there:$rest" }) }
+    if std.os.target() is .MacOs { return mac_dialog(chore) }
     if !(std.os.target() is .Windows) { return .Nothing }
     match chore {
         .Files(window) => .Files(ask_over(window, PICK_FILES)),
         .Folder { window, whose } => {
-            let title = if whose == .Place { "Look into this folder" } else if whose == .First { "Choose the folder" } else if whose == .Copies { "Keep the copies here" } else if whose == .Plug { "The folder of the plugin" } else { "Work in this folder" }
+            let title = folder_title(whose)
             let lines = ask_over(window, "$$title = '$title'\n$PICK_FOLDER")
             if lines.is_empty() { .Nothing } else { .Folder { path: lines[lines.len() - 1].clone(), whose } }
         },
