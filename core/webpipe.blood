@@ -1,0 +1,431 @@
+/// Talks to a service on the web that has tools for the bots (MCP over https). Every request goes out by itself, and the
+/// answer is one piece of JSON or a line of events that ends with it. A service that forgot the greeting gets it again,
+/// and a pass that ran out is renewed, because then nothing was done yet. Whatever may have been done is never sent twice.
+namespace bloody
+
+/// What came back for one request.
+priv struct PostBack {
+    head: WebHead = WebHead {},
+    /// The answer, or everything that came if it was no answer.
+    body: str = "",
+    /// How curl ended, and one sentence if it did not even start.
+    code: Option<u8> = .None,
+    why: str = "",
+    stopped: bool = false,
+    late: bool = false,
+    /// The last event that had a number, and how long to wait before asking for the ones after it.
+    event: str = "",
+    retry_ms: i64 = 1000,
+}
+
+/// The way out. Tests answer in its place.
+priv service Sender {
+    /// Sends one request and stays until the answer to `id` is there. With the ID "" only the lines in front count.
+    fn send(ask: WebAsk, id: str, seconds: i64) -> PostBack
+    /// The one that is worked on, so that it can be given up.
+    fn begin(id: str)
+    /// Whether the service said that it has other tools now. True once for each time.
+    fn changed() -> bool
+}
+
+priv layer Sender.Real(server: str): Sender needs { std.sys.Process, std.sys.Clock, Board } {
+    let current: std.sync.Mutex<str> = std.sync.Mutex.new("")
+    let news: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn send(ask: WebAsk, id: str, seconds: i64) -> PostBack {
+        let call = current.with { mut now => now.clone() }
+        let (back, changed) = send_web(ask, id, seconds, server, call)
+        if changed { news.with { mut one => one = true } }
+        back
+    }
+    fn begin(id: str) { current.with { mut now => now = id.clone() } }
+    fn changed() -> bool { news.with { mut one => std.mem.replace(mut one, false) } }
+}
+
+/// One event out of a line of them.
+@derive(Eq)
+priv struct WebEvent { id: str = "", data: str = "", retry_ms: i64 = 0 }
+
+/// The next whole event, taken out of what was read.
+priv fn take_event(mut out: std.bytes.Bytes) -> Option<WebEvent> {
+    let .Some((end, gap)) = head_end(out.view_of()) else { return .None }
+    let text = std.text.from_utf8_lossy(out.view_of()[0..end])
+    drop_front(mut out, end + gap)
+    let event = WebEvent {}
+    let data: Vec<str> = []
+    for line in text.replace("\r", "").split("\n") {
+        let at = line.find(":") catch { NotFound { .. } => continue }
+        let value = line[at + 1..line.len()].clone()
+        if value.starts_with(" ") { value = value[1..value.len()].clone() }
+        match line[0..at].clone() {
+            "data" => data.push(value.clone()),
+            "id" => if is_pass(value) { event.id = value.clone() },
+            "retry" => event.retry_ms = std.num.parse_i64(value) ?? 0,
+            _ => {},
+        }
+    }
+    event.data = std.text.join(data, "\n")
+    .Some(event)
+}
+
+priv fn drop_front(mut out: std.bytes.Bytes, count: u64) {
+    let rest = std.bytes.Bytes.with_capacity(out.len() - count)
+    rest.push_bytes(out.view_of()[count..out.len()])
+    out = move rest
+}
+
+/// What Bloody says to a request that the service sends, or "" for news that need no answer.
+priv fn answer_to(value: std.json.Value) -> str {
+    let .Some(id) = value.get_view("id") else { return "" }
+    if word_at(value, "method") == "ping" { "{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":{}}" } else { "{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"error\":{\"code\":-32601,\"message\":\"Not supported\"}}" }
+}
+
+/// Sends one request with curl. The second value says whether the service has other tools now.
+priv fn send_web(ask: WebAsk, id: str, seconds: i64, server: str, call: str) -> (PostBack, bool) needs { std.sys.Process, std.sys.Clock, Board } {
+    let child = std.sys.spawn_io(web_command(is_here(ask.url), (seconds + 5).to_u64()), std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => return (PostBack { why: "curl did not start" }, false) }
+    let _ = try child.write_all(std.bytes.of_str(web_config(ask)))
+    child.close_stdin()
+    let (back, changed) = (PostBack {}, false)
+    let (out, err) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let until = std.sys.Clock.wall().ns / 1000000 + seconds * 1000
+    let (open, headed, found) = (true, false, false)
+    while open {
+        let quiet = false
+        let got = child.read_stdout_within(mut out, 40000000) catch { std.sys.IoError { kind, .. } => { if kind == .TimedOut { quiet = true }; 0 } }
+        if got == 0 && !quiet { open = false }
+        while !headed {
+            let .Some((end, gap)) = head_end(out.view_of()) else { break }
+            back.head = read_web_head(std.text.from_utf8_lossy(out.view_of()[0..end]))
+            drop_front(mut out, end + gap)
+            headed = back.head.status >= 200
+        }
+        let events = headed && back.head.kind.starts_with("text/event-stream")
+        if headed && events && id.is_empty() { open = false }
+        while events && !found && !id.is_empty() {
+            let .Some(event) = take_event(mut out) else { break }
+            if !event.id.is_empty() { back.event = event.id.clone() }
+            if event.retry_ms > 0 { back.retry_ms = std.num.clamp(event.retry_ms, 200, 15000) }
+            for value in messages_in(event.data) {
+                if value.get_view("method") is .None { if (value.get("id") ?? .Null).encode() == id { back.body = value.encode(); found = true; open = false }; continue }
+                if word_at(value, "method") == "notifications/tools/list_changed" { changed = true }
+                let answer = answer_to(value)
+                if !answer.is_empty() { let _ = send_web(WebAsk { method: "POST", body: answer, ..ask.clone() }, "", 10, server, call) }
+            }
+        }
+        if out.len() > LONGEST_LINE { back.why = "It sent more than Bloody takes at once"; open = false }
+        if open && (Board.reach_dropped(call) || Board.server_quits(server) || Board.closing()) { back.stopped = true; open = false }
+        if open && std.sys.Clock.wall().ns / 1000000 > until { back.late = true; open = false }
+    }
+    if headed && !back.head.kind.starts_with("text/event-stream") { back.body = std.text.from_utf8_lossy(out.view_of()) }
+    if !found && !back.stopped && !back.late {
+        let _ = try child.read_stderr_within(mut err, 1000000)
+        if (child.wait_within(500000000) catch { std.sys.IoError { .. } => .None }) is .Some(exit) { if exit is .Code(code) { back.code = .Some(code) } }
+    }
+    child.abort()
+    (back, changed)
+}
+
+/// The messages in a text. An older service may send several at once.
+priv fn messages_in(text: str) -> Vec<std.json.Value> {
+    let value = std.json.Value.parse(text) catch { std.json.Bad { .. } => return [] }
+    if value is .List(items) { return [items[i].clone() for i in 0..items.len()] }
+    [value]
+}
+
+// ---------- The talk
+
+/// Values of a tool that also go into the lines in front of a request, because the service wants it: where the value
+/// stands in what goes in, and the name of the line.
+priv struct HeadedTool { tool: str, lines: Vec<(Vec<str>, str)> }
+
+priv struct WebTalk {
+    session: str = "",
+    /// The version that both speak, and whether it is one without a greeting.
+    version: str = "",
+    modern: bool = false,
+    hello: str = "",
+    headed: Vec<HeadedTool> = [],
+    why: str = "",
+    /// Nothing more can come of this.
+    over: bool = false,
+}
+
+/// The first version without a greeting.
+priv const MODERN: str = "2026-07-28"
+priv const GREET_S: i64 = 45
+
+layer Pipe.Web(home: Home, id: str): Pipe needs { std.sys.Fs, std.sys.Clock, Runner, Vault, Sender } {
+    let state: std.sync.Mutex<WebTalk> = std.sync.Mutex.new(WebTalk {})
+    defer leave_talk(home, id, move state)
+
+    fn exchange(payload: str) -> str fails { genai.Error } { state.with { mut t => web_exchange(mut t, home, id, payload)? } }
+    fn notify(payload: str) fails { genai.Error } { state.with { mut t => { if !t.modern { let _ = ask_service(mut t, home, id, payload, "", 20)? } } } }
+    fn begin(call: str) { Sender.begin(call); state.with { mut t => t.why = "" } }
+    fn mind() -> bool { std.sys.Clock.sleep(std.time.millis(40)); state.with { mut t => !t.over } }
+    fn changed() -> bool { Sender.changed() }
+    fn why() -> str { state.with { mut t => t.why.clone() } }
+}
+
+/// Stays with a service on the web, the way `run_server` does with a program.
+priv fn run_service(home: Home, server: Server, first: ServerCall) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Board, Vault } fails { Refused } {
+    if !server.on && !first.id.starts_with("look-") { fail Refused { why: "It is switched off" } }
+    if server.login.state == "again" { fail Refused { why: SIGN_AGAIN } }
+    provide { NoFront } { provide { Runner.Real(""), Sender.Real(server.id.clone()) } { provide { Pipe.Web(home, server.id.clone()) } { serve(home, server.id, first)? } } }
+}
+
+/// The address of a service with its secrets filled in, and the lines that the person gave for every request.
+priv fn web_address(home: Home, server: Server) -> (str, Vec<(str, str)>) needs { std.sys.Fs, Vault } fails { Refused } {
+    let missing = server.missing()
+    if !missing.is_empty() { fail Refused { why: "It still needs ${std.text.join(missing, " and ")}" } }
+    let (address, lines): (str, Vec<(str, str)>) = (server.address.clone(), [])
+    for one in server.env {
+        let value = if one.secret { get_key(home, server_key(server.id, one.name)) ?? "" } else { one.value.clone() }
+        if value.is_empty() { switch_off_without(home, server.id, one.name); fail Refused { why: "The value of ${one.name} is gone. Paste it again" } }
+        let mark = "$${${one.name}}"
+        if address.contains(mark) { address = address.replace(mark, escaped(value)) } else if is_pass(value.replace(" ", "")) { lines.push((one.name.clone(), value)) } else { fail Refused { why: "The value of ${one.name} has a character that cannot be sent" } }
+    }
+    if !safe_place(address, true) { fail Refused { why: "This is no address that Bloody can use" } }
+    (address, lines)
+}
+
+priv fn failed_web(mut t: WebTalk, why: str) -> genai.Error { t.why = why.clone(); genai.Error.TransportFailed(.None) }
+
+/// Sends one message. If the pass does not count, nothing was done, so it goes once more with a new one.
+priv fn ask_service(mut t: WebTalk, home: Home, id: str, payload: str, wait: str, seconds: i64, resume: str = "") -> PostBack needs { std.sys.Fs, std.sys.Clock, Runner, Vault, Sender } fails { genai.Error } {
+    let .Some(server) = find_server(load_connections(home), id) else { fail failed_web(mut t, "This connection is gone") }
+    let (url, own) = web_address(home, server) catch { Refused { why } => fail failed_web(mut t, why) }
+    let force = false
+    loop {
+        let pass = service_pass(home, id, force, std.sys.Clock.wall().ns / 1000000) catch { LoginTrouble { why, out } => { t.over = out; fail failed_web(mut t, why) } }
+        let headers: Vec<(str, str)> = [("Accept", if resume.is_empty() { "application/json, text/event-stream" } else { "text/event-stream" })]
+        if resume.is_empty() { headers.push(("Content-Type", "application/json")) } else { headers.push(("Last-Event-ID", resume.clone())) }
+        if !t.version.is_empty() { headers.push(("MCP-Protocol-Version", t.version.clone())) }
+        if !t.session.is_empty() { headers.push(("Mcp-Session-Id", t.session.clone())) }
+        if t.modern { for line in modern_lines(t, payload) { headers.push(line.clone()) } }
+        if !pass.is_empty() { headers.push(("Authorization", "Bearer $pass")) }
+        for line in own { if pass.is_empty() || std.text.ascii_lower_str(line.0) != "authorization" { headers.push(line.clone()) } }
+        let back = Sender.send(WebAsk { method: if resume.is_empty() { "POST" } else { "GET" }, url: url.clone(), headers, body: if resume.is_empty() { payload.clone() } else { "" } }, wait, seconds)
+        if back.head.status == 401 && !pass.is_empty() && !force { force = true; continue }
+        return back
+    }
+}
+
+/// Greets a service. One that knows only versions without a greeting is asked what it knows instead.
+priv fn greet_web(mut t: WebTalk, home: Home, id: str, payload: str) -> str needs { std.sys.Fs, std.sys.Clock, Runner, Vault, Sender } fails { genai.Error } {
+    let wait = ((std.json.Value.parse(payload) ?? .Null).get("id") ?? .Null).encode()
+    t = WebTalk { hello: payload.clone(), headed: t.headed.clone() }
+    let back = ask_service(mut t, home, id, payload, wait, GREET_S)?
+    let status = back.head.status
+    if status >= 400 && status < 500 && status != 401 && status != 403 && status != 429 && messages_in(back.body).any({ one => one.get_view("error").is_some() }) || (status == 200 && messages_in(back.body).any({ one => deep(one, "error.code").as_i64() == .Some(-32022) })) {
+        t.modern = true
+        t.version = MODERN.clone()
+        let ask = "{\"jsonrpc\":\"2.0\",\"id\":$wait,\"method\":\"server/discover\",\"params\":{}}"
+        let says = ask_service(mut t, home, id, with_meta(ask), wait, GREET_S)?
+        for one in messages_in(says.body) {
+            if says.head.status == 200 && texts_in(one.get("result") ?? .Null, "supportedVersions").contains(MODERN) { return "{\"jsonrpc\":\"2.0\",\"id\":$wait,\"result\":{\"protocolVersion\":\"$SPEAKS\"}}" }
+        }
+        t.modern = false
+        t.version = ""
+    }
+    let answer = settle_web(mut t, home, id, back, wait, false)?
+    let version = deep(std.json.Value.parse(answer) ?? .Null, "result.protocolVersion").as_str() ?? ""
+    let (clean, why) = polished(answer)
+    if !why.is_empty() { t.why = why }
+    if is_pass(version) { t.version = version }
+    t.session = back.head.session.clone()
+    clean
+}
+
+priv fn web_exchange(mut t: WebTalk, home: Home, id: str, payload: str) -> str needs { std.sys.Fs, std.sys.Clock, Runner, Vault, Sender } fails { genai.Error } {
+    let value = std.json.Value.parse(payload) ?? .Null
+    let (method, wait) = (word_at(value, "method"), (value.get("id") ?? .Null).encode())
+    if method == "initialize" { return greet_web(mut t, home, id, payload)? }
+    let calls = method == "tools/call"
+    let body = if t.modern { with_meta(payload) } else { payload.clone() }
+    let back = ask_service(mut t, home, id, body, wait, ANSWER_S)?
+    // It forgot the greeting, so it did not do anything either.
+    if back.head.status == 404 && !t.session.is_empty() {
+        let hello = t.hello.clone()
+        let _ = greet_web(mut t, home, id, hello)?
+        let _ = ask_service(mut t, home, id, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", "", 20)?
+        back = ask_service(mut t, home, id, body, wait, ANSWER_S)?
+    }
+    // The line ended before the answer came. Asking for the rest of it does not do anything again.
+    for _ in 0..20 {
+        if back.head.status != 200 || back.event.is_empty() || !reply_in(back.body, wait).is_empty() || back.stopped || back.late || t.modern { break }
+        std.sys.Clock.sleep(std.time.millis(back.retry_ms))
+        let more = ask_service(mut t, home, id, "", wait, ANSWER_S, back.event)?
+        if more.head.status != 200 { break }
+        back = PostBack { event: if more.event.is_empty() { back.event.clone() } else { more.event.clone() }, ..more.clone() }
+    }
+    if back.stopped && !t.modern { let _ = try ask_service(mut t, home, id, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$wait}}", "", 5) }
+    let answer = settle_web(mut t, home, id, back, wait, calls)?
+    if t.modern && word_at(std.json.Value.parse(answer) ?? .Null, "result.resultType") == "input_required" { fail failed_web(mut t, "It wants to ask something that Bloody cannot show yet") }
+    let (clean, why) = polished(answer)
+    if !why.is_empty() { t.why = why }
+    if t.modern && method == "tools/list" { return keep_headed(mut t, clean) }
+    clean
+}
+
+/// The answer to `id` in a text, or "". What a service says about a request that it did not even read has no ID.
+priv fn reply_in(text: str, id: str) -> str {
+    for one in messages_in(text) {
+        let own = (one.get("id") ?? .Null).encode()
+        if own == id { return one.encode() }
+        if own == "null" && one.get_view("error") is .Some(error) { return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":${error.encode()}}" }
+    }
+    ""
+}
+
+priv const NOBODY_KNOWS: str = "so nobody knows whether it did this. Look there before you try again"
+
+/// The answer, or what went wrong. After a call it says so if the service may have done it all the same.
+priv fn settle_web(mut t: WebTalk, home: Home, id: str, back: PostBack, wait: str, calls: bool) -> str needs { std.sys.Fs, Vault } fails { genai.Error } {
+    if back.stopped { t.why = STOPPED.clone(); fail .Cancelled }
+    if back.late { t.why = if calls { "It took too long to answer, $NOBODY_KNOWS" } else { "It does not answer" }; fail .Timeout }
+    if !back.why.is_empty() { fail failed_web(mut t, back.why) }
+    let status = back.head.status
+    let host = if find_server(load_connections(home), id) is .Some(server) { host_in(server.address) } else { "It" }
+    if status == 0 { fail failed_web(mut t, if calls && !never_sent(back.code) { "The connection broke, $NOBODY_KNOWS" } else { web_fault(back.code, host) }) }
+    if status == 401 { fail failed_web(mut t, refused_login(home, id, back.head)) }
+    if status == 403 && told_in(back.head.signs, "error") == "insufficient_scope" {
+        note_login(home, id, "more", back.head)
+        fail failed_web(mut t, "It wants more rights for this. The person has to sign in again")
+    }
+    let answer = reply_in(back.body, wait)
+    if !answer.is_empty() { return answer }
+    let said = if back.head.kind.contains("json") { said_wrong(std.json.Value.parse(back.body) ?? .Null) } else { "" }
+    fail failed_web(mut t, match status {
+        n if n < 300 => if calls { "The connection broke, $NOBODY_KNOWS" } else { "It sent something that cannot be read" },
+        n if n < 400 => "It moved${if back.head.moved.is_empty() { "" } else { " to ${back.head.moved}" }}. Remove it and add the new address"
+        403 => "It says no$said"
+        404 | 405 | 406 => if path_in(server_address(home, id)).ends_with("/sse") { "This address is for an old way that Bloody does not know. Try the one that ends in /mcp" } else { "There is no MCP server at this address" }
+        429 => "It takes no more for ${if back.head.wait_s < 1 { "a while" } else if back.head.wait_s < 100 { "${back.head.wait_s} seconds" } else { "${(back.head.wait_s + 59) / 60} minutes" }}"
+        _ => if status >= 500 { if calls { "It has a problem ($status), $NOBODY_KNOWS" } else { "It has a problem ($status)" } } else { "It did not take this ($status)$said" }
+    })
+}
+
+priv fn server_address(home: Home, id: str) -> str needs { std.sys.Fs } { if find_server(load_connections(home), id) is .Some(server) { server.address.clone() } else { "" } }
+
+/// Remembers that the service wants a sign-in, and what it said about it.
+priv fn note_login(home: Home, id: str, state: str, head: WebHead) needs { std.sys.Fs } {
+    let (meta, asks) = (told_in(head.signs, "resource_metadata"), told_in(head.signs, "scope"))
+    let _ = try change_server(home, id) { mut one =>
+        one.login.state = state.clone()
+        one.login.meta = if safe_place(meta, is_here(one.address)) { meta.clone() } else { "" }
+        one.login.asks = asks.clone()
+    }
+}
+
+priv fn refused_login(home: Home, id: str, head: WebHead) -> str needs { std.sys.Fs, Vault } {
+    let .Some(server) = find_server(load_connections(home), id) else { return "This connection is gone" }
+    let before = server.login.state
+    note_login(home, id, if before.is_empty() || before == "wanted" { "wanted" } else { "again" }, head)
+    if before == "in" || before == "more" { sign_out_here(home, id, "again") }
+    if before == "in" || before == "again" || before == "more" { return SIGN_AGAIN }
+    if server.env.any({ one => std.text.ascii_lower_str(one.name) == "authorization" }) { "It does not accept this token" } else { WANTS_LOGIN }
+}
+
+pub const WANTS_LOGIN: str = "It asks you to sign in"
+
+/// Tells a service that nothing more comes. Nobody waits for what it says to that.
+priv fn leave_talk(home: Home, id: str, move state: std.sync.Mutex<WebTalk>) needs { std.sys.Fs, std.sys.Clock, Runner, Vault, Sender } {
+    let WebTalk { session, version, .. } = std.sync.Mutex.into_inner(move state)
+    if session.is_empty() { return }
+    let .Some(server) = find_server(load_connections(home), id) else { return }
+    let (url, headers) = web_address(home, server) catch { Refused { .. } => return }
+    let pass = service_pass(home, id, false, std.sys.Clock.wall().ns / 1000000) catch { LoginTrouble { .. } => return }
+    headers.push(("Mcp-Session-Id", session))
+    headers.push(("MCP-Protocol-Version", version))
+    if !pass.is_empty() { headers = [line.clone() for line in headers if std.text.ascii_lower_str(line.0) != "authorization"]; headers.push(("Authorization", "Bearer $pass")) }
+    let _ = Sender.send(WebAsk { method: "DELETE", url, headers }, "", 5)
+}
+
+// ---------- Versions without a greeting
+
+/// The same message with what every request has to say about Bloody there.
+priv fn with_meta(payload: str) -> str {
+    let value = std.json.Value.parse(payload) ?? .Null
+    let meta = std.json.Value.parse("{\"io.modelcontextprotocol/protocolVersion\":\"$MODERN\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"Bloody\",\"version\":\"1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}") ?? .Null
+    with_field(value, "params", with_field(value.get("params") ?? .Null, "_meta", meta)).encode()
+}
+
+/// An object with one more field, or with another value in it.
+priv fn with_field(value: std.json.Value, name: str, next: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if value is .Object { keys, .. } { for i in 0..keys.len() { if keys[i] != name { out.push(keys[i], value.get(keys[i]) ?? .Null) } } }
+    out.push(name, next)
+    out.finish()
+}
+
+/// The lines in front that repeat a part of the message.
+priv fn modern_lines(t: WebTalk, payload: str) -> Vec<(str, str)> {
+    let value = std.json.Value.parse(payload) ?? .Null
+    let (method, name) = (word_at(value, "method"), deep(value, "params.name").as_str() ?? "")
+    let lines: Vec<(str, str)> = [("Mcp-Method", method)]
+    if name.is_empty() { return lines }
+    lines.push(("Mcp-Name", line_value(name)))
+    for one in t.headed {
+        if one.tool != name { continue }
+        for (path, line) in one.lines {
+            let here = deep(value, "params.arguments")
+            for part in path { here = here.get(part) ?? .Null }
+            let text = if here.as_str() is .Some(words) { words.clone() } else if here.is_number() || here.is_bool() { here.encode() } else { continue }
+            lines.push(("Mcp-Param-$line", line_value(text)))
+        }
+    }
+    lines
+}
+
+/// A value the way it can stand in front of a request. Whatever could be more than plain letters goes in another writing.
+priv fn line_value(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let plain = bytes.all({ b => b >= 32 && b < 127 }) && text.trim() == text && !(text.starts_with("=?base64?") && text.ends_with("?="))
+    if plain { text.clone() } else { "=?base64?${std.enc.base64_str(bytes, .Standard)}?=" }
+}
+
+/// Remembers which values also go into the lines in front, and leaves out a tool that says it wrong.
+priv fn keep_headed(mut t: WebTalk, answer: str) -> str {
+    let value = std.json.Value.parse(answer) ?? .Null
+    let .List(items) = deep(value, "result.tools") else { return answer.clone() }
+    let left: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let tool = items[i].clone()
+        let (name, schema) = (word_at(tool, "name"), tool.get("inputSchema") ?? .Null)
+        let lines: Vec<(Vec<str>, str)> = []
+        let right = find_lines(schema, [], mut lines)
+        let names: Set<str> = Set.new()
+        for line in lines { if !names.insert(std.text.ascii_lower_str(line.1)) { right = false } }
+        if !right || lines.len() != count_lines(schema) { continue }
+        t.headed = [one.clone() for one in t.headed if one.tool != name]
+        if !lines.is_empty() { t.headed.push(HeadedTool { tool: name, lines }) }
+        left.push(tool)
+    }
+    with_field(value, "result", with_field(value.get("result") ?? .Null, "tools", .List(left.items))).encode()
+}
+
+/// False if one of them cannot be right.
+priv fn find_lines(schema: std.json.Value, path: Vec<str>, mut lines: Vec<(Vec<str>, str)>) -> bool {
+    if path.len() > 20 { return false }
+    if schema.get_view("x-mcp-header") is .Some(mark) {
+        let (name, kind) = (mark.as_str() ?? "", word_at(schema, "type"))
+        if path.is_empty() || name.is_empty() || name.len() > 100 || !std.bytes.of_str(name).all({ b => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' }) || !(kind == "string" || kind == "integer" || kind == "boolean") { return false }
+        lines.push((path.clone(), name))
+    }
+    let inner = schema.get("properties") ?? .Null
+    if inner is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let next = path.clone()
+            next.push(keys[i].clone())
+            if !find_lines(inner.get(keys[i]) ?? .Null, next, mut lines) { return false }
+        }
+    }
+    true
+}
+
+/// How many there are anywhere.
+priv fn count_lines(value: std.json.Value) -> u64 {
+    let count = 0u64
+    if value is .Object { keys, .. } { for i in 0..keys.len() { if keys[i] == "x-mcp-header" && !(value.get(keys[i]) ?? .Null).is_object() { count += 1 } else { count += count_lines(value.get(keys[i]) ?? .Null) } } }
+    if value is .List(items) { for i in 0..items.len() { count += count_lines(items[i]) } }
+    count
+}

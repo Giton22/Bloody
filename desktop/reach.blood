@@ -1,4 +1,5 @@
-/// The programs that give the bots more tools, on the page of the connections: what a person pastes, what starts, and what each bot may do with it.
+/// The programs and services that give the bots more tools, on the page of the connections: what a person pastes, what
+/// starts or where it goes, the sign-in, and what each bot may do with it.
 namespace bloody.desktop
 
 /// What was typed for a value of a program that is switched off.
@@ -20,6 +21,14 @@ pub struct ReachPage {
     /// What each connection can do is on show.
     pub known: bool = false,
     pub seen: Vec<str> = [],
+    pub farewells: Vec<bloody.FarewellView> = [],
+    /// Somebody wants to sign in at this service, and the door has not heard of it yet.
+    pub wish: Option<str> = .None,
+    /// The service whose sign-in began here, and the page for it once there is one.
+    pub signs: str = "",
+    pub page: str = "",
+    /// The service with a field for a token.
+    pub token: str = "",
 }
 
 /// How many tools a card shows before somebody asks for the rest.
@@ -27,10 +36,37 @@ priv const FIRST_TOOLS: u64 = 7
 
 pub fn paste_id() -> ui.Id { panel_id().child("settings").child("page").child("inner").child("add-server").child("area") }
 
-pub fn load_servers(mut s: State) needs { std.sys.Fs, bloody.Board } {
+pub fn load_servers(mut s: State) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
     s.reach.servers = bloody.server_views(s.home)
+    s.reach.farewells = bloody.farewell_views(s.home)
+    if !s.reach.page.is_empty() { mind_signs(mut s) }
     if !s.reach.whose.is_empty() && !s.mates.any({ mate => mate.bot.id == s.reach.whose }) { s.reach.whose = "" }
 }
+
+/// Says so once the sign-in is done, because the person comes back from their browser.
+priv fn mind_signs(mut s: State) {
+    let now = s.reached(s.reach.signs)
+    if now is .Some(one) { if one.login == "waits" { return }; if one.login == "in" { tell(mut s, "${one.name} is connected") } }
+    s.reach.signs = ""
+    s.reach.page = ""
+}
+
+/// The door has a page for the sign-in, or it could not open.
+pub fn got_login(mut s: State, go: bloody.gateway.HubGo) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
+    if go.page.is_empty() { s.reach.signs = ""; complain(mut s, go.problem); load_servers(mut s); return }
+    s.reach.signs = go.login.clone()
+    s.reach.page = go.page.clone()
+    s.wants.push(.Visit(go.page.clone()))
+    load_servers(mut s)
+}
+
+/// Enter sends the token that was just typed.
+pub fn State.token_ready(s: State) -> bool { !s.reach.token.is_empty() && !(s.typed_for(s.reach.token, TOKEN_FIELD) ?? "").trim().is_empty() }
+
+/// The token of a service lies with the other typed values, under a name that no value has.
+priv const TOKEN_FIELD: str = " token"
+
+pub fn login_token_id(server: str) -> ui.Id { panel_id().child("settings").child("page").child("inner").child("servers").child(server).child("signs").child("typed").child("token") }
 
 priv fn State.reached(s: State, id: str) -> Option<bloody.ServerView> {
     for one in s.reach.servers { if one.id == id { return .Some(one.clone()) } }
@@ -68,12 +104,26 @@ priv fn State.can_start(s: State, server: bloody.ServerView) -> bool { server.en
 
 /// The program that Enter switches on: one whose last value was just typed.
 pub fn State.just_filled(s: State) -> str {
-    for one in s.reach.typed { if s.reached(one.server) is .Some(server) { if !server.on && !one.text.trim().is_empty() && s.can_start(server) { return server.id.clone() } } }
+    for one in s.reach.typed { if one.name == TOKEN_FIELD { continue }; if s.reached(one.server) is .Some(server) { if !server.on && !one.text.trim().is_empty() && s.can_start(server) { return server.id.clone() } } }
     ""
 }
 
-pub fn change_reach(mut s: State, move what: Reach, sure: str) needs { std.sys.Fs, std.sys.Clock, bloody.Board, bloody.Vault } {
+pub fn change_reach(mut s: State, move what: Reach, sure: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, bloody.Board, bloody.Vault } {
     match what {
+        .SignIn(id) => { s.reach.token = ""; s.reach.page = ""; s.reach.signs = id.clone(); s.reach.wish = .Some(id) },
+        .Cancel(id) => { s.reach.signs = ""; s.reach.page = ""; let _ = tend(mut s, bloody.ServerOrder { what: "cancel", id }) },
+        .Token(id) => {
+            s.reach.typed = [one.clone() for one in s.reach.typed if one.name != TOKEN_FIELD]
+            s.reach.token = if s.reach.token == id { "" } else { id.clone() }
+            if !s.reach.token.is_empty() { cmds.focus(login_token_id(id)) }
+        },
+        .GiveToken => {
+            if !s.token_ready() { return }
+            let id = s.reach.token.clone()
+            if tend(mut s, bloody.ServerOrder { what: "token", id: id.clone(), text: (s.typed_for(id, TOKEN_FIELD) ?? "").trim().clone() }) { s.reach.token = ""; s.reach.typed = [one.clone() for one in s.reach.typed if one.name != TOKEN_FIELD] }
+        },
+        .Look(id) => { let _ = tend(mut s, bloody.ServerOrder { what: "look", id }) },
+        .Seen(id) => { let _ = tend(mut s, bloody.ServerOrder { what: "seen", id }) },
         .Known => s.reach.known = !s.reach.known,
         .Add => {
             if s.reach.paste.is_blank() { return }
@@ -89,7 +139,7 @@ pub fn change_reach(mut s: State, move what: Reach, sure: str) needs { std.sys.F
         },
         .On(id) => {
             for one in s.reach.typed.clone() {
-                if one.server == id && !one.text.trim().is_empty() && !tend(mut s, bloody.ServerOrder { what: "value", id: id.clone(), name: one.name.clone(), text: one.text.trim().clone() }) { return }
+                if one.server == id && one.name != TOKEN_FIELD && !one.text.trim().is_empty() && !tend(mut s, bloody.ServerOrder { what: "value", id: id.clone(), name: one.name.clone(), text: one.text.trim().clone() }) { return }
             }
             s.reach.typed = [one.clone() for one in s.reach.typed if one.server != id]
             let _ = tend(mut s, bloody.ServerOrder { what: "on", id })
@@ -168,18 +218,27 @@ priv fn head(mut v: ui.View<Msg>, name: str, note: str, bad: bool, t: Ink, room:
     let rest = room - 36.0 - 48.0
     for (label, _, _, _) in ways { rest -= v.measure_text(label, font(13.5, MEDIUM)) + 42.0 }
     if leave is .Some(_) { rest -= 88.0 }
+    // Too narrow for words beside the buttons, so these go below.
+    let below = rest < 140.0
+    if below { rest = room - 36.0 - 36.0 }
     let look = words(13.5, REGULAR, if bad { t.ink } else { t.muted })
     let lines = break_lines(note, rest) { text => words_wide(mut v, text, look.font) }.len()
-    v.row("head", ui.Box { h: .Fixed(46.0 + std.num.max(lines, 1).to_f32() * 20.0), gap: 8.0, align: .Center, pad: around(20.0, 0.0, 16.0, 0.0) }) { mut v =>
+    v.row("head", ui.Box { h: .Fixed((if below { 36.0 } else { 46.0 }) + std.num.max(lines, 1).to_f32() * 20.0), gap: 8.0, align: .Center, pad: around(20.0, 0.0, 16.0, 0.0) }) { mut v =>
         v.row("mark", ui.Box { w: .Fixed(24.0) }) { mut v => sign(mut v, "icon", mark, 18.0, t.second) }
         v.col("about", ui.Box { w: .Fixed(rest) }) { mut v =>
             line(mut v, "name", name, words(15.0, MEDIUM, t.ink), rest)
             v.text_box("note", note, .Fixed(rest), .Hug, v.style(look))
         }
+        if below { return }
         v.space()
-        if leave is .Some(msg) { plain_word(mut v, "leave", "Leave out", t, msg.clone()) }
-        for i in 0..ways.len() { small_button(mut v, "way-$i", ways[i].0, t, ways[i].1, ways[i].3.clone(), ways[i].2) }
+        draw_ways_of(mut v, t, ways, leave)
     }
+    if below { v.row("ways", ui.Box { gap: 8.0, align: .Center, pad: around(52.0, 0.0, 16.0, 14.0) }) { mut v => draw_ways_of(mut v, t, ways, leave) } }
+}
+
+priv fn draw_ways_of(mut v: ui.View<Msg>, t: Ink, ways: Vec<(str, bool, bool, Msg)>, leave: Option<Msg>) {
+    if leave is .Some(msg) { plain_word(mut v, "leave", "Leave out", t, msg.clone()) }
+    for i in 0..ways.len() { small_button(mut v, "way-$i", ways[i].0, t, ways[i].1, ways[i].3.clone(), ways[i].2) }
 }
 
 /// What starts, and what it gets. Nothing of it has run before.
@@ -195,22 +254,99 @@ priv fn draw_resting(mut v: ui.View<Msg>, s: State, server: bloody.ServerView, t
             v.text("say", "This starts on this computer", v.style(quiet))
             v.col("line", ui.Box { w: .Fixed(inner), pad: sides(14.0, 12.0), style: v.style(ui.Style { bg: .Some(paint(t.panel)), radius: 9.0, border_w: t.edge(), border: .Some(paint(t.line)), pad: sides(14.0, 12.0) }) }) { mut v => v.text_box("text", server.line, .Fixed(inner - 28.0), .Hug, v.style(words(13.0, MONO, t.ink))) }
             if !server.folder.is_empty() { line(mut v, "where", "In ${near_home(server.folder)}", quiet, inner) }
-            for one in server.env {
-                let typed = s.typed_for(server.id, one.name)
-                let (id, name) = (server.id.clone(), one.name.clone())
-                v.row("value-${one.name}", ui.Box { h: .Fixed(44.0), gap: 12.0, align: .Center }) { mut v =>
-                    v.col("name", ui.Box { w: .Fixed(200.0) }) { mut v => line(mut v, "text", one.name, words(13.0, MONO, t.ink), 200.0) }
-                    if typed is .Some(_) || !one.ready {
-                        entry(mut v, "field", if one.secret { "Paste it here" } else { "What it should be" }, typed ?? "", t, t.panel, 38.0, 14.0, one.secret) { move text => Msg.Reach(.Value { server: id.clone(), name: name.clone(), text }) }
-                    } else {
-                        line(mut v, "now", if !one.secret { one.value } else if s.windows_keeps { "Windows keeps it" } else { "Kept with your keys" }, quiet, inner - 300.0)
-                        v.space()
-                        plain_word(mut v, "change", "Change", t, .Reach(.Value { server: id.clone(), name: name.clone(), text: one.value.clone() }))
-                    }
-                }
-            }
+            for one in server.env { draw_value(mut v, s, server.id, one.name, one, t, inner) }
             // Whoever switched it on before has read this.
             if server.checked_ms == 0 { v.text_box("rights", bloody.SERVER_RIGHTS, .Fixed(inner), .Hug, v.style(words(13.5, REGULAR, t.muted))) }
+        }
+    }
+}
+
+/// What a value of it is, or a field for it.
+priv fn draw_value(mut v: ui.View<Msg>, s: State, server: str, title: str, one: bloody.EnvValue, t: Ink, inner: f32) {
+    let quiet = words(13.5, REGULAR, t.second)
+    let typed = s.typed_for(server, one.name)
+    let (id, name) = (server.clone(), one.name.clone())
+    let left = std.num.min(200.0, inner * 0.3)
+    v.row("value-${one.name}", ui.Box { h: .Fixed(44.0), gap: 12.0, align: .Center }) { mut v =>
+        v.col("name", ui.Box { w: .Fixed(left) }) { mut v => line(mut v, "text", title, if title == one.name { words(13.0, MONO, t.ink) } else { words(13.5, REGULAR, t.ink) }, left) }
+        if typed is .Some(_) || !one.ready {
+            entry(mut v, "field", if one.secret { "Paste it here" } else { "What it should be" }, typed ?? "", t, t.panel, 38.0, 14.0, one.secret) { move text => Msg.Reach(.Value { server: id.clone(), name: name.clone(), text }) }
+        } else {
+            line(mut v, "now", if !one.secret { one.value } else if s.windows_keeps { "Windows keeps it" } else { "Kept with your keys" }, quiet, inner - left - 100.0)
+            v.space()
+            plain_word(mut v, "change", "Change", t, .Reach(.Value { server: id.clone(), name: name.clone(), text: one.value.clone() }))
+        }
+    }
+}
+
+priv fn wants_sign(server: bloody.ServerView) -> bool { server.login == "wanted" || server.login == "again" || server.login == "more" }
+
+priv fn token_word(server: bloody.ServerView) -> str { if server.env.any({ one => one.name == "Authorization" }) { "Use another token" } else { "Use a token instead" } }
+
+/// What the person does in the browser right now, or a field for a token.
+priv fn draw_signs(mut v: ui.View<Msg>, s: State, server: bloody.ServerView, t: Ink, room: f32) {
+    let waits = server.login == "waits"
+    if !waits && s.reach.token != server.id { return }
+    let inner = room - 68.0
+    rule(mut v, "edge-signs", t)
+    v.col("signs", ui.Box { pad: around(52.0, 16.0, 16.0, 16.0) }) { mut v =>
+        if waits {
+            v.text_box("says", "The sign-in is open in your browser. Come back here when you are done.", .Fixed(inner), .Hug, v.style(words(14.0, REGULAR, t.second)))
+            gap(mut v, "gap", 14.0)
+            v.row("acts", ui.Box { gap: 8.0 }) { mut v =>
+                if !s.reach.page.is_empty() && s.reach.signs == server.id { small_button(mut v, "again", "Open it again", t, false, .Visit(s.reach.page.clone())) }
+                small_button(mut v, "cancel", "Cancel", t, false, .Reach(.Cancel(server.id.clone())))
+            }
+            return
+        }
+        let id = server.id.clone()
+        v.row("typed", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            entry(mut v, "token", "Paste a token", s.typed_for(server.id, TOKEN_FIELD) ?? "", t, t.panel, 40.0, 14.0, true) { move text => Msg.Reach(.Value { server: id.clone(), name: TOKEN_FIELD.clone(), text }) }
+            small_button(mut v, "connect", "Connect", t, true, .Reach(.GiveToken), s.token_ready())
+        }
+        v.row("foot", ui.Box { h: .Fixed(28.0), align: .Center, pad: around(0.0, 8.0, 0.0, 0.0) }) { mut v =>
+            v.text("where", if s.windows_keeps { "Windows keeps it on this computer" } else { "Stays on this computer" }, v.style(words(13.0, REGULAR, t.muted)))
+            v.space()
+            plain_word(mut v, "cancel", "Cancel", t, .Reach(.Token(server.id.clone())))
+        }
+    }
+}
+
+/// A service on the web that is switched off. Bloody has only asked it what it can do.
+priv fn draw_service(mut v: ui.View<Msg>, s: State, server: bloody.ServerView, t: Ink, room: f32) {
+    let inner = room - 72.0
+    let (looks, wants, waits) = (server.state == "starting", wants_sign(server), server.login == "waits" || s.reach.wish is .Some(_) && s.reach.signs == server.id)
+    // A sign-in takes the place of a token that does not count.
+    let values = [one.clone() for one in server.env if !(wants && one.name == "Authorization")]
+    let asks = server.problem == bloody.WANTS_LOGIN
+    let some = if server.tools.is_empty() { "" } else { " · ${if server.tools.len() == 1 { "1 tool" } else { "${server.tools.len()} tools" }}" }
+    v.col(server.id, ui.Box { style: v.style(card(t, 14.0, sides(0.0))) }) { mut v =>
+        let ways: Vec<(str, bool, bool, Msg)> = []
+        if !waits { ways.push((if s.sure == "server-${server.id}" { "Really?" } else { "Remove" }, false, true, Msg.Reach(.Drop(server.id.clone())))) }
+        if !waits && !looks {
+            if wants { ways.push(("Sign in", true, true, Msg.Reach(.SignIn(server.id.clone())))) }
+            else if !server.problem.is_empty() && values.is_empty() { ways.push(("Try again", true, true, Msg.Reach(.Look(server.id.clone())))) }
+            else { ways.push(("Switch on", true, s.can_start(server), Msg.Reach(.On(server.id.clone())))) }
+        }
+        let note = if waits { "Waits for you in the browser" } else if looks { "Looking at it" } else if !server.problem.is_empty() { server.problem.clone() } else { "Switched off$some" }
+        head(mut v, server.name, note, !server.problem.is_empty() && !waits && !looks && !asks, t, room, ways, .Globe)
+        rule(mut v, "edge", t)
+        v.col("runs", ui.Box { gap: 8.0, pad: around(52.0, 14.0, 18.0, if wants && !waits && s.reach.token != server.id { 8.0 } else { 18.0 }) }) { mut v =>
+            v.text("say", "This is a service on the web", v.style(words(13.5, REGULAR, t.second)))
+            v.col("line", ui.Box { w: .Fixed(inner), pad: sides(14.0, 12.0), style: v.style(ui.Style { bg: .Some(paint(t.panel)), radius: 9.0, border_w: t.edge(), border: .Some(paint(t.line)), pad: sides(14.0, 12.0) }) }) { mut v => v.text_box("text", server.line, .Fixed(inner - 28.0), .Hug, v.style(words(13.0, MONO, t.ink))) }
+            if !waits { for one in values { draw_value(mut v, s, server.id, if one.name == "Authorization" { "Token" } else { one.name }, one, t, inner) } }
+            v.text_box("rights", server.rights, .Fixed(inner), .Hug, v.style(words(13.5, REGULAR, t.second)))
+        }
+        if wants && !waits && s.reach.token != server.id { v.row("other", ui.Box { pad: around(44.0, 0.0, 12.0, 12.0) }) { mut v => plain_word(mut v, "token", token_word(server), t, .Reach(.Token(server.id.clone()))) } }
+        draw_signs(mut v, s, server, t, room)
+    }
+}
+
+/// Services that are gone here and may still let Bloody in.
+priv fn draw_farewells(mut v: ui.View<Msg>, s: State, t: Ink, room: f32) {
+    for one in s.reach.farewells {
+        v.col("gone-${one.id}", ui.Box { style: v.style(card(t, 14.0, sides(0.0))) }) { mut v =>
+            head(mut v, one.name, "It may still let Bloody in. Take that back in your account there", false, t, room, [("Done", false, true, Msg.Reach(.Seen(one.id.clone()))), ("Go to its page", false, true, Msg.Visit(one.page.clone()))], .Globe)
         }
     }
 }
@@ -249,9 +385,11 @@ priv fn draw_tool(mut v: ui.View<Msg>, s: State, server: bloody.ServerView, tool
 
 priv fn draw_running(mut v: ui.View<Msg>, s: State, server: bloody.ServerView, t: Ink, room: f32) {
     let starting = server.state == "starting" || (server.checked_ms == 0 && server.problem.is_empty())
-    let bad = !server.problem.is_empty() && !starting
+    let waits = server.login == "waits"
+    let bad = !server.problem.is_empty() && !starting && !waits
+    let again = wants_sign(server)
     let when = bloody.ago_words(s.now_ms, server.checked_ms, s.zone_ms)
-    let note = if starting { "Starting" } else if bad { if server.checked_ms > 0 { "${server.problem}. It last worked $when" } else { server.problem.clone() } } else { "${if server.tools.len() == 1 { "1 tool" } else { "${server.tools.len()} tools" }} · checked $when${server.origin()}" }
+    let note = if waits { "Waits for you in the browser" } else if starting { if server.host.is_empty() { "Starting" } else { "Looking at it" } } else if bad { if server.checked_ms > 0 { "${server.problem}. It last worked $when" } else { server.problem.clone() } } else { "${if server.tools.len() == 1 { "1 tool" } else { "${server.tools.len()} tools" }} · checked $when${server.origin()}" }
     let list = [tool.clone() for tool in server.tools if !tool.change.is_empty()]
     for tool in server.tools { if tool.change.is_empty() { list.push(tool.clone()) } }
     let open = s.reach.whole.contains(server.id) || list.len() <= FIRST_TOOLS + 1
@@ -260,8 +398,13 @@ priv fn draw_running(mut v: ui.View<Msg>, s: State, server: bloody.ServerView, t
     let mine = !s.reach.whose.is_empty()
     v.col(server.id, ui.Box { style: v.style(card(t, 14.0, sides(0.0))) }) { mut v =>
         let ways: Vec<(str, bool, bool, Msg)> = [("Switch off", false, true, Msg.Reach(.Off(server.id.clone())))]
-        if bad { ways.push(("Try again", true, true, Msg.Reach(.On(server.id.clone())))) }
-        head(mut v, server.name, note, bad, t, room, ways)
+        if bad { ways.push(if again { (if server.login == "wanted" { "Sign in" } else { "Sign in again" }, true, true, Msg.Reach(.SignIn(server.id.clone()))) } else { ("Try again", true, true, Msg.Reach(.On(server.id.clone()))) }) }
+        head(mut v, server.name, note, bad, t, room, ways, if server.host.is_empty() { .Link } else { .Globe })
+        draw_signs(mut v, s, server, t, room)
+        if bad && again && s.reach.token != server.id {
+            rule(mut v, "edge-token", t)
+            v.row("other", ui.Box { h: .Fixed(44.0), align: .Center, pad: around(44.0, 0.0, 12.0, 0.0) }) { mut v => plain_word(mut v, "token", token_word(server), t, .Reach(.Token(server.id.clone()))) }
+        }
         for i in 0..count { rule(mut v, "edge-$i", t); draw_tool(mut v, s, server, list[i], t, room) }
         if list.is_empty() || (open && looks.is_empty() && !mine) { return }
         rule(mut v, "edge-foot", t)
@@ -319,16 +462,16 @@ pub fn draw_servers(mut v: ui.View<Msg>, s: State, t: Ink, room: f32) {
             v.spacer("edge", .Fixed(8.0), .Fixed(1.0))
         }
     }
-    v.col("servers", ui.Box { gap: 12.0 }) { mut v => for one in s.reach.servers { if !one.fits(s.reach.whose) { continue }; if one.on { draw_running(mut v, s, one, t, room) } else { draw_resting(mut v, s, one, t, room) } } }
-    if !s.reach.servers.is_empty() { gap(mut v, "gap-add", 12.0) }
+    v.col("servers", ui.Box { gap: 12.0 }) { mut v => for one in s.reach.servers { if !one.fits(s.reach.whose) { continue }; if one.on { draw_running(mut v, s, one, t, room) } else if one.host.is_empty() { draw_resting(mut v, s, one, t, room) } else { draw_service(mut v, s, one, t, room) } }; draw_farewells(mut v, s, t, room) }
+    if !s.reach.servers.is_empty() || !s.reach.farewells.is_empty() { gap(mut v, "gap-add", 12.0) }
     v.row("add-server", ui.Box { gap: 14.0, align: .Start, style: v.style(card(t, 14.0, around(20.0, 0.0, 16.0, 0.0))) }) { mut v =>
         v.col("mark", ui.Box { w: .Fixed(18.0), pad: around(0.0, 20.0, 0.0, 0.0) }) { mut v => sign(mut v, "icon", .Plus, 18.0, t.muted) }
-        v.col("typed", ui.Box { w: .Fixed(room - 38.0 - 32.0 - 28.0 - 54.0) }) { mut v => draw_area(mut v, "area", s.reach.paste, .Paste, if room < 520.0 { "Paste a command or a config" } else { "Paste a command or a config, such as npx some-mcp-server" }, t, 14.5, room - 38.0 - 32.0 - 28.0 - 54.0, 1, 10, s.now_ms) }
+        v.col("typed", ui.Box { w: .Fixed(room - 38.0 - 32.0 - 28.0 - 54.0) }) { mut v => draw_area(mut v, "area", s.reach.paste, .Paste, if room < 520.0 { "Paste an address or a command" } else { "Paste an address, a command or a config" }, t, 14.5, room - 38.0 - 32.0 - 28.0 - 54.0, 1, 10, s.now_ms) }
         v.space()
         v.col("send", ui.Box { w: .Hug, pad: around(0.0, 12.0, 0.0, 0.0) }) { mut v => small_button(mut v, "add", "Add", t, true, .Reach(.Add), !s.reach.paste.is_blank()) }
     }
     v.row("servers-note", ui.Box { pad: around(0.0, 10.0, 0.0, 0.0) }) { mut v =>
-        if s.reach.problem.is_empty() { v.text_box("text", "Any MCP server that runs on this computer. It stays off until you have seen what it starts", .Fixed(room), .Hug, v.style(words(13.0, REGULAR, t.muted))) }
+        if s.reach.problem.is_empty() { v.text_box("text", "Any MCP server on the web or on this computer. It stays off until you have seen what it is", .Fixed(room), .Hug, v.style(words(13.0, REGULAR, t.muted))) }
         else { v.text_box("problem", "${s.reach.problem}.", .Fixed(room), .Hug, v.style(words(13.5, MEDIUM, t.del))) }
     }
 }

@@ -1,0 +1,511 @@
+/// The sign-in at a service on the web whose tools the bots get, the way the protocol asks for it (OAuth 2.1). The person
+/// signs in with their own browser, so Bloody never sees a password. What comes back counts only if it belongs to the one
+/// start, names the service that was asked, and is meant for the address that the person added. Nothing here follows a
+/// redirect, so what gives access goes to one place only.
+namespace bloody
+
+/// How Bloody is known at a service. The passes themselves lie with the other keys.
+@derive(std.Json, Eq)
+pub struct Login {
+    /// "" if nobody asked for a sign-in, "wanted", "in", "again" if the old one does not count any more, or "more" if it
+    /// does not reach far enough.
+    pub state: str = "",
+    /// Who keeps the accounts, exactly as it calls itself.
+    pub issuer: str = "",
+    /// What Bloody is called there, and the address of Bloody that this name belongs to.
+    pub client: str = "",
+    pub back: str = "",
+    /// How it shows who it is: "none", "post" or "basic".
+    pub how: str = "none",
+    pub sign_at: str = "",
+    pub token_at: str = "",
+    pub revoke_at: str = "",
+    /// It says its name in every answer.
+    pub tells: bool = false,
+    /// What the pass is for, and what it may be used for.
+    pub resource: str = "",
+    pub scopes: str = "",
+    /// When the pass runs out, or 0 if nobody said.
+    pub until_ms: i64 = 0,
+    /// What the service said when it refused: where to read more, and what it wants.
+    pub meta: str = "",
+    pub asks: str = "",
+}
+
+/// A sign-in that goes on in the browser right now.
+@derive(std.Json, Eq)
+pub struct LoginStart { pub state: str = "", pub until_ms: i64 = 0, pub back: str = "", pub went: bool = false, pub login: Login = Login {} }
+
+/// A service that is gone from the list, while Bloody still has to give its pass back there. Once that did not work, it
+/// only waits for the person to see it.
+@derive(std.Json, Eq)
+pub struct Farewell { pub id: str = "", pub name: str = "", pub login: Login = Login {}, pub left: bool = false }
+
+/// Why a sign-in did not work. `out` means that the person has to sign in again.
+priv struct LoginTrouble { why: str, out: bool = false }
+
+priv const SIGN_MS: i64 = 900000
+priv const ACCESS: str = "access"
+priv const REFRESH: str = "refresh"
+priv const SECRET: str = "secret"
+priv const VERIFIER: str = "verifier"
+
+// ---------- One request
+
+priv struct WebAsk { method: str = "GET", url: str, headers: Vec<(str, str)> = [], body: str = "" }
+
+/// The lines in front of an answer.
+@derive(Eq)
+priv struct WebHead { status: u64 = 0, kind: str = "", session: str = "", moved: str = "", wait_s: i64 = 0, signs: str = "" }
+
+priv struct WebReply { head: WebHead, body: str }
+
+/// What every request to a service has in common. An address without https is only for this computer.
+priv fn web_command(here: bool, seconds: u64) -> std.sys.Command {
+    let cmd = std.sys.command("curl")
+    cmd.args = [
+        "-q", "--silent", "--globoff", "--no-buffer", "--suppress-connect-headers", "--include", "--proto", if here { "=http,https" } else { "=https" }, "--connect-timeout", "10"
+        "--max-time", "$seconds", "--user-agent", "Mozilla/5.0 (compatible; reader)", "--config", "-"
+    ]
+    cmd
+}
+
+/// The rest of it goes through standard input, where no other program sees it.
+priv fn web_config(ask: WebAsk) -> str {
+    let out = "${quoted_line("url", ask.url)}${quoted_line("request", ask.method)}"
+    for (name, value) in ask.headers { out.push(quoted_line("header", "$name: $value")) }
+    if !ask.body.is_empty() { out.push(quoted_line("data-raw", ask.body)) }
+    out
+}
+
+/// Where the lines in front of an answer end, and how many of the next letters only divide.
+priv fn head_end(bytes: [u8]) -> Option<(u64, u64)> {
+    for i in 1..bytes.len() {
+        if bytes[i] != '\n' { continue }
+        if bytes[i - 1] == '\n' { return .Some((i, 1)) }
+        if i > 2 && bytes[i - 1] == '\r' && bytes[i - 2] == '\n' { return .Some((i - 1, 2)) }
+    }
+    .None
+}
+
+priv fn read_web_head(text: str) -> WebHead {
+    let lines = text.replace("\r", "").split("\n")
+    let first = lines[0].split(" ")
+    let head = WebHead { status: if first.len() > 1 { std.num.parse_u64(first[1]) ?? 0 } else { 0 } }
+    for line in lines {
+        let at = line.find(":") catch { NotFound { .. } => continue }
+        let value = line[at + 1..line.len()].clone().trim().clone()
+        match std.text.ascii_lower_str(line[0..at].clone()) {
+            "content-type" => head.kind = std.text.ascii_lower_str(value),
+            "mcp-session-id" => if is_pass(value) { head.session = value.clone() },
+            "location" => head.moved = one_line(plain(value), 300),
+            "retry-after" => head.wait_s = std.num.parse_i64(value) ?? 0,
+            "www-authenticate" => head.signs = if head.signs.is_empty() { value.clone() } else { "${head.signs}, $value" },
+            _ => {},
+        }
+    }
+    head
+}
+
+/// Whether this can stand in a header as it is.
+priv fn is_pass(text: str) -> bool { !text.is_empty() && text.len() <= 20000 && std.bytes.of_str(text).all({ b => b > 32 && b < 127 }) }
+
+/// The answer behind the lines in front of it. What a server says before it is ready does not count.
+priv fn read_web_reply(text: str) -> Option<WebReply> {
+    let rest = text.clone()
+    while rest.starts_with("HTTP/") {
+        let .Some((end, gap)) = head_end(std.bytes.of_str(rest).view_of()) else { return .Some(WebReply { head: read_web_head(rest), body: "" }) }
+        let head = read_web_head(rest[0..end].clone())
+        rest = rest[end + gap..rest.len()].clone()
+        if head.status >= 200 { return .Some(WebReply { head, body: rest }) }
+    }
+    .None
+}
+
+/// Why nothing came back, by what curl says about it.
+priv fn web_fault(code: Option<u8>, host: str) -> str {
+    match code ?? 0 {
+        6 => "$host cannot be found. This computer may be offline",
+        7 => "$host does not answer",
+        28 => "$host takes too long to answer",
+        35 | 51 | 58 | 60 => "The certificate of $host is not valid",
+        63 => "$host sent more than Bloody takes at once",
+        _ => "The connection to $host broke",
+    }
+}
+
+/// Whether nothing of a request can have reached the other side.
+priv fn never_sent(code: Option<u8>) -> bool { let n = code ?? 0; n == 5 || n == 6 || n == 7 || n == 35 || n == 51 || n == 58 || n == 60 }
+
+priv fn ask_web(ask: WebAsk) -> WebReply needs { Runner } fails { LoginTrouble } {
+    if !safe_place(ask.url, is_here(ask.url)) { fail LoginTrouble { why: "This is no safe address: ${one_line(plain(ask.url), 100)}" } }
+    let host = host_in(ask.url)
+    let command = web_command(is_here(ask.url), 25)
+    for arg in ["--max-filesize", "2000000"] { command.args.push(arg.clone()) }
+    let ran = Runner.run(command, web_config(ask)) catch { std.sys.IoError { .. } => fail LoginTrouble { why: "curl did not start" } }
+    if ran.stopped { fail LoginTrouble { why: STOPPED } }
+    read_web_reply(std.text.from_utf8_lossy(ran.stdout.view_of())) ?? fail LoginTrouble { why: web_fault(ran.code, host) }
+}
+
+// ---------- Addresses
+
+/// Whether an address is on this computer. Only there it can do without https.
+priv fn is_here(address: str) -> bool { near_of(address) is .Here }
+
+/// Whether a request may go there. `here` lets an address on this computer do without https.
+priv fn safe_place(address: str, here: bool) -> bool {
+    if address.len() > 2000 || !(address.starts_with("https://") || here && address.starts_with("http://") && is_here(address)) { return false }
+    if !std.bytes.of_str(address).all({ b => b > 32 && b < 127 && b != '\\' && b != '"' && b != '<' && b != '>' }) || host_in(address).contains("@") { return false }
+    (try http.parse_url(address)) is .Ok(_)
+}
+
+/// "https://mcp.example.com" of a longer address.
+priv fn origin_of(address: str) -> str {
+    let at = address.find("://") catch { NotFound { .. } => return "" }
+    let rest = address[at + 3..address.len()].clone()
+    let end = rest.len()
+    for i in 0..rest.len() { let b = rest.byte(i); if b == '/' || b == '?' || b == '#' { end = i; break } }
+    std.text.ascii_lower_str(address[0..at + 3 + end].clone())
+}
+
+/// "/mcp" of "https://mcp.example.com/mcp?x=1", or "" if there is nothing.
+priv fn path_in(address: str) -> str {
+    let rest = address[origin_of(address).len()..address.len()].clone()
+    let end = rest.len()
+    for i in 0..rest.len() { let b = rest.byte(i); if b == '?' || b == '#' { end = i; break } }
+    let way = rest[0..end].clone()
+    if way == "/" { "" } else { way }
+}
+
+/// Whether what a pass is for covers the address that the person added: the same place, or one above it.
+priv fn fits_resource(resource: str, address: str) -> bool {
+    if origin_of(resource).is_empty() || origin_of(resource) != origin_of(address) { return false }
+    let (above, here) = (trim_slash(path_in(resource)), trim_slash(path_in(address)))
+    above.is_empty() || above == here || here.starts_with("$above/")
+}
+
+/// Where a service says who keeps its accounts, in the order in which to look.
+priv fn meta_places(address: str, told: str) -> Vec<str> {
+    if !told.is_empty() { return [told.clone()] }
+    let (origin, way) = (origin_of(address), path_in(address))
+    let last = "$origin/.well-known/oauth-protected-resource"
+    if way.is_empty() { [last] } else { ["$last$way", last] }
+}
+
+/// Where the one who keeps the accounts describes itself.
+priv fn issuer_places(issuer: str) -> Vec<str> {
+    let (origin, way) = (origin_of(issuer), trim_slash(path_in(issuer)))
+    if way.is_empty() { ["$origin/.well-known/oauth-authorization-server", "$origin/.well-known/openid-configuration"] }
+    else { ["$origin/.well-known/oauth-authorization-server$way", "$origin/.well-known/openid-configuration$way", "$origin$way/.well-known/openid-configuration"] }
+}
+
+/// One value out of what a service says when it refuses, such as `Bearer scope="read write"`.
+priv fn told_in(signs: str, name: str) -> str {
+    let i = 0u64
+    while i < signs.len() {
+        // A name, then "=", then a word or something in quotation marks.
+        let start = i
+        while i < signs.len() && signs.byte(i) != '=' && signs.byte(i) != ' ' && signs.byte(i) != ',' { i += 1 }
+        let word = std.text.ascii_lower_str(signs[start..i].clone())
+        if i >= signs.len() { return "" }
+        if signs.byte(i) != '=' { i += 1; continue }
+        i += 1
+        let value: Vec<u8> = []
+        if i < signs.len() && signs.byte(i) == '"' {
+            i += 1
+            while i < signs.len() && signs.byte(i) != '"' { if signs.byte(i) == '\\' && i + 1 < signs.len() { i += 1 }; value.push(signs.byte(i)); i += 1 }
+            i += 1
+        } else { while i < signs.len() && signs.byte(i) != ',' && signs.byte(i) != ' ' { value.push(signs.byte(i)); i += 1 } }
+        if word == name { return one_line(plain(std.text.from_utf8_lossy(value.view_of())), 2000) }
+    }
+    ""
+}
+
+/// Both lists of rights as one, without repeating any.
+priv fn joined_scopes(one: str, other: str) -> str {
+    let out: Vec<str> = []
+    for list in [one.clone(), other.clone()] { for word in list.split(" ") { if !word.is_empty() && !out.contains(word) { out.push(word.clone()) } } }
+    std.text.join(out, " ")
+}
+
+// ---------- The start
+
+/// Begins a sign-in and returns the word that the answer has to bring back. `back` is where the browser of the person ends
+/// up, and it is an address of Bloody.
+pub fn begin_login(home: Home, id: str, back: str, now_ms: i64) -> str needs { std.sys.Fs, std.sys.Random } fails { Refused, std.sys.IoError } {
+    let .Some(server) = find_server(load_connections(home), id) else { fail Refused { why: "This connection is gone" } }
+    if server.address.is_empty() { fail Refused { why: "Nobody signs in to a program" } }
+    let state = "$id.${std.text.to_hex(std.sys.Random.bytes(24) catch { _ => fail Refused { why: "Could not make a secret" } })}"
+    // A start that went out and never came back may have failed because the service forgot Bloody.
+    let known = if server.start.went { "" } else { server.login.client.clone() }
+    let _ = change_server(home, id) { mut one => { one.start = LoginStart { state: state.clone(), until_ms: now_ms + SIGN_MS, back: back.clone() }; one.login.client = known.clone(); one.problem = "" } }?
+    state
+}
+
+/// The address to which the last sign-in at this service came back. The service knows Bloody by it.
+pub fn known_back(home: Home, id: str) -> str needs { std.sys.Fs } { if find_server(load_connections(home), id) is .Some(server) { server.login.back.clone() } else { "" } }
+
+/// The connection that this word belongs to, as long as it counts.
+priv fn login_with(home: Home, state: str, now_ms: i64) -> Option<Server> needs { std.sys.Fs } {
+    for server in load_connections(home).servers {
+        if server.start.state.len() > 40 && now_ms < server.start.until_ms && std.crypto.ct_eq(std.bytes.of_str(server.start.state), std.bytes.of_str(state)) { return .Some(server.clone()) }
+    }
+    .None
+}
+
+/// Whether somebody still signs in with this word.
+pub fn login_begun(home: Home, state: str, now_ms: i64) -> bool needs { std.sys.Fs } { login_with(home, state, now_ms).is_some() }
+
+priv const TOO_OLD: str = "This page is too old. Begin again in Bloody"
+
+/// Asks the service how a sign-in works there, and returns the page of the service where the person does it.
+priv fn login_page(home: Home, state: str, now_ms: i64) -> str needs { std.sys.Fs, std.sys.Random, Runner, Vault } fails { Refused, std.sys.IoError } {
+    let .Some(server) = login_with(home, state, now_ms) else { fail Refused { why: TOO_OLD } }
+    let (login, secret) = find_login(home, server) catch { LoginTrouble { why, .. } => { let _ = change_server(home, server.id) { mut one => one.start = LoginStart {} }?; keep_problem(home, server.id, why); fail Refused { why } } }
+    let verifier = web_base64(std.sys.Random.bytes(48) catch { _ => fail Refused { why: "Could not make a secret" } })
+    put_key(home, server_key(server.id, VERIFIER), verifier)?
+    if !secret.is_empty() { put_key(home, server_key(server.id, SECRET), secret)? }
+    let _ = change_server(home, server.id) { mut one => { one.start.went = true; one.start.login = login.clone() } }?
+    let asks: Vec<(str, str)> = [
+        ("response_type", "code"), ("client_id", login.client.clone()), ("redirect_uri", login.back.clone()), ("code_challenge", web_base64(std.crypto.sha256(std.bytes.of_str(verifier))))
+        ("code_challenge_method", "S256"), ("state", state.clone()), ("resource", login.resource.clone())
+    ]
+    if !login.scopes.is_empty() { asks.push(("scope", login.scopes.clone())) }
+    // Whoever hands out a pass that can be renewed may want to ask the person each time.
+    if login.scopes.split(" ").contains("offline_access") { asks.push(("prompt", "consent")) }
+    "${login.sign_at}${if login.sign_at.contains("?") { "&" } else { "?" }}${form_text(asks)}"
+}
+
+pub fn open_login(home: Home, state: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Vault } fails { Refused, std.sys.IoError } {
+    provide { NoFront } { provide { Runner.Real("") } { login_page(home, state, std.sys.Clock.wall().ns / 1000000)? } }
+}
+
+priv fn form_text(fields: Vec<(str, str)>) -> str { std.text.join(["$name=${escaped(value)}" for (name, value) in fields], "&") }
+
+/// One JSON object from an address, or nothing if there is none.
+priv fn web_object(url: str) -> Option<std.json.Value> needs { Runner } fails { LoginTrouble } {
+    let reply = ask_web(WebAsk { url: url.clone(), headers: [("Accept", "application/json")] })?
+    if reply.head.status != 200 { return .None }
+    let value = std.json.Value.parse(reply.body) catch { std.json.Bad { .. } => return .None }
+    if value.is_object() { .Some(value) } else { .None }
+}
+
+priv fn texts_in(value: std.json.Value, name: str) -> Vec<str> { if (value.get(name) ?? .Null) is .List(items) { [items[i].as_str() ?? "" for i in 0..items.len()] } else { [] } }
+
+/// Finds out who keeps the accounts, checks that everything fits together, and gets a name for Bloody there. The second
+/// value is a secret that belongs to this name, or "".
+priv fn find_login(home: Home, server: Server) -> (Login, str) needs { std.sys.Fs, Runner, Vault } fails { LoginTrouble } {
+    let (name, here) = (server.name.clone(), is_here(server.address))
+    let address = "${origin_of(server.address)}${path_in(server.address)}"
+    let next = Login { back: server.start.back.clone(), resource: address, meta: server.login.meta.clone(), asks: server.login.asks.clone(), state: server.login.state.clone() }
+    let (issuer, offers) = ("", "")
+    for place in meta_places(server.address, next.meta) {
+        if !safe_place(place, here) { continue }
+        let .Some(meta) = web_object(place)? else { continue }
+        let about = (meta.get("resource") ?? .Null).as_str() ?? ""
+        if !fits_resource(about, server.address) { fail LoginTrouble { why: "$name says that its sign-in is for another address (${one_line(plain(about), 100)}), so nothing was sent" } }
+        next.resource = about
+        let keepers = texts_in(meta, "authorization_servers")
+        if !keepers.is_empty() { issuer = keepers[0].clone() }
+        offers = std.text.join(texts_in(meta, "scopes_supported"), " ")
+        break
+    }
+    // Older services keep the accounts themselves and do not say so.
+    if issuer.is_empty() { issuer = origin_of(server.address) }
+    if !safe_place(issuer, here) { fail LoginTrouble { why: "$name names no safe address for its sign-in" } }
+    let found: Option<std.json.Value> = .None
+    for place in issuer_places(issuer) { if web_object(place)? is .Some(meta) { found = .Some(meta.clone()); break } }
+    let .Some(keeper) = found else { fail LoginTrouble { why: "$name does not say how to sign in. Use a token instead" } }
+    if ((keeper.get("issuer") ?? .Null).as_str() ?? "") != issuer { fail LoginTrouble { why: "${host_in(issuer)} calls itself something else, so nothing was sent" } }
+    if !texts_in(keeper, "code_challenge_methods_supported").contains("S256") { fail LoginTrouble { why: "${host_in(issuer)} does not protect its sign-in the way it has to (PKCE), so nothing was sent" } }
+    next.issuer = issuer.clone()
+    next.sign_at = (keeper.get("authorization_endpoint") ?? .Null).as_str() ?? ""
+    next.token_at = (keeper.get("token_endpoint") ?? .Null).as_str() ?? ""
+    next.revoke_at = (keeper.get("revocation_endpoint") ?? .Null).as_str() ?? ""
+    next.tells = is_true(keeper, "authorization_response_iss_parameter_supported")
+    if !safe_place(next.sign_at, here) || !safe_place(next.token_at, here) { fail LoginTrouble { why: "${host_in(issuer)} names no safe address for its sign-in" } }
+    if !safe_place(next.revoke_at, here) { next.revoke_at = "" }
+    // What the service wanted counts more than what it offers. What the person gave before stays.
+    next.scopes = joined_scopes(server.login.scopes, if next.asks.is_empty() { if server.login.scopes.is_empty() { offers } else { "" } } else { next.asks })
+    if texts_in(keeper, "scopes_supported").contains("offline_access") { next.scopes = joined_scopes(next.scopes, "offline_access") }
+    if server.login.issuer == issuer && server.login.back == next.back && !server.login.client.is_empty() { return (Login { client: server.login.client.clone(), how: server.login.how.clone(), ..next }, "") }
+    get_name(next, keeper, here)?
+}
+
+/// Tells the one who keeps the accounts who Bloody is.
+priv fn get_name(login: Login, keeper: std.json.Value, here: bool) -> (Login, str) needs { Runner } fails { LoginTrouble } {
+    let (host, door) = (host_in(login.issuer), (keeper.get("registration_endpoint") ?? .Null).as_str() ?? "")
+    if !safe_place(door, here) { fail LoginTrouble { why: "$host lets in only programs that it knows. Use a token instead" } }
+    let ways = texts_in(keeper, "token_endpoint_auth_methods_supported")
+    let how = if ways.is_empty() || ways.contains("none") { "none" } else if ways.contains("client_secret_post") { "client_secret_post" } else { "client_secret_basic" }
+    let form = std.json.object()
+    form.push("client_name", text_value("Bloody"))
+    let (backs, grants, kinds): (Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>) = ([text_value(login.back)], [text_value("authorization_code"), text_value("refresh_token")], [text_value("code")])
+    form.push("redirect_uris", .List(backs.items))
+    form.push("grant_types", .List(grants.items))
+    form.push("response_types", .List(kinds.items))
+    form.push("token_endpoint_auth_method", text_value(how))
+    form.push("application_type", text_value(if is_here(login.back) { "native" } else { "web" }))
+    if !login.scopes.is_empty() { form.push("scope", text_value(login.scopes)) }
+    let reply = ask_web(WebAsk { method: "POST", url: door, headers: [("Accept", "application/json"), ("Content-Type", "application/json")], body: form.finish().encode() })?
+    let made = std.json.Value.parse(reply.body) ?? .Null
+    let client = (made.get("client_id") ?? .Null).as_str() ?? ""
+    if reply.head.status < 200 || reply.head.status > 299 || !is_pass(client) { fail LoginTrouble { why: "$host did not let Bloody introduce itself${said_wrong(made)}" } }
+    let secret = (made.get("client_secret") ?? .Null).as_str() ?? ""
+    let agreed = (made.get("token_endpoint_auth_method") ?? .Null).as_str() ?? how
+    (Login { client, how: if secret.is_empty() || agreed == "none" { "none" } else if agreed == "client_secret_basic" { "basic" } else { "post" }, ..login.clone() }, if is_pass(secret) { secret } else { "" })
+}
+
+/// What a service says about its own error, as the end of a sentence.
+priv fn said_wrong(value: std.json.Value) -> str {
+    let words = one_line(word_at(value, "error_description"), 160)
+    if words.is_empty() { words = one_line(word_at(value, "error"), 60).replace("_", " ") }
+    if words.is_empty() { "" } else { ": ${without_stop(words)}" }
+}
+
+// ---------- The end
+
+/// One value from behind the "?" of an address, or nothing if it is not there or there twice.
+priv fn asked_in(query: str, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for part in query.split("&") {
+        if !part.starts_with("$name=") { continue }
+        if found.is_some() { return .None }
+        let value = ""
+        std.enc.push_percent_decode_form_lossy(mut value, part[name.len() + 1..part.len()])
+        found = .Some(value)
+    }
+    found
+}
+
+/// Takes what the browser brought back and gets the passes for it. `answer` is an address or what stands behind its "?".
+/// The start counts once, whatever comes of it. Returns the connection.
+priv fn finish_login(home: Home, answer: str, now_ms: i64) -> Server needs { std.sys.Fs, Runner, Vault } fails { Refused, std.sys.IoError } {
+    let query = answer.trim().clone()
+    if (try query.find("?")) is .Ok(at) { query = query[at + 1..query.len()].clone() }
+    if (try query.find("#")) is .Ok(at) { query = query[0..at].clone() }
+    let .Some(server) = login_with(home, asked_in(query, "state") ?? "", now_ms) else { fail Refused { why: TOO_OLD } }
+    let login = server.start.login.clone()
+    let verifier = get_key(home, server_key(server.id, VERIFIER))?
+    let _ = drop_key(home, server_key(server.id, VERIFIER))?
+    let _ = change_server(home, server.id) { mut one => one.start = LoginStart {} }?
+    let why = try {
+        let from = asked_in(query, "iss") ?? ""
+        // Before anything else in it counts, not even an error.
+        if !server.start.went || verifier.is_empty() || (from.is_empty() && login.tells) || (!from.is_empty() && from != login.issuer) { fail LoginTrouble { why: "This answer did not come from ${host_in(login.issuer)}, so nothing was saved" } }
+        let wrong = asked_in(query, "error") ?? ""
+        if wrong == "access_denied" { fail LoginTrouble { why: "You did not let Bloody in there" } }
+        if !wrong.is_empty() { fail LoginTrouble { why: "${host_in(login.issuer)} says no: ${one_line(plain(without_stop(asked_in(query, "error_description") ?? wrong.replace("_", " "))), 200)}" } }
+        let code = asked_in(query, "code") ?? ""
+        if code.is_empty() { fail LoginTrouble { why: "${host_in(login.issuer)} did not send what is needed. Begin again" } }
+        let made = ask_pass(home, server.id, login, [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", login.back.clone()), ("code_verifier", verifier), ("resource", login.resource.clone())])?
+        let _ = drop_key(home, server_key(server.id, REFRESH))?
+        keep_passes(home, server.id, login, made, now_ms)?
+        ""
+    } catch { LoginTrouble { why, .. } => why, std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
+    if !why.is_empty() { keep_problem(home, server.id, why); fail Refused { why } }
+    let _ = change_server(home, server.id) { mut one => { one.on = true; one.problem = ""; one.env = [value.clone() for value in one.env if value.name != "Authorization"] } }?
+    let _ = drop_key(home, server_key(server.id, "Authorization"))?
+    find_server(load_connections(home), server.id) ?? server
+}
+
+/// Ends a sign-in with what the browser brought back, and looks at the tools at once.
+pub fn end_login(home: Home, answer: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Board, Vault } fails { Refused, std.sys.IoError } {
+    let server = try { provide { NoFront } { provide { Runner.Real("") } { finish_login(home, answer, std.sys.Clock.wall().ns / 1000000)? } } } catch {
+        Refused { why } => { Board.touch(); fail Refused { why } }
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+    look_at_server(server.id)
+    Board.touch()
+    server.name.clone()
+}
+
+/// Asks for a pass. The client says who it is in the way that was agreed.
+priv fn ask_pass(home: Home, id: str, login: Login, move fields: Vec<(str, str)>) -> std.json.Value needs { std.sys.Fs, Runner, Vault } fails { LoginTrouble } {
+    let headers: Vec<(str, str)> = [("Accept", "application/json"), ("Content-Type", "application/x-www-form-urlencoded")]
+    who_asks(home, id, login, mut fields, mut headers)
+    let reply = ask_web(WebAsk { method: "POST", url: login.token_at.clone(), headers, body: form_text(fields) })?
+    let made = std.json.Value.parse(reply.body) ?? .Null
+    let host = host_in(login.issuer)
+    if reply.head.status >= 200 && reply.head.status < 300 && made.is_object() {
+        if !is_pass((made.get("access_token") ?? .Null).as_str() ?? "") || std.text.ascii_lower_str((made.get("token_type") ?? .Null).as_str() ?? "bearer") != "bearer" { fail LoginTrouble { why: "$host sent something that cannot be read", out: true } }
+        return made
+    }
+    if reply.head.status >= 500 || reply.head.status == 429 { fail LoginTrouble { why: "$host has a problem (${reply.head.status})" } }
+    fail LoginTrouble { why: "$host did not accept the sign-in${said_wrong(made)}", out: true }
+}
+
+priv fn who_asks(home: Home, id: str, login: Login, mut fields: Vec<(str, str)>, mut headers: Vec<(str, str)>) needs { std.sys.Fs, Vault } {
+    let secret = if login.how == "none" { "" } else { get_key(home, server_key(id, SECRET)) ?? "" }
+    if login.how == "basic" { headers.push(("Authorization", "Basic ${std.enc.base64_str(std.bytes.of_str("${escaped(login.client)}:${escaped(secret)}"), .Standard)}")); return }
+    fields.push(("client_id", login.client.clone()))
+    if login.how == "post" { fields.push(("client_secret", secret)) }
+}
+
+/// Keeps new passes. A service that sends no new one for later means that the old one still counts.
+priv fn keep_passes(home: Home, id: str, login: Login, made: std.json.Value, now_ms: i64) needs { std.sys.Fs, Vault } fails { std.sys.IoError } {
+    let refresh = (made.get("refresh_token") ?? .Null).as_str() ?? ""
+    // The new one for later comes first, because the old one may be worth nothing already.
+    if is_pass(refresh) { put_key(home, server_key(id, REFRESH), refresh)? }
+    put_key(home, server_key(id, ACCESS), (made.get("access_token") ?? .Null).as_str() ?? "")?
+    let lasts = std.num.min(count_at(made, "expires_in"), 31536000).to_i64()
+    let scopes = word_at(made, "scope")
+    let _ = change_server(home, id) { mut one => one.login = Login { state: "in", until_ms: if lasts > 0 { now_ms + lasts * 1000 } else { 0 }, scopes: if scopes.is_empty() { login.scopes.clone() } else { scopes.clone() }, asks: "", ..login.clone() } }?
+}
+
+/// The pass for the next request, or "" if this service wants none. One that runs out within a minute is renewed first,
+/// and with `force` also one that should still count.
+priv fn service_pass(home: Home, id: str, force: bool, now_ms: i64) -> str needs { std.sys.Fs, Runner, Vault } fails { LoginTrouble } {
+    let .Some(server) = find_server(load_connections(home), id) else { fail LoginTrouble { why: "This connection is gone" } }
+    // One that does not reach far enough still counts for the rest.
+    if server.login.state != "in" && server.login.state != "more" { return "" }
+    let access = get_key(home, server_key(id, ACCESS)) ?? ""
+    let old = server.login.until_ms > 0 && now_ms > server.login.until_ms - 60000
+    if !force && !old && !access.is_empty() { return access }
+    let refresh = get_key(home, server_key(id, REFRESH)) ?? ""
+    // Without one for later, the old one may still be good for its last minute.
+    if refresh.is_empty() { if !force && !access.is_empty() && now_ms < server.login.until_ms { return access }; sign_out_here(home, id, "again"); fail LoginTrouble { why: SIGN_AGAIN, out: true } }
+    let made = ask_pass(home, id, server.login, [("grant_type", "refresh_token"), ("refresh_token", refresh), ("resource", server.login.resource.clone())]) catch {
+        LoginTrouble { why, out } => { if out { sign_out_here(home, id, "again"); why = SIGN_AGAIN }; fail LoginTrouble { why, out } }
+    }
+    keep_passes(home, id, server.login, made, now_ms) catch { std.sys.IoError { path, .. } => fail LoginTrouble { why: "Could not write $path" } }
+    if server.login.state == "more" { let _ = try change_server(home, id) { mut one => { one.login.state = "more"; one.login.asks = server.login.asks.clone() } } }
+    (made.get("access_token") ?? .Null).as_str() ?? ""
+}
+
+priv const SIGN_AGAIN: str = "The sign-in does not count any more"
+
+/// Forgets the passes, and remembers what the person has to do.
+priv fn sign_out_here(home: Home, id: str, state: str) needs { std.sys.Fs, Vault } {
+    let _ = try change_server(home, id) { mut one => { one.login.state = state.clone(); one.login.until_ms = 0; one.problem = SIGN_AGAIN.clone() } }
+    for name in [ACCESS, REFRESH] { let _ = try drop_key(home, server_key(id, name)) }
+}
+
+// ---------- Good-bye
+
+/// Gives the pass back after the connection is gone from the list. Its keys are gone afterwards in any case.
+priv fn say_farewell(home: Home, id: str) needs { std.sys.Fs, Runner, Vault } {
+    let given = false
+    for one in load_connections(home).farewells {
+        if one.id != id || one.left { continue }
+        let pass = get_key(home, server_key(id, REFRESH)) ?? ""
+        let kind = "refresh_token"
+        if pass.is_empty() { pass = get_key(home, server_key(id, ACCESS)) ?? ""; kind = "access_token" }
+        if one.login.revoke_at.is_empty() || pass.is_empty() { break }
+        let fields: Vec<(str, str)> = [("token", pass), ("token_type_hint", kind)]
+        let headers: Vec<(str, str)> = [("Accept", "application/json"), ("Content-Type", "application/x-www-form-urlencoded")]
+        who_asks(home, id, one.login, mut fields, mut headers)
+        given = try { ask_web(WebAsk { method: "POST", url: one.login.revoke_at.clone(), headers, body: form_text(fields) })?.head.status == 200 } catch { LoginTrouble { .. } => false }
+    }
+    for name in [ACCESS, REFRESH, SECRET, VERIFIER] { let _ = try drop_key(home, server_key(id, name)) }
+    let all = load_connections(home)
+    all.farewells = [if one.id == id { Farewell { left: true, ..one.clone() } } else { one.clone() } for one in all.farewells if one.id != id || !given]
+    let _ = try save_json(home.connections_path(), all)
+}
+
+/// Asks a worker for it, without waiting.
+priv fn send_farewell(id: str) needs { Board } { Board.reach(ServerCall { id: "look-farewell-$id", server: "$FAREWELL$id" }) }
+priv const FAREWELL: str = "farewell "
+
+/// The page where a person can see who else is let in, as far as Bloody knows it.
+pub fn Farewell.page(one: Farewell) -> str { origin_of(one.login.issuer) }

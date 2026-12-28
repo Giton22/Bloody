@@ -1,0 +1,277 @@
+/// Tests of the sign-in at a service on the web and of the talk with it, against stand-ins that do things wrong on purpose.
+namespace bloody
+
+/// The one who keeps the accounts of "Shop". `way` is what is wrong with it, or "".
+priv layer Keeper(way: str): Runner, Wire {
+    let past: std.sync.Mutex<Vec<Sent>> = std.sync.Mutex.new([])
+    fn sent() -> Vec<Sent> { past.with { s => s.clone() } }
+    fn rename(_who: str) {}
+    fn run(command: std.sys.Command, input: str) -> Ran fails { std.sys.IoError } {
+        past.with { mut s => s.push(Sent { command: command.args.clone(), input: input.clone() }) }
+        let ran = Ran { code: .Some(0), stdout: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new() }
+        if way == "offline" { ran.code = .Some(6); return ran }
+        let text = if input.contains("/.well-known/oauth-protected-resource") {
+            if way == "silent" { hub_answer(404, "") } else { hub_answer(200, "{\"resource\":\"${if way == "other" { "https://bank.example/mcp" } else { "https://shop.example/mcp" }}\",\"authorization_servers\":[\"https://keeper.example\"],\"scopes_supported\":[\"read\",\"write\"]}") }
+        } else if input.contains("/.well-known/oauth-authorization-server") {
+            let who = if input.contains("shop.example") { "https://shop.example" } else { "https://keeper.example" }
+            hub_answer(200, "{\"issuer\":\"${if way == "liar" { "https://bank.example" } else { who }}\",\"authorization_endpoint\":\"${if way == "plain" { "http://keeper.example/go" } else { "$who/go" }}\",\"token_endpoint\":\"$who/token\",\"registration_endpoint\":\"$who/register\",\"revocation_endpoint\":\"$who/revoke\",\"code_challenge_methods_supported\":[\"${if way == "weak" { "plain" } else { "S256" }}\"],\"authorization_response_iss_parameter_supported\":true,\"scopes_supported\":[\"read\",\"offline_access\"]}")
+        } else if input.contains("/register") { if way == "closed" { hub_answer(403, r#"{"error":"access_denied","error_description":"Not today."}"#) } else { hub_answer(201, r#"{"client_id":"bloody-1"}"#) } }
+        else if input.contains("/revoke") { hub_answer(if way == "deaf" { 500 } else { 200 }, "") }
+        else if input.contains("grant_type=refresh_token") { if way == "over" { hub_answer(400, r#"{"error":"invalid_grant"}"#) } else if way == "busy" { hub_answer(503, "") } else { hub_answer(200, r#"{"access_token":"pass-2","token_type":"Bearer","expires_in":3600}"#) } }
+        else if input.contains("/token") { hub_answer(200, if way == "odd" { r#"{"access_token":"a\nheader = b","token_type":"Bearer"}"# } else { r#"{"access_token":"pass-1","token_type":"bearer","expires_in":3600,"refresh_token":"later-1"}"# }) }
+        else { hub_answer(404, "") }
+        ran.stdout.push_str(text)
+        ran
+    }
+}
+
+priv const BACK: str = "http://127.0.0.1:4000/connect/back"
+
+/// A home with "Shop" in it, and its page for the sign-in.
+priv fn shop_home() -> Home needs { std.sys.Fs, Vault } fails { std.sys.IoError } {
+    let home = test_home()
+    home.prepare()?
+    let _ = add_servers(home, "https://shop.example/mcp")?
+    home
+}
+
+priv fn shop(home: Home) -> Server needs { std.sys.Fs } { find_server(load_connections(home), "shop") ?? Server { id: "" } }
+
+/// Goes to the sign-in, and says why that is not possible.
+priv fn go_there(home: Home, now_ms: i64) -> (str, str) needs { std.sys.Fs, std.sys.Random, Runner, Vault } {
+    try { let state = begin_login(home, "shop", BACK, now_ms)?; (state.clone(), login_page(home, state, now_ms)?) } catch { Refused { why } => ("", why), std.sys.IoError { path, .. } => ("", path) }
+}
+
+priv fn came_back(home: Home, answer: str, now_ms: i64) -> str needs { std.sys.Fs, Runner, Vault } { try { finish_login(home, answer, now_ms)?.id } catch { Refused { why } => why, std.sys.IoError { path, .. } => path } }
+
+test "a sign-in is asked for the right thing, comes back once and keeps its passes with the keys" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Vault.File, Keeper("") } {
+        let home = shop_home()?
+        let (state, page) = go_there(home, 1000)
+        let verifier = get_key(home, "server-shop-verifier")?
+        assert page.starts_with("https://keeper.example/go?response_type=code&client_id=bloody-1&redirect_uri=http%3A%2F%2F127.0.0.1%3A4000%2Fconnect%2Fback&code_challenge=${web_base64(std.crypto.sha256(std.bytes.of_str(verifier)))}&code_challenge_method=S256&state=$state&resource=https%3A%2F%2Fshop.example%2Fmcp&scope=read%20write%20offline_access")
+        assert !page.contains(verifier) && verifier.len() == 64
+        // Nothing follows a redirect, and nothing secret is an argument.
+        for one in Wire.sent() { assert !one.command.any({ arg => arg.contains("location") || arg.contains("http://") || arg.contains("example") }) && one.command.contains("=https") }
+        // Another word, an answer from somebody else and one without a name lead nowhere.
+        assert came_back(home, "code=abc&state=shop.other&iss=https%3A%2F%2Fkeeper.example", 2000) == TOO_OLD
+        assert shop(home).start.went
+        assert came_back(home, "http://127.0.0.1:4000/connect/back?code=abc&state=$state&iss=https%3A%2F%2Fkeeper.example#x", 2000) == "shop"
+        let sent = Wire.sent()[Wire.sent().len() - 1].input
+        assert sent.contains("grant_type=authorization_code&code=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A4000%2Fconnect%2Fback&code_verifier=$verifier&resource=https%3A%2F%2Fshop.example%2Fmcp&client_id=bloody-1")
+        assert shop(home).on && shop(home).login.state == "in" && shop(home).login.until_ms == 3602000 && shop(home).start == LoginStart {}
+        assert get_key(home, "server-shop-access")? == "pass-1" && get_key(home, "server-shop-refresh")? == "later-1" && get_key(home, "server-shop-verifier")?.is_empty()
+        assert !std.sys.Fs.read_text(home.connections_path())?.contains("pass-1")
+        assert came_back(home, "code=abc&state=$state&iss=https%3A%2F%2Fkeeper.example", 2000) == TOO_OLD
+    }
+}
+
+test "an answer that came from somebody else saves nothing, and does not even say its error" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Vault.File, Keeper("") } {
+        let home = shop_home()?
+        for (more, why) in [("&iss=https%3A%2F%2Fbank.example", "This answer did not come from"), ("", "This answer did not come from"), ("&iss=https%3A%2F%2Fkeeper.example%2F", "This answer did not come from")] {
+            let (state, _) = go_there(home, 1000)
+            assert came_back(home, "error=x&error_description=Call+me&state=$state$more", 2000).starts_with(why) && !shop(home).on
+        }
+        let (state, _) = go_there(home, 1000)
+        assert came_back(home, "error=access_denied&state=$state&iss=https%3A%2F%2Fkeeper.example", 2000) == "You did not let Bloody in there" && shop(home).problem == "You did not let Bloody in there"
+        // It counts for a quarter of an hour.
+        let (late, _) = go_there(home, 1000)
+        assert came_back(home, "code=abc&state=$late&iss=https%3A%2F%2Fkeeper.example", 1000 + SIGN_MS) == TOO_OLD
+        assert !std.sys.Fs.exists("${home.keys_path()}")? || !std.sys.Fs.read_text(home.keys_path())?.contains("pass-1")
+    }
+}
+
+priv fn refused_there(way: str) -> str needs { std.sys.Fs, std.sys.Random, Vault } fails { std.sys.IoError } {
+    provide { Keeper(way) } { let home = shop_home()?; let (_, why) = go_there(home, 1000); assert !Wire.sent().any({ one => one.input.contains("/token") }); why }
+}
+
+test "a service that does not fit together gets nothing" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Vault.File } {
+        assert refused_there("other")? == "Shop says that its sign-in is for another address (https://bank.example/mcp), so nothing was sent"
+        assert refused_there("liar")? == "keeper.example calls itself something else, so nothing was sent"
+        assert refused_there("weak")?.contains("PKCE") && refused_there("plain")? == "keeper.example names no safe address for its sign-in"
+        assert refused_there("closed")? == "keeper.example did not let Bloody introduce itself: Not today"
+        assert refused_there("offline")? == "shop.example cannot be found. This computer may be offline"
+        // An older service says nothing and keeps the accounts itself.
+        assert refused_there("silent")?.starts_with("https://shop.example/go?")
+    }
+}
+
+test "a pass is renewed before it runs out, and only a clear no asks the person" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Vault.File } {
+        let home = provide { Keeper("") } {
+            let home = shop_home()?
+            let (state, _) = go_there(home, 1000)
+            assert came_back(home, "code=abc&state=$state&iss=https%3A%2F%2Fkeeper.example", 2000) == "shop"
+            assert service_pass(home, "shop", false, 3000)? == "pass-1" && service_pass(home, "shop", false, 3602000 - 59000)? == "pass-2"
+            // No new one for later means that the old one still counts.
+            assert get_key(home, "server-shop-refresh")? == "later-1" && Wire.sent()[Wire.sent().len() - 1].input.contains("refresh_token=later-1&resource=")
+            home
+        }
+        let busy = provide { Keeper("busy") } { try { service_pass(home, "shop", true, 3000)? } catch { LoginTrouble { why, out } => "$why $out" } }
+        assert busy == "keeper.example has a problem (503) false" && shop(home).login.state == "in" && get_key(home, "server-shop-access")? == "pass-2"
+        let over = provide { Keeper("over") } { try { service_pass(home, "shop", true, 3000)? } catch { LoginTrouble { why, out } => "$why $out" } }
+        assert over == "$SIGN_AGAIN true" && shop(home).login.state == "again" && get_key(home, "server-shop-access")?.is_empty() && get_key(home, "server-shop-refresh")?.is_empty()
+        // What is no plain word never becomes a pass, because it could be an order for curl.
+        let odd = provide { Keeper("odd") } { let (state, _) = go_there(home, 1000); came_back(home, "code=abc&state=$state&iss=https%3A%2F%2Fkeeper.example", 2000) }
+        assert odd == "keeper.example sent something that cannot be read" && get_key(home, "server-shop-access")?.is_empty()
+    }
+}
+
+test "a service that goes gets its pass back, and stays in sight if that did not work" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Vault.File, std.sys.Clock.Fixed, Board.Memory } {
+        for (way, left) in [("", 0u64), ("deaf", 1u64)] {
+            provide { Keeper(way) } {
+                let home = shop_home()?
+                let (state, _) = go_there(home, 1000)
+                assert came_back(home, "code=abc&state=$state&iss=https%3A%2F%2Fkeeper.example", 2000) == "shop"
+                assert tend_server(home, ServerOrder { what: "drop", id: "shop" }).problem.is_empty() && load_connections(home).servers.is_empty() && farewell_views(home).is_empty()
+                let .Some(order) = Board.take_reach("") else { assert false; return }
+                // Until then nobody else gets its name.
+                assert order.server == "${FAREWELL}shop" && add_servers(home, "https://shop.example/mcp")?.ids == ["shop-2"]
+                say_farewell(home, "shop")
+                Board.set_server(order.server, "")
+                assert Wire.sent()[Wire.sent().len() - 1].input.contains("token=later-1&token_type_hint=refresh_token&client_id=bloody-1")
+                assert farewell_views(home).len() == left && !std.sys.Fs.read_text(home.keys_path())?.contains("server-shop-")
+                if left > 0 { assert farewell_views(home)[0] == FarewellView { id: "shop", name: "Shop", page: "https://keeper.example" } && tend_server(home, ServerOrder { what: "seen", id: "shop" }).problem.is_empty() && farewell_views(home).is_empty() }
+                let _ = tend_server(home, ServerOrder { what: "drop", id: "shop-2" })
+            }
+        }
+    }
+}
+
+test "what a service says when it refuses is read word by word" {
+    let signs = "Bearer realm=\"OAuth\", resource_metadata=\"https://a.example/x?b=1\", scope=\"read write\", error=insufficient_scope"
+    assert told_in(signs, "resource_metadata") == "https://a.example/x?b=1" && told_in(signs, "scope") == "read write" && told_in(signs, "error") == "insufficient_scope" && told_in(signs, "metadata").is_empty()
+    assert meta_places("https://a.example/mcp?x=1", "") == ["https://a.example/.well-known/oauth-protected-resource/mcp", "https://a.example/.well-known/oauth-protected-resource"]
+    assert issuer_places("https://a.example/one/") == ["https://a.example/.well-known/oauth-authorization-server/one", "https://a.example/.well-known/openid-configuration/one", "https://a.example/one/.well-known/openid-configuration"]
+    for (resource, address, fits) in [("https://a.example", "https://a.example/mcp", true), ("https://a.example/mcp", "https://a.example/mcp/", true), ("https://a.example/m", "https://a.example/mcp", false), ("https://A.example/mcp", "https://a.example/mcp", true), ("https://a.example.org/mcp", "https://a.example/mcp", false), ("", "https://a.example/mcp", false)] { assert fits_resource(resource, address) == fits }
+    for (address, here, fine) in [("https://a.example/x", false, true), ("http://a.example/x", true, false), ("http://127.0.0.1:9/x", true, true), ("http://127.0.0.1:9/x", false, false), ("https://a@b.example/", false, false), ("https://a.example/\"x", false, false), ("file:///x", true, false), ("https://a.example/ x", false, false)] { assert safe_place(address, here) == fine }
+    assert asked_in("a=1&b=2&b=3", "b") is .None && asked_in("a=1%2B&b=2", "a") == .Some("1+")
+}
+
+// ---------- The talk
+
+priv service ShopCalls { fn all() -> Vec<Sent> }
+
+/// "Shop" itself. What it does wrong is `way`.
+priv layer ShopLine(way: str): Sender, ShopCalls {
+    let past: std.sync.Mutex<Vec<Sent>> = std.sync.Mutex.new([])
+    fn all() -> Vec<Sent> { past.with { s => s.clone() } }
+    fn begin(_id: str) {}
+    fn changed() -> bool { false }
+    fn send(ask: WebAsk, id: str, _seconds: i64) -> PostBack {
+        let lines = std.text.join(["$name: $value" for (name, value) in ask.headers], "\n")
+        let count = past.with { mut s => { s.push(Sent { command: [ask.method.clone(), ask.url.clone(), lines.clone()], input: ask.body.clone() }); s.len() } }
+        let fine = WebHead { status: 200, kind: "application/json" }
+        let method = word_at(std.json.Value.parse(ask.body) ?? .Null, "method")
+        if way == "signs" && !lines.contains("Bearer pass-2") { return PostBack { head: WebHead { status: 401, signs: "Bearer resource_metadata=\"https://shop.example/meta\", scope=\"read\"" } } }
+        if way == "modern" {
+            if method == "initialize" { return PostBack { head: WebHead { status: 400, kind: "application/json" }, body: "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32020,\"message\":\"Header\"}}" } }
+            if method == "server/discover" { return PostBack { head: fine, body: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"resultType\":\"complete\",\"supportedVersions\":[\"2026-07-28\"]}}" } }
+            if method == "tools/list" { return PostBack { head: fine, body: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"add\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"where\":{\"type\":\"object\",\"properties\":{\"region\":{\"type\":\"string\",\"x-mcp-header\":\"Region\"}}}}}},{\"name\":\"odd\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"list\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"x-mcp-header\":\"L\"}}}}}]}}" } }
+        }
+        if method == "initialize" { return PostBack { head: WebHead { session: "s-$count", ..fine.clone() }, body: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"2025-06-18\"}}" } }
+        if id.is_empty() { return PostBack { head: WebHead { status: 202 } } }
+        if method == "tools/list" { return PostBack { head: fine, body: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"add\",\"inputSchema\":{\"type\":\"object\"}}]}}" } }
+        match way {
+            "forgets" => if lines.contains("s-1") { return PostBack { head: WebHead { status: 404 } } },
+            "breaks" => return PostBack { code: .Some(56) },
+            "unplugged" => return PostBack { code: .Some(7) },
+            "fails" => return PostBack { head: WebHead { status: 502 } },
+            "moves" => return PostBack { head: WebHead { status: 308, moved: "https://new.example/mcp" } },
+            "wants more" => return PostBack { head: WebHead { status: 403, signs: "Bearer error=\"insufficient_scope\", scope=\"admin\"" } },
+            "pauses" => if ask.method == "POST" { return PostBack { head: WebHead { status: 200, kind: "text/event-stream" }, event: "e-1", retry_ms: 200 } },
+            _ => {},
+        }
+        PostBack { head: fine, body: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"42\"}]}}" }
+    }
+}
+
+/// What a bot hears when it uses "add" there, why there was nothing to hear, and what went out.
+priv fn shop_call(home: Home, way: str) -> (str, str, Vec<Sent>) needs { std.sys.Fs, std.sys.Clock, Vault } fails { std.sys.IoError } {
+    let _ = change_server(home, "shop") { mut one => { one.on = true; one.login.state = if way == "signs" || way == "wants more" { "in" } else { "" }; one.login.token_at = "https://keeper.example/token"; one.login.issuer = "https://keeper.example"; one.login.client = "bloody-1" } }?
+    put_key(home, "server-shop-access", "pass-1")?
+    put_key(home, "server-shop-refresh", "later-1")?
+    provide { Keeper(""), ShopLine(way) } {
+        provide { Pipe.Web(home, "shop") } {
+            provide { OverPipe } {
+                let raw = try {
+                    let client = genai.MCPClient.connect()?
+                    let one = try { read_tools(client.list(.None)?)?.0.len() == 1 } catch { Refused { .. } => false, _ => false }
+                    if !one { "{}" } else { client.call("add", r#"{"where":{"region":" süd"}}"#)? }
+                } catch { _ => "" }
+                (answer_words(raw).0, if raw.is_empty() { Pipe.why() } else { "" }, ShopCalls.all())
+            }
+        }
+    }
+}
+
+priv fn calls_in(sent: Vec<Sent>) -> u64 { [one.input.clone() for one in sent if one.input.contains("tools/call")].len() }
+
+test "a call goes out once, whatever happens to its answer" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Vault.File } {
+        let home = shop_home()?
+        let (words, why, sent) = shop_call(home, "")?
+        assert words == "42" && why.is_empty() && calls_in(sent) == 1
+        // Greeting, "I am ready", the tools and the call. Everything after the greeting names the session and the version.
+        assert sent.len() == 4 && sent[3].command[2].contains("Mcp-Session-Id: s-1") && sent[3].command[2].contains("MCP-Protocol-Version: 2025-06-18") && !sent[0].command[2].contains("Session")
+        for (way, said) in [
+            ("breaks", "The connection broke, $NOBODY_KNOWS"), ("fails", "It has a problem (502), $NOBODY_KNOWS"), ("unplugged", "shop.example does not answer")
+            ("moves", "It moved to https://new.example/mcp. Remove it and add the new address"), ("wants more", "It wants more rights for this. The person has to sign in again")
+        ] {
+            let (words, why, sent) = shop_call(home, way)?
+            assert words.is_empty() && why == said && calls_in(sent) == 1
+        }
+        assert shop(home).login.state == "more" && shop(home).login.asks == "admin"
+    }
+}
+
+test "what was refused before anything was done goes out again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Vault.File } {
+        let home = shop_home()?
+        // It forgot the greeting.
+        let (words, _, sent) = shop_call(home, "forgets")?
+        assert words == "42" && calls_in(sent) == 2 && sent[sent.len() - 1].command[2].contains("Mcp-Session-Id: s-5")
+        // The pass ran out.
+        let (words, _, sent) = shop_call(home, "signs")?
+        assert words == "42" && calls_in(sent) == 1 && sent[0].command[2].contains("Bearer pass-1") && sent[1].command[2].contains("Bearer pass-2") && get_key(home, "server-shop-access")? == "pass-2"
+        // The line ended too early. Only the rest of the answer is asked for.
+        let (words, _, sent) = shop_call(home, "pauses")?
+        assert words == "42" && calls_in(sent) == 1 && sent[4].command[0] == "GET" && sent[4].command[2].contains("Last-Event-ID: e-1")
+    }
+}
+
+test "a service without a greeting gets what it wants with every request" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Vault.File } {
+        let (words, _, sent) = shop_call(shop_home()?, "modern")?
+        let last = sent[sent.len() - 1].clone()
+        // The tool that marks a value in a wrong place is left out, so one is left.
+        assert words == "42" && !sent.any({ one => one.input.contains("notifications/") })
+        assert last.command[2].contains("MCP-Protocol-Version: 2026-07-28\nMcp-Method: tools/call\nMcp-Name: add\nMcp-Param-Region: =?base64?IHPDvGQ=?=") && deep(std.json.Value.parse(last.input)?, "params._meta").is_object()
+        assert line_value("us-west1") == "us-west1" && line_value("=?base64?literal?=") == "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?="
+    }
+}
+
+test "a service that wants a sign-in says where, and a token that it does not take is no sign-in" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Vault.File } {
+        let home = shop_home()?
+        let head = WebHead { status: 401, signs: "Bearer resource_metadata=\"https://shop.example/meta\", scope=\"read\"" }
+        assert refused_login(home, "shop", head) == WANTS_LOGIN && shop(home).login == Login { state: "wanted", meta: "https://shop.example/meta", asks: "read" }
+        assert give_token(home, "shop", "  abc ")? && get_key(home, "server-shop-Authorization")? == "Bearer abc" && web_address(home, shop(home))?.1 == [("Authorization", "Bearer abc")]
+        assert refused_login(home, "shop", head) == "It does not accept this token"
+        // An address that is not safe is not kept.
+        let _ = refused_login(home, "shop", WebHead { status: 401, signs: "Bearer resource_metadata=\"http://10.0.0.1/meta\"" })
+        assert shop(home).login.meta.is_empty()
+    }
+}
+
+test "events come whole, and a service that asks something gets an answer" {
+    let out = std.bytes.Bytes.new()
+    out.push_str(": hello\r\n\r\nid: 7\r\nretry: 500\r\ndata: {\"a\":\r\ndata: 1}\r\n\r\ndata: rest")
+    assert take_event(mut out) == .Some(WebEvent {}) && take_event(mut out) == .Some(WebEvent { id: "7", data: "{\"a\":\n1}", retry_ms: 500 }) && take_event(mut out) is .None
+    assert answer_to(std.json.Value.parse(r#"{"id":"x","method":"ping"}"#)?).contains("\"result\":{}") && answer_to(std.json.Value.parse(r#"{"id":2,"method":"sampling/createMessage"}"#)?).contains("-32601") && answer_to(std.json.Value.parse(r#"{"method":"notifications/x"}"#)?).is_empty()
+    let .Some(reply) = read_web_reply("HTTP/1.1 100 Continue\r\n\r\nHTTP/2 401 \r\nWWW-Authenticate: Bearer a=1\r\nWWW-Authenticate: Bearer scope=x\r\n\r\nHTTP/1.1 is a protocol") else { assert false; return }
+    assert reply.head.status == 401 && told_in(reply.head.signs, "scope") == "x" && reply.body == "HTTP/1.1 is a protocol"
+}

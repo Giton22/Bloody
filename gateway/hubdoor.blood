@@ -1,10 +1,12 @@
-/// The two pages between Bloody and GitHub while a person makes their GitHub bot: one sends the prepared form there, and
-/// one takes what comes back. Neither shows anything of Bloody, and both work only with the secret of that one start. A
-/// server has them next to its web client. The window opens a door of its own for them, for this computer only.
+/// The pages between Bloody and somebody else while a person makes their GitHub bot or signs in at a service: one goes
+/// there, and one takes what comes back. None shows anything of Bloody, and each works only with the secret of that one
+/// start. A server has them next to its web client. The window opens a door of its own for them, for this computer only.
 namespace bloody.gateway
 
 priv const HUB_NEW: u32 = 30
 priv const HUB_MADE: u32 = 31
+priv const LOGIN_GO: u32 = 32
+priv const LOGIN_BACK: u32 = 33
 
 /// All that the first page does. Its mark stands in the rules of the page, so nothing else can run there.
 priv const SEND_FORM: str = "document.forms[0].submit()"
@@ -45,43 +47,91 @@ priv fn hub_made(home: bloody.Home, query: str) -> http.Response needs { std.sys
     hub_page(303, "Your GitHub bot is there", "<p>Now choose its repositories.</p>", false).with_header("Location", bot.choose())
 }
 
-/// The door of the window. It has these two pages and nothing else.
-priv layer HubDoor(home: bloody.Home): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Process, bloody.Vault, bloody.Board } {
+/// Finds out where the person signs in, and goes on to that page.
+priv fn login_go(home: bloody.Home, state: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, bloody.Vault, bloody.Board } {
+    let place = bloody.open_login(home, state) catch {
+        bloody.Refused { why } => { bloody.Board.touch(); return hub_page(409, "That did not work", "<p>${safe_html(why)}.</p>", false) }
+        std.sys.IoError { .. } => return hub_page(500, "That did not work", "<p>Bloody could not save the start of the sign-in.</p>", false)
+    }
+    hub_page(303, "On to the sign-in", "", false).with_header("Location", place).with_header("Referrer-Policy", "no-referrer")
+}
+
+/// Takes what the browser brings back from there.
+priv fn login_back(home: bloody.Home, query: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, bloody.Vault, bloody.Board } {
+    let name = bloody.end_login(home, query) catch {
+        bloody.Refused { why } => return hub_page(409, "That did not work", "<p>${safe_html(why)}.</p>", false)
+        std.sys.IoError { .. } => return hub_page(500, "That did not work", "<p>Bloody could not save the sign-in.</p>", false)
+    }
+    hub_page(200, "${safe_html(name)} is connected", "<p>You can close this page and go back to Bloody.</p>", false).with_header("Referrer-Policy", "no-referrer")
+}
+
+/// Where the browser ends up after a sign-in. `page` is the address at which the person has Bloody open. A service only
+/// sends the browser to https or to this very computer. For any other page the address leads nowhere on purpose, and the
+/// person copies it.
+priv fn back_place(home: bloody.Home, id: str, page: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    if page.starts_with("https://") || bloody.near_of(page) is .Here { return "$page/connect/back" }
+    let known = bloody.known_back(home, id)
+    if known.starts_with("http://127.0.0.1:") { return known }
+    let bytes = std.sys.Random.bytes(2) catch { _ => return "http://127.0.0.1:50123/connect/back" }
+    "http://127.0.0.1:${49152 + bytes[0].to_u64() * 60 + (bytes[1] % 60).to_u64()}/connect/back"
+}
+
+/// The door of the window. It has these pages and nothing else.
+priv layer HubDoor(home: bloody.Home): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, bloody.Vault, bloody.Board } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/github/new/{state}", HUB_NEW)?
         b.add(.Get, "/github/made", HUB_MADE)?
+        b.add(.Get, "/connect/go/{state}", LOGIN_GO)?
+        b.add(.Get, "/connect/back", LOGIN_BACK)?
     }
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(answer) { return answer.clone() }
         if bare_host(req.header("Host") ?? "") != "127.0.0.1" { return http.Response.status(421) }
-        if req.route_id == HUB_NEW { hub_new(home, req.param(0) ?? "") } else { hub_made(home, std.bytes.to_str(req.query()) ?? "") }
+        match req.route_id {
+            HUB_NEW => hub_new(home, req.param(0) ?? ""),
+            HUB_MADE => hub_made(home, std.bytes.to_str(req.query()) ?? ""),
+            LOGIN_GO => login_go(home, req.param(0) ?? ""),
+            _ => login_back(home, std.bytes.to_str(req.query()) ?? ""),
+        }
     }
 }
 
-/// Opens that door whenever somebody in the window wants a GitHub bot, until it is made or the time is over. Start one.
+/// What comes before the ID of a service in a wish, instead of an organization on GitHub. No name there has a space.
+pub const LOGIN_WISH: str = "sign in "
+
+/// Opens that door whenever somebody in the window wants a GitHub bot or a sign-in, until it is there or the time is over.
+/// Start one.
 pub fn keep_hub_door(home: bloody.Home) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, bloody.Vault, bloody.Board, Porch } {
     while !bloody.Board.closing() {
         let .Some(org) = Porch.hub_wish() else { std.sys.Clock.sleep(std.time.millis(TICK_MS)); continue }
         let problem = open_hub_door(home, org) catch { bloody.Refused { why } => why, std.sys.IoError { .. } => "Could not open a page for GitHub", _ => "Two routes conflict" }
-        if !problem.is_empty() { Porch.hub_go("", problem) }
+        if !problem.is_empty() { Porch.hub_go("", problem, login_wish(org)) }
     }
 }
 
+/// The ID of the service in a wish, or "" for a GitHub bot.
+priv fn login_wish(wish: str) -> str { if wish.starts_with(LOGIN_WISH) { wish[LOGIN_WISH.len()..wish.len()].clone() } else { "" } }
+
 priv fn open_hub_door(home: bloody.Home, org: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, bloody.Vault, bloody.Board, Porch } fails { bloody.Refused, std.sys.IoError, http.RouteConflict } {
-    for _ in 0..8 {
+    let service = login_wish(org)
+    // A service knows Bloody by the address of the last time, so that one is tried first.
+    let known = if service.is_empty() { "" } else { bloody.known_back(home, service).replace("http://127.0.0.1:", "").replace("/connect/back", "") }
+    let old: u64 = std.num.parse_u64(known) ?? 0
+    for turn in 0..9 {
         // Any port that is free, from the range for such things.
-        let port = 49152 + (std.sys.Random.bytes(2) catch { _ => return "Could not choose a port" })[0].to_u16() * 60 + (std.sys.Random.bytes(1) catch { _ => return "Could not choose a port" })[0].to_u16() % 60
+        let port = if turn == 0 && old > 49151 && old < 65536 { old.to_u16() } else { 49152 + (std.sys.Random.bytes(2) catch { _ => return "Could not choose a port" })[0].to_u16() * 60 + (std.sys.Random.bytes(1) catch { _ => return "Could not choose a port" })[0].to_u16() % 60 }
         let listener = http.listen_on(http.LOOPBACK, port) catch { std.sys.IoError { .. } => continue }
         defer { std.sys.Net.close(move listener) ?? () }
         let back = "http://127.0.0.1:$port"
-        let state = bloody.begin_hub_bot(home, org, back, std.sys.Clock.wall().ns / 1000000)?
-        Porch.hub_go("$back/github/new/$state", "")
+        let begun = std.sys.Clock.wall().ns / 1000000
+        let state = if service.is_empty() { bloody.begin_hub_bot(home, org, back, begun)? } else { bloody.begin_login(home, service, "$back/connect/back", begun)? }
+        Porch.hub_go("$back${if service.is_empty() { "/github/new/" } else { "/connect/go/" }}$state", "", service)
         let over: i64 = 0
         provide { HubDoor(home) } {
             http.serve_on(listener, http.ServeOptions { config: http.Config { max_body: 4096 }, tick_ms: .Some(150), drain_ms: 400 }) { _ =>
                 let now = std.sys.Clock.wall().ns / 1000000
                 // The browser still has to get its answer.
-                if over == 0 && !bloody.hub_begun(home, state, now) { over = now + 1500 }
+                if over == 0 && !(if service.is_empty() { bloody.hub_begun(home, state, now) } else { bloody.login_begun(home, state, now) }) { over = now + 1500 }
                 if bloody.Board.closing() || Porch.hub_waits() || (over > 0 && now > over) { .Stop } else { .Continue }
             }?
         }

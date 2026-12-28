@@ -7,7 +7,7 @@ Your bots run on a computer that is always on, and you reach them from your phon
 ## What to know before
 
 - The server is a Bloody of its own, with its own bots, memory, sessions, jobs and keys. It shares nothing with the Bloody on your PC.
-- The bots read and write only in the folders that you name. They run no commands and start no programs, so there are no local MCP servers on a server either. A model comes over a key, from a server of your own such as Ollama, or with [your plan at Claude or ChatGPT](#claude-code-and-codex).
+- The bots read and write only in the folders that you name. They run no commands and start no programs, so MCP servers work only if they are on the web. A model comes over a key, from a server of your own such as Ollama, or with [your plan at Claude or ChatGPT](#claude-code-and-codex).
 - What a bot reads goes to the provider of its model. Name only folders for which that is fine.
 - Bloody never opens a port in your router, and you should not open one for it. Your devices come in through [Tailscale](https://tailscale.com), or through a proxy with https that you run already.
 - It needs little: about 5 MB of memory when it rests, and 150 MB on the disk. Claude Code and Codex need more, if you add them: about 330 MB on the disk each, and 100 MB of memory for each session that is going on. The first build takes 10 to 30 minutes and 2 GB of memory.

@@ -1,4 +1,5 @@
-// The programs that give the bots more tools: what a person pastes, what starts, and what each bot may do with it.
+// The programs and services that give the bots more tools: what a person pastes, what starts or where it goes, the sign-in,
+// and what each bot may do with it.
 import { agoWords, area, button, focused, h, icon, small } from "/kit.js";
 import { S, act, bots, call, goSettings, loadHome, mate, render, tell, thatPlace } from "/app.js";
 import { openMenu } from "/menus.js";
@@ -77,9 +78,71 @@ function remove(server) {
 
 function value(server, one) {
   const at = page(), key = `${server.id} ${one.name}`, typed = at.values[key], open = typed !== undefined || !one.ready;
-  return h("div.value", { key: one.name }, h("label", { for: `v-${key}` }, one.name), open
+  return h("div.value", { key: one.name }, h("label", { for: `v-${key}` }, server.host && one.name === "Authorization" ? "Token" : one.name), open
     ? h("input.field", { id: `v-${key}`, type: one.secret ? "password" : "text", value: typed ?? "", placeholder: one.secret ? "Paste it here" : "What it should be", autocomplete: "off", autocapitalize: "off", spellcheck: "false", oninput: (event) => { at.values[key] = event.target.value; render(); }, onkeydown: (event) => { if (event.key === "Enter") switchOn(server); } })
     : [h("span.grow.cut", {}, one.secret ? (S.settings?.windows_keeps ? "Windows keeps it" : "Kept with your keys") : one.value), button({ class: "word", onclick: () => { at.values[key] = one.value; render(); } }, "Change")]);
+}
+
+/** The sign-in opens in a tab of its own. Browsers allow that only right after a press. */
+async function signIn(server) {
+  const at = page(), tab = window.open("", "_blank");
+  if (tab) tab.opener = null;
+  Object.assign(at, { token: "", back: "", backs: "", go: "" });
+  try { at.go = (await call("/api/do/server", { path: location.origin, server: { what: "sign-in", id: server.id } })).added.go; at.signs = server.id; } catch (problem) { tell(problem.message); }
+  if (at.go && tab) tab.location = at.go; else tab?.close();
+  if (at.go) watch(server.id, at.go);
+  await loadHome();
+  render();
+}
+/** Says so when the sign-in is done, because the person comes back from another tab. */
+let timer;
+function watch(id, go) {
+  clearTimeout(timer);
+  const look = () => {
+    const at = page(), now = servers().find((one) => one.id === id);
+    if (at.go !== go || !now) return;
+    if (now.login === "waits") { timer = setTimeout(look, 500); return; }
+    Object.assign(at, { go: "", signs: "", backs: "" });
+    if (now.login === "in") tell(`${now.name} is connected`);
+    render();
+  };
+  timer = setTimeout(look, 1500);
+}
+const cancel = (server) => { Object.assign(page(), { go: "", signs: "", back: "" }); tend({ what: "cancel", id: server.id }); };
+
+/** What the person does in the browser right now, or a field for a token. */
+function signing(server) {
+  const at = page();
+  if (server.login === "waits") {
+    // A service sends nobody to an address without https, so there the browser ends on a page that does not open.
+    const stuck = server.back && !server.back.startsWith(`${location.origin}/`) && !["localhost", "127.0.0.1"].includes(location.hostname), busy = at.backs === server.id && !server.problem;
+    const done = async (event) => { event.preventDefault(); if (!at.back.trim() || busy) return; at.backs = server.id; if (!(await tend({ what: "back", id: server.id, text: at.back }))) at.backs = ""; };
+    return h("div.key-form.service-form", { key: "waits" }, h("p.rights", {}, stuck ? "The sign-in is open in another tab. At the end your browser shows a page that does not open. Copy its address and paste it here." : "The sign-in is open in another tab. Come back here when you are done."),
+      stuck && h("form.typed", { onsubmit: done }, h("input.field", { value: at.back ?? "", placeholder: "The address of that page", "aria-label": "The address of that page", autocomplete: "off", autocapitalize: "off", spellcheck: "false", oninput: (event) => { at.back = event.target.value; at.backs = ""; render(); } }), h("button.connect", { type: "submit", disabled: busy || !at.back?.trim() }, busy ? "Asking" : "Connect")),
+      h("div.hub-acts", {}, at.go && at.signs === server.id && h("a.small", { href: at.go, target: "_blank", rel: "noopener noreferrer" }, "Open it again"), small("Cancel", () => cancel(server))), server.problem && h("p.bad", { role: "alert" }, server.problem));
+  }
+  if (at.token !== server.id) return undefined;
+  const text = at.values[`${server.id} token`] ?? "", close = () => { at.token = ""; delete at.values[`${server.id} token`]; render(); };
+  return h("form.key-form.service-form", { key: "token", onsubmit: async (event) => { event.preventDefault(); if (text.trim() && await tend({ what: "token", id: server.id, text })) close(); } },
+    h("div.typed", {}, h("input.field", { type: "password", value: text, placeholder: "Paste a token", "aria-label": `Token for ${server.name}`, autocomplete: "off", ref: focused, oninput: (event) => { at.values[`${server.id} token`] = event.target.value; render(); } }), h("button.connect", { type: "submit", disabled: !text.trim() }, "Connect")),
+    h("div.form-foot", {}, h("span.grow", {}, S.settings?.windows_keeps ? "Windows keeps it on that computer" : `Stays on ${thatPlace()}`), button({ class: "word", onclick: close }, "Cancel")));
+}
+const wantsSign = (server) => ["wanted", "again", "more"].includes(server.login);
+const tokenWord = (server) => page().token !== server.id && button({ class: "word", onclick: () => { Object.assign(page(), { token: server.id }); render(); } }, server.env.some((one) => one.name === "Authorization") ? "Use another token" : "Use a token instead");
+
+/** A service on the web that is switched off. Bloody has only asked it what it can do. */
+function service(server) {
+  const at = page(), looks = server.state === "starting", wants = wantsSign(server), waits = server.login === "waits", empty = server.env.some((one) => !one.ready && !(at.values[`${server.id} ${one.name}`] ?? "").trim());
+  // A sign-in takes the place of a token that does not count.
+  const values = server.env.filter((one) => !(wants && one.name === "Authorization")), asks = wants && server.problem === "It asks you to sign in";
+  const note = waits ? "Waits for you in the browser" : looks ? "Looking at it" : server.problem || `Switched off${server.tools.length ? ` · ${server.tools.length === 1 ? "1 tool" : `${server.tools.length} tools`}` : ""}`;
+  return h("section.card.reach.server", { key: server.id, "aria-label": server.name },
+    h("div.setting.place", {}, icon("globe", 18), h("div.about", {}, h("b", {}, server.name), h("span", { class: server.problem && !waits && !looks && !asks ? "plain" : "" }, note)), !waits && button({ class: "small", onclick: () => remove(server) }, S.sure === `server-${server.id}` ? "Really?" : "Remove"),
+      !waits && !looks && (wants ? small("Sign in", () => signIn(server), true) : server.problem && !empty && !values.length ? small("Try again", () => tend({ what: "look", id: server.id }), true) : button({ class: "small main", disabled: empty, onclick: () => switchOn(server) }, "Switch on"))),
+    h("div.runs", {}, h("p", {}, "This is a service on the web"), h("pre", {}, server.line), !waits && values.length > 0 && h("div.values", {}, values.map((one) => value(server, one))),
+      h("p.rights", {}, server.rights),
+      wants && !waits && tokenWord(server)),
+    signing(server));
 }
 
 /** Who brought it, and the only bot that may use it. */
@@ -107,12 +170,13 @@ function toolRow(server, tool) {
 }
 
 function running(server) {
-  const { whose, whole } = page(), bot = whose && mate(whose).bot, starting = server.state === "starting" || (!server.checked_ms && !server.problem), bad = server.problem && !starting;
+  const at = page(), { whose, whole } = at, bot = whose && mate(whose).bot, starting = server.state === "starting" || (!server.checked_ms && !server.problem), waits = server.login === "waits", bad = server.problem && !starting && !waits, again = wantsSign(server);
   const list = [...server.tools.filter((tool) => tool.change), ...server.tools.filter((tool) => !tool.change)], open = whole.has(server.id) || list.length <= FIRST + 1, shown = open ? list : list.slice(0, FIRST);
   const looks = server.tools.filter((tool) => tool.reads && !tool.trouble && !tool.change && choiceOf(whose, server, tool) === "ask"), mine = bot && (bot.tools ?? []).some((one) => one.server === server.id), off = bot && server.tools.every((tool) => choiceOf(whose, server, tool) === "off");
-  const note = starting ? "Starting" : bad ? [server.problem, server.checked_ms && `It last worked ${agoWords(server.checked_ms)}`].filter(Boolean).join(". ") : `${server.tools.length === 1 ? "1 tool" : `${server.tools.length} tools`} · checked ${agoWords(server.checked_ms)}${origin(server)}`;
+  const note = waits ? "Waits for you in the browser" : starting ? (server.host ? "Looking at it" : "Starting") : bad ? [server.problem, server.checked_ms && `It last worked ${agoWords(server.checked_ms)}`].filter(Boolean).join(". ") : `${server.tools.length === 1 ? "1 tool" : `${server.tools.length} tools`} · checked ${agoWords(server.checked_ms)}${origin(server)}`;
   return h("section.card.reach.server", { key: server.id, "aria-label": server.name },
-    h("div.setting.place", {}, icon("link", 18), h("div.about", {}, h("b", {}, server.name), h("span", { class: bad ? "plain" : "", role: bad ? "alert" : undefined }, note)), button({ class: "small", onclick: () => tend({ what: "off", id: server.id }).then((done) => done && tell(`${server.name} is off`, () => tend({ what: "on", id: server.id }))) }, "Switch off"), bad && small("Try again", () => tend({ what: "on", id: server.id }), true)),
+    h("div.setting.place", {}, icon(server.host ? "globe" : "link", 18), h("div.about", {}, h("b", {}, server.name), h("span", { class: bad ? "plain" : "", role: bad ? "alert" : undefined }, note)), button({ class: "small", onclick: () => tend({ what: "off", id: server.id }).then((done) => done && tell(`${server.name} is off`, () => tend({ what: "on", id: server.id }))) }, "Switch off"), bad && (again ? small(server.login === "wanted" ? "Sign in" : "Sign in again", () => signIn(server), true) : small("Try again", () => tend({ what: "on", id: server.id }), true))),
+    signing(server), bad && again && at.token !== server.id && h("div.more-tools", {}, tokenWord(server)),
     shown.length > 0 && h("div.tool-list", {}, shown.map((tool) => toolRow(server, tool))),
     (!open || looks.length > 0 || bot) && list.length > 0 && h("div.more-tools", {}, !open && button({ class: "word", onclick: () => { whole.add(server.id); render(); } }, `Show all ${list.length}`), h("span.grow"),
       looks.length > 0 && button({ class: "word", title: `${server.name} says that these change nothing`, onclick: () => choose(server, looks, "allow", looks.length === 1 ? "1 tool goes ahead by itself now" : `${looks.length} tools go ahead by themselves now`) }, looks.length === 1 ? "Allow the one that only looks" : `Allow the ${looks.length} that only look`),
@@ -143,10 +207,10 @@ export function sourceCard() {
 }
 
 export function serverCards() {
-  const at = page(), all = servers(), on = all.some((one) => one.on), bot = at.whose && mate(at.whose).bot;
-  if (S.home.server) return [h("div.group-label", {}, h("h2", {}, "Something else")), h("div.card", {}, h("p.none", {}, "They do not run on a server yet"))];
+  const at = page(), all = servers(), on = all.some((one) => one.on), bot = at.whose && mate(at.whose).bot, away = S.home.server;
   return [h("div.group-label.whose", {}, h("h2", {}, "Something else"), on && button({ class: "picker", "aria-label": "Whose choices", onclick: (event) => openMenu(event, { kind: "whose" }) }, h("span.cut", {}, bot ? `For ${bot.name}` : "For every bot"), icon("down", 13))),
-    all.filter((one) => fits(one, at.whose)).map((one) => (one.on ? running(one) : resting(one))),
-    h("form.card.add-server", { key: "add-server", onsubmit: add }, icon("plus", 18), area({ value: at.paste, placeholder: "Paste a command or a config, such as npx some-mcp-server", "aria-label": "Command or config of an MCP server", autocapitalize: "off", autocomplete: "off", spellcheck: "false", oninput: (event) => { at.paste = event.target.value; at.problem = ""; render(); }, onkeydown: (event) => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) add(event); } }), button({ class: "small main", type: "submit", disabled: !at.paste.trim() || Boolean(at.busy) }, "Add")),
-    at.problem ? h("p.hint.bad", { role: "alert" }, at.problem) : h("p.hint", {}, `Any MCP server that runs on ${thatPlace()}. It stays off until you have seen what it starts`)];
+    all.filter((one) => fits(one, at.whose)).map((one) => (one.on ? running(one) : one.host ? service(one) : resting(one))),
+    S.home.farewells.map((one) => h("section.card.reach.server", { key: `gone-${one.id}` }, h("div.setting.place.hub-left", {}, icon("globe", 18), h("div.about", {}, h("p", {}, h("b", {}, one.name), " may still let Bloody in. Take that back in your account there")), small("Done", () => tend({ what: "seen", id: one.id })), h("a.small", { href: one.page, target: "_blank", rel: "noopener noreferrer" }, "Go to its page")))),
+    h("form.card.add-server", { key: "add-server", onsubmit: add }, icon("plus", 18), area({ value: at.paste, placeholder: away ? "Paste the address of a service, such as https://example.com/mcp" : "Paste an address, a command or a config", "aria-label": "Address, command or config of an MCP server", autocapitalize: "off", autocomplete: "off", spellcheck: "false", oninput: (event) => { at.paste = event.target.value; at.problem = ""; render(); }, onkeydown: (event) => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) add(event); } }), button({ class: "small main", type: "submit", disabled: !at.paste.trim() || Boolean(at.busy) }, "Add")),
+    at.problem ? h("p.hint.bad", { role: "alert" }, at.problem) : h("p.hint", {}, away ? "Any MCP server on the web. Programs do not run on a server yet" : `Any MCP server on the web or on ${thatPlace()}. It stays off until you have seen what it is`)];
 }

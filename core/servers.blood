@@ -1,5 +1,6 @@
-/// Programs on this computer that give the bots more tools, over the Model Context Protocol (MCP): what a person
-/// pastes, what they decide about each tool, and what changed since. `pipes.blood` runs them.
+/// Programs on this computer and services on the web that give the bots more tools, over the Model Context Protocol
+/// (MCP): what a person pastes, what they decide about each tool, and what changed since. `pipes.blood` runs the
+/// programs, and `webpipe.blood` talks to the services.
 namespace bloody
 
 /// A value that a program gets in its environment. One that is secret lies with the other keys and not here.
@@ -38,8 +39,13 @@ pub struct ToolWords { pub title: str = "", pub about: str = "", pub takes: Vec<
 pub struct Server {
     pub id: str,
     pub name: str = "",
-    pub program: str,
+    pub program: str = "",
     pub args: Vec<str> = [],
+    /// Where the service is, if it is no program. `${NAME}` in it stands for a value, and the other values go in front of
+    /// every request.
+    pub address: str = "",
+    pub login: Login = Login {},
+    pub start: LoginStart = LoginStart {},
     /// Where it runs, or "" for a folder of its own.
     pub folder: str = "",
     pub env: Vec<EnvValue> = [],
@@ -158,8 +164,8 @@ priv fn setting_name(flag: str) -> str {
     if upper.is_empty() { "VALUE" } else { upper }
 }
 
-/// A program that came out of a text, with its secrets still in it.
-priv struct Pasted { name: str = "", program: str, args: Vec<str> = [], env: Vec<EnvValue> = [], folder: str = "" }
+/// A program or a service that came out of a text, with its secrets still in it.
+priv struct Pasted { name: str = "", program: str = "", args: Vec<str> = [], env: Vec<EnvValue> = [], folder: str = "", address: str = "" }
 
 priv fn env_value(name: str, value: str) -> EnvValue { EnvValue { name: name.clone(), value: if is_blank(value) { "" } else { value.clone() }, secret: secret_name(name) || secret_value(value), ready: !is_blank(value) } }
 
@@ -175,6 +181,7 @@ priv fn unwrapped(move one: Pasted) -> Pasted {
 
 /// Takes what gives access out of the arguments, so that no other program sees it in a list, and no file has it.
 priv fn without_secrets(move one: Pasted) -> Pasted {
+    if !one.address.is_empty() { return plain_address(move one) }
     let args: Vec<str> = []
     for i in 0..one.args.len() {
         let arg = one.args[i].clone()
@@ -193,7 +200,56 @@ priv fn without_secrets(move one: Pasted) -> Pasted {
     one
 }
 
-priv const ONLY_HERE: str = "is at an address on the web. Bloody can only use programs on this computer so far"
+/// The same for an address: a value behind the "?" whose name or look gives access.
+priv fn plain_address(move one: Pasted) -> Pasted {
+    if (try one.address.find("#")) is .Ok(end) { one.address = one.address[0..end].clone() }
+    let at = one.address.find("?") catch { NotFound { .. } => return one }
+    let parts: Vec<str> = []
+    for part in one.address[at + 1..one.address.len()].clone().split("&") {
+        let cut = part.find("=") catch { NotFound { .. } => { parts.push(part.clone()); continue } }
+        let (name, value) = (part[0..cut].clone(), "")
+        std.enc.push_percent_decode_form_lossy(mut value, part[cut + 1..part.len()])
+        if value.is_empty() || !(secret_name(name) || secret_value(value)) { parts.push(part.clone()); continue }
+        let key = setting_name(name)
+        for n in 2..50u64 { if !one.env.any({ known => known.name == key }) { break }; key = "${setting_name(name)}_$n" }
+        one.env.push(EnvValue { name: key.clone(), value: if is_blank(value) { "" } else { value.clone() }, secret: true, ready: !is_blank(value) })
+        parts.push("$name=$${$key}")
+    }
+    one.address = "${one.address[0..at]}?${std.text.join(parts, "&")}"
+    one
+}
+
+/// Checks an address that a person gives.
+priv fn given_address(text: str) -> str fails { Refused } {
+    let address = text.trim().clone()
+    // A blank in one is still to be filled in.
+    if address.contains("<") || address.contains("{") { fail Refused { why: "Put the real value into $address first" } }
+    if address.starts_with("http://") && !is_here(address) { fail Refused { why: "An address has to begin with https, unless it is on this computer" } }
+    if !safe_place(address, true) { fail Refused { why: "This is no address that Bloody can use" } }
+    address
+}
+
+/// What a line in front of every request is called, or "" for one that Bloody writes itself.
+priv fn own_line(name: str) -> str {
+    let low = std.text.ascii_lower_str(name.trim())
+    let clean = !low.is_empty() && low.len() < 100 && std.bytes.of_str(low).all({ b => (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' })
+    if !clean || low.starts_with("mcp-") || one_of(["host", "accept", "content-type", "content-length", "connection", "transfer-encoding", "last-event-id", "user-agent"][..], low) { "" } else { name.trim().clone() }
+}
+
+/// One of these lines, such as "Authorization: Bearer abc".
+priv fn line_given(text: str) -> Option<EnvValue> {
+    let at = text.find(":") catch { NotFound { .. } => return .None }
+    let name = own_line(text[0..at])
+    if name.is_empty() { .None } else { .Some(line_of(name, text[at + 1..text.len()].clone().trim())) }
+}
+
+priv fn line_of(name: str, value: str) -> EnvValue {
+    let bare = if std.text.ascii_lower_str(value).starts_with("bearer ") { value[7..value.len()].clone().trim().clone() } else { value.clone() }
+    // `${input:key}` and the like stand for something that another program asks for.
+    let blank = is_blank(bare)
+    let sign = std.text.ascii_lower_str(name) == "authorization"
+    EnvValue { name: if sign { "Authorization" } else { name.clone() }, value: if blank { "" } else { value.clone() }, secret: sign || secret_name(name) || secret_value(value), ready: !blank }
+}
 
 /// One line for a terminal. The ways in which other programs take one are understood too.
 priv fn paste_of_line(text: str) -> Pasted fails { Refused } {
@@ -219,17 +275,32 @@ priv fn paste_of_line(text: str) -> Pasted fails { Refused } {
             else { break }
         }
     }
+    let lines: Vec<EnvValue> = []
+    for i in 1..words.len() { if (words[i - 1] == "--header" || words[i - 1] == "-H") { if line_given(words[i]) is .Some(line) { lines.push(line.clone()) } } }
     while at < words.len() {
         let cut = words[at].find("=") catch { NotFound { .. } => break }
         if cut == 0 || setting_name(words[at][0..cut].clone()) != words[at][0..cut] { break }
         one.env.push(env_value(words[at][0..cut].clone(), words[at][cut + 1..words[at].len()].clone()))
         at += 1
     }
-    if at >= words.len() { fail Refused { why: "There is no command in this" } }
+    if at >= words.len() {
+        for i in 1..words.len() { if words[i - 1] == "--url" { return Pasted { name: one.name.clone(), address: given_address(words[i])?, env: lines } } }
+        fail Refused { why: "There is no command in this" }
+    }
     one.program = words[at].clone()
     one.args = words.slice(at + 1, words.len())
-    if one.program.starts_with("http://") || one.program.starts_with("https://") { fail Refused { why: "${if one.name.is_empty() { "This" } else { one.name.clone() }} $ONLY_HERE" } }
-    one
+    if is_link(one.program) { return Pasted { name: one.name.clone(), address: given_address(one.program)?, env: lines } }
+    straight(move one)
+}
+
+priv fn is_link(text: str) -> bool { text.starts_with("http://") || text.starts_with("https://") }
+
+/// Many services tell people to start a program that only passes everything on to their address. Bloody goes there itself.
+priv fn straight(move one: Pasted) -> Pasted {
+    let rest = [arg.clone() for arg in one.args if arg != "-y" && arg != "--yes"]
+    if !one_of(["npx", "bunx"][..], std.text.ascii_lower_str(title_of(one.program))) || rest.len() != 2 || !(rest[0] == "mcp-remote" || rest[0].starts_with("mcp-remote@")) || !one.env.is_empty() { return one }
+    let address = given_address(rest[1]) catch { Refused { .. } => return one }
+    Pasted { name: one.name.clone(), address }
 }
 
 /// One entry of the settings of another program.
@@ -241,7 +312,17 @@ priv fn paste_of_entry(name: str, given: std.json.Value) -> Pasted fails { Refus
     if command.is_object() { entry = command.clone(); command = command.get("path") ?? .Null }
     if command is .List(items) { for i in 0..items.len() { let word = items[i].as_str() ?? ""; if i == 0 { one.program = word } else { one.args.push(word) } } } else { one.program = command.as_str() ?? "" }
     if one.program.is_empty() {
-        for key in ["url", "serverUrl", "httpUrl"] { if entry.get_view(key) is .Some(_) { fail Refused { why: "${if name.is_empty() { "This" } else { name.clone() }} $ONLY_HERE" } } }
+        for key in ["url", "serverUrl", "httpUrl"] {
+            let address = (entry.get(key) ?? .Null).as_str() ?? ""
+            if address.is_empty() { continue }
+            one.address = given_address(address)?
+            for set in ["headers", "http_headers", "requestInit.headers"] {
+                let given = deep(entry, set)
+                if given is .Object { keys, .. } { for i in 0..keys.len() { let line = own_line(keys[i]); if !line.is_empty() { one.env.push(line_of(line, (given.get(keys[i]) ?? .Null).as_str() ?? "")) } } }
+            }
+            if entry.get_view("bearer_token_env_var") is .Some(_) && !one.env.any({ line => line.name == "Authorization" }) { one.env.push(line_of("Authorization", "")) }
+            return one
+        }
         fail Refused { why: "${if name.is_empty() { "This" } else { name.clone() }} names no command" }
     }
     if (entry.get("args") ?? .Null) is .List(items) { for i in 0..items.len() { one.args.push(items[i].as_str() ?? items[i].encode()) } }
@@ -252,7 +333,7 @@ priv fn paste_of_entry(name: str, given: std.json.Value) -> Pasted fails { Refus
         if set is .Object { keys, .. } { for i in 0..keys.len() { let value = set.get(keys[i]) ?? .Null; one.env.push(env_value(keys[i], value.as_str() ?? value.encode())) } }
     }
     one.folder = (entry.get("cwd") ?? .Null).as_str() ?? ""
-    one
+    straight(move one)
 }
 
 /// Everything that a text names, and one sentence for each entry that Bloody cannot use.
@@ -262,7 +343,7 @@ priv fn read_paste(text: str) -> (Vec<Pasted>, Vec<str>) fails { Refused } {
         let lines = clean.lines()
         clean = std.text.join([lines[i].clone() for i in 1..lines.len() if !lines[i].starts_with("```")], "\n").trim()
     }
-    if clean.is_empty() { fail Refused { why: "Paste a command, or the settings from another program" } }
+    if clean.is_empty() { fail Refused { why: "Paste an address, a command, or the settings from another program" } }
     if clean.len() > 60000 { fail Refused { why: "This is too much text for a command" } }
     let root: std.json.Value = .Null
     if clean.starts_with("{") || clean.starts_with("\"") {
@@ -285,6 +366,17 @@ priv fn read_paste(text: str) -> (Vec<Pasted>, Vec<str>) fails { Refused } {
     }
     if found.is_empty() { fail Refused { why: if left.is_empty() { "There is no command in this" } else { left[0].clone() } } }
     (found, left)
+}
+
+/// What a person would call a service, from its address: "Linear" for "https://mcp.linear.app/mcp".
+priv fn name_of_address(address: str) -> str {
+    let host = host_in(address).split(":")[0].clone()
+    if is_here(address) || !host.contains(".") { return "This computer" }
+    let parts = host.split(".")
+    if std.bytes.of_str(host).all({ b => b == '.' || b >= '0' && b <= '9' }) { return host }
+    // Where many people have a place of their own, the name stands in front.
+    let shared = parts.len() > 2 && one_of(["workers", "vercel", "netlify", "fly", "onrender", "herokuapp", "run", "ts", "github", "pages", "railway"][..], parts[parts.len() - 2])
+    capital(one_line(parts[if shared { 0 } else { parts.len() - 2 }].clone(), 40))
 }
 
 /// What a person would call it, from the package or the file that runs.
@@ -316,6 +408,7 @@ priv fn name_from(program: str, args: Vec<str>) -> str {
 
 /// The program and its arguments on one line, as a person reads it.
 pub fn Server.line(server: Server) -> str {
+    if !server.address.is_empty() { return server.address.clone() }
     let out = server.program.clone()
     for arg in server.args { out.push(" "); out.push(if arg.is_empty() || arg.contains(" ") { "\"$arg\"" } else { arg.clone() }) }
     out
@@ -328,7 +421,11 @@ priv fn server_key(id: str, name: str) -> str { "server-$id-$name" }
 
 /// What came of a paste.
 @derive(std.Json, Eq)
-pub struct Added { pub ids: Vec<str> = [], pub problem: str = "" }
+pub struct Added {
+    pub ids: Vec<str> = [], pub problem: str = ""
+    /// After "sign-in", the page of Bloody that leads on to the service.
+    pub go: str = ""
+}
 
 /// Adds everything that a text names, switched off. Nothing starts here.
 pub fn add_servers(home: Home, text: str) -> Added needs { std.sys.Fs, Vault } fails { std.sys.IoError } {
@@ -338,15 +435,15 @@ pub fn add_servers(home: Home, text: str) -> Added needs { std.sys.Fs, Vault } f
         let one = without_secrets(unwrapped(raw.clone()))
         let gap = [arg.clone() for arg in one.args if arg.starts_with("<") || arg.contains("/path/to/") || arg.contains("\\path\\to\\")]
         if !gap.is_empty() { left.push("Put the real value in place of ${gap[0]} first"); continue }
-        let name = if one.name.is_empty() { name_from(one.program, one.args) } else { one_line(plain(one.name), 40) }
+        let name = if !one.name.is_empty() { one_line(plain(one.name), 40) } else if one.address.is_empty() { name_from(one.program, one.args) } else { name_of_address(one.address) }
         let all = load_connections(home)
-        let twin = [server.name.clone() for server in all.servers if server.program == one.program && server.args == one.args]
+        let twin = [server.name.clone() for server in all.servers if server.program == one.program && server.args == one.args && server.address == one.address]
         if !twin.is_empty() { left.push("${twin[0]} is here already"); continue }
         let base = bot_id_of(name)
         if base.is_empty() { base = "connection" }
         if base.len() > 20 { base = base[0..20].clone(); while base.ends_with("-") { base = base[0..base.len() - 1].clone() } }
         let id = base.clone()
-        for n in 2..100u64 { if find_server(all, id) is .None { break }; id = "$base-$n" }
+        for n in 2..100u64 { if find_server(all, id) is .None && !all.farewells.any({ gone => gone.id == id }) { break }; id = "$base-$n" }
         let env: Vec<EnvValue> = []
         for value in one.env {
             if value.secret && value.ready { put_key(home, server_key(id, value.name), value.value)?; env.push(EnvValue { value: "", ..value.clone() }) } else { env.push(value.clone()) }
@@ -355,7 +452,7 @@ pub fn add_servers(home: Home, text: str) -> Added needs { std.sys.Fs, Vault } f
         // Two with one name could not be told apart in a question.
         let title = called.clone()
         for n in 2..100u64 { if !all.servers.any({ server => server.name == title }) { break }; title = "$called $n" }
-        all.servers.push(Server { id: id.clone(), name: title, program: one.program.clone(), args: one.args.clone(), folder: one.folder.clone(), env })
+        all.servers.push(Server { id: id.clone(), name: title, program: one.program.clone(), args: one.args.clone(), folder: one.folder.clone(), env, address: one.address.clone() })
         save_json(home.connections_path(), all)?
         ids.push(id)
     }
@@ -403,14 +500,32 @@ priv fn give_value(home: Home, id: str, name: str, value: str) -> bool needs { s
     false
 }
 
-/// Takes one away with its values and what was chosen for it.
-priv fn drop_server(home: Home, id: str) needs { std.sys.Fs, Vault } fails { std.sys.IoError } {
+/// A pass that the person made themselves. It takes the place of a sign-in.
+priv fn give_token(home: Home, id: str, token: str) -> bool needs { std.sys.Fs, Vault } fails { std.sys.IoError } {
+    let clean = token.trim().clone()
+    if clean.is_empty() { return false }
+    put_key(home, server_key(id, "Authorization"), if clean.contains(" ") { clean } else { "Bearer $clean" })?
+    for name in [ACCESS, REFRESH] { let _ = drop_key(home, server_key(id, name))? }
+    change_server(home, id) { mut one =>
+        one.env = [value.clone() for value in one.env if value.name != "Authorization"]
+        one.env.push(EnvValue { name: "Authorization", secret: true, ready: true })
+        one.login.state = ""
+        one.start = LoginStart {}
+        one.problem = ""
+    }?
+}
+
+/// Takes one away with its values and what was chosen for it. True if Bloody still has to give a sign-in back there.
+priv fn drop_server(home: Home, id: str) -> bool needs { std.sys.Fs, Vault } fails { std.sys.IoError } {
     let all = load_connections(home)
-    let .Some(server) = find_server(all, id) else { return }
+    let .Some(server) = find_server(all, id) else { return false }
     all.servers = [one.clone() for one in all.servers if one.id != id]
+    let known = !server.login.client.is_empty()
+    if known { all.farewells.push(Farewell { id: id.clone(), name: server.name.clone(), login: server.login.clone() }) }
     save_json(home.connections_path(), all)?
     for value in server.env { if value.secret { let _ = drop_key(home, server_key(id, value.name))? } }
     for bot in list_bots(home) { if bot.tools.any({ one => one.server == id }) { let _ = try write_bot(home, Bot { tools: [one.clone() for one in bot.tools if one.server != id], ..bot.clone() }) } }
+    known
 }
 
 // ---------- What the bots may do
@@ -611,14 +726,41 @@ pub struct ServerView {
     pub plugin: str = "", pub owner: str = "", pub only: str = ""
     /// It rests because its plugin does.
     pub rests: bool = false
+    /// It is a service on the web, and this is its host.
+    pub host: str = ""
+    /// "wanted", "in", "again" or "more", see `Login`, or "waits" while the person is in the browser.
+    pub login: str = ""
+    /// Who asks for the sign-in, if that is somebody else than the service, and where the browser ends up.
+    pub keeper: str = "", pub back: str = ""
+    /// What a person reads before they connect it.
+    pub rights: str = ""
 }
 
-pub fn server_views(home: Home) -> Vec<ServerView> needs { std.sys.Fs, Board } {
+/// A service that is gone here and may still let Bloody in.
+@derive(std.Json, Eq)
+pub struct FarewellView { pub id: str, pub name: str, pub page: str }
+
+pub fn farewell_views(home: Home) -> Vec<FarewellView> needs { std.sys.Fs } { [FarewellView { id: one.id.clone(), name: one.name.clone(), page: one.page() } for one in load_connections(home).farewells if one.left] }
+
+/// What a person sees with a service that is switched off.
+priv fn service_rights(server: Server) -> str {
+    let rest = "gets what your bots send there, and what it answers can try to talk them into things. Only connect what you trust"
+    if server.login.state.is_empty() { return "It $rest" }
+    let there = if server.keeper().is_empty() { "there" } else { "at ${server.keeper()}" }
+    if server.login.state == "in" { return "You are signed in $there. The service $rest" }
+    "You sign in $there in your browser, and Bloody never sees your password. The service $rest"
+}
+/// Who asks for the sign-in, if that is somebody else than the service.
+priv fn Server.keeper(one: Server) -> str { if one.login.issuer.is_empty() || host_in(one.login.issuer) == host_in(one.address) { "" } else { host_in(one.login.issuer) } }
+
+pub fn server_views(home: Home) -> Vec<ServerView> needs { std.sys.Fs, std.sys.Clock, Board } {
+    let now = std.sys.Clock.wall().ns / 1000000
     let (plugins, bots, active) = (load_plugins(home), list_bots(home), active_plugins(home))
     [ServerView {
-        id: one.id.clone(), name: one.name.clone(), line: one.line(), folder: if one.plugin.is_empty() { one.folder.clone() } else { "" }, env: [value.clone() for value in one.env if one.plugin.is_empty() || !value.name.starts_with("PLUGIN_")], on: one.on && !resting(active, one.plugin), state: Board.server_state(one.id), problem: one.problem.clone(), checked_ms: one.checked_ms
+        id: one.id.clone(), name: one.name.clone(), line: one.line(), folder: if one.plugin.is_empty() { one.folder.clone() } else { "" }, env: [value.clone() for value in one.env if one.plugin.is_empty() || !value.name.starts_with("PLUGIN_")], on: one.on && !resting(active, one.plugin), state: Board.server_state(one.id), problem: if one.problem.is_empty() && one.login.state == "more" { "It wants more rights for some of its tools" } else { one.problem.clone() }, checked_ms: one.checked_ms
         tools: [ToolView { name: tool.name.clone(), title: tool.shown(), note: tool.short(), choice: if tool.trouble.is_empty() { tool.choice.clone() } else { "off" }, reads: tool.reads, trouble: tool.trouble.clone(), change: tool.difference() } for tool in one.tools], plugin: named_in(plugins, one.plugin), owner: one.only.clone(), only: bot_title(bots, one.only), rests: resting(active, one.plugin)
-    } for one in load_connections(home).servers]
+        host: if one.address.is_empty() { "" } else { host_in(one.address) }, login: if now < one.start.until_ms { "waits" } else { one.login.state.clone() }, keeper: one.keeper(), back: one.start.back.clone(), rights: if one.address.is_empty() || one.on { "" } else { service_rights(one) }
+    } for one in load_connections(home).servers if !home.server || !one.address.is_empty()]
 }
 
 /// Whether this bot can have it at all. Every bot is "".
@@ -628,7 +770,9 @@ pub fn ServerView.fits(server: ServerView, bot: str) -> bool { bot.is_empty() ||
 pub fn ServerView.origin(server: ServerView) -> str { if server.plugin.is_empty() { "" } else { " · from the plugin ${server.plugin}${if server.only.is_empty() { "" } else { ", for ${server.only}" }}" } }
 
 /// What a person wants to do with a connected program. `what` is "add" with a pasted `text`, "value" with a `name` and its
-/// `text`, "on", "off", "look", "drop", "choose" for `tools`, or "keep" and "block" for one that changed.
+/// `text`, "on", "off", "look", "drop", "choose" for `tools`, or "keep" and "block" for one that changed. For a service on
+/// the web there is also "token" with its `text`, "back" with the address where the browser ended up, "cancel" for a
+/// sign-in, and "seen" for one that is gone.
 @derive(std.Json, Eq)
 pub struct ServerOrder { pub what: str = "", pub id: str = "", pub bot: str = "", pub name: str = "", pub tools: Vec<str> = [], pub choice: str = "", pub text: str = "" }
 
@@ -637,12 +781,22 @@ pub fn tend_server(home: Home, order: ServerOrder) -> Added needs { std.sys.Fs, 
     let gone = "This connection is gone"
     let why = try {
         match order.what {
-            "add" => return add_servers(home, order.text)?,
-            "value" => if give_value(home, order.id, order.name, order.text)? { "" } else { gone.clone() },
+            "add" => {
+                let added = add_servers(home, order.text)?
+                // A look at a service starts nothing on this computer, and it tells whether somebody has to sign in.
+                for id in added.ids { if find_server(load_connections(home), id) is .Some(one) && !one.address.is_empty() && one.missing().is_empty() { look_at_server(id) } }
+                return added
+            },
+            "token" => if give_token(home, order.id, order.text)? { switch_server(home, order.id, true)? } else { gone.clone() },
+            "back" => { Board.reach(ServerCall { id: "look-back-${order.id}", server: order.id.clone(), arguments: order.text.clone() }); "" },
+            "cancel" => { let there = change_server(home, order.id) { mut one => one.start = LoginStart {} }?; if there { "" } else { gone.clone() } },
+            "seen" => { let all = load_connections(home); all.farewells = [one.clone() for one in all.farewells if one.id != order.id]; save_json(home.connections_path(), all)?; "" },
+            // Nobody types "Bearer" in front of a token.
+            "value" => if (if order.name == "Authorization" { give_token(home, order.id, order.text)? } else { give_value(home, order.id, order.name, order.text)? }) { "" } else { gone.clone() },
             "on" => switch_server(home, order.id, true)?,
             "off" => switch_server(home, order.id, false)?,
             "look" => { look_at_server(order.id); "" },
-            "drop" => if find_server(load_connections(home), order.id) is .Some(one) && !one.plugin.is_empty() && find_plugin(home, one.plugin) is .Some(plugin) { "It came with the plugin ${plugin.name}. Remove that one under Plugins" } else { Board.quit_server(order.id); drop_server(home, order.id)?; "" },
+            "drop" => if find_server(load_connections(home), order.id) is .Some(one) && !one.plugin.is_empty() && find_plugin(home, one.plugin) is .Some(plugin) { "It came with the plugin ${plugin.name}. Remove that one under Plugins" } else { Board.quit_server(order.id); if drop_server(home, order.id)? { send_farewell(order.id) }; "" },
             "choose" => if choose_tools(home, order.bot, order.id, order.tools, order.choice) catch { e => return Added { problem: e.explain() } } { "" } else { gone.clone() },
             "keep" | "block" => if settle_change(home, order.id, order.name, order.what == "keep")? { "" } else { gone.clone() },
             _ => "There is no such order",
@@ -766,7 +920,7 @@ priv fn use_server(desk: Desk, call: genai.ToolCall) -> std.json.Value needs { s
     if back.stopped { fail Refused { why: STOPPED } }
     tried(desk, "server", server.id, server.name, without_stop(back.why))
     if !server.plugin.is_empty() && !desk.terms.brief { note_used(base, server.plugin, std.sys.Clock.wall().ns / 1000000) }
-    if !back.why.is_empty() { fail Refused { why: "${server.name} did not do this. ${back.why}" } }
+    if !back.why.is_empty() { fail Refused { why: "${server.name} did not ${if back.why.contains(NOBODY_KNOWS) { "answer" } else { "do this" }}. ${back.why}" } }
     let (text, wrong) = answer_words(back.raw)
     let shown = sift_clip(desk, text, OUTPUT_LIMIT, "what ${server.name} answered")
     if wrong { fail Refused { why: if shown.is_empty() { "${server.name} says that this went wrong." } else { "${server.name} says: $shown" } } }
