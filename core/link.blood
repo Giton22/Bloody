@@ -1,0 +1,376 @@
+/// A computer and a home server that belong together. The computer calls out and the server answers, so nothing is open on
+/// the computer. What a phone says on the server comes back here, and only this program decides whether it counts.
+namespace bloody
+
+/// What the person chose on this computer. The server never has a say in it.
+@derive(std.Json, Eq)
+pub struct Link {
+    /// Where the server is, without a slash at the end, or "".
+    pub address: str = "",
+    pub since_ms: i64 = 0,
+    /// The phones that may answer for this computer. Nobody may until the person says so here.
+    pub phones: Vec<str> = [],
+}
+
+/// A device that is paired with the server.
+@derive(std.Json, Eq)
+pub struct LinkPhone {
+    pub id: str,
+    pub name: str,
+    /// When it was on the server last, to ten minutes, because two can have the same name.
+    pub seen_ms: i64 = 0,
+}
+
+/// A question that waits on the computer, the way it goes to the server.
+@derive(std.Json, Eq)
+pub struct FarAsk {
+    pub id: u64,
+    pub session: str,
+    /// Stands for exactly this question. An answer has to bring it back.
+    pub mark: str,
+    pub bot: str,
+    pub shape: str = "drop",
+    pub title: str = "",
+    pub at_ms: i64 = 0,
+    /// Why only somebody at the computer can answer it, or "".
+    pub here: str = "",
+    pub question: Question,
+}
+
+/// Everything that the server may know about the computer, whole each time.
+@derive(std.Json, Eq)
+pub struct PcSays {
+    pub name: str = "",
+    pub phones: Vec<str> = [],
+    /// The computer reaches the phone by itself, so the server stays quiet.
+    pub rings: bool = false,
+    pub asks: Vec<FarAsk> = [],
+}
+
+/// What a person tapped on a phone.
+@derive(std.Json, Eq)
+pub struct Tap {
+    pub id: u64,
+    pub session: str,
+    pub mark: str,
+    /// "once", "no" or one of `Question.ways`.
+    pub choice: str,
+    /// What to do instead.
+    pub text: str = "",
+    pub phone: str,
+}
+
+/// What the server answers, whole each time.
+@derive(std.Json, Eq)
+pub struct ServerSays {
+    /// Stands for what the server heard last from the computer.
+    pub mark: str = "",
+    pub phones: Vec<LinkPhone> = [],
+    pub taps: Vec<Tap> = [],
+}
+
+/// How it is between the two, for the window.
+@derive(std.Json, Eq)
+pub struct LinkNow {
+    /// The server answered a moment ago.
+    pub up: bool = false,
+    pub problem: str = "",
+    pub phones: Vec<LinkPhone> = [],
+}
+
+/// An answer that came from a phone and counted.
+@derive(std.Json, Eq)
+pub struct PhoneAnswer { pub at_ms: i64, pub phone: str, pub bot: str, pub what: str, pub said: str }
+
+/// For the settings.
+@derive(std.Json, Eq)
+pub struct LinkState {
+    /// The name of the server, or "" without one.
+    pub server: str = "",
+    pub since_ms: i64 = 0,
+    pub now: LinkNow = LinkNow {},
+    pub allowed: Vec<str> = [],
+    pub answers: Vec<PhoneAnswer> = [],
+    /// One sentence without its full stop if the last order did not work.
+    pub problem: str = "",
+}
+
+priv const LINK_KEY: str = "server"
+/// How often the computer asks, and how often while a question is open. curl counts in a minute.
+priv const PACE: str = "20/m"
+priv const QUICK: str = "60/m"
+/// A question that is longer than this stays on the computer.
+priv const FAR_LIMIT: u64 = 60000
+priv const MOST_ANSWERS: u64 = 30
+
+pub fn Home.link_path(home: Home) -> str { "${home.root}/server.json" }
+priv fn answers_path(home: Home) -> str { "${home.root}/phone-answers.json" }
+
+pub fn load_link(home: Home) -> Link needs { std.sys.Fs } { std.json.decode<Link>(read_or_empty(home.link_path()) ?? "") ?? Link {} }
+
+/// Such as "bloody.example.ts.net", for a sentence.
+priv fn server_name(address: str) -> str { host_in(address) }
+
+priv fn mark_said(text: str) -> str { hash_key(text)[0..24].clone() }
+
+/// `run` is another one after each start, so an answer never fits a question from before.
+priv fn mark_ask(run: str, session: str, ask: Approval) -> str { mark_said("$run\n$session\n${std.json.encode(ask)}") }
+
+/// What a phone may say to this question. Whatever counts for longer than once is for the computer.
+priv fn far_question(question: Question) -> Question {
+    let ways = [way.clone() for way in question.ways if way.choice == "one" || way.choice == "another"]
+    // Here the yes would count for every day of a job.
+    let yes = if question.kind == "plan" { "Only this time" } else { question.yes.clone() }
+    Question { ways, yes, place: "", asker: "", server: "", server_tool: "", spared: question.spared.clone(), ..question.clone() }
+}
+
+priv fn far_ask(run: str, session: str, ask: Approval, bot: Bot, title: str, at_ms: i64) -> FarAsk {
+    let one = FarAsk { id: ask.id, session: session.clone(), mark: mark_ask(run, session, ask), bot: bot.name.clone(), shape: bot.shape.clone(), title: title.clone(), at_ms, question: far_question(ask.question) }
+    if ask.question.kind == "hand" || ask.question.kind == "stuck" { one.here = "This one needs you at the computer" }
+    if std.json.encode(one.question).len() > FAR_LIMIT {
+        one.here = "This is too long for here. Look at it on the computer"
+        one.question = Question { tool: ask.question.tool.clone(), kind: ask.question.kind.clone(), title: ask.question.title.clone(), folder: ask.question.folder.clone() }
+    }
+    one
+}
+
+/// The open questions of this computer. `helps` are turns that ask in the session of another bot.
+priv fn open_asks() -> Vec<(str, str, Approval, i64)> needs { Board } {
+    let all: Vec<(str, str, Approval, i64)> = []
+    for turn in Board.running() {
+        if turn.helps { continue }
+        let live = Board.view(turn.session)
+        for ask in live.asks {
+            let at_ms = live.began_ms
+            for step in live.steps { if step.id == ask.question.step { at_ms = step.at_ms } }
+            all.push((turn.bot.clone(), turn.session.clone(), ask.clone(), at_ms))
+        }
+    }
+    all
+}
+
+/// What the server hears now. Without a phone that may answer it hears of no question.
+priv fn pc_says(home: Home, link: Link, run: str) -> PcSays needs { std.sys.Fs, std.sys.Env, Board, Vault } {
+    let says = PcSays { name: computer_name(), phones: link.phones.clone(), rings: !alert_address(home).is_empty() }
+    if link.phones.is_empty() { return says }
+    for (bot, session, ask, at_ms) in open_asks() {
+        let who = load_bot(home.of(if ask.question.bot.is_empty() { bot } else { ask.question.bot })) ?? Bot {}
+        let title = describe(session, load_entries(home.of(bot), session) ?? []).title
+        says.asks.push(far_ask(run, session, ask, who, title, at_ms))
+    }
+    says
+}
+
+/// What this computer is called at home. Windows makes up names such as DESKTOP-ABC1234, which say nothing.
+priv fn computer_name() -> str needs { std.sys.Env } {
+    let name = one_line(plain(std.sys.Env.var("COMPUTERNAME") ?? (std.sys.Env.var("HOSTNAME") ?? "")), 40)
+    if name.is_empty() { "Your computer" } else if name.starts_with("DESKTOP-") { "Desktop PC" } else if name.starts_with("LAPTOP-") { "Laptop" } else { name }
+}
+
+/// Does what a person tapped on a phone, if this computer still asks exactly that and lets that phone answer.
+/// It always counts once, and it never brings anything to do with it.
+priv fn take_tap(home: Home, run: str, phones: Vec<LinkPhone>, tap: Tap) -> bool needs { std.sys.Fs, std.sys.Clock, Board } {
+    // The file has the last word, because the person may have changed their mind a moment ago.
+    if !load_link(home).phones.contains(tap.phone) { return false }
+    for (bot, session, ask, _) in open_asks() {
+        if ask.id != tap.id || session != tap.session || mark_ask(run, session, ask) != tap.mark { continue }
+        let one = far_ask(run, session, ask, Bot {}, "", 0)
+        let way = one.question.ways.any({ way => way.choice == tap.choice })
+        if !one.here.is_empty() || !(way || tap.choice == "once" || tap.choice == "no") { return false }
+        let allow = tap.choice != "no"
+        let choice = if way { tap.choice.clone() } else if allow && ask.question.kind == "plan" { "time" } else { "" }
+        let text = one_line(plain(tap.text), 4000)
+        if !Board.answer(session, ask.id, Verdict { allow, way: choice, instead: if allow { "" } else { text.clone() } }) { return false }
+        let phone = "your phone"
+        for known in phones { if known.id == tap.phone { phone = known.name.clone() } }
+        let who = load_bot(home.of(if ask.question.bot.is_empty() { bot } else { ask.question.bot })) ?? Bot {}
+        let what = one_line(if ask.question.kind == "run" { ask.question.detail } else { ask.question.title }, 160)
+        note_answer(home, PhoneAnswer { at_ms: std.sys.Clock.wall().ns / 1000000, phone: phone.clone(), bot: who.name.clone(), what, said: if allow { "Allowed" } else if text.is_empty() { "Declined" } else { "Said: $text" } })
+        Board.tell(bot, session, "phone", "${if allow { "Allowed" } else if text.is_empty() { "Declined" } else { "Answered" }} on $phone", false, false, 0)
+        return true
+    }
+    false
+}
+
+/// Everything that a phone did here stays on a list, the last one first.
+priv fn note_answer(home: Home, one: PhoneAnswer) needs { std.sys.Fs } {
+    let all: Vec<PhoneAnswer> = [one.clone()]
+    for old in load_answers(home) { if all.len() < MOST_ANSWERS { all.push(old.clone()) } }
+    let _ = try save_json(answers_path(home), all)
+}
+pub fn load_answers(home: Home) -> Vec<PhoneAnswer> needs { std.sys.Fs } { std.json.decode<Vec<PhoneAnswer>>(read_or_empty(answers_path(home)) ?? "") ?? [] }
+
+// ---------- Over the wire
+
+/// Only curl talks to the server. It checks who the server is, follows it nowhere, and hears the key on its input.
+priv fn link_command(address: str, more: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("curl")
+    cmd.args = ["-q", "--silent", "--no-buffer", "--proto", if near_of(address) is .Here { "=http,https" } else { "=https" }, "--max-redirs", "0", "--connect-timeout", "8", "--max-time", "20", "--max-filesize", "2000000", "--user-agent", "Mozilla/5.0 (compatible; reader)", "--config", "-"]
+    cmd.args.append_move(more.clone())
+    cmd
+}
+
+/// What to call it when there was no good answer. `status` is 0 without any.
+priv fn link_problem(name: str, status: u64, said: str) -> str {
+    if status == 401 { return "$name does not know this computer any more. Connect it again" }
+    if status == 429 { return "$name wants a rest. Try it again in a minute" }
+    if status == 404 || status == 405 { return "$name has an older Bloody, or none. Update it first" }
+    if status >= 300 && status < 400 { return "$name sends you to another address. Take the one where it ends" }
+    if status == 0 { return if said.contains("certificate") || said.contains("SSL") || said.contains("SEC_E") { "$name has no certificate that this computer trusts" } else { "$name does not answer" } }
+    let why = (std.json.Value.parse(said) ?? .Null).get("message") ?? .Null
+    let words = one_line(plain(why.as_str() ?? ""), 200)
+    if words.is_empty() { "$name answered with an error, $status" } else if words.ends_with(".") { words[0..words.len() - 1].clone() } else { words }
+}
+
+/// Sends one thing to the server. Returns the status and what it said.
+priv fn post_link(address: str, path: str, header: str, body: str) -> (u64, str) needs { Runner } {
+    let input = "${quoted_line("url", "$address$path")}${quoted_line("header", header)}${quoted_line("header", "Content-Type: application/json")}${quoted_line("data-raw", body)}${quoted_line("write-out", "\\n%{http_code} %{errormsg}")}"
+    let ran = Runner.run(link_command(address, ["--globoff"]), input) catch { std.sys.IoError { .. } => return (0, "") }
+    let text = std.text.from_utf8_lossy(ran.stdout)
+    let at = text.rfind("\n") ?? 0
+    let last = text[at..text.len()].trim()
+    let status = std.num.parse_u64(last[0..last.find(" ") ?? last.len()]) ?? 0
+    (status, if status == 0 { last.clone() } else { text[0..at].clone() })
+}
+
+/// The address and the code in what a person pasted: the whole link, or both with something between them.
+priv fn split_invite(typed: str, code: str) -> (str, str) {
+    let text = typed.trim()
+    let at = text.clone()
+    let found = code.trim().clone()
+    let n = text.find("#pair=") ?? text.len()
+    if n < text.len() { at = text[0..n].clone(); found = text[n + 6..text.len()].clone() }
+    while at.ends_with("/") { at = at[0..at.len() - 1].clone() }
+    if !at.is_empty() && !at.contains("://") { at = "https://$at" }
+    (at, found)
+}
+
+/// Does what the person wants with the server: "connect" with its address and a code, "phone" and "no-phone" for a device,
+/// or "drop" it.
+pub fn tend_link(home: Home, what: str, text: str, code: str) -> LinkState needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Board, Vault } {
+    provide { NoFront } { provide { Runner.Real("") } { change_link(home, what, text, code) } }
+}
+
+priv fn change_link(home: Home, what: str, text: str, code: str) -> LinkState needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Board, Vault, Runner } {
+    let problem = ""
+    let link = load_link(home)
+    let done: Option<()> = try {
+        match what {
+            "connect" => {
+                let (address, given) = split_invite(text, code)
+                problem = join_server(home, address, given)?
+            },
+            "phone" | "no-phone" => {
+                link.phones = [one.clone() for one in link.phones if one != text]
+                if what == "phone" && Board.link_now().phones.any({ one => one.id == text }) { link.phones.push(text.clone()) }
+                save_json(home.link_path(), link)?
+            },
+            "drop" => {
+                problem = drop_key(home, LINK_KEY)?
+                if problem.is_empty() { save_json(home.link_path(), Link {})?; Board.set_link_now(LinkNow {}) }
+            },
+            _ => problem = "There is no such order",
+        }
+    }
+    if done is .None && problem.is_empty() { problem = "Could not save that" }
+    LinkState { problem, ..link_state(home) }
+}
+
+priv fn join_server(home: Home, address: str, code: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Board, Vault, Runner } fails { std.sys.IoError } {
+    let url = http.parse_url(address) catch { http.BadUrl { .. } => return "That is no address. It looks like https://bloody.example.ts.net" }
+    if address.contains("@") || url.host.is_empty() { return "That is no address. It looks like https://bloody.example.ts.net" }
+    if !address.starts_with("https://") && !(near_of(address) is .Here) { return "Take the address that begins with https" }
+    if address.split("/").len() > 3 { return "Take only the first part of the address, up to the slash" }
+    if clean_code(code).len() != 8 { return "It needs a code too. On the server, open Settings, Web access, Add a device" }
+    let ask = std.json.object()
+    ask.push("code", text_value(code))
+    ask.push("name", text_value(computer_name()))
+    ask.push("kind", text_value(PC))
+    let (status, said) = post_link(address, "/api/pair", "Origin: $address", ask.finish().encode())
+    let name = server_name(address)
+    if status != 200 { return link_problem(name, status, said) }
+    let key = (std.json.Value.parse(said) ?? .Null).get("text") ?? .Null
+    let words = key.as_str() ?? ""
+    if words.len() != 64 { return link_problem(name, 404, "") }
+    put_key(home, LINK_KEY, words)?
+    save_json(home.link_path(), Link { address: address.clone(), since_ms: std.sys.Clock.wall().ns / 1000000 })?
+    Board.set_link_now(LinkNow {})
+    ""
+}
+
+pub fn link_state(home: Home) -> LinkState needs { std.sys.Fs, Board } {
+    let link = load_link(home)
+    if link.address.is_empty() { return LinkState { answers: load_answers(home) } }
+    LinkState { server: server_name(link.address), since_ms: link.since_ms, now: Board.link_now(), allowed: link.phones.clone(), answers: load_answers(home) }
+}
+
+/// Keeps the two in touch until the board closes. Start one.
+pub fn keep_server(home: Home) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, Board, Vault } {
+    if home.server { return }
+    let run = std.text.to_hex(std.sys.Random.bytes(16) catch { _ => return })
+    while !Board.closing() {
+        let link = load_link(home)
+        let key = if link.address.is_empty() { "" } else { get_key(home, LINK_KEY) ?? "" }
+        let refused = if key.is_empty() { false } else { provide { NoFront } { provide { Runner.Real("") } { stay_linked(home, link, key, run) } } }
+        // Who has no key there any more does not knock all the time.
+        for i in 0..400 { if Board.closing() || (i >= 10 && (!refused || load_link(home) != link)) { break }; std.sys.Clock.sleep(std.time.millis(150)) }
+    }
+}
+
+/// What the server said last, taken in. Returns whether it knows how things are here.
+priv fn hear_server(home: Home, run: str, line: str, mark: str) -> bool needs { std.sys.Fs, std.sys.Clock, Board } {
+    let says = std.json.decode<ServerSays>(line) catch { std.json.Bad { .. } => return true }
+    let was = Board.link_now()
+    let now = LinkNow { up: true, phones: [LinkPhone { name: one_line(plain(one.name), 40), ..one.clone() } for one in says.phones] }
+    if was != now { Board.set_link_now(now) }
+    for tap in says.taps { let _ = take_tap(home, run, now.phones, tap) }
+    says.mark == mark
+}
+
+/// One curl asks again and again over one connection. It is started again when the pace changes, and when it ends.
+/// Returns true if the server does not know the key.
+priv fn stay_linked(home: Home, link: Link, key: str, run: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Board, Vault, Runner } {
+    let name = server_name(link.address)
+    let header = "Authorization: Bearer $key"
+    let text = std.json.encode(pc_says(home, link, run))
+    let asks = [ask.2.id for ask in open_asks()]
+    let known = false
+    let pace = if asks.is_empty() || link.phones.is_empty() { PACE } else { QUICK }
+    let cmd = link_command(link.address, ["--rate", pace.clone(), "--write-out", "%{stderr}%{http_code} %{errormsg}\\n"])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => { Board.set_link_now(LinkNow { problem: "curl did not start" }); return false } }
+    let pipe = Piped { child: move child, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), current: "", why: "", changed: false, ended: false }
+    let _ = try pipe.child.write_all(std.bytes.of_str("${quoted_line("url", "${link.address}/api/link/hear/[1-100000]")}${quoted_line("header", header)}"))
+    pipe.child.close_stdin()
+    let looked: i64 = 0
+    let refused = false
+    while !Board.closing() && !pipe.ended && !refused {
+        draw(mut pipe, 200)
+        while take_line(mut pipe.out) is .Some(line) { known = hear_server(home, run, line, mark_said(text)) }
+        while take_line(mut pipe.err) is .Some(line) {
+            let status = std.num.parse_u64(line[0..line.find(" ") ?? line.len()]) ?? 0
+            if status == 200 { continue }
+            if status == 401 { refused = true }
+            let was = Board.link_now()
+            let now = LinkNow { problem: link_problem(name, status, line), phones: was.phones.clone() }
+            if was != now { Board.set_link_now(now) }
+        }
+        let now_ms = std.sys.Clock.wall().ns / 1000000
+        // The questions change at once, the rest is looked at every now and then.
+        let open = [ask.2.id for ask in open_asks()]
+        if open != asks || now_ms - looked > 2000 {
+            looked = now_ms
+            if load_link(home) != link { break }
+            asks = move open
+            let next = std.json.encode(pc_says(home, link, run))
+            if next != text { text = next; known = false }
+            if pace != (if asks.is_empty() || link.phones.is_empty() { PACE } else { QUICK }) { break }
+        }
+        if !known && Board.link_now().up {
+            let (status, said) = post_link(link.address, "/api/link/say", header, text)
+            if status == 200 { known = hear_server(home, run, said, mark_said(text)) } else { Board.set_link_now(LinkNow { problem: link_problem(name, status, said), phones: Board.link_now().phones }) }
+        }
+    }
+    let Piped { child, .. } = move pipe
+    child.abort()
+    refused
+}

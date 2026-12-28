@@ -1,6 +1,7 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ends, slide } from "/slide.js";
 import { ago, agoWords, area, bleeding, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
+import { asker } from "/far.js";
 import { tell, agentOf, askAgentFolder, goOnLater, signIn, toBook, go, settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
@@ -182,7 +183,7 @@ export const helps = (bot) => S.running.filter((turn) => turn.bot === bot && (in
 const awayNews = () => matters().filter((one) => one.kind !== "held");
 function away(news, shown) {
   return h("div.again.away", { key: "away" }, h("div.over", {}, h("h2.grow", {}, "While you were away"), button({ class: "word", onclick: goWaiting }, news.length > shown ? `See all ${news.length}` : "See all")),
-    news.slice(0, shown).map((one) => { const { bot } = mate(one.bot), mood = { approval: "asks", failed: one.halt?.kind === "limit" ? "idle" : "stuck", cut: "idle" }[one.kind] ?? "done"; return button({ key: `${one.kind}-${one.session || one.job}`, class: "pick", onclick: () => (one.session ? goSession(one.owner, one.session) : goWaiting()) }, h("span.sign-of", {}, (one.by_itself && one.kind === "done") || one.kind === "missed" ? icon("clock", 16) : face(bot.shape, 20, mood)), h("b.cut", {}, matterTitle(one)), h("span.what.cut", {}, one.kind === "approval" ? (one.ask.question.kind === "run" ? one.ask.question.detail : one.title) : one.kind === "cut" ? one.title : one.text), one.kind === "approval" && h("i.dot"), h("small", {}, one.at_ms ? ago(one.at_ms) : "")); }));
+    news.slice(0, shown).map((one) => { const bot = asker(one, mate), mood = { approval: "asks", failed: one.halt?.kind === "limit" ? "idle" : "stuck", cut: "idle" }[one.kind] ?? "done"; return button({ key: `${one.kind}-${one.session || one.job}`, class: "pick", onclick: () => (one.session && !one.far ? goSession(one.owner, one.session) : goWaiting()) }, h("span.sign-of", {}, (one.by_itself && one.kind === "done") || one.kind === "missed" ? icon("clock", 16) : face(bot.shape, 20, mood)), h("b.cut", {}, matterTitle(one)), h("span.what.cut", {}, one.kind === "approval" ? (one.ask.question.kind === "run" ? one.ask.question.detail : one.title) : one.kind === "cut" ? one.title : one.text), one.kind === "approval" && h("i.dot"), h("small", {}, one.at_ms ? ago(one.at_ms) : "")); }));
 }
 
 function pickUp(row, most, told = []) {

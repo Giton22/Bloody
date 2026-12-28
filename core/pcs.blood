@@ -1,0 +1,106 @@
+/// The other side of link.blood: what a home server knows about the computers that are paired with it, and how a phone
+/// answers for one of them. Nothing of it is written to a file here.
+namespace bloody
+
+/// The kind of a device that is a computer with a Bloody of its own. All others are browsers.
+pub const PC: str = "pc"
+/// A computer that was silent for this long sleeps, or Bloody is closed there.
+priv const SILENT_MS: i64 = 15000
+
+/// A computer as the server sees it.
+pub struct PcNow {
+    pub id: str,
+    pub heard_ms: i64 = 0,
+    /// Stands for the text that `says` came from.
+    pub mark: str = "",
+    pub says: PcSays = PcSays {},
+    /// What was tapped here and is on its way there.
+    pub taps: Vec<Tap> = [],
+}
+
+/// The part of a `Matter` that only a question from a computer has.
+@derive(std.Json, Eq)
+pub struct Far {
+    pub pc: str,
+    pub name: str,
+    pub bot: str,
+    pub shape: str,
+    pub mark: str,
+    pub awake: bool,
+    pub here: str = "",
+    /// What was tapped already, or "".
+    pub sent: str = "",
+}
+
+pub fn PcNow.awake(pc: PcNow, now_ms: i64) -> bool { now_ms - pc.heard_ms < SILENT_MS }
+
+/// Takes in that a computer asks, with what it says about itself if it says something, and answers it.
+pub fn hear_pc(home: Home, device: Device, text: str, now_ms: i64) -> ServerSays needs { std.sys.Fs, Board } fails { Refused } {
+    let pc = PcNow { id: device.id.clone() }
+    for one in Board.pcs() { if one.id == device.id { pc = one.clone() } }
+    pc.heard_ms = now_ms
+    if !text.is_empty() {
+        let says = std.json.decode<PcSays>(text) catch { std.json.Bad { .. } => fail Refused { why: "This computer has another version of Bloody. Update both" } }
+        says.name = device.name.clone()
+        let fresh = [ask.clone() for ask in says.asks if !pc.says.asks.any({ old => old.mark == ask.mark })]
+        pc.taps = [tap.clone() for tap in pc.taps if says.asks.any({ ask => ask.mark == tap.mark })]
+        pc.mark = mark_said(text)
+        pc.says = move says
+        if !pc.says.rings { for ask in fresh { Board.tell("", far_session(pc.id), "asks", "${one_line(plain(ask.bot), 40)} asks on ${pc.says.name}", false, false, now_ms) } }
+        Board.touch()
+    }
+    Board.set_pc(pc)
+    ServerSays { mark: pc.mark.clone(), phones: [LinkPhone { id: one.id.clone(), name: one.name.clone(), seen_ms: one.seen_ms - one.seen_ms % 600000 } for one in list_devices(home) if one.kind != PC], taps: pc.taps.clone() }
+}
+
+/// Stands where the news have a session.
+pub fn far_session(pc: str) -> str { "pc:$pc" }
+
+/// Whether something of a computer still waits, for the push to the phone.
+priv fn far_waits(session: str) -> bool needs { Board } {
+    for pc in Board.pcs() { if far_session(pc.id) == session && !pc.says.asks.is_empty() { return true } }
+    false
+}
+
+/// The computers of this server that are awake.
+pub fn awake_pcs(now_ms: i64) -> Vec<str> needs { Board } { [pc.id.clone() for pc in Board.pcs() if pc.awake(now_ms)] }
+
+/// The questions from computers that this device may answer.
+pub fn far_matters(device: str, now_ms: i64) -> Vec<Matter> needs { Board } {
+    let list: Vec<Matter> = []
+    if device.is_empty() { return list }
+    for pc in Board.pcs() {
+        if !pc.says.phones.contains(device) { continue }
+        for ask in pc.says.asks {
+            let sent = ""
+            for tap in pc.taps { if tap.mark == ask.mark { sent = tap.choice.clone() } }
+            list.push(Matter {
+                kind: "approval", bot: "", owner: "", session: far_session(pc.id), title: ask.title.clone(), text: ask.question.title.clone(), at_ms: ask.at_ms, ask: .Some(Approval { id: ask.id, question: ask.question.clone() })
+                far: .Some(Far { pc: pc.id.clone(), name: pc.says.name.clone(), bot: ask.bot.clone(), shape: ask.shape.clone(), mark: ask.mark.clone(), awake: pc.awake(now_ms), here: ask.here.clone(), sent })
+            })
+        }
+    }
+    list
+}
+
+/// Keeps what a phone tapped until the computer comes by. The computer decides whether it counts.
+pub fn tap_far(device: str, pc_id: str, mark: str, choice: str, text: str, now_ms: i64) needs { Board } fails { Refused } {
+    for pc in Board.pcs() {
+        if pc.id != pc_id { continue }
+        let name = pc.says.name.clone()
+        if device.is_empty() || !pc.says.phones.contains(device) { fail Refused { why: "This device may not answer for $name. Allow it there, in Settings, Home server" } }
+        for ask in pc.says.asks {
+            if ask.mark != mark { continue }
+            if !pc.awake(now_ms) { fail Refused { why: "$name is asleep. You can answer once it is back" } }
+            if !ask.here.is_empty() { fail Refused { why: ask.here.clone() } }
+            if pc.taps.any({ tap => tap.mark == mark }) { fail Refused { why: "That is answered already" } }
+            let next = pc.clone()
+            next.taps.push(Tap { id: ask.id, session: ask.session.clone(), mark: mark.clone(), choice: choice.clone(), text: text.clone(), phone: device.clone() })
+            Board.set_pc(next)
+            Board.touch()
+            return
+        }
+        fail Refused { why: "That question is no longer open" }
+    }
+    fail Refused { why: "That computer is not connected any more" }
+}

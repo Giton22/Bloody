@@ -354,3 +354,44 @@ test "an update of the folder does not reach a program that runs" {
         }
     }
 }
+
+/// Other bytes each time, so that two devices get two keys.
+priv layer Drawn: std.sys.Random {
+    let count: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { std.rand.stream_bytes(count.with { mut c => { c += 1; c } }, n) }
+}
+
+test "a computer with its key says how things are there, and can do nothing else" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, Drawn, bloody.Board.Memory, bloody.Vault.File, Kept(false), Client.Memory(Map.new()), std.sys.Dns.Memory, Api(served()) } {
+        set_up()
+        let paired = http.call(.Post, "/api/pair", HERE, "{\"code\":\"${bloody.invite_device(served().home, 0)?}\",\"name\":\"Desk\",\"kind\":\"pc\"}")
+        let made = std.json.decode<Outcome>(text_of(paired))?
+        assert paired.status == 200 && made.text.len() == 64 && !paired.headers.contains("Set-Cookie")
+        let phone = http.call(.Post, "/api/pair", HERE, "{\"code\":\"${bloody.invite_device(served().home, 0)?}\",\"name\":\"iPhone\"}")
+        let id = std.json.decode<Outcome>(text_of(phone))?.id
+        let cookie = ""
+        for line in phone.headers.split("\r\n") { if line.starts_with("Set-Cookie: ") { cookie = line[12..line.len()].clone() } }
+        cookie = cookie[0..cookie.find(";") ?? cookie.len()].clone()
+        let (pc, mine) = ("Host: bloody.example.ts.net\r\nAuthorization: Bearer ${made.text}\r\n", "${HERE}Cookie: $cookie\r\n")
+        // The key of a computer opens nothing else, not even as a cookie, and the one of a phone does not work here.
+        for path in ["/api/home", "/api/settings", "/api/pulse/0"] {
+            assert http.call(.Get, path, pc, "").status == 401
+            assert http.call(.Get, path, "${HERE}Cookie: __Host-bloody=${made.text}\r\n", "").status == 401
+        }
+        assert http.call(.Post, "/api/do/send", "${HERE}Cookie: __Host-bloody=${made.text}\r\n", "{\"text\":\"hi\"}").status == 401 && Sent.texts().is_empty()
+        assert http.call(.Get, "/api/link/hear/1", "${HERE}Authorization: Bearer ${cookie.split("=")[1]}\r\n", "").status == 401 && http.call(.Get, "/api/link/hear/1", mine, "").status == 401
+        let says = bloody.PcSays { phones: [id.clone()], asks: [bloody.FarAsk { id: 7, session: "20261225-080000-aaaaaaaa", mark: "m1", bot: "Patch", question: bloody.Question { tool: "run_command", kind: "run", title: "Run this command?", detail: "git push" } }] }
+        assert http.call(.Post, "/api/link/say", pc, std.json.encode(says)).status == 200 && http.call(.Post, "/api/link/say", pc, "").status == 400
+        let heard = text_of(http.call(.Get, "/api/link/hear/2", pc, ""))
+        assert heard.ends_with("\n") && heard.contains("iPhone") && !heard.contains("Desk") && heard.contains("\"taps\":[]")
+        let home = text_of(http.call(.Get, "/api/home", mine, ""))
+        assert home.contains("git push") && home.contains("\"pc\"") && text_of(http.call(.Get, "/api/pulse/0", mine, "")).contains(made.id)
+        // Another device, wrong words, and then the right ones, once.
+        assert http.call(.Post, "/api/do/far", mine, "{\"path\":\"${made.id}\",\"key\":\"m2\",\"choice\":\"once\"}").status == 409
+        assert http.call(.Post, "/api/do/far", mine, "{\"path\":\"${made.id}\",\"key\":\"m1\",\"choice\":\"once\"}").status == 200
+        assert http.call(.Post, "/api/do/far", mine, "{\"path\":\"${made.id}\",\"key\":\"m1\",\"choice\":\"no\"}").status == 409
+        assert text_of(http.call(.Get, "/api/link/hear/3", pc, "")).contains("\"choice\":\"once\"")
+        assert http.call(.Post, "/api/do/drop-device", mine, "{\"text\":\"${made.id}\"}").status == 200
+        assert http.call(.Get, "/api/link/hear/4", pc, "").status == 401 && !text_of(http.call(.Get, "/api/home", mine, "")).contains("git push")
+    }
+}

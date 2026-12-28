@@ -1,0 +1,175 @@
+namespace bloody
+
+priv const RUN: str = "a run"
+
+priv fn linked(phones: Vec<str>) -> Home needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home = test_home()
+    home.prepare()?
+    save_json(home.link_path(), Link { address: "https://bloody.example.ts.net", phones: phones.clone() })?
+    home
+}
+
+/// A session on the computer that asks something.
+priv fn asks_there(question: Question) -> u64 needs { Board } {
+    let _ = Board.begin(FIRST_BOT, "20261225-080000-aaaaaaaa", 1000)
+    Board.ask("20261225-080000-aaaaaaaa", question)
+}
+
+priv fn a_command() -> Question { Question { tool: "run_command", kind: "run", title: "Run this command?", detail: "git push", folder: "/work", ways: [] } }
+
+/// The tap that fits the only question.
+priv fn fitting_tap(says: PcSays, choice: str, text: str = "") -> Tap {
+    let ask = says.asks[0].clone()
+    Tap { id: ask.id, session: ask.session.clone(), mark: ask.mark.clone(), choice: choice.clone(), text: text.clone(), phone: "p1" }
+}
+
+priv fn iphone() -> Vec<LinkPhone> { [LinkPhone { id: "p1", name: "iPhone" }] }
+
+test "a phone answers exactly the question that the computer asks, once" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, Board.Memory, Vault.File } {
+        let home = linked(["p1"])?
+        let id = asks_there(a_command())
+        let says = pc_says(home, load_link(home), RUN)
+        assert says.asks.len() == 1 && says.asks[0].question.detail == "git push" && says.asks[0].here.is_empty()
+        let good = fitting_tap(says, "once")
+        // Another mark, another start of Bloody, another session, another number, or something that lasts.
+        assert !take_tap(home, RUN, iphone(), Tap { mark: "x", ..good.clone() })
+        assert !take_tap(home, "another run", iphone(), good)
+        assert !take_tap(home, RUN, iphone(), Tap { session: "20261225-080000-bbbbbbbb", ..good.clone() })
+        assert !take_tap(home, RUN, iphone(), Tap { id: id + 1, ..good.clone() })
+        for choice in ["command", "commands", "like", "changes", "always", ""] { assert !take_tap(home, RUN, iphone(), Tap { choice: choice.clone(), ..good.clone() }) }
+        assert Board.answered("20261225-080000-aaaaaaaa", id) is .None && load_answers(home).is_empty()
+        assert take_tap(home, RUN, iphone(), good)
+        assert Board.answered("20261225-080000-aaaaaaaa", id) is .Some(said) && said == Verdict { allow: true }
+        assert !Board.granted("20261225-080000-aaaaaaaa", a_command())
+        // The same answer again does nothing, and it stands on the list of the computer.
+        assert !take_tap(home, RUN, iphone(), good)
+        let list = load_answers(home)
+        assert list.len() == 1 && list[0].phone == "iPhone" && list[0].what == "git push" && list[0].said == "Allowed"
+        assert Board.news(0).any({ one => one.kind == "phone" && one.text == "Allowed on iPhone" })
+    }
+}
+
+test "a question that changed is another question" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, Board.Memory, Vault.File } {
+        let home = linked(["p1"])?
+        let id = asks_there(a_command())
+        let good = fitting_tap(pc_says(home, load_link(home), RUN), "once")
+        assert mark_ask(RUN, good.session, Approval { id, question: a_command() }) == good.mark
+        assert mark_ask(RUN, good.session, Approval { id, question: Question { detail: "git push --force", ..a_command() } }) != good.mark
+        assert mark_ask(RUN, good.session, Approval { id, question: Question { folder: "/else", ..a_command() } }) != good.mark
+    }
+}
+
+test "only phones that the person allowed on this computer count, also when they change their mind" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, Board.Memory, Vault.File } {
+        let home = linked(["p1"])?
+        let id = asks_there(a_command())
+        let good = fitting_tap(pc_says(home, load_link(home), RUN), "no", " Use  a branch\n")
+        assert !take_tap(home, RUN, iphone(), Tap { phone: "p2", ..good.clone() })
+        linked([])?
+        // Without a phone the server does not even hear that something is asked.
+        assert pc_says(home, load_link(home), RUN).asks.is_empty() && !take_tap(home, RUN, iphone(), good)
+        linked(["p1"])?
+        assert take_tap(home, RUN, iphone(), good)
+        assert Board.answered("20261225-080000-aaaaaaaa", id) is .Some(said) && !said.allow && said.instead.starts_with("Use")
+    }
+}
+
+test "what lasts, what is long and what needs a hand stays on the computer" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, Board.Memory, Vault.File } {
+        let home = linked(["p1"])?
+        let id = asks_there(Question { tool: "read_pages", kind: "site", title: "Read example.com?", sites: ["example.com"], ways: [Way { label: "Always for example.com", choice: "site" }], asker: "scout", place: "/x" })
+        let says = pc_says(home, load_link(home), RUN)
+        assert says.asks[0].question.ways.is_empty() && says.asks[0].question.asker.is_empty() && says.asks[0].question.place.is_empty()
+        assert !take_tap(home, RUN, iphone(), fitting_tap(says, "site")) && load_rules(home)?.is_empty()
+        assert Board.answer("20261225-080000-aaaaaaaa", id, Verdict { allow: false })
+        for question in [Question { kind: "hand", ..a_command() }, Question { detail: "x".repeat(FAR_LIMIT), ..a_command() }] {
+            let next = asks_there(question)
+            let told = pc_says(home, load_link(home), RUN)
+            assert !told.asks[0].here.is_empty() && told.asks[0].question.detail.len() < 100
+            assert !take_tap(home, RUN, iphone(), fitting_tap(told, "once"))
+            assert Board.answer("20261225-080000-aaaaaaaa", next, Verdict { allow: false })
+        }
+        // A yes to a plan is for a whole job on the computer, and for one time on the phone.
+        let plan = asks_there(Question { kind: "plan", title: "May it?", yes: "Allow for this job", ways: [Way { label: "Only this time", choice: "time" }], tool: "x" })
+        let asked = pc_says(home, load_link(home), RUN)
+        assert asked.asks[0].question.yes == "Only this time" && take_tap(home, RUN, iphone(), fitting_tap(asked, "once"))
+        assert Board.answered("20261225-080000-aaaaaaaa", plan) is .Some(said) && said.way == "time"
+    }
+}
+
+test "the server keeps a tap for the computer, from a phone that may, for a question that is open" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, Board.Memory, Vault.File } {
+        let home = linked(["p1"])?
+        asks_there(a_command())
+        let says = pc_says(home, load_link(home), RUN)
+        let text = std.json.encode(says)
+        let pc = Device { id: "c1", name: "Desk", hash: "", kind: PC, since_ms: 0 }
+        // It first asks what is known, and then says everything.
+        assert hear_pc(home, pc, "", 1000)?.mark != mark_said(text)
+        assert far_matters("p1", 1000).is_empty()
+        assert hear_pc(home, pc, text, 1000)?.mark == mark_said(text)
+        let list = far_matters("p1", 2000)
+        assert list.len() == 1 && list[0].far is .Some(far) && far.name == "Desk" && far.awake && far.sent.is_empty() && list[0].text == "Run this command?"
+        assert far_matters("p2", 2000).is_empty() && far_matters("", 2000).is_empty()
+        let mark = says.asks[0].mark.clone()
+        for (device, one, now_ms) in [("p2", mark.clone(), 2000i64), ("", mark.clone(), 2000i64), ("p1", "x", 2000i64), ("p1", mark.clone(), 1000 + SILENT_MS)] {
+            assert (try tap_far(device, "c1", one, "once", "", now_ms)) is .Err(_)
+        }
+        assert hear_pc(home, pc, "", 2000)?.taps.is_empty()
+        tap_far("p1", "c1", mark, "once", "", 2000)?
+        assert (try tap_far("p1", "c1", mark, "no", "", 2000)) is .Err(_)
+        assert far_matters("p1", 2000)[0].far is .Some(sent) && sent.sent == "once"
+        let taps = hear_pc(home, pc, "", 3000)?.taps
+        assert taps.len() == 1 && take_tap(home, RUN, iphone(), taps[0])
+        // Once the computer says that nothing is asked any more, nothing is left here.
+        assert hear_pc(home, pc, std.json.encode(pc_says(home, load_link(home), RUN)), 4000)?.taps.is_empty() && far_matters("p1", 4000).is_empty()
+        assert Board.news(0).any({ one => one.kind == "asks" && one.session == "pc:c1" })
+    }
+}
+
+/// Answers like a server would, and remembers what it was asked.
+priv layer FarServer(answer: str): Runner needs { Board } {
+    fn run(command: std.sys.Command, input: str) -> Ran fails { std.sys.IoError } {
+        Board.set_found(Found { query: input.clone(), loading: true })
+        let ran = Ran { stdout: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new() }
+        ran.stdout.push_str(answer)
+        ran
+    }
+}
+
+test "a computer is connected with the link of the server, and only over https" {
+    let key = "0123456789abcdef".repeat(4)
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, Board.Memory, Vault.File, FarServer("{\"id\":\"c1\",\"text\":\"$key\"}\n200 ") } {
+        let home = test_home()
+        home.prepare()?
+        for (address, code) in [("", "K7QF-3MXP"), ("http://bloody.example.com", "K7QF-3MXP"), ("https://me:pw@bloody.example.com", "K7QF-3MXP"), ("https://bloody.example.com/some/page", "K7QF-3MXP"), ("https://bloody.example.com", ""), ("https://bloody.example.com", "K7")] {
+            assert !change_link(home, "connect", address, code).problem.is_empty()
+        }
+        assert load_link(home).address.is_empty() && Board.found().query.is_empty()
+        let done = change_link(home, "connect", " https://bloody.example.ts.net/#pair=K7QF-3MXP ", "")
+        assert done.problem.is_empty() && done.server == "bloody.example.ts.net" && done.allowed.is_empty()
+        let sent = Board.found().query
+        assert sent.contains("https://bloody.example.ts.net/api/pair") && sent.contains("Origin: https://bloody.example.ts.net") && sent.contains("K7QF-3MXP")
+        // The key is kept like all others, and nobody may answer yet.
+        assert get_key(home, LINK_KEY)? == key && !std.sys.Fs.read_text(home.link_path())?.contains(key)
+        assert change_link(home, "phone", "p1", "").allowed.is_empty()
+        Board.set_link_now(LinkNow { up: true, phones: iphone() })
+        assert change_link(home, "phone", "p1", "").allowed == ["p1"] && change_link(home, "no-phone", "p1", "").allowed.is_empty()
+        assert change_link(home, "drop", "", "").server.is_empty() && get_key(home, LINK_KEY)?.is_empty()
+    }
+}
+
+test "what went wrong on the way is said in plain words" {
+    assert link_problem("x", 401, "").contains("does not know this computer")
+    assert link_problem("x", 0, "000 SSL certificate problem: self-signed certificate").contains("certificate")
+    assert link_problem("x", 0, "000 Could not resolve host") == "x does not answer"
+    assert link_problem("x", 302, "").contains("another address") && link_problem("x", 403, "{\"code\":\"refused\",\"message\":\"That is not the code.\"}") == "That is not the code"
+}
+
+test "a computer goes by a name that says something" {
+    for (name, said) in [("DESKTOP-ABC1234", "Desktop PC"), ("LAPTOP-1", "Laptop"), ("", "Your computer"), ("STUDY", "STUDY")] {
+        provide { std.sys.Env.Test } { std.sys.Env.Test.set("COMPUTERNAME", name); assert computer_name() == said }
+    }
+}

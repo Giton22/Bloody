@@ -81,6 +81,18 @@ Then connect a model under Settings, Models. For an Ollama on the same server, t
 
 When a bot waits for you, Bloody can send a push to your phone: Settings, Permissions, Reach my phone.
 
+## Your phone answers for your PC
+
+A bot on your PC asks before it runs a command, and you may be on the sofa. Connect the PC with the server, and the question comes to your phone.
+
+1. On the server, open Settings, Web access, and choose Add a device. Copy the link.
+2. In Bloody on the PC, open Settings, Home server, and paste it.
+3. Choose there which phones may answer for this computer. Until then the server hears nothing of what is asked on it.
+
+The question then stands under "Waiting on you" on the phone, with the whole command or change, the folder and the name of the PC. A yes counts once. "Always allow" is only on the PC, and so are questions that are too long for a phone or need a hand in the browser. If you answer on the PC first, the question goes away on the phone, and the PC lists every answer that came from a phone. While the PC sleeps or Bloody is closed there, the phone says so.
+
+The PC calls the server over https, so no port is open on it. It has a key of its own that opens nothing else on the server, and the PC itself checks each answer: that it is for exactly the question that it asks right now, and from a phone that you chose. It cannot check whether the server tells the truth about the phone, so whoever controls your server could then also allow things on your PC.
+
 ## Claude Code and Codex
 
 If you have a plan at Claude or ChatGPT, the bots on your server can use it. That goes through the program of its maker, Claude Code or Codex, and these run in a container of their own, `bloody-agents`. It has none of your folders, keys and sessions. It has only the program, its sign-in, and a small part of Bloody that starts it. The program gets the tools of the bot and no others, and if it does not confirm that, Bloody stops it.
@@ -101,7 +113,7 @@ Without this container: take the part `agents` and the lines with `meet` out of 
 
 **Back up.** Everything but the sign-ins of Claude Code and Codex is in the `data` folder, also the keys, so treat the copy like a password. A snapshot of the dataset is enough. Settings, Copies makes a copy without keys.
 
-**Take a device away.** Settings, Web access. "Remove all devices" ends every device at once, and `bloody-gateway pair` lets you in again.
+**Take a device away.** Settings, Web access. A PC is on that list too. "Remove all devices" ends every device at once, and `bloody-gateway pair` lets you in again.
 
 **Stop everything.** "Pause all bots" in the list of commands, or stop the container. A question that was open is there again after the start.
 

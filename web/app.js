@@ -11,6 +11,7 @@ import { later, offers } from "/adding.js";
 import { saveAction } from "/making.js";
 import { lookAround } from "/servers.js";
 import { onlyFirst } from "/slide.js";
+import { answerFar, open as canAnswer } from "/far.js";
 import { aboutFiles, wantsBlank } from "/talk.js";
 
 const read = (name, or) => { try { return JSON.parse(localStorage.getItem(`bloody.${name}`)) ?? or; } catch { return or; } };
@@ -208,7 +209,7 @@ export function goMemory(hit) {
   if (hit.bot) goPage(hit.bot, phone() ? "notes" : ""); else goSettings("memory");
   S.sought = { text: hit.text, at: location.hash };
 }
-export const goWaiting = () => go("/waiting");
+export const goWaiting = () => { if (S.toast?.bot !== undefined) S.toast = undefined; waiting = []; go("/waiting"); };
 export const fresh = () => go(`/${S.route.bot || "bloody"}`);
 
 const draftKey = (r = S.route) => `${r.bot}/${r.id}`;
@@ -552,7 +553,8 @@ async function pulse() {
   built ||= next.built;
   // Another start of Bloody counts its news from the beginning, and knows no models yet.
   if (S.began && next.began !== S.began) { Object.assign(S, { news: 0, began: next.began, touches: next.touches }); await sync(); wantAllModels(); return; }
-  const touched = S.touches !== undefined && next.touches !== S.touches;
+  const touched = (S.touches !== undefined && next.touches !== S.touches) || (S.awake !== undefined && !same(next.awake, S.awake));
+  S.awake = next.awake;
   S.began = next.began; S.touches = next.touches;
   const first = !since;
   since = Date.now();
@@ -564,6 +566,8 @@ async function pulse() {
   for (const item of next.news) {
     S.news = Math.max(S.news, item.id);
     stale = true;
+    // A phone answered for this computer.
+    if (item.kind === "phone") { if (!first) tell(item.text); continue; }
     if (first || item.rings === "no") continue;
     const here = !document.hidden && S.route.page === "talk" && S.route.id === item.session;
     if (here) { if (item.kind !== "asks") await call("/api/do/seen", { session: item.session }).catch(() => {}); continue; }
@@ -595,13 +599,15 @@ async function keepUp() {
 }
 
 function ring(item) {
-  const { name } = mate(item.bot).bot, title = item.kind === "asks" ? `${name} asks` : item.kind === "failed" ? `${name} got stuck` : `${name} is done`;
-  const open = () => { focus(); goSession(item.bot, item.session); };
+  // It waits on another computer, and the words say on which one.
+  const far = item.session.startsWith("pc:");
+  const { name } = mate(item.bot).bot, title = far ? item.text : item.kind === "asks" ? `${name} asks` : item.kind === "failed" ? `${name} got stuck` : `${name} is done`;
+  const open = () => { focus(); if (far) goWaiting(); else goSession(item.bot, item.session); };
   if (document.hidden && item.rings === "later") return;
   if (document.hidden && S.home?.config.notify && globalThis.Notification?.permission === "granted") {
-    try { const note = new Notification(title, { body: item.text, tag: item.session, icon: "/assets/icon-192.png" }); note.onclick = () => { open(); note.close(); }; return; } catch { /* some phones only allow this from a service worker */ }
+    try { const note = new Notification(title, { body: far ? "" : item.text, tag: item.session, icon: "/assets/icon-192.png" }); note.onclick = () => { open(); note.close(); }; return; } catch { /* some phones only allow this from a service worker */ }
   }
-  toast({ title, text: item.text, open, bot: item.bot, session: item.session, mood: item.kind === "asks" ? "asks" : item.kind === "failed" ? "stuck" : "done", until: Date.now() + 9000 });
+  toast({ title, text: far ? "" : item.text, open, bot: item.bot, session: item.session, mood: item.kind === "asks" ? "asks" : item.kind === "failed" ? "stuck" : "done", until: Date.now() + 9000 });
 }
 
 // ---------- A session
@@ -894,7 +900,7 @@ export function farTime() {
 const folderOf = (one) => info(one.session)?.folder || S.home.workspace;
 /** What to say after an answer about the work itself, and not about one step of it. */
 const saidTo = (name, kind, choice) => (choice === "no" ? `${name} stops here` : choice === "another" ? `${name} tries another way` : kind === "stuck" ? `It is yours now, ${name} waits` : `${name} goes on`);
-export const answerMatter = (one, choice) => work(one, "decide", { number: one.ask.id, choice }, ["limit", "stuck", "plan"].includes(one.ask.question.kind) ? saidTo(mate(one.bot).bot.name, one.ask.question.kind, choice) : choice === "no" ? `Declined, ${mate(one.bot).bot.name} goes on without it` : choice === "like" ? `“${one.like}” is always allowed here now` : choice === "site" ? `${one.ask.question.ways[0].label} from now on` : `Allowed, ${mate(one.bot).bot.name} goes on`);
+export const answerMatter = (one, choice) => one.far ? answerFar(one, choice) : work(one, "decide", { number: one.ask.id, choice }, ["limit", "stuck", "plan"].includes(one.ask.question.kind) ? saidTo(mate(one.bot).bot.name, one.ask.question.kind, choice) : choice === "no" ? `Declined, ${mate(one.bot).bot.name} goes on without it` : choice === "like" ? `“${one.like}” is always allowed here now` : choice === "site" ? `${one.ask.question.ways[0].label} from now on` : `Allowed, ${mate(one.bot).bot.name} goes on`);
 export async function replyTo(one, words) {
   const text = words ?? (S.replies[one.session] ?? "").trim();
   if (!text) return;
@@ -1412,7 +1418,7 @@ let high = 0;
 function after() {
   hold();
   menuShut();
-  const first = S.route.page === "waiting" ? matters().find((one) => one.ask)?.ask.id ?? 0 : 0;
+  const first = S.route.page === "waiting" ? matters().find(canAnswer)?.ask.id ?? 0 : 0;
   if (first !== top.id) Object.assign(top, { id: first, since: Date.now() });
   const log = document.getElementById("log");
   if (log) {
@@ -1444,7 +1450,7 @@ function keys(event) {
     if (S.shown) return;
     const ask = S.route.page === "talk" && S.talk?.asks[0];
     if (S.route.page === "waiting" && !S.palette && !S.menu && !S.ask && !S.drawer && !S.draft) {
-      const one = matters().find((item) => item.ask);
+      const one = matters().find(canAnswer);
       if (/^input$/i.test(document.activeElement?.tagName ?? "")) return;
       event.preventDefault();
       // Two quick presses must not allow something that nobody has read.

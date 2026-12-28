@@ -24,6 +24,9 @@ priv const FIND: u32 = 21
 priv const SIGHT: u32 = 22
 /// A browser asks for a key of its own. It is the only order that needs none.
 priv const PAIR: u32 = 23
+/// A computer with a Bloody of its own comes by, and says how things are there. These two are all that it can do here.
+priv const HEAR: u32 = 24
+priv const SAY: u32 = 25
 /// Asset `i` has the route `ASSET + i`.
 priv const ASSET: u32 = 100
 
@@ -40,7 +43,7 @@ priv fn who_asks(site: Site, req: http.Request) -> Option<str> needs { std.sys.F
     if !site.token.is_empty() && req.bearer() is .Some(given) && std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(site.token)) { return .Some("") }
     let .Some(key) = http.Cookie.get(req.header("Cookie") ?? "", COOKIE) else { return .None }
     let .Some(device) = bloody.device_with(site.home, key, std.sys.Clock.wall().ns / 1000000) else { return .None }
-    .Some(device.id.clone())
+    if device.kind == bloody.PC { .None } else { .Some(device.id.clone()) }
 }
 
 /// Whether a page of this address sent that. Browsers say so with everything that changes something. A program with the
@@ -59,15 +62,30 @@ struct WrongKeys { minute: i64 = 0, count: u64 = 0 }
 
 priv fn pair(site: Site, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock, bloody.Board } fails { Refused, std.sys.IoError } {
     let ask = std.json.decode<PairAsk>(std.bytes.to_str(req.body_bytes()) ?? "") catch { _ => fail Refused { why: "Send a JSON object." } }
-    let (device, key) = bloody.admit_device(site.home, ask.code, ask.name, std.sys.Clock.wall().ns / 1000000) catch {
+    let kind = if ask.kind == bloody.PC { bloody.PC } else { "" }
+    let (device, key) = bloody.admit_device(site.home, ask.code, ask.name, std.sys.Clock.wall().ns / 1000000, kind) catch {
         bloody.Refused { why } => fail Refused { why: "$why.", status: 403 }
         std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
         _ => fail Refused { why: "Could not make a key.", status: 500 }
     }
     // The page that shows the code hears of it.
     bloody.Board.touch()
+    // A program keeps its key itself.
+    if kind == bloody.PC { return http.Response.json(200, Outcome { id: device.id.clone(), text: key }).with_header("Cache-Control", "no-store") }
     let .Some(cookie) = http.Cookie.format(COOKIE, key, http.CookieOptions { same_site: .Strict, max_age: .Some(31536000) }) else { fail Refused { why: "Could not make a key.", status: 500 } }
     http.Response.json(200, Outcome { id: device.id.clone() }).with_header("Set-Cookie", cookie).with_header("Cache-Control", "no-store")
+}
+
+/// A computer with its key. The answer ends with a new line, because one program there reads one after another.
+priv fn meet(site: Site, req: http.Request) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
+    if !site.token.is_empty() { return .None }
+    let now = std.sys.Clock.wall().ns / 1000000
+    let .Some(device) = bloody.device_with(site.home, req.bearer() ?? "", now) else { return .None }
+    if device.kind != bloody.PC { return .None }
+    let text = if req.route_id == SAY { std.bytes.to_str(req.body_bytes()) ?? "" } else { "" }
+    if req.route_id == SAY && text.is_empty() { return .Some(problem(400, "Send a JSON object.")) }
+    let says = bloody.hear_pc(site.home, device, text, now) catch { bloody.Refused { why } => return .Some(problem(409, "$why.")) }
+    .Some(http.Response.text(200, "${std.json.encode(says)}\n").with_content_type("application/json").with_header("Cache-Control", "no-store"))
 }
 
 priv fn read_order(req: http.Request) -> Option<Order> {
@@ -88,13 +106,19 @@ priv fn picture(own: bloody.Home, order: Order) -> http.Response needs { std.sys
     http.Response.bytes(200, sight.data.clone()).with_content_type(kind).with_header("X-Content-Type-Options", "nosniff").with_header("Cache-Control", "no-store")
 }
 
+/// The news for this device. What a computer asks is only for the ones that may answer it.
+priv fn news_here(site: Site, after: u64) -> Vec<bloody.News> needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
+    let far = [one.session.clone() for one in bloody.far_matters(site.device, 0)]
+    [one.clone() for one in bloody.news_for(site.home, after) if !one.session.starts_with("pc:") || far.contains(one.session)]
+}
+
 priv fn answer(site: Site, req: http.Request) -> http.Response
     needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, bloody.Board, Turns, bloody.Vault, std.sys.Dns }
     fails { Refused, std.sys.IoError }
 {
     match req.route_id {
         HOME => return http.Response.json(200, home_page(site)?),
-        PULSE => return http.Response.json(200, Pulse { began: site.began, built: site.built.clone(), touches: bloody.Board.touches(), running: bloody.Board.running(), news: bloody.news_for(site.home, std.num.parse_u64(req.param(0) ?? "") ?? 0) }),
+        PULSE => return http.Response.json(200, Pulse { began: site.began, built: site.built.clone(), touches: bloody.Board.touches(), running: bloody.Board.running(), news: news_here(site, std.num.parse_u64(req.param(0) ?? "") ?? 0), awake: bloody.awake_pcs(std.sys.Clock.wall().ns / 1000000) }),
         FOUND => return http.Response.json(200, bloody.Board.found()),
         SETTINGS => return http.Response.json(200, settings_page(site)?),
         DO => {
@@ -162,6 +186,8 @@ pub layer Api(site: Site): http.App needs { std.sys.Fs, std.sys.Process, std.sys
         b.add(.Get, "/api/bots/{bot}/sessions/{id}/changes", CHANGES)?
         b.add(.Get, "/api/bots/{bot}/sessions/{id}/page", SIGHT)?
         b.add(.Post, "/api/pair", PAIR)?
+        b.add(.Get, "/api/link/hear/{n}", HEAR)?
+        b.add(.Post, "/api/link/say", SAY)?
         b.add(.Post, "/api/do/{what}", DO)?
         b.add(.Post, "/api/bots/{bot}/files/{name}", FILE)?
         b.add(.Post, "/api/bots/{bot}/look", LOOK)?
@@ -190,6 +216,11 @@ pub layer Api(site: Site): http.App needs { std.sys.Fs, std.sys.Process, std.sys
                 Refused { why, status } => { if status == 403 { wrong.with { mut now => now = WrongKeys { minute, count: tried + 1 } } }; problem(status, why) },
                 std.sys.IoError { path, .. } => problem(500, "Could not use $path."),
             }
+        }
+        if req.route_id == HEAR || req.route_id == SAY {
+            if meet(site, req) is .Some(said) { return said }
+            wrong.with { mut now => now = WrongKeys { minute, count: tried + 1 } }
+            return if tried >= WRONG_A_MINUTE { late } else { http.Response.error_json(401, "pair", "This address has no key, or an old one.") }
         }
         let .Some(device) = who_asks(site, req) else {
             wrong.with { mut now => now = WrongKeys { minute, count: tried + 1 } }

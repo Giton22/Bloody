@@ -8,7 +8,9 @@ import { keepItems, madeItems } from "/making.js";
 import { toolItems, whoseItems } from "/servers.js";
 import { approvalsName, approvalsNote, name, request } from "/talk.js";
 
-export const TABS = [["models", "cpu", "Models"], ["permissions", "shield", "Permissions"], ["connections", "link", "Connections"], ["plugins", "plug", "Plugins"], ["memory", "note", "Shared memory"], ["skills", "skill", "Skills"], ["look", "sun", "Look"], ["web", "globe", "Web access"], ["copies", "copy", "Copies"], ["deleted", "bin", "Recently deleted"]];
+export const TABS = [["models", "cpu", "Models"], ["permissions", "shield", "Permissions"], ["connections", "link", "Connections"], ["plugins", "plug", "Plugins"], ["memory", "note", "Shared memory"], ["skills", "skill", "Skills"], ["look", "sun", "Look"], ["web", "globe", "Web access"], ["server", "home", "Home server"], ["copies", "copy", "Copies"], ["deleted", "bin", "Recently deleted"]];
+/** A home server has no other home server. */
+export const tabs = () => TABS.filter(([id]) => id !== "server" || !S.home?.server);
 /** What a bot may do on GitHub, like `hub_choices` in the core. */
 export const HUB = { off: ["Off", "Does nothing there"], look: ["Look", "Searches and reads, and never writes"], write: ["Look and write", "Shows you every text before it goes out"] };
 export const DAYS = [["daily", "Every day"], ["weekdays", "Weekdays"], ["hourly", "Every hour"], ["mon", "Mondays"], ["tue", "Tuesdays"], ["wed", "Wednesdays"], ["thu", "Thursdays"], ["fri", "Fridays"], ["sat", "Saturdays"], ["sun", "Sundays"]];
@@ -288,7 +290,7 @@ function paletteItems() {
     !agentOf() && mode !== "auto" && { icon: "shield", title: `Never ask in ${bot.name}’s sessions`, act: () => setMode("bot", "auto") }, !agentOf() && mode !== "ask" && { icon: "shield", title: `Ask first in ${bot.name}’s sessions`, act: () => setMode("bot", "ask") },
     { icon: "sun", title: dark ? "Use the light look" : "Use the dark look", act: () => setting("theme", dark ? "light" : "dark") },
     { icon: "link", title: "What your bots can reach", act: () => goSettings("connections") },
-    ...TABS.map(([tab, sign, title]) => ({ icon: sign, title: `Settings, ${title.toLowerCase()}`, act: () => goSettings(tab) })),
+    ...tabs().map(([tab, sign, title]) => ({ icon: sign, title: `Settings, ${title.toLowerCase()}`, act: () => goSettings(tab) })),
   ];
   const does = todo.filter(Boolean).map((item) => ({ found: item.title, group: "Do", ...item }));
   if (!query) return [...sessions.slice(0, 6), ...does.slice(0, 4)];

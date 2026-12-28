@@ -2,13 +2,14 @@
 import { ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
 import { yours, shadesOf, skinFor, capOf, mayUse, checkPlans, tendPlan, pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, settleCheaper, disconnect, farTime, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, loadSettings, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, shutToast, takeOffer, saveFold, tell, tendHub, tryCommand, turnOf, turnPage, unlock, thatPlace } from "/app.js";
 import { inbox, inboxRow } from "/inbox.js";
-import { DAYS, HUB, TABS, askFolder, browserOf, chosen, countModels, dayAfter, folderDialog, callsOf, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
+import { DAYS, HUB, TABS, tabs, askFolder, browserOf, chosen, countModels, dayAfter, folderDialog, callsOf, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { goTools, serverCards, sourceCard, toolsLine } from "/servers.js";
 import { copiesPage, moverLine } from "/copies.js";
 import { skillPage } from "/trials.js";
 import { actionCards, actionDialog, shareDialog } from "/making.js";
 import { OFF, asleep, isOff, offRow, plugins } from "/plugins.js";
 import { alertRows } from "/alerts.js";
+import { serverPage } from "/far.js";
 import { boxes, mailCard, mailLevel, mailRest } from "/mail.js";
 import { shownDialog } from "/shown.js";
 import { approvalsName, approvalsNote, chip, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
@@ -323,9 +324,9 @@ const devices = () => {
   if (S.invite && (S.invite.until <= Date.now() || all.some((one) => !S.invite.known.includes(one.id)))) S.invite = undefined;
   const open = S.invite;
   return [title("Web access", "Bloody runs on your server. Only the devices below can open it, each with a key of its own."),
-    h("div.card", {}, all.map((one) => h("div.setting", { key: one.id }, h("div.about", {}, h("b.cut", {}, one.name), h("span", {}, one.here ? "This device" : `Added ${agoWords(one.since_ms)}, last here ${agoWords(one.seen_ms)}`)), button({ class: "word", onclick: () => dropDevice(one) }, S.sure === `device-${one.id}` ? "Really?" : one.here ? "Forget this device" : "Remove"))),
+    h("div.card", {}, all.map((one) => h("div.setting", { key: one.id }, h("div.about", {}, h("b.cut", {}, one.name), h("span", {}, one.here ? "This device" : one.pc ? `A computer with a Bloody of its own, ${S.awake?.includes(one.id) ? "awake" : "asleep or closed"}` : `Added ${agoWords(one.since_ms)}, last here ${agoWords(one.seen_ms)}`)), button({ class: "word", onclick: () => dropDevice(one) }, S.sure === `device-${one.id}` ? "Really?" : one.here ? "Forget this device" : "Remove"))),
       !open && row("Add a device", "It gets a code that works once", small("Add", invite, true))),
-    open && h("div.card.pad.invite", { key: "invite" }, open.grid.length > 0 && h("img", { src: squareOf(open.grid), alt: "The address with the code, for a camera" }), h("div", {}, h("b", {}, "Point the camera of the other device here"), h("p", {}, "Or open ", h("span.address", {}, location.origin), " there and type"), h("p.code", {}, open.code), h("p", {}, "It works once, for the next 5 minutes"), button({ class: "word", onclick: () => { S.invite = undefined; render(); } }, "Done"))),
+    open && h("div.card.pad.invite", { key: "invite" }, open.grid.length > 0 && h("img", { src: squareOf(open.grid), alt: "The address with the code, for a camera" }), h("div", {}, h("b", {}, "Point the camera of the other device here"), h("p", {}, "Or open ", h("span.address", {}, location.origin), " there and type"), h("p.code", {}, open.code), h("p", {}, "It works once, for the next 5 minutes"), h("p", {}, "To connect a Bloody on your computer, copy the link and paste it there, in Settings, Home server"), h("div.pair-acts", {}, small("Copy the link", () => copyText(`${location.origin}/#pair=${open.code}`)), button({ class: "word", onclick: () => { S.invite = undefined; render(); } }, "Done")))),
     all.length > 1 && button({ class: "word all-out", onclick: () => dropDevice() }, S.sure === "device-" ? "Really? This device too" : "Remove all devices")];
 };
 const web = () => S.settings.paired ? devices() : [title("Web access", "You use Bloody in a browser right now, with the same bots and sessions as on your computer."),
@@ -349,15 +350,15 @@ function connections() {
     there && [label("What each bot may do on GitHub"), h("div.card", {}, bots().map(({ bot }) => row(bot.name, HUB[bot.github || "look"][1], picker(HUB[bot.github || "look"][0], (event) => openMenu(event, { kind: "hub", id: bot.id })), "whole")))], serverCards()];
 }
 
-const PAGES = { models, permissions, connections, plugins: () => plugins(title, label, row, picker), memory, skills, look, web, copies: () => copiesPage(title, label, row, word), deleted };
+const PAGES = { models, permissions, connections, plugins: () => plugins(title, label, row, picker), memory, skills, look, web, server: () => serverPage(title, label, row, toggle), copies: () => copiesPage(title, label, row, word), deleted };
 function settings() {
   const { tab } = S.route, ready = S.settings && S.account, inner = ready && tab ? (PAGES[tab] ?? models)() : undefined;
   if (phone()) {
     if (tab === "skills" && S.route.part) return subPage(S.route.part, undefined, h("div.settings-inner", { key: S.route.part }, inner));
     if (tab) return subPage(TABS.find(([id]) => id === tab)?.[2] ?? "Settings", undefined, h("div.settings-inner", { key: tab }, inner));
-    return h("div.sub", { key: "settings" }, h("header.head", {}, iconButton("left", "Back", () => go("/"), 20), h("b", {}, "Settings")), h("div.scroll", {}, h("div.card", {}, TABS.map(([id, sign, text]) => button({ class: "choice", onclick: () => goSettings(id) }, icon(sign, 18), h("b.grow", {}, text), icon("right", 15))))));
+    return h("div.sub", { key: "settings" }, h("header.head", {}, iconButton("left", "Back", () => go("/"), 20), h("b", {}, "Settings")), h("div.scroll", {}, h("div.card", {}, tabs().map(([id, sign, text]) => button({ class: "choice", onclick: () => goSettings(id) }, icon(sign, 18), h("b.grow", {}, text), icon("right", 15))))));
   }
-  return h("div.settings", { key: "settings" }, h("nav", { "aria-label": "Settings" }, h("h1", {}, !docked() && iconButton("side", "Show the sidebar, Ctrl B", showSide), "Settings"), TABS.map(([id, sign, text]) => button({ class: id === tab ? "on" : "", "aria-current": id === tab ? "page" : undefined, onclick: () => goSettings(id) }, icon(sign, 16), text))), h("div.scroll", { key: `${tab}/${S.route.part ?? ""}` }, h("div.settings-inner", {}, inner)));
+  return h("div.settings", { key: "settings" }, h("nav", { "aria-label": "Settings" }, h("h1", {}, !docked() && iconButton("side", "Show the sidebar, Ctrl B", showSide), "Settings"), tabs().map(([id, sign, text]) => button({ class: id === tab ? "on" : "", "aria-current": id === tab ? "page" : undefined, onclick: () => goSettings(id) }, icon(sign, 16), text))), h("div.scroll", { key: `${tab}/${S.route.part ?? ""}` }, h("div.settings-inner", {}, inner)));
 }
 
 // ---------- The first start, and a page without its key
