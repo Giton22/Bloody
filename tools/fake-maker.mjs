@@ -260,7 +260,7 @@ if (who === "agy") {
     if (what === "drop") return step({ name: "run_command", kind: "execute", title: `rm ${name}`, rawInput: { CommandLine: `rm ${name}` } }, false, () => { rmSync(path); return ["completed", said("")]; });
     if (what === "read") return step({ name: "view_file", kind: "read", title: name, rawInput: { AbsolutePath: path } }, false, () => existsSync(path) ? ["completed", said(readFileSync(path, "utf8"))] : ["failed", said("No such file")]);
     if (what === "hide") { change(path, words); return "did"; }
-    if (what === "mcp") return step({ name: "call_mcp_tool", kind: "execute", title: `MCP Tool ${name}`, rawInput: { ServerName: "bloody", ToolName: name, Arguments: JSON.parse(words) } }, true, async () => { const got = await use(name, JSON.parse(words)); note(`gets ${JSON.stringify(got).slice(0, 400)}`); return [got.isError ? "failed" : "completed", said(got.content.map((one) => one.text ?? "").join(" "))]; });
+    if (what === "mcp") return step({ name: "call_mcp_tool", kind: "execute", title: `MCP Tool ${name}`, rawInput: { ServerName: servers[0]?.name ?? "bloody", ToolName: name, Arguments: JSON.parse(words) } }, true, async () => { const got = await use(name, JSON.parse(words)); note(`gets ${JSON.stringify(got).slice(0, 400)}`); return [got.isError ? "failed" : "completed", said(got.content.map((one) => one.text ?? "").join(" "))]; });
     return step({ name: "edit_file", kind: "edit", title: `Edit ${name}`, rawInput: { TargetFile: path } }, what === "ask", () => change(path, words, what === "lie"));
   }
 

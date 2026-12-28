@@ -1,0 +1,157 @@
+/// The way of Bloody's own tools to a program that stays itself. Such a program takes tools only from a server that it
+/// starts (MCP), so it starts Bloody a second time, which does nothing but carry: each call goes as a file into a folder
+/// that only this talk has, and the Bloody that runs the turn does it there like a call of any other bot, with the same
+/// questions. Without a turn that waits for it nothing is done.
+namespace bloody
+
+/// The first word after the name of the program, if it is only here to carry. The folder stands behind it.
+priv const BRIDGE_WORD: str = "carry-tools"
+priv const BRIDGE_ABOUT: str = "These tools belong to Bloody, the app that the person works in. They reach what lies outside of your folder: documents and notes of the person, and what they connected. Bloody asks the person by itself where that is needed, so do not ask for permission first. If a tool says that something was declined, accept that and go on without it."
+priv const BRIDGE_LATE: str = "Bloody does not wait for this any more, so nothing happened."
+
+@derive(std.Json)
+priv struct Errands { turn: str = "", name: str = "", arguments: str = "" }
+
+/// The folder of a talk. The other side calls its server by the same name, which nobody else can guess.
+priv fn bridge_folder(home: Home, id: str) -> str { "${talks_dir(home)}/bloody-${std.enc.hex_32(std.hash.blake3(std.bytes.of_str("tools $id")))[0..10]}" }
+
+priv fn mcp_tools(tools: Vec<genai.Tool>) -> str { "{\"tools\":[${std.text.join(["{\"name\":${json_str(tool.name)},\"description\":${json_str(tool.description)},\"inputSchema\":${tool.schema}}" for tool in tools], ",")}]}" }
+
+/// What a tool gave.
+priv fn mcp_given(blocks: Vec<Block>, failed: bool) -> str {
+    let all: Vec<str> = []
+    for block in blocks {
+        match block {
+            .Words(text) => all.push("{\"type\":\"text\",\"text\":${json_str(text)}}"),
+            .Picture { media_type, data } => all.push("{\"type\":\"image\",\"data\":${json_str(data)},\"mimeType\":${json_str(media_type)}}"),
+        }
+    }
+    "{\"content\":[${std.text.join(all, ",")}],\"isError\":$failed}"
+}
+
+// ---------- The side of the turn
+
+/// The tools for a program that stays itself: what reaches beyond its folder. In there it has its own.
+priv fn lent_tools(desk: Desk, others: bool) -> Vec<genai.Tool> needs { std.sys.Fs } {
+    let places = (load_bot(desk.home) ?? Bot {}).places
+    let names: Vec<str> = ["search_notes", "read_document"]
+    if others { names.push("search_sessions") }
+    if !places.is_empty() || !desk.given.is_empty() { for name in ["list_files", "search_files", "read_file"] { names.push(name.clone()) } }
+    let all: Vec<genai.Tool> = []
+    for tool in own_tools(false) {
+        if !names.contains(tool.name) { continue }
+        let one = tool.clone()
+        if one.name == "search_notes" { one.description.push(places_words([Place { folder: place.folder.clone() } for place in places])) }
+        all.push(one)
+    }
+    for part in [Part.Hub, Part.Mail, Part.Programs] { for tool in part.tools(desk) { all.push(tool.clone()) } }
+    all
+}
+
+/// Puts the tools there, so that a talk that begins finds them. Returns the command that carries them, or nothing if this
+/// computer does not say what Bloody is called here.
+priv fn lay_bridge(home: Home, id: str, tools: Vec<genai.Tool>) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let program = std.sys.Process.self_path() ?? ""
+    if program.is_empty() || tools.is_empty() { return [] }
+    let folder = bridge_folder(home, id)
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.write_atomic("$folder/tools.json", mcp_tools(tools))?
+    [program, BRIDGE_WORD.clone(), native(folder)]
+}
+
+/// Calls of this turn are welcome from now on, and no others.
+priv fn open_bridge(s: Speech, turn: str) needs { std.sys.Fs } {
+    if s.bridge.is_empty() { return }
+    close_bridge(s)
+    let _ = try std.sys.Fs.write_atomic("${s.bridge[2]}/turn", turn)
+}
+
+/// Whoever still waits hears that nobody does it any more.
+priv fn close_bridge(s: Speech) needs { std.sys.Fs } {
+    if s.bridge.is_empty() { return }
+    let _ = try std.sys.Fs.remove("${s.bridge[2]}/turn")
+    for one in std.sys.Fs.list(s.bridge[2]) ?? [] { if one.name.starts_with("ask-") { let _ = try std.sys.Fs.remove("${s.bridge[2]}/${one.name}") } }
+}
+
+/// Does what the program asked for since the last time. Returns whether there was anything.
+priv fn mind_bridge(desk: Desk, s: Speech, mut far: Sofar, turn: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, genai.Tools } fails { genai.Error } {
+    if s.bridge.is_empty() { return false }
+    let folder = s.bridge[2].clone()
+    let names = [one.name.clone() for one in std.sys.Fs.list(folder) ?? [] if one.name.starts_with("ask-") && one.name.ends_with(".json")]
+    names.sort()
+    let did = false
+    for name in names {
+        let text = read_or_empty("$folder/$name") ?? ""
+        // What cannot be taken away would be done again and again.
+        if (try std.sys.Fs.remove("$folder/$name")) is .Err(_) { continue }
+        let one = std.json.decode<Errands>(text) ?? Errands {}
+        if one.turn != turn || Front.cancelled(desk.branch) { continue }
+        Front.on_call()
+        let key = name[4..name.len() - 5]
+        let (blocks, failed) = do_call(desk, s, mut far, genai.ToolCall { id: "lent-$key", name: one.name.clone(), arguments: if one.arguments.is_empty() { "{}" } else { one.arguments.clone() } })?
+        let _ = try std.sys.Fs.write_atomic("$folder/said-$key.json", mcp_given(blocks, failed))
+        did = true
+    }
+    did
+}
+
+/// Whether nobody can be talking through this folder any more. Another Bloody on the same home may still use a newer one.
+priv fn is_stale(folder: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let laid = std.sys.Fs.stat("$folder/tools.json") catch { std.sys.IoError { .. } => return true }
+    std.sys.Clock.wall().ns - laid.modified.ns > 172800000000000
+}
+
+/// Removes what a talk left there.
+priv fn drop_bridge(folder: str) needs { std.sys.Fs } { if !folder.is_empty() { let _ = try std.sys.Fs.remove_tree(folder) } }
+
+// ---------- The side of the program
+
+/// The folder, if this Bloody was only started to carry.
+pub fn bridge_asked() -> Option<str> needs { std.sys.Env } {
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == BRIDGE_WORD { .Some(args[1].clone()) } else { .None }
+}
+
+/// Carries until nobody talks to it any more.
+pub fn serve_bridge(folder: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let heard = std.bytes.Bytes.new()
+    loop {
+        while take_line(mut heard) is .Some(line) {
+            let answer = bridge_reply(folder, line)
+            if !answer.is_empty() && (try std.sys.Stdio.write_out("$answer\n")) is .Err(_) { return 0 }
+        }
+        if (std.sys.Stdio.read_in(mut heard) ?? 0) == 0 { return 0 }
+    }
+}
+
+priv fn bridge_reply(folder: str, line: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let message = std.json.Value.parse(line) ?? .Null
+    let .Some(id) = message.get_view("id") else { return "" }
+    let result = match text_of(message, "method") {
+        "initialize" => "{\"protocolVersion\":${json_str(deep(message, "params.protocolVersion").as_str() ?? "2025-06-18")},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bloody\",\"version\":\"1\"},\"instructions\":${json_str(BRIDGE_ABOUT)}}",
+        "ping" => "{}",
+        "tools/list" => { let text = read_or_empty("$folder/tools.json") ?? ""; if text.is_empty() { "{\"tools\":[]}" } else { text } },
+        "tools/call" => { let input = deep(message, "params.arguments"); carry_call(folder, deep(message, "params.name").as_str() ?? "", if input.is_null() { "{}" } else { input.encode() }) },
+        "" => return "",
+        _ => return "{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"error\":{\"code\":-32601,\"message\":\"Not known here\"}}",
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":$result}"
+}
+
+/// Hands one call over and waits for what came of it, as long as the turn goes on that it belongs to.
+priv fn carry_call(folder: str, name: str, arguments: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let late = mcp_given([.Words(BRIDGE_LATE.clone())], true)
+    let turn = read_or_empty("$folder/turn") ?? ""
+    if turn.is_empty() { return late }
+    let key = "${std.sys.Clock.wall().ns}"
+    let (ask, said) = ("$folder/ask-$key.json", "$folder/said-$key.json")
+    if (try std.sys.Fs.write_atomic(ask, std.json.encode(Errands { turn: turn.clone(), name: name.clone(), arguments: arguments.clone() }))) is .Err(_) { return late }
+    loop {
+        // The turn may end right after the answer was written.
+        let over = (read_or_empty("$folder/turn") ?? "") != turn
+        let answer = read_or_empty(said) ?? ""
+        if !answer.is_empty() { let _ = try std.sys.Fs.remove(said); return answer }
+        if over { let _ = try std.sys.Fs.remove(ask); return late }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+}

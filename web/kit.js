@@ -121,6 +121,10 @@ const SHARE = 0.58;
  * `solid` is how far down the red has no gaps, for the buttons on it. With `bar` only so much at the right is solid.
  */
 export function drips(wide, high, days, { shape, mood, size, solid = 0, bar = 0, key }) {
+  // The longest one needs room for the bot below it, so on a narrow screen some days that are still to come stand at the end.
+  const longest = days.lastIndexOf(Math.max(...days));
+  days = [...days];
+  while (days.length < 36 && ((longest + SHARE / 2) * wide) / (days.length - 1 + SHARE) > wide - size / 2 - 4) days.push(0);
   const p = wide / (days.length - 1 + SHARE), d = p * SHARE, g = p - d, r = d / 2, q = g / 2, n = (v) => +v.toFixed(2);
   const band = (x) => (bar ? solid * Math.min(1, Math.max(0, (x - (wide - bar - 130)) / 130)) : solid);
   const most = Math.max(1, ...days);

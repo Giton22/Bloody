@@ -1,0 +1,70 @@
+namespace bloody
+
+priv const LENT: str = "/me/.bloody/makers/bloody-1"
+
+priv fn lender() -> Speech fails { std.NotFound } {
+    let tool = genai.Tool { name: "search_notes", description: "Finds", schema: r#"{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}"# }
+    Speech { maker: find_maker("google") ?? (fail std.NotFound {}), model: "m", tools: [tool], bridge: ["bloody", BRIDGE_WORD.clone(), LENT.clone()] }
+}
+
+priv fn errand(turn: str, name: str, arguments: str) -> str { std.json.encode(Errands { turn: turn.clone(), name: name.clone(), arguments: arguments.clone() }) }
+
+test "the tools are done by the turn that waits for them, once, and by no other" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true), Counting } {
+        std.sys.Fs.make_dir_all(LENT)?
+        let desk = Desk { home: test_home(), base: test_home(), workspace: "/work", session: "s", turn: 1 }
+        let s = lender()?
+        let far = Sofar {}
+        // Left from an earlier turn.
+        std.sys.write_text("$LENT/ask-1.json", errand("t0", "search_notes", r#"{"query":"rent"}"#))?
+        open_bridge(s, "t1")
+        assert !mind_bridge(desk, s, mut far, "t1")?
+        std.sys.write_text("$LENT/ask-2.json", errand("t1", "search_notes", r#"{"query":"rent"}"#))?
+        std.sys.write_text("$LENT/ask-3.json", errand("t0", "search_notes", r#"{"query":"rent"}"#))?
+        std.sys.write_text("$LENT/ask-4.json", errand("t1", "run_command", r#"{"command":"dir"}"#))?
+        std.sys.write_text("$LENT/ask-5.json", "{")?
+        assert mind_bridge(desk, s, mut far, "t1")? && HowOften.times() == 1
+        assert !mind_bridge(desk, s, mut far, "t1")? && HowOften.times() == 1
+        assert std.sys.Fs.read_text("$LENT/said-2.json")?.contains("rent") && std.sys.Fs.read_text("$LENT/said-4.json")?.contains("\"isError\":true")
+        assert !std.sys.Fs.exists("$LENT/said-3.json")? && !std.sys.Fs.exists("$LENT/said-5.json")?
+        // It is a step of the turn like any other.
+        assert far.messages.len() == 2 && far.messages[0].calls[0].name == "search_notes" && far.messages[1].results.len() == 1
+        std.sys.write_text("$LENT/ask-6.json", errand("t1", "search_notes", "{}"))?
+        close_bridge(s)
+        assert !std.sys.Fs.exists("$LENT/turn")? && !std.sys.Fs.exists("$LENT/ask-6.json")?
+    }
+}
+
+test "the server that carries the tools has them only while a turn waits" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all(LENT)?
+        std.sys.write_text("$LENT/tools.json", mcp_tools(lender()?.tools))?
+        assert bridge_reply(LENT, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#).contains("\"protocolVersion\":\"2025-03-26\"")
+        assert bridge_reply(LENT, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) == ""
+        assert bridge_reply(LENT, r#"{"jsonrpc":"2.0","id":"a","method":"tools/list"}"#).starts_with("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":{\"tools\":[{\"name\":\"search_notes\"")
+        assert bridge_reply(LENT, r#"{"jsonrpc":"2.0","id":2,"method":"prompts/list"}"#).contains("-32601") && bridge_reply(LENT, "nonsense") == ""
+        let call = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_notes","arguments":{"query":"rent"}}}"#
+        assert bridge_reply(LENT, call).contains("nothing happened") && !std.sys.Fs.exists("$LENT/ask-0.json")?
+        // The clock of a test stands still, so the name of the call is known.
+        std.sys.write_text("$LENT/turn", "t1")?
+        std.sys.write_text("$LENT/said-0.json", mcp_given([.Words("found")], false))?
+        assert bridge_reply(LENT, call) == "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"found\"}],\"isError\":false}}"
+        assert !std.sys.Fs.exists("$LENT/said-0.json")? && std.sys.Fs.read_text("$LENT/ask-0.json")? == errand("t1", "search_notes", "{\"query\":\"rent\"}")
+    }
+}
+
+test "only what reaches beyond its folder is lent, and only what the bot may use" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = test_home()
+        for folder in [home.root.clone(), "/work", "/notes"] { std.sys.Fs.make_dir_all(folder)? }
+        let bot = agent_bot(home, "google", 5)?
+        let desk = Desk { home: home.of(bot.id), base: home.clone(), workspace: "/work" }
+        assert [tool.name.clone() for tool in lent_tools(desk, true)] == ["search_notes", "read_document", "search_sessions"]
+        add_place(home, bot.id, "/notes")?
+        let more = lent_tools(Desk { hub: Hub { way: "key", key: "k" }, ..desk.clone() }, false)
+        let names = [tool.name.clone() for tool in more]
+        for name in ["list_files", "read_file", "search_files", "github_search"] { assert names.contains(name) }
+        for name in ["search_sessions", "run_command", "write_file", "edit_file", "ask_bots", "github_write"] { assert !names.contains(name) }
+        for tool in more { if tool.name == "search_notes" { assert tool.description.contains("/notes") } }
+    }
+}

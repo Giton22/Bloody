@@ -95,7 +95,20 @@ export async function act(what, order = {}) {
 export function tell(text, undo, word = "Undo") { toast({ text, undo, word, until: Date.now() + (undo ? 8000 : 2500) }); }
 /** That Bloody cannot be reached stands on top already, for as long as it is true. */
 export function complain(text) { if (text !== GONE) toast({ text, bad: true, until: Date.now() + 8000 }); }
-function toast(next) { S.toast = next; render(); setTimeout(() => { if (S.toast === next) { S.toast = undefined; render(); } }, next.until - Date.now()); }
+/** What a bot says waits until the message of another one is gone. Its button must not change below a finger. */
+let waiting = [];
+function toast(next) {
+  if (next.bot && S.toast?.bot && S.toast.session !== next.session) { waiting = [...waiting.filter((one) => one.session !== next.session && (one.mood === "asks" || next.mood === "asks")), next]; return; }
+  S.toast = next;
+  render();
+  setTimeout(() => { if (S.toast === next) shutToast(); }, next.until - Date.now());
+}
+export function shutToast() {
+  S.toast = undefined;
+  const next = waiting.find((one) => one.mood === "asks") ?? waiting[0];
+  waiting = waiting.filter((one) => one !== next);
+  if (next) toast({ ...next, until: Date.now() + 9000 }); else render();
+}
 
 // ---------- What is where
 
@@ -227,7 +240,8 @@ function arrive() {
   S.sure = "";
   if (moved && S.first) S.first = undefined;
   // The list says the same as a message about a bot.
-  if (S.toast?.bot && (next.page === "waiting" || (next.id && S.toast.session === next.id))) S.toast = undefined;
+  waiting = next.page === "waiting" ? [] : waiting.filter((one) => one.session !== next.id);
+  if (S.toast?.bot && (next.page === "waiting" || (next.id && S.toast.session === next.id))) { S.toast = undefined; queueMicrotask(shutToast); }
   if (next.page !== "settings" && next.page !== "waiting") write("bot", next.bot);
   if (next.page === "talk" || next.page === "home") {
     if (moved) {

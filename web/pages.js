@@ -1,6 +1,6 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { capOf, mayUse, checkPlans, tendPlan, pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, settleCheaper, disconnect, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, takeOffer, saveFold, tell, tendHub, tryCommand, turnOf, turnPage, unlock } from "/app.js";
+import { capOf, mayUse, checkPlans, tendPlan, pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, settleCheaper, disconnect, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, shutToast, takeOffer, saveFold, tell, tendHub, tryCommand, turnOf, turnPage, unlock } from "/app.js";
 import { inbox, inboxRow } from "/inbox.js";
 import { DAYS, HUB, TABS, askFolder, browserOf, chosen, countModels, dayAfter, folderDialog, callsOf, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { goTools, serverCards, sourceCard, toolsLine } from "/servers.js";
@@ -93,8 +93,8 @@ const editJob = (job, when) => { S.edit = { kind: "job", job: { days: "weekdays"
 async function runJob(job) { const { bot } = S.route, done = await act("send", { bot, text: job.text, folder: job.folder || openBot().folder || S.folder, job }); if (done) { await loadHome().catch(() => {}); goSession(bot, done.id); } }
 /** Where the bot may look besides the folder of a session. */
 const addPlace = () => askFolder(S.folder, (path) => setPlace(path, "look"), `Where may ${openBot().name} look?`);
-const places = () => [h("div.card", { key: "places" }, S.bot.places.length ? S.bot.places.map((one) => h("div.setting.place", { key: one.folder }, icon("folder", 16), h("div.about", {}, h("b.cut", {}, folderName(one.folder)), h("span", { class: one.note ? "" : "cut" }, one.note || one.folder)), picker(one.change ? "Look and change" : "Look", (event) => openMenu(event, { kind: "place", place: one })))) : h("p.none", {}, "Only the folder of its session. It asks before it looks anywhere else")),
-  h("p.hint.open", { key: "places-hint" }, icon("shield", 14), h("span", {}, "Commands can reach anything your account can reach. Allowed commands and “Never asks” can run without asking"))];
+const places = (none = "Only the folder of its session. It asks before it looks anywhere else", reach = "Commands can reach anything your account can reach. Allowed commands and “Never asks” can run without asking") => [h("div.card", { key: "places" }, S.bot.places.length ? S.bot.places.map((one) => h("div.setting.place", { key: one.folder }, icon("folder", 16), h("div.about", {}, h("b.cut", {}, folderName(one.folder)), h("span", { class: one.note ? "" : "cut" }, one.note || one.folder)), picker(one.change ? "Look and change" : "Look", (event) => openMenu(event, { kind: "place", place: one })))) : h("p.none", {}, none)),
+  h("p.hint.open", { key: "places-hint" }, icon("shield", 14), h("span", {}, reach))];
 
 function jobs() {
   const list = S.bot.jobs, edit = S.edit?.kind === "job" ? S.edit.job.id ?? "" : undefined;
@@ -130,17 +130,25 @@ function stateOf(mate) {
   return h(turn ? "button" : "div", { class: `state ${mood}`, type: turn ? "button" : undefined, onclick: turn ? () => goSession(info(turn.session)?.bot ?? bot.id, turn.session) : undefined }, h("i.dot"), h("span.cut", {}, text));
 }
 
+/** What the person connected, as far as this bot may use it. */
+const linkRows = (bot) => {
+  const tools = toolsLine(bot);
+  return [...(boxes().length ? [isOff("mail") ? offRow("Mail") : ["Mail", mailLevel(bot).note, mailLevel(bot).title, { kind: "mail", id: bot.id }]] : []),
+    ...(S.home.github.way ? [isOff("github") ? offRow("GitHub") : ["GitHub", HUB[bot.github || "look"][1], HUB[bot.github || "look"][0], { kind: "hub", id: bot.id }]] : []), ...(tools ? [isOff("programs") ? offRow("Connections") : ["Connections", tools[0], tools[1], () => goTools(bot.id)]] : [])];
+};
 const choices = (bot) => {
-  const config = configOf(bot), all = S.bot.skills, on = all.filter((skill) => !bot.skills_off.includes(skill.name)), tools = toolsLine(bot), browser = browserOf(bot);
+  const config = configOf(bot), all = S.bot.skills, on = all.filter((skill) => !bot.skills_off.includes(skill.name)), browser = browserOf(bot);
   return [["Model", bot.model ? "Its own, whatever the others use" : "The same as new bots", modelName(config, config.model), { kind: "model", whose: "bot" }], ["Permissions", approvalsNote(config.approvals), approvalsName(config.approvals), { kind: "mode", whose: "bot" }],
     ["Limits", limitsOf(config.limits).note + (bot.day_tokens ? `, and after ${S.home.day_limits.find((one) => one.tokens === bot.day_tokens)?.title ?? `${bot.day_tokens} tokens in a day`}` : ""), limitsOf(config.limits).title, { kind: "limits", whose: "bot" }],
     ["By itself", callsOf(bot.calls).note, callsOf(bot.calls).title, { kind: "calls" }],
     ["Works in", "Where new sessions start", bot.folder ? folderName(bot.folder) : "The last one", { kind: "folder", whose: "bot" }], ["Skills", !all.length ? "Bots save one when something worked and may come up again" : on.length ? on.map((skill) => skill.name).join(", ") : "It uses none of them", all.length ? `${on.length} of ${all.length}` : "None yet", all.length ? { kind: "skills" } : undefined],
     isOff("web") ? offRow("Web search") : ["Web search", mate(bot.id).web, "", undefined, h("div.with-switch", {}, !bot.no_web && picker(S.bot.searches.find((one) => one.name === (bot.search ?? ""))?.title ?? bot.search, (event) => openMenu(event, { kind: "seek" })), toggle("Can search the web", !bot.no_web, () => saveBot(bot.id, { no_web: !bot.no_web })))],
     ...(browser ? [isOff("browser") ? offRow("Browser") : ["Browser", ...browser, { kind: "browser" }]] : []),
-    ...(boxes().length ? [isOff("mail") ? offRow("Mail") : ["Mail", mailLevel(bot).note, mailLevel(bot).title, { kind: "mail", id: bot.id }]] : []),
-    ...(S.home.github.way ? [isOff("github") ? offRow("GitHub") : ["GitHub", HUB[bot.github || "look"][1], HUB[bot.github || "look"][0], { kind: "hub", id: bot.id }]] : []), ...(tools ? [isOff("programs") ? offRow("Connections") : ["Connections", tools[0], tools[1], () => goTools(bot.id)]] : [])];
+    ...linkRows(bot)];
 };
+/** Those rows for a screen, and for a phone, where the note has no room. */
+const choiceRows = (rows) => rows.map(([what, note, now, open, control]) => row(what, note, control ?? (open ? picker(now, (event) => (typeof open === "function" ? open() : openMenu(event, open))) : h("span.dim", {}, now))));
+const choiceLines = (rows) => rows.map(([what, note, now, open, control]) => control ? h(`div.choice${note === OFF ? ".two" : ""}`, { key: what }, h("span.about", {}, h("b", {}, what), note === OFF && h("span.cut", {}, OFF)), control) : line(what, "", open && ((event) => (typeof open === "function" ? open() : openMenu(event, open))), now));
 const moreAbout = (bot) => button({ class: "small sign-only", "aria-label": `Copy or delete ${bot.name}`, title: `Copy or delete ${bot.name}`, onclick: (event) => openMenu(event, { kind: "bot", id: bot.id }) }, icon("dots", 16));
 
 function botPage() {
@@ -151,19 +159,20 @@ function botPage() {
   if (phone()) return phoneBotPage(all, text, own);
   return h("div.bot-page", { key: `bot-${bot.id}` }, h("section.who-is", {}, h("div.big-face", {}, face(bot.shape, S.high < 640 ? 96 : 132, moodOf(all))), name(bot), whatFor(bot), stateOf(all), shapes(bot.shape, (shape) => saveBot(bot.id, { shape })), h("span.grow"), h("div.acts", {}, small("New session", fresh, true), moreAbout(bot))),
     h("div.scroll", {}, h("div.room", {}, label("Instructions", text.acts), text.card,
-      h("div.card.choices", {}, choices(bot).map(([what, note, now, open, control]) => row(what, note, control ?? (open ? picker(now, (event) => (typeof open === "function" ? open() : openMenu(event, open))) : h("span.dim", {}, now))))),
+      h("div.card.choices", {}, choiceRows(choices(bot))),
       label("Places", word("Add", "plus", addPlace)), places(), label("Its own memory", word("Add", "plus", () => own.open())), own.card, label("Does by itself", word("Add", "plus", () => editJob())), jobs())));
 }
 
 /** What a person can choose for a bot that is a program of its own. Everything else is up to that program. */
 function agentPage(all) {
-  const { bot, agent } = all, rows = [["Model", "Its models, and how hard they think", agent.model, { kind: "model", whose: "bot" }], ["Permissions", agent.mode.note, agent.mode.name, { kind: "mode", whose: "bot" }], ["Works in", "Where new sessions start", bot.folder ? folderName(bot.folder) : "The last one", { kind: "folder", whose: "bot" }]];
+  const { bot, agent } = all, rows = [["Model", "Its models, and how hard they think", agent.model, { kind: "model", whose: "bot" }], ["Permissions", agent.mode.note, agent.mode.name, { kind: "mode", whose: "bot" }], ["Works in", "Where new sessions start", bot.folder ? folderName(bot.folder) : "The last one", { kind: "folder", whose: "bot" }], ...linkRows(bot)], here = S.bot?.id === bot.id;
   if (!phone()) return h("div.bot-page", { key: `bot-${bot.id}` }, h("section.who-is", {}, h("div.big-face", {}, face(bot.shape, S.high < 640 ? 96 : 132, moodOf(all))), name(bot), whatFor(bot), stateOf(all), shapes(bot.shape, (shape) => saveBot(bot.id, { shape })), h("span.grow"), h("div.acts", {}, small("New session", fresh, true), moreAbout(bot))),
-    h("div.scroll", {}, h("div.room", {}, h("p.of-agent", {}, agent.note), h("div.card.choices", {}, rows.map(([what, note, now, open]) => row(what, note, picker(now, (event) => openMenu(event, open))))))));
+    h("div.scroll", {}, h("div.room", {}, h("p.of-agent", {}, agent.note), h("div.card.choices", {}, choiceRows(rows)), here && [label("Places", word("Add", "plus", addPlace)), places(agent.no_places, agent.reach)])));
   if (S.route.part === "look") return subPage("Name and shape", undefined, h("div.look", {}, face(bot.shape, 108, "idle"), name(bot), whatFor(bot)), shapes(bot.shape, (shape) => saveBot(bot.id, { shape }), "eight"));
+  if (S.route.part === "places") return here ? subPage("Places", word("Add", "plus", addPlace), places(agent.no_places, agent.reach)) : h("div.wait");
   return h("div.phone-bot", { key: `bot-${bot.id}` }, h("header.head", {}, iconButton("left", "Back", () => goBot(bot.id), 20), h("span.grow"), iconButton("dots", `Copy or delete ${bot.name}`, (event) => openMenu(event, { kind: "bot", id: bot.id }), 20)),
     h("div.scroll", {}, button({ class: "looks", "aria-label": "Change its name and shape", onclick: () => goPage(bot.id, "look") }, face(bot.shape, 108, moodOf(all)), h("h1", {}, h("span.cut", {}, bot.name), icon("pen", 16))), h("p.job", {}, bot.job),
-      h("p.of-agent", {}, agent.note), h("div.card", {}, rows.map(([what, , now, open]) => line(what, "", (event) => openMenu(event, open), now)))),
+      h("p.of-agent", {}, agent.note), h("div.card", {}, choiceLines(rows)), h("div.card", {}, line("Places", bot.places.length ? bot.places.map((one) => folderName(one.folder)).join(", ") : "Only its folder", () => goPage(bot.id, "places")))),
     h("div.foot", {}, button({ class: "huge", onclick: fresh }, "New session")));
 }
 
@@ -180,7 +189,7 @@ function phoneBotPage(all, text, own) {
   return h("div.phone-bot", { key: `bot-${bot.id}` }, h("header.head", {}, iconButton("left", "Back", () => goBot(bot.id), 20), h("span.grow"), iconButton("dots", `Copy or delete ${bot.name}`, (event) => openMenu(event, { kind: "bot", id: bot.id }), 20)),
     h("div.scroll", {}, button({ class: "looks", "aria-label": "Change its name and shape", onclick: () => goPage(bot.id, "look") }, face(bot.shape, 108, moodOf(all)), h("h1", {}, h("span.cut", {}, bot.name), icon("pen", 16))), h("p.job", {}, bot.job || "Does anything you ask"),
       h("div.card", {}, line("Instructions", S.bot.soul || "None yet", () => goPage(bot.id, "soul")), line("Places", S.bot.places.length ? S.bot.places.map((one) => folderName(one.folder)).join(", ") : "Only the folder of its session", () => goPage(bot.id, "places")), line("Its own memory", S.bot.notes.length ? count(S.bot.notes.length, "thing") : "Nothing yet", () => goPage(bot.id, "notes")), line("Does by itself", list.length ? `${list[0].job.text}, ${list[0].when.toLowerCase()}` : "Nothing yet", () => goPage(bot.id, "jobs"))),
-      h("div.card", {}, choices(bot).map(([what, note, now, open, control]) => control ? h(`div.choice${note === OFF ? ".two" : ""}`, { key: what }, h("span.about", {}, h("b", {}, what), note === OFF && h("span.cut", {}, OFF)), control) : line(what, "", open && ((event) => (typeof open === "function" ? open() : openMenu(event, open))), now)))),
+      h("div.card", {}, choiceLines(choices(bot)))),
     h("div.foot", {}, button({ class: "huge", onclick: fresh }, "New session")));
 }
 
@@ -409,8 +418,7 @@ function rewindDialog() {
 function toast() {
   const t = S.toast;
   if (!t) return undefined;
-  const shut = () => { S.toast = undefined; render(); };
-  return h("div.toast", { key: "toast", role: t.bad ? "alert" : "status", class: t.bad ? "bad" : "" }, t.bot ? face(mate(t.bot).bot.shape, 24, t.mood) : t.bad && icon("x", 16, { heavy: true }), h("span.words", { class: t.title ? "two" : "" }, t.title && h("b.cut", {}, t.title), t.title ? h("span.cut", {}, t.text) : t.text), t.undo && small(t.word ?? "Undo", () => { shut(); t.undo(); }), t.open && small("Open", () => { shut(); t.open(); }), iconButton("x", "Close this message", shut, 14));
+  return h("div.toast", { key: "toast", role: t.bad ? "alert" : "status", class: t.bad ? "bad" : "" }, t.bot ? face(mate(t.bot).bot.shape, 24, t.mood) : t.bad && icon("x", 16, { heavy: true }), h("span.words", { class: t.title ? "two" : "" }, t.title && h("b.cut", {}, t.title), t.title ? h("span.cut", {}, t.text) : t.text), t.undo && small(t.word ?? "Undo", () => { shutToast(); t.undo(); }), t.open && small("Open", () => { shutToast(); t.open(); }), iconButton("x", "Close this message", shutToast, 14));
 }
 
 export function page() {

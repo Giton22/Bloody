@@ -223,6 +223,22 @@ try {
   assert.deepEqual((await order("undo", { bot: agent, session: whole })).left.length, 1);
   assert.deepEqual([existsSync(join(work, "agent.txt")), existsSync(join(work, "other.txt"))], [false, true]);
   rmSync(join(work, "other.txt"));
+  // It reaches beyond its folder only with the tools of Bloody, and there Bloody asks.
+  const box = mkdtempSync(join(tmpdir(), "bloody-notes-"));
+  writeFileSync(join(box, "rent.md"), "# Rent\n\nThe rent is due on the third day of each month.\n");
+  await order("place", { bot: agent, path: box, choice: "look" });
+  const lent = await send(`mcp: search_notes {"query":"when is the rent due"}\nmcp: run_command {"command":"echo no > lent.txt"}`, { bot: agent, folder: work });
+  const did = last(await idle(lent, agent));
+  assert.match(JSON.stringify(did), /search_notes/);
+  assert.match(did.answer_text, /I did mcp: search_notes/);
+  assert(!existsSync(join(work, "lent.txt")), "it has only the tools that it was given");
+  const gave = readFileSync(join(makers, "log.txt"), "utf8");
+  assert.match(gave, /has list_files search_files search_notes read_file read_document search_sessions/);
+  assert.match(gave, /third day/);
+  // Without a turn that waits nothing is done.
+  const late = spawnSync(program, ["carry-tools", box], { input: `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "search_notes", arguments: { query: "rent" } } })}\n`, encoding: "utf8", timeout: 20000 });
+  assert.deepEqual([JSON.parse(late.stdout).result.isError, late.status], [true, 0]);
+  rmSync(box, { recursive: true, force: true });
   await order("delete-bot", { bot: agent });
   console.log("ok  Antigravity works as a bot of its own in one folder, asks, and Undo covers what is true");
 
