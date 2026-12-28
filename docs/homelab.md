@@ -1,0 +1,106 @@
+# Bloody on a server at home
+
+Your bots run on a computer that is always on, and you reach them from your phone and every browser of yours. Jobs go on while your own computer sleeps.
+
+> **Not yet from a fresh clone.** The build stops at a line in a library that Linux does not take. The fix is made and waits to be published there. This note goes away with it.
+
+## What to know before
+
+- The server is a Bloody of its own, with its own bots, memory, sessions, jobs and keys. It shares nothing with the Bloody on your PC.
+- The bots read and write only in the folders that you name. They run no commands and start no programs, so there are no local MCP servers and no Claude or ChatGPT plans on a server either. A model comes over a key or from a server of your own, such as Ollama.
+- What a bot reads goes to the provider of its model. Name only folders for which that is fine.
+- Bloody never opens a port in your router, and you should not open one for it. Your devices come in through [Tailscale](https://tailscale.com), or through a proxy with https that you run already.
+- It needs little: about 5 MB of memory when it rests, and 150 MB on the disk. The first build takes 10 to 30 minutes and 2 GB of memory.
+
+There are two files to begin with:
+
+| Your server | Take |
+| --- | --- |
+| It has Docker, and Tailscale or a proxy runs on it already | [`server/compose.yml`](../server/compose.yml) |
+| TrueNAS, or Docker without Tailscale | [`server/compose.tailscale.yml`](../server/compose.tailscale.yml), which brings a Tailscale of its own |
+
+Both build Bloody from its source, because there is no finished image to download. The processor can be an old one, x86-64 or arm64.
+
+## Tailscale, once
+
+1. In the [admin console](https://login.tailscale.com/admin/dns), open DNS and switch on MagicDNS and HTTPS certificates.
+2. Note the name of your tailnet there, such as `tail1234.ts.net`. Your server becomes `https://bloody.tail1234.ts.net`.
+3. Install Tailscale on your phone and sign in with the same account.
+
+Names of machines with https stand in a public list of certificates, so do not put anything private into one. Nobody gets in with the name alone.
+
+## A server with Docker and Tailscale
+
+1. Copy `server/compose.yml` into an empty folder and go through the lines that begin with "Change". `BLOODY_HOSTS` is the name of the server in your tailnet, such as `server.tail1234.ts.net`.
+2. Make the folders and give them to the user from the file: `mkdir data work && sudo chown 1000:1000 data work`
+3. Build and start it: `docker compose up -d`
+4. Let Tailscale hand it out over https: `sudo tailscale serve --bg 7717`. This stays after a restart of the server.
+5. Go on with [the first device](#the-first-device).
+
+With a proxy such as Caddy instead of Tailscale, `BLOODY_HOSTS` is the name that your proxy uses, and the whole Caddy part is:
+
+```
+bloody.example.com {
+    reverse_proxy 127.0.0.1:7717
+}
+```
+
+Keep that name inside your home network or your VPN. If the proxy runs in a container, put both into one Docker network and send it to `bloody:7717`. Then the file needs no `ports` at all.
+
+## TrueNAS
+
+This is for the versions that run apps with Docker. The names of the buttons are those of 25.10.
+
+1. **Datasets.** Under Datasets, Add Dataset, make `bloody` with the preset Apps, and in it `data`, `work` and `tailscale`, also with that preset. The preset lets the group 568 change things, and 568 is the user of apps in the file. For a dataset that you have already and that the bots shall read, choose Edit at Permissions, Add Item, User `apps`, Read. The user also needs Traverse on the datasets above it.
+2. **Build.** Open System, Shell and run this. TrueNAS ends the installation of an app after 20 minutes, which a small processor can need for the build alone:
+
+   ```sh
+   sudo docker build -t bloody:local -f server/Dockerfile "https://github.com/Giton22/Bloody.git#main"
+   ```
+
+3. **The file.** Copy `server/compose.tailscale.yml` and change what is before the colon in the volumes to your datasets, for example `/mnt/tank/bloody/data:/data`. Change `TZ` and `BLOODY_HOSTS` too.
+4. **Install.** Under Apps, Discover Apps, the menu with the three dots, Install via YAML: the name `bloody`, then the file, then Save.
+5. **Let it into your tailnet.** Open the logs of `bloody-tailscale` in the Workloads part of the app. There is an address after "To authenticate, visit". Open it and sign in. Then, in the admin console, open the menu of the new machine and choose Disable key expiry, or you do this again after some months.
+6. Go on with [the first device](#the-first-device). The shell of the app is the button next to its logs.
+
+More folders for the bots: one line for each under `volumes`, such as `/mnt/tank/papers:/papers:ro`, and its name in `BLOODY_FOLDERS`, such as `/work:/papers`. With `:ro` nobody can change anything there, whatever a bot tries.
+
+The app from the TrueNAS catalog called Tailscale works too, but it has no switch for this. The one in the file belongs to Bloody alone and comes back by itself after an update.
+
+## The first device
+
+```sh
+docker compose exec bloody bloody-gateway pair
+```
+
+In the shell of the container itself, as in TrueNAS, it is only `bloody-gateway pair`.
+
+It shows a code for the camera of your phone, an address and a short code to type. It works once and for five minutes. On an iPhone or an Android phone, "Add to Home Screen" makes an app of the page. Every other device comes in from the page itself: Settings, Web access, Add a device.
+
+Then connect a model under Settings, Models. For an Ollama on the same server, take the address of the server in your home network and not `localhost`, which is the inside of the container.
+
+When a bot waits for you, Bloody can send a push to your phone: Settings, Permissions, Reach my phone.
+
+## Later
+
+**Update.** Read what changed, then build the version that you want and start it. In a Docker folder, change what follows `#` in the file and run `docker compose up -d --build`. On TrueNAS, run the `docker build` line again with the new version after `#`, then stop and start the app. If the new version keeps its files in another way, it first puts a copy of yours into `data/copies`.
+
+**Back up.** Everything is in the `data` folder, also the keys, so treat the copy like a password. A snapshot of the dataset is enough. Settings, Copies makes a copy without keys.
+
+**Take a device away.** Settings, Web access. "Remove all devices" ends every device at once, and `bloody-gateway pair` lets you in again.
+
+**Stop everything.** "Pause all bots" in the list of commands, or stop the container. A question that was open is there again after the start.
+
+## If something does not work
+
+| You see | Do this |
+| --- | --- |
+| `Bloody cannot write into /data` in the logs | The folder belongs to somebody else. Give it to the user in the file, here 568:568: `sudo chown -R 568:568 the-folder`, or add that user to the permissions of the dataset. |
+| "Bloody does not know the name" | The name in the address is not in `BLOODY_HOSTS`. Write the whole name there, without `https://`, and start it again. |
+| The browser does not find the name | Tailscale is off on this device, or it uses another account. |
+| The browser finds the name but warns or does not connect | HTTPS certificates are off in the admin console, or the first certificate is still on its way. Wait a minute. |
+| `bloody-tailscale` asks to sign in again | Its folder is not kept or belongs to nobody it can use. It has to be owned by root. |
+| Nothing answers after `bloody-tailscale` alone was started again | Start both: `docker compose up -d --force-recreate`, or stop and start the app. |
+| Jobs run at the wrong hour | Set `TZ`, such as `Europe/Budapest`. The page of a bot says so when the clock of the server differs from yours. |
+
+Tried so far: both files with Docker Compose on x86-64 in front of Podman, the container as another user with a read-only disk, and the build for old and for arm64 processors in an emulator. Not tried yet: a real TrueNAS, a real arm64 board, and a whole way in through Tailscale.
