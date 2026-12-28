@@ -11,6 +11,7 @@ import { later, offers } from "/adding.js";
 import { saveAction } from "/making.js";
 import { lookAround } from "/servers.js";
 import { onlyFirst } from "/slide.js";
+import { wantsBlank } from "/talk.js";
 
 const read = (name, or) => { try { return JSON.parse(localStorage.getItem(`bloody.${name}`)) ?? or; } catch { return or; } };
 const write = (name, value) => { try { localStorage.setItem(`bloody.${name}`, JSON.stringify(value)); } catch { /* a private window may refuse */ } };
@@ -559,6 +560,7 @@ export const askAgentFolder = () => askFolder(S.folder || S.home.workspace.repla
 export async function send(text = S.text.trim(), files = S.files, again = false, folder = S.folder, now = false) {
   if (files.some((file) => file.loading)) { tell("A file is still on its way"); return false; }
   keepRemark(false);
+  if (text === S.text.trim() && !files.length && wantsBlank()) return false;
   // A question about a change takes the remarks.
   const own = text === S.text.trim(), written = text, remarks = own && !asksAboutLines() ? S.remarks : [];
   text = withRemarks(text, remarks);

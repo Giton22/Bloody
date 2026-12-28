@@ -1,7 +1,7 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ends, slide } from "/slide.js";
 import { ago, agoWords, area, bleeding, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
-import { agentOf, askAgentFolder, goOnLater, signIn, toBook, go, settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
+import { tell, agentOf, askAgentFolder, goOnLater, signIn, toBook, go, settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
 import { askFirst, firsts, wantsFirst } from "/firsts.js";
@@ -22,6 +22,34 @@ function command(before) {
   const words = ` ${before.slice(1).trim().toLowerCase()}`, list = S.home.actions.filter((one) => ` ${one.name.toLowerCase()}`.includes(words));
   return list.length ? { from: before.length, list, asks: true } : undefined;
 }
+/** The blanks of the request in the field that nobody filled in yet, such as "[text]". */
+const openBlanks = () => (S.blanks ?? []).filter((blank) => S.text.includes(blank));
+/** Marks the next open blank, or the one that is asked for. False if there is no other one. */
+export function fillNext(only) {
+  const node = document.getElementById("write"), list = only ? [only] : openBlanks();
+  if (!node || !list.length) return false;
+  const find = (from) => list.map((blank) => [S.text.indexOf(blank, from), blank.length]).filter(([at]) => at >= 0).sort((x, y) => x[0] - y[0])[0], next = find(node.selectionEnd) ?? find(0);
+  if (!next || (next[0] === node.selectionStart && next[0] + next[1] === node.selectionEnd && document.activeElement === node)) return false;
+  node.focus(); node.setSelectionRange(next[0], next[0] + next[1]);
+  return true;
+}
+/** A press on a blank marks all of it, so that typing takes its place. */
+function markBlank(node) {
+  const at = node.selectionStart;
+  if (at !== node.selectionEnd) return;
+  for (const blank of openBlanks()) for (let from = node.value.indexOf(blank); from >= 0; from = node.value.indexOf(blank, from + 1)) if (from < at && at < from + blank.length) { node.setSelectionRange(from, from + blank.length); return; }
+}
+const bare = (blank) => blank.slice(1, -1);
+/** True once for a message with an open blank, which is marked then. */
+export function wantsBlank() {
+  const [first] = openBlanks();
+  if (!first || S.asIs === S.text) return false;
+  S.asIs = S.text;
+  fillNext(first);
+  tell(`“${bare(first)}” is not filled in yet. Send again to leave it like that`);
+  return true;
+}
+const blankChips = () => { const open = openBlanks(); return S.blanks?.length > 1 && open.length > 0 && h("div.blanks", { key: "blanks" }, h("span", {}, "Still to fill in"), open.map((blank) => button({ key: blank, onclick: () => fillNext(blank) }, h("span.cut", {}, bare(blank)))), !phone() && h("kbd", {}, "Tab")); };
 /** Puts a request into the field, with the first blank marked. What was written after `from` goes into it. */
 export function request(one, from = 0) {
   // A request in which nothing was filled in makes room for another one.
@@ -29,7 +57,8 @@ export function request(one, from = 0) {
   const rest = open ? "" : S.text.slice(from).trim(), text = rest && !one.blank ? `${one.before} ${rest}` : `${one.before}${rest || one.blank}${one.after}`;
   const next = rest || !one.blank ? /\[[^\]\n]{2,60}\](?!\()/.exec(one.blank ? one.after : "") : undefined, start = rest && one.blank ? one.before.length + rest.length : 0;
   const mark = !rest && one.blank ? [one.before.length, one.before.length + one.blank.length] : next ? [start + next.index, start + next.index + next[0].length] : [text.length, text.length];
-  S.menu = undefined; S.text = text;
+  S.menu = undefined; S.text = text; S.asIs = "";
+  S.blanks = [...new Set(`${one.before}${one.blank}${one.after}`.match(/\[[^\]\n]{2,60}\](?!\()/g) ?? [])];
   render();
   requestAnimationFrame(() => { const node = document.getElementById("write"); node?.focus(); node?.setSelectionRange(...mark); });
 }
@@ -67,6 +96,7 @@ function typed(event) {
     render();
     return;
   }
+  if (event.key === "Tab" && !event.shiftKey && !event.ctrlKey && !event.altKey && fillNext()) { event.preventDefault(); return; }
   // On a phone the key on the keyboard makes a new line, and the round button sends.
   if (event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !matchMedia("(pointer: coarse)").matches) { event.preventDefault(); if (event.altKey) tellNow(); else send(); }
   if (event.key === "ArrowUp" && !S.text && !S.redo && S.talk?.queue.length) { event.preventDefault(); unqueue(S.talk.queue.at(-1).id, true); }
@@ -93,7 +123,7 @@ function composer(tall) {
   const round = works
     ? button({ class: "round lit", "aria-label": "Stop", title: "Stop, Esc", onclick: stop }, h("i.square"))
     : button({ class: `round ${ready ? "lit" : ""}`, disabled: !ready, "aria-label": "Send", title: "Send, Enter", onclick: () => send() }, icon("up", narrow ? 19 : 17, { heavy: true }));
-  const write = area({ key: "write", id: "write", class: "write", value: S.text, placeholder: hint, "aria-label": "Message", style: tall && !narrow ? "min-height: 48px" : "", enterkeyhint: "enter", oninput: (event) => { S.text = event.target.value; follow(event.target); render(); }, onkeydown: typed, onclick: (event) => { follow(event.target); render(); } });
+  const write = area({ key: "write", id: "write", class: "write", value: S.text, placeholder: hint, "aria-label": "Message", style: tall && !narrow ? "min-height: 48px" : "", enterkeyhint: "enter", oninput: (event) => { S.text = event.target.value; follow(event.target); render(); }, onkeydown: typed, onclick: (event) => { markBlank(event.target); follow(event.target); render(); } }), blanks = blankChips();
   const redo = S.redo && h("div.redo", { key: "redo" }, icon("pen", 14), h("span.cut.grow", {}, S.redo.waited ? "Changes a message that waits" : S.redo.says), button({ class: "small", onclick: cancelRedo }, "Cancel", !narrow && !S.talk?.asks.length && h("kbd", {}, "Esc")));
   const rests = S.home.paused > 0 && h("div.redo.rests", { key: "paused" }, icon("clock", 14), h("span.cut.grow", {}, `All bots are paused${S.running.length ? `, ${S.running.length} still ${S.running.length === 1 ? "stops" : "stop"}` : ""}`), button({ class: "small", onclick: () => pauseAll(false) }, "Resume"));
   const now = terms(), kept = (now.brief || now.no_notes) && !S.redo && h("div.redo", { key: "terms" }, icon("shield", 14), h("span.cut.grow", {}, now.brief ? (now.no_notes ? "Keeps nothing, and memory is left out" : narrow ? "Gone when you leave it" : "Keeps nothing, gone when you leave it") : "Memory is left out"), button({ class: "small", onclick: (event) => openMenu(event, { kind: "goes" }) }, "Change"));
@@ -104,11 +134,11 @@ function composer(tall) {
     // Where it works and with what is settled by now. Only when it hears this is open.
     const later = button({ class: "later", onclick: () => send() }, innerWidth < 430 ? "After this" : "When this is done", !narrow && h("kbd", {}, "Enter")), now = button({ class: "later now", onclick: tellNow }, "Tell it now", !narrow && h("kbd", {}, "Alt Enter"));
     const foot = h("div.tools", { key: "tools" }, chip("clip", narrow ? "" : "Attach", pickFiles, false, "plain"), h("span.grow"), button({ class: "round halt", "aria-label": "Stop", title: "Stop, Esc", onclick: stop }, h("i.square")), later, now);
-    return h("div.composer", { key: "composer", onclick: (event) => { if (event.target === event.currentTarget) focusWrite(); } }, rests, redo, kept, said, fileChips(S.files, true), write, foot);
+    return h("div.composer", { key: "composer", onclick: (event) => { if (event.target === event.currentTarget) focusWrite(); } }, rests, redo, kept, said, fileChips(S.files, true), write, blanks, foot);
   }
   // On a phone one line is enough until somebody types more than that.
-  if (slim) return h("div.composer.slim", { key: "composer" }, rests, says, redo, kept, said, fileChips(S.files, true), h("div.one", {}, iconButton("clip", "Attach", pickFiles, 20), write, round));
-  return h("div.composer", { key: "composer", onclick: (event) => { if (event.target === event.currentTarget) focusWrite(); } }, rests, says, redo, kept, said, fileChips(S.files, true), write,
+  if (slim) return h("div.composer.slim", { key: "composer" }, rests, says, redo, kept, said, fileChips(S.files, true), h("div.one", {}, iconButton("clip", "Attach", pickFiles, 20), write, round), blanks);
+  return h("div.composer", { key: "composer", onclick: (event) => { if (event.target === event.currentTarget) focusWrite(); } }, rests, says, redo, kept, said, fileChips(S.files, true), write, blanks,
     h("div.tools", { key: "tools" },
       chip("clip", narrow ? "" : "Attach", pickFiles, false, "plain"),
       chip("folder", bare ? "No folder" : folderName(S.folder), (event) => openMenu(event, { kind: "folder" })),

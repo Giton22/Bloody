@@ -126,7 +126,7 @@ bloody help
 | Ctrl N, Ctrl B | New session, or hide the sidebar. In a browser a new session is Alt N |
 | Tab, Page Up, Page Down | Go through everything on a page, also below its edge. Up and Down go through the lists at the side, Delete deletes what is marked, Shift F10 opens its menu |
 | `@` | Name another bot |
-| `/` | Your quick actions, and those that your plugins brought. What is written behind it goes into the blank |
+| `/` | Your quick actions, and those that your plugins brought. What is written behind it goes into the blank, and `Tab` goes to the next one |
 
 **On a phone:** open Settings, then Web access, turn on both switches and scan the code. The phone has to be in the same network. For the few things that nobody can take back, like the last step of an order, the yes on a phone is a slide, so that no stray tap says it.
 
