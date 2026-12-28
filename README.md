@@ -127,7 +127,7 @@ bloody help
 | `@` | Name another bot |
 | `/` | Your quick actions, and those that your plugins brought. What is written behind it goes into the blank |
 
-**On a phone:** open Settings, then Web access, turn on both switches and scan the code. The phone has to be in the same network.
+**On a phone:** open Settings, then Web access, turn on both switches and scan the code. The phone has to be in the same network. For the few things that nobody can take back, like the last step of an order, the yes on a phone is a slide, so that no stray tap says it.
 
 ## What it keeps
 

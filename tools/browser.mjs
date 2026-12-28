@@ -7,6 +7,7 @@
 // Actions: "look" prints what is on the page, with a name for everything that can be clicked, "shot FILE.png",
 // "click NAME" (the text or label of a button or field, a part of it is enough, or a CSS selector after "css:"),
 // "right NAME", "hover NAME", "type TEXT", "key Ctrl+K" (or Enter, Escape, ArrowDown ...), "scroll NAME PIXELS",
+// "swipe NAME RIGHT DOWN" (a finger that moves this far and lets go, or stays with "hold" behind it until "lift"),
 // "size 390x844", "size 1280x820@3" (three times as sharp), "go #/settings", "file PATH" (drops a file on the page), "dark", "light", "eval JAVASCRIPT", "errors", "wait MS".
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -102,6 +103,13 @@ async function run(page, session, action) {
   else if (what === "type") await page.call("Input.insertText", { text: more.replaceAll("\\n", "\n") });
   else if (what === "key") await press(page, more.replace(/(^|\+)(Up|Down|Left|Right)$/, "$1Arrow$2"));
   else if (what === "scroll") { const [, want, by] = /^(.*)\s(-?\d+)$/.exec(more), at = await find(want); await page.call("Input.dispatchMouseEvent", { type: "mouseWheel", x: at.x, y: at.y, deltaX: 0, deltaY: Number(by) }); }
+  else if (what === "swipe") {
+    const [, want, right, down, hold] = /^(.*)\s(-?\d+)\s(-?\d+)(\shold)?$/.exec(more), at = await find(want), touch = (type, touchPoints) => page.call("Input.dispatchTouchEvent", { type, touchPoints });
+    await touch("touchStart", [at]);
+    for (let i = 1; i <= 12; i++) { await touch("touchMove", [{ x: at.x + (Number(right) * i) / 12, y: at.y + (Number(down) * i) / 12 }]); await sleep(16); }
+    if (!hold) await touch("touchEnd", []);
+  }
+  else if (what === "lift") await page.call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   else if (what === "size") await resize(page, session, more);
   else if (what === "go") await page.evaluate(`(location.hash = ${JSON.stringify(more)}, 0)`);
   else if (what === "dark" || what === "light") await page.call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: what }] });

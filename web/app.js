@@ -10,6 +10,7 @@ import { openSkill, tendTrial } from "/trials.js";
 import { later, offers } from "/adding.js";
 import { saveAction } from "/making.js";
 import { lookAround } from "/servers.js";
+import { onlyFirst } from "/slide.js";
 
 const read = (name, or) => { try { return JSON.parse(localStorage.getItem(`bloody.${name}`)) ?? or; } catch { return or; } };
 const write = (name, value) => { try { localStorage.setItem(`bloody.${name}`, JSON.stringify(value)); } catch { /* a private window may refuse */ } };
@@ -1374,10 +1375,10 @@ function keys(event) {
       if (/^input$/i.test(document.activeElement?.tagName ?? "")) return;
       event.preventDefault();
       // Two quick presses must not allow something that nobody has read.
-      if (one && one.ask.id === top.id && Date.now() - top.since > 700) answerMatter(one, "once");
+      if (one && one.ask.id === top.id && Date.now() - top.since > 700 && !onlyFirst(one.ask)) answerMatter(one, "once");
       return;
     }
-    if (S.draft) { event.preventDefault(); makeBot(); } else if (S.skill) { event.preventDefault(); S.skill.fold ? saveFold() : takeOffer(S.skill.offer, S.skill); } else if (S.quick) { event.preventDefault(); saveAction(); } else if (S.share) event.preventDefault(); else if (ask && !S.palette && !S.menu && !S.ask && !S.source && !S.rewind && !S.drawer) { event.preventDefault(); decide(ask.id, saysInstead() ? "no" : "once"); }
+    if (S.draft) { event.preventDefault(); makeBot(); } else if (S.skill) { event.preventDefault(); S.skill.fold ? saveFold() : takeOffer(S.skill.offer, S.skill); } else if (S.quick) { event.preventDefault(); saveAction(); } else if (S.share) event.preventDefault(); else if (ask && !S.palette && !S.menu && !S.ask && !S.source && !S.rewind && !S.drawer) { event.preventDefault(); if (saysInstead()) decide(ask.id, "no"); else if (!onlyFirst(ask)) decide(ask.id, "once"); }
     else if (S.route.page === "talk" && S.talk?.turns.at(-1)?.unfinished && !busy() && !S.text.trim() && !S.files.length && !S.remarks.length && !S.remark && !S.palette && !S.menu && !S.ask && !S.drawer) { event.preventDefault(); send("Go on.", []); }
     return;
   }

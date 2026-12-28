@@ -106,7 +106,7 @@
 
 - `app.js` holds the state and talks to the gateway, `talk.js`, `firsts.js`, `inbox.js`, `shown.js`, `menus.js`, `servers.js`, `adding.js` and `pages.js` draw, and `kit.js` has the small parts. There is no build step.
 - The page asks for `/api/pulse` all the time. `touches` says that something changed, `began` that Bloody was started again.
-- Under 720 wide it is a phone: menus come from below, Enter makes a new line, and `hold` gives the back button something to close.
+- Under 720 wide it is a phone: menus come from below, Enter makes a new line, and `hold` gives the back button something to close. A question with `Question.ends` gets a slide there instead of the yes button (`web/slide.js`): only core sets it, only where nobody can take the yes back, and never from a bot's words. A tap or a key press turns the slide into a button that asks for a second press.
 - Under 960 the sidebar of the browser lies over the page and closes again (`docked`). Every page needs a button that shows it. Rules in `@container` stand after the rules they change, because both count the same.
 
 ## Look
