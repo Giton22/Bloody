@@ -33,6 +33,8 @@
 //   ponder ...              thinks for 20 seconds first
 //   tour                    reads six files, 4 seconds for each, and ends early if it hears something in between
 //   markdown                answers with every kind of block
+//   diagrams                answers with a flowchart, a sequence, states, a pie and one that is not drawn
+//   hard diagrams           the same with groups, colours, long rows and long words
 //   Which ...               answers with a question back
 //   break: PATH OLD => NEW  changes a file, then the connection ends
 //   fail                    ends in the middle of the answer
@@ -63,6 +65,116 @@ assert rows.len() == 3
 |---|---|
 | Read the files | 31 ms |
 | Sort | 1 ms |
+`;
+
+const diagrams = `This is how a message gets from your phone to an answer.
+
+\`\`\`mermaid
+flowchart TD
+  A[You write] --> B{Needs a tool?}
+  B -->|no| E([Answer])
+  B -->|yes| C{May it?}
+  C -->|always| D[Runs the tool]
+  C -->|ask| F[Asks you on the phone]
+  F --> D
+  D --> B
+\`\`\`
+
+The same between the parts, one after the other:
+
+\`\`\`mermaid
+sequenceDiagram
+  participant P as Phone
+  participant B as Bloody
+  participant M as Model
+  P->>B: Tidy my downloads
+  B->>M: Your words and the tools
+  loop until it is done
+    M-->>B: Wants to move 12 files
+    B->>P: May it?
+    P-->>B: Allow
+  end
+  Note over P,B: Undo stays for 30 days
+  B-->>P: Done
+\`\`\`
+
+\`\`\`mermaid
+stateDiagram-v2
+  [*] --> Waits
+  Waits --> Works: a message
+  Works --> Asks: needs a yes
+  Asks --> Works: Allow
+  Works --> [*]
+\`\`\`
+
+Where the tokens went:
+
+\`\`\`mermaid
+pie title Tokens this week
+  "Reading files" : 61
+  "Answers" : 27
+  "Thinking" : 9.5
+  "Titles" : 2.5
+\`\`\`
+
+A plan is not drawn, so it stays code:
+
+\`\`\`mermaid
+gantt
+  title Move
+  section Boxes
+  Pack :a1, 2026-01-01, 3d
+\`\`\`
+`;
+
+const hard = `Groups and colours:
+
+\`\`\`mermaid
+flowchart LR
+  subgraph home [Your computer]
+    A[Bloody] --> B[(Sessions)]
+    A -.-> C[[Skills]]
+  end
+  subgraph out [Elsewhere]
+    D{{Provider}} ==> E((Model))
+  end
+  A -->|"only what the chat needs"| D
+  E --> A
+  classDef hot fill:#f96,stroke:#333,color:#000
+  class D hot
+  style B fill:#bbf
+\`\`\`
+
+A long row:
+
+\`\`\`mermaid
+flowchart LR
+  A[Order comes in] --> B[Check the stock] --> C[Reserve the parts] --> D[Print the label] --> E[Hand it to the courier] --> F[Send the bill] --> G[Ask how it was]
+\`\`\`
+
+Two ways, with a name that is long:
+
+\`\`\`mermaid
+sequenceDiagram
+  autonumber
+  actor U as You
+  participant S as A server with quite a long name
+  U->>+S: Sign in with a <b>name</b> and a password that is long
+  alt right
+    S-->>U: Welcome
+  else wrong three times
+    S--xU: Locked for an hour, Größe & Tűz 日本語
+  end
+  S->>S: Writes it down
+  deactivate S
+\`\`\`
+
+Too wide for one line:
+
+\`\`\`mermaid
+flowchart TD
+  R[All] --> A1[Alpha team] & A2[Bravo team] & A3[Charlie team] & A4[Delta team] & A5[Echo team] & A6[Foxtrot team] & A7[Golf team] & A8[Hotel team]
+\`\`\`
 `;
 
 const call = (name, input) => ({ name, input });
@@ -203,6 +315,8 @@ const plan = (messages) => {
     return { say: `This is what ${text.startsWith("github") ? "GitHub" : "the web"} says:\n\n${pages.map((page) => `- ${page.quote || "Nothing much"} ${page.link}`).join("\n")}\n\nThe first one is the best place to start ${pages[0].link}.` };
   }
   if (text === "markdown") return { say: sample };
+  if (text === "diagrams") return { say: diagrams };
+  if (text === "hard diagrams") return { say: hard };
   if (/^which /i.test(text)) return { say: "The 27 inch shows more code at once, and the 24 inch has the better colours.\n\nDo you want it for coding only, or also for photos?" };
   if (text.startsWith("show: ")) return { say: "Here you are. The bars say that Thursday was the busiest day.\n\n" + text.slice(6).split(" & ").map((path) => `![${path.includes("chart") ? "Visitors by day" : path.split("/").pop()}](${path})`).join("\n") };
   if (text.startsWith("Look") && Array.isArray(content)) return { say: content.filter((p) => p.image_url).map((p) => p.image_url.url).map((url) => `${url.slice(5, url.indexOf(";"))}, ${Math.round(url.length * 0.75 / 1000)} KB${/RXhpZ|V4aW|FeGlm/.test(url) ? ", with camera notes" : ""}`).join("\n") || "I see no picture." };

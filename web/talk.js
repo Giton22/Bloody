@@ -179,7 +179,31 @@ const spans = (list) => list.map(({ text, kind, to }) => {
   if (kind === "link") return safe(to) ? h("a", { href: to, target: "_blank", rel: "noopener noreferrer" }, text) : h("u", {}, text);
   return kind ? h("span", { class: kind }, text) : text;
 });
-const codeBox = (name, text, lines) => h("div.code", {}, h("div.code-head", {}, h("span.grow.cut", {}, name || "Code"), iconButton("copy", "Copy the code", () => copyText(text), 14)), h("pre", {}, lines.map((line, i) => [i > 0 && "\n", spans(line)])));
+const codeBox = (name, text, lines, swap) => h("div.code", {}, h("div.code-head", {}, h("span.grow.cut", {}, name || "Code"), swap && button({ class: "word", onclick: swap }, "Show the diagram"), iconButton("copy", "Copy the code", () => copyText(text), 14)), h("pre", {}, lines.map((line, i) => [i > 0 && "\n", spans(line)])));
+
+/** The amounts of a table or of a pie as bars. The first row is the heading, which they do not need. */
+const amounts = (rows, bars) => rows.slice(1).map((row, r) => h("div", { class: bars[r] === 1000 ? "most" : "" }, h("span.cut", {}, spans([row[0]])), h("span.track", {}, h("i", { style: `width: ${Math.max(bars[r] / 10, 0.6)}%` })), h("span.value", {}, row[1].text)));
+
+/** One mark of a diagram. core/diagrams.blood says what the numbers mean. */
+function mark({ kind, tone, at, thick, dash }) {
+  const look = `t-${tone.toLowerCase()}`, line = { class: look, "stroke-width": thick, "stroke-dasharray": dash ? `${dash / 2} ${dash / 2}` : undefined };
+  if (kind === "Box") return h("rect", { class: look, x: at[0], y: at[1], width: at[2], height: at[3], rx: at[4] });
+  if (kind === "Corner") return h("path", { class: look, d: `M${at[0]} ${at[1]}L${at[2]} ${at[3]}L${at[4]} ${at[5]}Z` });
+  if (kind === "Line") return h("path.stroke", { ...line, d: `M${at[0]} ${at[1]}L${at[2]} ${at[3]}` });
+  if (kind === "Curve") return h("path.stroke", { ...line, d: `M${at[0]} ${at[1]}Q${at[2]} ${at[3]} ${at[4]} ${at[5]}` });
+  // A whole circle has no way of its own to go, so an arc is two halves.
+  const [x, y, r, from, to] = at, spot = (turn) => `${x + r * Math.cos(turn)} ${y + r * Math.sin(turn)}`, way = `A${r} ${r} 0 0 ${to > from ? 1 : 0}`;
+  return h("path.stroke", { ...line, d: `M${spot(from)}${way} ${spot((from + to) / 2)}${way} ${spot(to)}` });
+}
+const said = (word) => h("text", { class: `${word.left ? "left" : ""} t-${word.tone.toLowerCase()}`, x: word.left ? word.x : word.x + word.w / 2, y: word.y + word.h / 2, "font-size": word.size }, word.text);
+
+/** A diagram, or the amounts of a pie. Its code is one press away. */
+function picture(one, swap) {
+  const { drawing } = one, pie = drawing.bars.length > 0;
+  return h("div.code.picture", {}, h("div.code-head", {}, h("span.grow.cut", {}, pie ? drawing.about || "Shares" : "Diagram"), button({ class: "word", onclick: swap }, "Show code"), iconButton("copy", "Copy the code", () => copyText(one.text), 14)),
+    pie ? h("div.bars", {}, amounts(drawing.rows, drawing.bars))
+      : h("div.drawn", {}, h("svg", { viewBox: `0 0 ${drawing.wide} ${drawing.high}`, style: `--wide: ${drawing.wide}`, role: "img", "aria-label": drawing.about }, drawing.marks.map(mark), drawing.words.map(said))));
+}
 
 /** A cell that a spreadsheet would run as a formula, with the sign in front that makes it text again. */
 const unready = (cell) => (/^\s*([=@]|[-+](?=.*[^\d .,%]))/.test(cell) ? `'${cell}` : cell);
@@ -198,14 +222,13 @@ export function passages(all, lead, acts) {
       case "Heading": return h(`h${Math.min(one.depth + 2, 5)}`, {}, spans(one.spans));
       case "Item": return h("div.point", { style: `padding-left: ${one.depth * 24}px` }, h("span.mark", {}, /^\d/.test(one.mark) ? one.mark.replace(/[.)]/g, "") : one.mark === "•" || !one.mark ? h("i") : one.mark), h("span", {}, spans(one.spans)));
       case "Quote": return h("blockquote", {}, spans(one.spans));
-      case "Code": return codeBox(one.mark, one.text, one.lines);
+      case "Code": { const key = `code:${one.text}`, found = one.lines.some((row) => row.some((span) => span.kind === "mark")), swap = () => unfold(key); return one.drawing && !found && !S.unfolded.has(key) ? picture(one, swap) : codeBox(one.mark, one.text, one.lines, one.drawing && !found && swap); }
       case "Rule": return h("hr");
       case "Letter": return letter(one, acts);
       case "Table": {
         const [head, ...rows] = one.lines;
-        const bar = (row, r) => h("div", { class: one.bars[r] === 1000 ? "most" : "" }, h("span.cut", {}, spans([row[0]])), h("span.track", {}, h("i", { style: `width: ${Math.max(one.bars[r] / 10, 0.6)}%` })), h("span.value", {}, row[1].text));
         const line = (row) => h("tr", {}, row.map((cell) => h("td", {}, spans([cell]))));
-        return h("div.with-acts", {}, one.bars.length ? h("div.bars", {}, rows.map(bar)) : h("div.table", {}, h("table", {}, h("thead", {}, h("tr", {}, (head ?? []).map((cell) => h("th", {}, cell.text)))), h("tbody", {}, rows.map(line)))), acts && tableActs(one));
+        return h("div.with-acts", {}, one.bars.length ? h("div.bars", {}, amounts(one.lines, one.bars)) : h("div.table", {}, h("table", {}, h("thead", {}, h("tr", {}, (head ?? []).map((cell) => h("th", {}, cell.text)))), h("tbody", {}, rows.map(line)))), acts && tableActs(one));
       }
       default: return h("p", { class: `${lead && i === 0 && one.text.length < 260 ? "lead" : ""} ${i > 0 && one.spans.length === 1 && one.spans[0].kind === "bold" ? "topic" : ""}` }, spans(one.spans));
     }

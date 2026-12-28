@@ -1,0 +1,189 @@
+/// Pictures out of what a bot writes as a Mermaid diagram. A front end gets lines, boxes and words with a
+/// role instead of a colour, so a diagram looks like the rest of Bloody and nothing of it is run or loaded.
+namespace bloody
+
+/// What a mark is there for. The front end knows the colour.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Tone { Words, Quiet, Line, Node, Edge, Group, Rim, Paper, Loud }
+
+/// `Box` is x, y, width, height and radius. `Line` is two points and `Curve` three, with the bend in the
+/// middle. `Arc` is the centre, the radius and both angles. `Corner` is a filled triangle.
+@derive(std.Json, Copy, Eq, Show)
+pub enum MarkKind { Box, Line, Curve, Arc, Corner }
+
+@derive(std.Json, Eq)
+pub struct Mark {
+    pub kind: MarkKind,
+    pub tone: Tone,
+    pub at: Vec<f32>,
+    /// How wide a line is.
+    pub thick: f32 = 0.0,
+    /// How far it is from one dash to the next, or 0 for a whole line.
+    pub dash: f32 = 0.0,
+    /// The sides of a corner that touch the next one, as bits for the window: no line may show there.
+    pub seams: u32 = 0,
+}
+
+/// A piece of text in the middle of a box, or at its left.
+@derive(std.Json, Eq)
+pub struct Word {
+    pub text: str,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub size: f32,
+    pub left: bool = false,
+    pub tone: Tone = .Words,
+}
+
+/// A diagram, ready to draw from the first mark to the last and then the words.
+@derive(std.Json, Eq)
+pub struct Drawing {
+    pub wide: f32 = 0.0,
+    pub high: f32 = 0.0,
+    pub marks: Vec<Mark> = [],
+    pub words: Vec<Word> = [],
+    /// What it shows, for somebody who cannot see it.
+    pub about: str = "",
+    /// Shares of a whole instead: the first row is a heading, then a name and an amount per row.
+    pub rows: Vec<Vec<Span>> = [],
+    pub bars: Vec<u64> = [],
+}
+
+/// Larger ones cannot be read in the width of an answer.
+priv const MAX_NODES: u32 = 60
+priv const MAX_WIDE: f32 = 880.0
+priv const MAX_HIGH: f32 = 4000.0
+
+/// How wide the letters from the space to "~" are in Host Grotesk, out of 1000.
+priv const LETTER_WIDTHS: [u16; 95] = [
+    307, 276, 347, 800, 650, 859, 707, 200, 385, 385, 462, 590, 222, 490, 224, 470, 650, 650, 650, 650, 650, 650, 650, 650, 650, 650, 224, 222, 590, 590, 590, 500,
+    894, 674, 597, 705, 685, 539, 523, 733, 675, 234, 401, 630, 521, 855, 691, 760, 589, 789, 640, 607, 587, 634, 710, 1012, 637, 642, 542, 385, 470, 385, 590, 671,
+    400, 555, 602, 548, 602, 557, 334, 620, 569, 212, 207, 530, 212, 899, 569, 576, 602, 602, 381, 495, 355, 538, 552, 806, 566, 590, 465, 385, 234, 385, 590,
+]
+
+/// Knows how wide a text gets in the letters of the front ends, a little on the safe side.
+struct Letters {}
+
+priv fn letters_wide(text: str, size: f32) -> f32 {
+    let sum: u64 = 0
+    for c in text.chars() {
+        sum += if c >= 32 && c < 127 { LETTER_WIDTHS[(c - 32).to_u64()].to_u64() } else if c < 0x1100 { 640 } else { 1050 }
+    }
+    sum.to_f32() * size / 980.0
+}
+
+impl mermaid.TextMeasure for Letters {
+    fn measure_line(m: Self, text: str, font: mermaid.FontSpec) -> mermaid.TextBox {
+        mermaid.TextBox { w: letters_wide(text, font.size_pt), h: font.size_pt * 1.4 }
+    }
+
+    fn measure_wrap(m: Self, text: str, font: mermaid.FontSpec, max_w: f32) -> mermaid.TextBox {
+        let wide = letters_wide(text, font.size_pt)
+        if !(max_w > 0.0) || wide <= max_w { return mermaid.TextBox { w: wide, h: font.size_pt * 1.4 } }
+        mermaid.TextBox { w: max_w, h: font.size_pt * 1.4 * (wide / max_w).ceil(), wrapped: true }
+    }
+}
+
+/// Reads a diagram. `.None` is for a kind that is not drawn, for mistakes and for one that is too large: then
+/// the code itself is shown.
+pub fn drawing_of(code: str) -> Option<Drawing> {
+    if code.len() > 20_000 || !mermaid.may_draw(code) { return .None }
+    let style = mermaid.Style { font_pt: 13.5, edge_font_pt: 12.5, title_font_pt: 14.5, max_width: 640.0, padding: 4.0, node_spacing: 48.0, rank_spacing: 54.0, wrap_width: 190.0, stroke_width: 1.25, thick_stroke_width: 2.5, ..mermaid.Style.dark() }
+    let limits = mermaid.Limits { max_input_bytes: 20_000, max_nodes: MAX_NODES, max_edges: MAX_NODES * 2 }
+    try {
+        match mermaid.parse_with_limits(code, limits)? {
+            .Pie(pie) => shares(pie),
+            other => {
+                let scene = mermaid.layout_with(rounded(other, false), style, Letters {})?
+                // Many boxes side by side get too small to read, but fit below each other.
+                if scene.width > MAX_WIDE {
+                    let turned = mermaid.layout_with(rounded(other, true), mermaid.Style { auto_turn: false, node_spacing: 18.0, rank_spacing: 130.0, ..style }, Letters {})?
+                    if turned.width < scene.width { scene = move turned }
+                }
+                if scene.labels.is_empty() || !(scene.width > 0.0) || !(scene.height > 0.0) || scene.width > MAX_WIDE * 1.25 || scene.height > MAX_HIGH { return .None }
+                .Some(drawn(scene, style))
+            },
+        }
+    } catch { _ => .None }
+}
+
+/// Plain boxes get round corners like everything else here. `across` lets a flowchart go to the right.
+priv fn rounded(all: mermaid.Diagram, across: bool) -> mermaid.Diagram {
+    if all is .Flowchart(chart) {
+        let same = chart.clone()
+        if across { same.dir = .Right }
+        for i in 0..same.nodes.len() {
+            let at = mermaid.NodeId.of(i)
+            if same.nodes.at_view(at).shape == .Rect { same.nodes.update_at(at) { mut node => node.shape = .Rounded } }
+        }
+        return .Flowchart(same)
+    }
+    all.clone()
+}
+
+/// The parts of a pie as amounts with bars, the largest in ink. That is easier to compare than slices.
+priv fn shares(pie: mermaid.Pie) -> Option<Drawing> {
+    let (sum, most) = (0.0f64, 0.0f64)
+    for slice in pie.slices { sum += slice.value; most = std.num.max(most, slice.value) }
+    if pie.slices.is_empty() || !(sum > 0.0) || pie.slices.len() > 24 { return .None }
+    let name = pie.title.clone() ?? ""
+    let rows: Vec<Vec<Span>> = [[Span { text: name.clone() }, Span { text: "Share" }]]
+    let bars: Vec<u64> = []
+    for slice in pie.slices {
+        let share = slice.value * 100.0 / sum
+        let short = if share >= 10.0 || share == 0.0 { "${(share + 0.5).to_u64()}%" } else { "${short_number((share * 10.0 + 0.5).to_u64().to_f64() / 10.0)}%" }
+        rows.push([Span { text: slice.label.clone() }, Span { text: if pie.show_data { "${short_number(slice.value)} · $short" } else { short } }])
+        bars.push((slice.value * 1000.0 / most + 0.5).to_u64())
+    }
+    .Some(Drawing { rows, bars, about: name })
+}
+
+/// "70" instead of "70.0".
+priv fn short_number(number: f64) -> str {
+    let text = std.text.show(number)
+    if text.ends_with(".0") { text[0..text.len() - 2].clone() } else { text }
+}
+
+priv fn tenth(x: f32) -> f32 { (x * 10.0).round() / 10.0 }
+
+priv fn drawn(scene: mermaid.Scene, style: mermaid.Style) -> Drawing {
+    let marks: Vec<Mark> = []
+    for layer in 0u64..4u64 {
+        for fill in scene.fills {
+            match fill {
+                .Rect { x, y, w, h, radius, corners, color, layer: on } => {
+                    if on.to_u64() != layer { continue }
+                    let round = match corners { .Sharp => 0.0f32, .Rounded => radius, .Capsule | .Circle => std.num.min(w, h) / 2.0 }
+                    marks.push(Mark { kind: .Box, tone: if color == style.node_fill { .Node } else if color == style.cluster_fill { .Group } else if color == style.label_bg { .Paper } else if color == style.line { .Line } else if color == style.text { .Words } else if color == style.surface { .Paper } else if color == style.node_border { .Edge } else { .Loud }, at: [tenth(x), tenth(y), tenth(w), tenth(h), tenth(round)] })
+                },
+                .Tris { from, len, color, layer: on } => {
+                    if on.to_u64() != layer { continue }
+                    let tone: Tone = if color == style.node_fill { .Node } else if color == style.node_border { .Edge } else if color == style.text { .Words } else if color == style.line || color == style.muted { .Line } else { .Loud }
+                    for i in from.to_u64()..(from + len).to_u64() {
+                        let tri = scene.tris[i]
+                        marks.push(Mark { kind: .Corner, tone, at: [tenth(tri.a.x), tenth(tri.a.y), tenth(tri.b.x), tenth(tri.b.y), tenth(tri.c.x), tenth(tri.c.y)], seams: tri.sharp_bits })
+                    }
+                },
+            }
+        }
+        for stroke in scene.strokes {
+            if stroke.layer.to_u64() != layer { continue }
+            let tone: Tone = if stroke.color == style.node_border { .Edge } else if stroke.color == style.cluster_border || stroke.color == style.surface_border { .Rim } else if stroke.color == style.text { .Words } else if stroke.color == style.line || stroke.color == style.muted { .Line } else { .Edge }
+            let (a, b, c) = (stroke.p0, stroke.ctrl, stroke.p1)
+            let (kind, at): (MarkKind, Vec<f32>) = match stroke.kind {
+                .Line => (.Line, [tenth(a.x), tenth(a.y), tenth(c.x), tenth(c.y)]),
+                .QuadBezier => (.Curve, [tenth(a.x), tenth(a.y), tenth(b.x), tenth(b.y), tenth(c.x), tenth(c.y)]),
+                .Arc => (.Arc, [tenth(a.x), tenth(a.y), tenth(c.x), b.x, b.y]),
+            }
+            marks.push(Mark { kind, tone, at, thick: stroke.width, dash: stroke.dash_period })
+        }
+    }
+    let words = [Word {
+        text: label.text.clone(), x: tenth(label.x), y: tenth(label.y), w: tenth(label.w), h: tenth(label.h), size: label.font.size_pt,
+        left: label.align == .Left, tone: if label.is_edge_label { .Quiet } else { .Words },
+    } for label in scene.labels]
+    let about = "Diagram: ${std.text.join([word.text.clone() for word in words], ", ")}"
+    Drawing { wide: tenth(scene.width), high: tenth(scene.height), marks, words, about }
+}

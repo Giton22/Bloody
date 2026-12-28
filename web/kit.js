@@ -10,6 +10,7 @@ export function h(name, props, ...kids) {
 }
 
 const SVG = "http://www.w3.org/2000/svg";
+const DRAWN = new Set(["svg", "path", "rect", "text"]);
 const LIVE = new Set(["value", "checked", "disabled", "hidden", "scrollTop"]);
 
 function set(node, name, next, old) {
@@ -24,7 +25,7 @@ function set(node, name, next, old) {
 
 function make(want) {
   if (!want.tag) return (want.node = document.createTextNode(want.text));
-  const node = want.tag === "svg" ? document.createElementNS(SVG, "svg") : document.createElement(want.tag);
+  const node = DRAWN.has(want.tag) ? document.createElementNS(SVG, want.tag) : document.createElement(want.tag);
   want.node = node;
   for (const kid of want.kids) node.append(make(kid));
   for (const name in want.props) set(node, name, want.props[name]);
