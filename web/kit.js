@@ -146,8 +146,10 @@ export const small = (label, act, main) => button({ class: `small ${main ? "main
 export const iconButton = (name, label, act, size = 16, more = "") => button({ class: `sign ${more}`, "aria-label": label, title: label, onclick: act }, icon(name, size));
 export const toggle = (label, on, act) => button({ class: "toggle", role: "switch", "aria-checked": String(on), "aria-label": label, onclick: act }, h("i"));
 
+/** A line about what went wrong comes into view, wherever the page stands. */
+export const seen = (node, fresh) => { if (fresh) requestAnimationFrame(() => node.scrollIntoView({ block: "nearest" })); };
 /** Runs once when a field shows up, to put the caret at its end. */
-export const focused = (node, fresh) => { if (fresh) requestAnimationFrame(() => { node.focus(); node.closest(".job-form, .edit-line")?.scrollIntoView({ block: "nearest" }); const n = node.value?.length ?? 0; try { node.setSelectionRange(n, n); } catch { /* not a text field */ } }); };
+export const focused = (node, fresh) => { if (fresh) requestAnimationFrame(() => { node.focus(); node.closest(".job-form, .edit-line, .key-form")?.scrollIntoView({ block: "nearest" }); const n = node.value?.length ?? 0; try { node.setSelectionRange(n, n); } catch { /* not a text field */ } }); };
 
 /** A field that grows with its text. */
 export const area = (props) => h("textarea", { rows: 1, ...props, ref: (node, fresh) => { props.ref?.(node, fresh); grow(node); } });

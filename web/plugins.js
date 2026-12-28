@@ -1,5 +1,5 @@
 // The page of the plugins: what comes with Bloody, and with what the bots look things up.
-import { button, focused, h, icon, toggle } from "/kit.js";
+import { button, focused, h, icon, seen, toggle } from "/kit.js";
 import { S, act, call, complain, goSettings, loadHome, loadSettings, phone, render, tell } from "/app.js";
 import { openMenu } from "/menus.js";
 
@@ -46,7 +46,7 @@ function form(one) {
   const label = one.yours ? "Your address, such as http://localhost:8080" : one.keys.saved ? "Leave this empty to keep the key" : one.keys.variable ? `Leave this empty to use the key in ${one.keys.variable}` : `Paste your key from ${one.name}`;
   return h("form.key-form", { key: `form-${one.id}`, onsubmit: (event) => { event.preventDefault(); if (ready) connect(one); } }, h("p", {}, one.about),
     h("div.typed", {}, h("input.field", { value: now[name], placeholder: label, "aria-label": label, type: one.yours ? "text" : "password", inputmode: one.yours ? "url" : undefined, autocomplete: "off", autocapitalize: "off", spellcheck: "false", ref: phone() ? undefined : focused, oninput: (event) => { now[name] = event.target.value; now.problem = ""; render(); } }), h("button.connect", { type: "submit", disabled: !ready }, now.busy ? "Asking" : isMine(one) ? "Save" : "Connect")),
-    now.problem && h("p.bad", { role: "alert" }, `${now.problem}.`),
+    now.problem && h("p.bad", { role: "alert", key: now.problem, ref: seen }, `${now.problem}.`),
     h("div.form-foot", {}, h("span.grow", {}, one.yours ? "It gets your words and nothing else" : `It stays ${S.settings.windows_keeps ? "in Windows on that computer" : "on that computer"} and only ever goes to ${one.name}`), one.keys_page && !one.keys.saved && h("a", { href: one.keys_page, target: "_blank", rel: "noopener noreferrer" }, "Get a key"), isMine(one) && button({ class: "word", onclick: () => drop(one) }, S.sure === `search-${one.id}` ? "Really?" : "Disconnect"), button({ class: "word", onclick: close }, "Cancel")));
 }
 
@@ -74,7 +74,7 @@ export const isOff = (part) => S.home.config.parts_off.includes(part);
 export const offRow = (name) => [name, OFF, "", undefined, small("Plugins", () => goSettings("plugins"))];
 /** What a person connected and then switched off, on the page of the connections. */
 export function asleep(row) {
-  const names = [["web", "Web search", true], ["mail", "Mail", S.home.mail.length], ["github", "GitHub", S.home.github.way], ["programs", "Connected programs", S.home.servers.some((one) => one.on)]].filter(([id, , there]) => there && isOff(id)).map(([, name]) => name);
+  const names = [["web", "Web search", true], ["browser", "Browser", S.settings?.parts.some((one) => one.id === "browser" && !one.needs)], ["mail", "Mail", S.home.mail.length], ["github", "GitHub", S.home.github.way], ["programs", "Connected programs", S.home.servers.some((one) => one.on)]].filter(([id, , there]) => there && isOff(id)).map(([, name]) => name);
   return names.length > 0 && h("div.card.asleep", {}, row(OFF, names.join(", "), small("Plugins", () => goSettings("plugins"))));
 }
 
