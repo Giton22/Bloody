@@ -81,7 +81,7 @@
 ## Plans that run through a maker's program
 
 - A provider with `runs` in its description has no address to call. `core/programs.blood` knows the programs: where they are, how somebody is signed in, and what the page says about it. `Service.engine()` says what runs a turn, `Config.pay` how it is paid.
-- `core/speech.blood` is what all of them have in common, `core/claude.blood` and `core/codex.blood` are the lines that each one speaks, and `core/talks.blood` keeps their processes. A program gets our tools and nothing else, and each call goes through `genai.Tools.execute` like that of any other model.
+- `core/speech.blood` is what all of them have in common, `core/claude.blood` and `core/codex.blood` are the lines that each one speaks, and `core/talks.blood` keeps their processes. Each open turn and each helper has a place for one there (`TALK_SEATS`), and on a server the other container needs as many (`ANNEX_SEATS`). A program gets our tools and nothing else, and each call goes through `genai.Tools.execute` like that of any other model.
 - The session is the truth. A process that knows it already is a shortcut, for as long as `Asking.mark` and `said_mark` still fit. After a rewind, an edit, another model or a restart a new one begins and hears the history as words.
 - Nothing is sent before the program has said how it pays and which tools it has. If either is wrong or missing, stop and say so. Never read, copy or change what a program knows about a sign-in, and never fall back to another way of paying.
 - `Maker.says` is how Bloody names itself to a program. Claude Code tells Anthropic who started it, and headless use without a name was seen to use up a plan faster. Never use the name of an app of the maker.

@@ -41,6 +41,9 @@ priv service Pipe {
 priv linear struct Piped {
     child: std.sys.IoChild,
     out: std.bytes.Bytes,
+    /// How far `out` was looked through for the end of a line, and how long one may be.
+    looked: u64 = 0,
+    most: u64 = LONGEST_LINE,
     err: std.bytes.Bytes,
     current: str,
     why: str,
@@ -103,7 +106,7 @@ priv fn missing_package(err: std.bytes.Bytes) -> str {
 /// Reads for a moment. Returns the answer to the request `id`, and deals with everything else that comes.
 priv fn hear_child(mut s: Piped, id: str, wait_ms: u64) -> Option<str> {
     loop {
-        if take_line(mut s.out) is .Some(line) {
+        if next_line(mut s.out, mut s.looked) is .Some(line) {
             let value = std.json.Value.parse(line) catch { std.json.Bad { .. } => continue }
             let own = if value.get_view("id") is .Some(one) { one.encode() } else { "" }
             if (value.get("method") ?? .Null).as_str() is .Some(method) {
@@ -127,17 +130,23 @@ priv fn hear_child(mut s: Piped, id: str, wait_ms: u64) -> Option<str> {
 priv fn draw(mut s: Piped, wait_ms: u64) {
     if s.ended { return }
     let got = s.child.read_stdout_within(mut s.out, wait_ms * 1000000) catch { std.sys.IoError { kind, .. } => if kind == .TimedOut { 1 } else { 0 } }
-    if got == 0 || s.out.len() > LONGEST_LINE { s.ended = true }
+    if got == 0 || s.out.len() > s.most { s.ended = true }
     let _ = try s.child.read_stderr_within(mut s.err, if s.ended { 300000000 } else { 1000000 })
     if s.err.len() > 20000 && !s.ended { let text = std.text.from_utf8_lossy(s.err.view_of()); let from = text.floor_char_boundary(text.len() - 4000); s.err.clear(); s.err.push_str(text[from..text.len()]) }
 }
 
 /// The next whole line, taken out of what was read.
 pub fn take_line(mut out: std.bytes.Bytes) -> Option<str> {
+    let looked: u64 = 0
+    next_line(mut out, mut looked)
+}
+
+/// The same for a line that comes in many pieces. `looked` stays between the calls, so that no piece is looked through twice.
+priv fn next_line(mut out: std.bytes.Bytes, mut looked: u64) -> Option<str> {
     let all = out.view_of()
-    let end: Option<u64> = .None
-    for i in 0..all.len() { if all[i] == '\n' { end = .Some(i); break } }
-    let .Some(at) = end else { return .None }
+    let at = std.bytes.find_byte(all, std.num.min(looked, all.len()), all.len(), '\n')
+    if at == all.len() { looked = at; return .None }
+    looked = 0
     let line = std.text.from_utf8_lossy(all[0..at])
     let rest = std.bytes.Bytes.with_capacity(all.len() - at)
     rest.push_bytes(all[at + 1..all.len()])
