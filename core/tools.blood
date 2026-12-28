@@ -843,10 +843,12 @@ priv fn desk_tools(desk: Desk, others: bool) -> Vec<genai.Tool> {
     all
 }
 
+priv const BAD_INPUT: str = "The input does not fit what this tool takes, so nothing happened."
+
 /// What is wrong with the input of a tool, for the model that wrote it. It has the schema already, so this only names the places.
 priv fn input_words(schema: str, arguments: str) -> str {
-    let issues = genai.json_issues(schema, if arguments.trim().is_empty() { "{}" } else { arguments.clone() }) catch { _ => return "The input does not fit what this tool takes." }
-    "The input does not fit what this tool takes, so nothing happened. Correct this and call it again:\n${std.text.join(issues.map { one => one.text() }, "\n")}"
+    let issues = genai.json_issues(schema, if arguments.trim().is_empty() { "{}" } else { arguments.clone() }) catch { _ => return BAD_INPUT }
+    "$BAD_INPUT Correct this and call it again:\n${std.text.join(issues.map { one => one.text() }, "\n")}"
 }
 
 priv fn read_input<T: std.Json>(call: genai.ToolCall) -> T fails { Refused } {
@@ -1052,7 +1054,12 @@ pub layer DeskTools(desk: Desk): genai.Tools needs { std.sys.Fs, std.sys.Dns, st
     fn repair_call(call: genai.ToolCall, issue: genai.SDKError, _history: Vec<genai.Message>) -> genai.ToolRepair {
         if issue.kind != .Some(.InvalidToolInput) { return .Default }
         for tool in desk_tools(desk, true) {
-            if tool.name == call.name { return .Failed(.Value(.Str(sift_all(desk, input_words(tool.schema, call.arguments), "the input of ${call.name}", true)))) }
+            if tool.name != call.name { continue }
+            let said = sift_all(desk, input_words(tool.schema, call.arguments), "the input of ${call.name}", true)
+            // A model that never gets it right costs as much as any other step that fails over and over. What else is
+            // in the input makes no difference. After a "Stop" the turn ends before the next call.
+            let word = mind_failure(desk, genai.ToolCall { id: "", name: call.name.clone(), arguments: "" }, "The model gives ${call.name} the wrong input", said.replace("$BAD_INPUT Correct this and call it again:\n", "").replace("\n", ", ")) catch { _ => "" }
+            return .Failed(.Value(.Str(if word.is_empty() { said } else { "$said\n$word" })))
         }
         .Default
     }

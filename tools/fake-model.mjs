@@ -29,6 +29,7 @@
 //   where: FILE & FILE      asks for the time and the place of photos
 //   endless                 looks around until it has no steps left
 //   stuck                   tries to read a file that is not there until somebody says something
+//   clumsy                  asks for a file in the wrong way until somebody says something
 //   slow ...                answers a word at a time
 //   ponder ...              thinks for 20 seconds first
 //   tour                    reads six files, 4 seconds for each, and ends early if it hears something in between
@@ -265,6 +266,7 @@ const plan = (messages) => {
     const files = ["README.md", "core/session.blood", "core/home.blood", "core/session_tests.blood", "README.md", "core/home.blood"], step = messages.slice(tour + 1).filter((m) => m.role === "assistant").length;
     return step < files.length ? { calls: [call("read_file", { path: files[step] })], rest: 4000 } : { say: "I have read all six files. Nothing stands out." };
   }
+  if (text === "clumsy") return results.some((one) => /The person (says|wants)/.test(one)) ? { say: "I leave that file out." } : { calls: [call("read_file", { file: `notes-${done}.md` })] };
   if (text === "endless") return { calls: [call("list_files", { path: "." })] };
   if (done === 0) {
     let found;
