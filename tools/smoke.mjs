@@ -40,7 +40,7 @@ async function until(what, check) {
 }
 
 try {
-  const token = await until("the gateway starts", () => /#(\S+)/.exec(printed)?.[1]);
+  const token = await until("the gateway starts", () => /Bloody is at/.test(printed) && readFileSync(`${home}/gateway.token`, "utf8").trim());
   const call = (path, body, key = token) => fetch(`http://127.0.0.1:${port}${path}`, {
     method: body ? "POST" : "GET", headers: { authorization: `Bearer ${key}` }, body: body && JSON.stringify(body),
   });

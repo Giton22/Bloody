@@ -34,10 +34,17 @@ priv fn run() -> u8
     }
     let home = bloody.Home.locate() catch { bloody.NoHome { .. } => return fail_with("Set BLOODY_HOME to a folder.") }
     try { home.prepare()? } catch { std.sys.IoError { path, .. } => return fail_with("Could not create $path.") }
+    home.close_to_others()
+    let (claim, free) = home.claim()
+    defer bloody.let_go(move claim)
+    if !free { return fail_with("${bloody.TAKEN}: ${home.root}") }
     let _ = try bloody.hand_over(home)
     bloody.mind_format(home, bloody.new_session_id())
     let config = bloody.Config.load(home) catch { e => return fail_with(e.explain()) }
     let workspace = std.path.resolve(folder) catch { std.sys.IoError { .. } => return fail_with("There is no folder $folder.") }
+    // Before there are other threads, because on Linux each one takes from here which signals wait for `watch`.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => return fail_with("Could not listen for Ctrl C.") }
+    defer signals.close() ?? ()
     let queue = std.sync.Channel.new<bloody.Turn>(32)
     let looks = std.sync.Channel.new<bloody.Look>(16)
     let problem = ""
@@ -49,7 +56,7 @@ priv fn run() -> u8
         let four = fork { bloody.look_up(looks, home) }
         let porch = fork { keep_porch(home, workspace, queue, looks) }
         Porch.set(true, wide, config.port)
-        problem = watch(home, workspace, wide, queue)
+        problem = watch(home, workspace, wide, queue, signals)
         bloody.Board.close()
         queue.close()
         looks.close()
@@ -64,12 +71,17 @@ priv fn run() -> u8
     if problem.is_empty() { 0 } else { fail_with(problem) }
 }
 
+/// Whether a person sees what is written. Elsewhere it lands in a log. On Windows it is started by hand.
+priv fn somebody_reads() -> bool needs { std.sys.Fs } {
+    if std.os.target() is .Windows { return true }
+    let to = std.sys.Fs.resolve("/proc/self/fd/1") catch { std.sys.IoError { .. } => return false }
+    to.starts_with("/dev/pts/") || to.starts_with("/dev/tty") || to == "/dev/console"
+}
+
 /// Says where the door is, starts the jobs that are due, and returns when somebody stops the program.
-priv fn watch(home: bloody.Home, workspace: str, wide: bool, queue: std.sync.Channel<bloody.Turn>) -> str
+priv fn watch(home: bloody.Home, workspace: str, wide: bool, queue: std.sync.Channel<bloody.Turn>, signals: std.sys.SignalWatcher) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, bloody.Board, Porch }
 {
-    let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => return "Could not listen for Ctrl C." }
-    defer signals.close() ?? ()
     let told = false
     let turns: u64 = 0
     loop {
@@ -78,9 +90,13 @@ priv fn watch(home: bloody.Home, workspace: str, wide: bool, queue: std.sync.Cha
         if door.open && !told {
             told = true
             let token = read_token(home) catch { _ => return "Could not read the key for the address." }
+            // Nobody reads along in a log, so the key does not go there.
+            let seen = somebody_reads()
+            let key = if seen { "#$token" } else { "" }
             let there = if wide { network_address() } else { "" }
-            let more = if there.is_empty() { "" } else { "In your network: http://$there:${door.port}/#$token\n" }
-            let _ = try std.sys.Stdio.write_out("Bloody is at http://127.0.0.1:${door.port}/#$token\n${more}Sessions start in $workspace\nKeep the address private. It gives access to this computer.\n")
+            let more = if there.is_empty() { "" } else { "In your network: http://$there:${door.port}/$key\n" }
+            let care = if seen { "Keep the address private. It gives access to this computer." } else { "The key for it is in ${home.token_path()}, behind a # at the end of the address." }
+            let _ = try std.sys.Stdio.write_out("Bloody is at http://127.0.0.1:${door.port}/$key\n${more}Sessions start in $workspace\n$care\n")
         }
         if turns % 100 == 0 && told { bloody.start_jobs(queue, home, workspace) }
         if turns % 1500 == 0 { bloody.sweep(home, std.sys.Clock.wall().ns / 1000000) }
