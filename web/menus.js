@@ -194,7 +194,7 @@ const ITEMS = {
   letters: ({ file, list }) => list.map((one) => ({ title: one.sample, side: one.letters, on: file.charset === one.charset, act: () => readAs(file, one.charset) })),
   later: ({ turn }) => (S.talk?.later ?? []).map((day) => ({ title: day.title, side: day.when, act: () => remind({ session: S.route.id, turn, kind: "reminder", title: S.talk.title, day: day.day }) })),
   place: ({ place }) => (agentOf() ? [["look", "Look", "Reads what is in there"]] : [["look", "Look", "Reads what is in there. Any change asks you first"], ["change", "Look and change", "Changes follow the permissions of this bot"]]).map(([id, title, note]) => ({ title, note, on: place.change === (id === "change"), act: () => setPlace(place.folder, id) }))
-    .concat(S.bot?.far_side && !agentOf() ? [{ group: "Errands", title: "Open for errands", note: `${S.bot.far_side} can have it read there without a question to you`, on: place.far, act: () => setPlace(place.folder, place.far ? "near" : "far") }] : [])
+    .concat(S.bot?.far_side && !agentOf() ? [{ group: "Errands", title: "Open for errands", note: `${S.bot.far_side} reads there without asking you`, on: place.far, act: () => setPlace(place.folder, place.far ? "near" : "far") }] : [])
     .concat({ group: " ", icon: "x", title: "Remove from the list", act: () => dropPlace(place) }),
   seek: () => S.bot.searches.map(({ name, title, note }) => ({ title, note, on: (openBot().search ?? "") === name, act: () => saveBot(S.route.bot, { search: name }) })),
   instead: () => S.settings.insteads.map(({ name, title, note }) => ({ title, note, on: S.settings.search.instead === name, act: () => settleSearch("instead", name) })),
