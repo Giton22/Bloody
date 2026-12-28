@@ -1,0 +1,99 @@
+/// The parts of Bloody that bring tools of their own. Each one has the same shape: its tools, whether a tool is one of
+/// them, what a step of it is called, and how it runs. A person can switch each one off for all bots.
+namespace bloody
+
+@derive(Copy, Eq)
+pub enum Part { Web, Hub, Mail, Browser, Programs }
+
+/// All of them, in the order in which the page shows them.
+pub fn every_part() -> [Part; 5] { [.Web, .Hub, .Mail, .Browser, .Programs] }
+
+/// Its name in the config, which never changes.
+pub fn Part.id(part: Part) -> str { match part { .Web => "web", .Hub => "github", .Mail => "mail", .Browser => "browser", .Programs => "programs" } }
+
+pub fn Part.title(part: Part) -> str { match part { .Web => "Web search", .Hub => "GitHub", .Mail => "Mail", .Browser => "Browser", .Programs => "Connected programs" } }
+
+pub fn find_part(id: str) -> Option<Part> {
+    for part in every_part() { if part.id() == id { return .Some(part) } }
+    .None
+}
+
+/// Whether this tool is one of its own.
+fn Part.has(part: Part, tool: str) -> bool {
+    match part { .Web => one_of(ON_THE_WEB[..], tool), .Hub => is_hub_tool(tool), .Mail => is_mail_tool(tool), .Browser => is_browser_tool(tool), .Programs => is_server_tool(tool) }
+}
+
+/// The part that a tool belongs to, or `.None` for one that every bot always has.
+fn part_of(tool: str) -> Option<Part> {
+    for part in every_part() { if part.has(tool) { return .Some(part) } }
+    .None
+}
+
+/// Its tools for a bot, which are none if the bot does without it.
+fn Part.tools(part: Part, desk: Desk) -> Vec<genai.Tool> {
+    match part { .Web => if desk.no_web { [] } else { web_tools() }, .Hub => hub_tools(desk.hub), .Mail => mail_tools(desk.post), .Browser => browser_tools(desk.browser), .Programs => linked_tools(desk.linked) }
+}
+
+/// What a step with one of its tools is about.
+fn Part.label(part: Part, call: genai.ToolCall) -> str {
+    match part { .Web => web_label(call), .Hub => hub_label(call), .Mail => mail_label(call), .Browser => browser_label(call), .Programs => server_label(call) }
+}
+
+fn Part.run(part: Part, desk: Desk, call: genai.ToolCall) -> std.json.Value needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front } fails { Refused } {
+    match part { .Web => web_step(desk, call)?, .Hub => hub_step(desk, call)?, .Mail => mail_step(desk, call)?, .Browser => browser_step(desk, call)?, .Programs => use_server(desk, call)? }
+}
+
+pub fn Config.has(config: Config, part: Part) -> bool { !config.parts_off.contains(part.id()) }
+
+/// The bot with what the person switched off for all of them taken away. It is never saved like that.
+fn Config.fitted(config: Config, bot: Bot) -> Bot {
+    let fit = bot.clone()
+    for part in every_part() {
+        if config.has(part) { continue }
+        // `linked_for` leaves out the connected programs itself, because it is asked again before each call.
+        match part { .Web => fit.no_web = true, .Hub => fit.github = "off", .Mail => fit.mail = "off", .Browser => fit.browser = "off", .Programs => {} }
+    }
+    fit
+}
+
+/// Leaves only the parts that a person has connected and then switched off, by their names.
+pub fn parts_asleep(rows: Vec<PartRow>) -> Vec<str> { [row.name.clone() for row in rows if !row.on && row.needs.is_empty() && one_of(["github", "mail", "programs"][..], row.id)] }
+
+/// A part as the page of the plugins shows it.
+@derive(std.Json, Eq)
+pub struct PartRow {
+    pub id: str, pub name: str, pub note: str
+    pub on: bool,
+    /// What it still needs: "connect" for an account or a program, "browser" for one that is not on this computer, or "".
+    pub needs: str = "",
+}
+
+pub fn part_rows(home: Home) -> Vec<PartRow> needs { std.sys.Fs, std.sys.Env } {
+    let config = Config.load(home) ?? Config {}
+    let links = load_connections(home)
+    [part_row(part, config, links, has_browser()) for part in every_part()]
+}
+
+fn part_row(part: Part, config: Config, links: Connections, browses: bool) -> PartRow {
+    let programs = [server.name.clone() for server in links.servers if server.on]
+    let (note, missing) = match part {
+        .Web => { let name = finder_name(config); (if name == "Exa" || config.search_instead == "never" { "Through $name. Reads pages too" } else { "Through $name, or Exa. Reads pages too" }, "") },
+        .Hub => if links.github.way.is_empty() { ("Looks, and writes after your yes", "connect") } else { ("As ${links.github.account}. Looks, and writes after your yes", "") },
+        .Mail => ("Reads, saves drafts, and never sends", if links.mail.is_empty() { "connect" } else { "" }),
+        .Browser => if browses { ("A window of its own", "") } else { ("Needs Microsoft Edge on this computer", "browser") },
+        .Programs => if programs.is_empty() { ("Bring tools of their own", "connect") } else { (one_line(std.text.join(programs, ", "), 120), "") },
+    }
+    PartRow { id: part.id(), name: part.title(), note, on: config.has(part), needs: missing }
+}
+
+/// Switches a part on or off for all bots. Returns what is wrong, or "".
+pub fn switch_part(home: Home, id: str, on: bool) -> str needs { std.sys.Fs } {
+    if find_part(id) is .None { return "There is no such part" }
+    try {
+        let config = Config.load(home)?
+        config.parts_off = [one.clone() for one in config.parts_off if one != id]
+        if !on { config.parts_off.push(id.clone()) }
+        config.save(home)?
+        ""
+    } catch { std.sys.IoError { path, .. } => "Could not write $path", e => e.explain() }
+}

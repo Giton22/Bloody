@@ -249,8 +249,8 @@ pub struct Refused { pub why: str }
 
 priv const WHY: str = r#""why":{"type":"string","description":"One short sentence for the person, in the language they write in: why, and what cannot be undone"}"#
 
-/// The tools of a bot. Only the bot that a person talks to can ask others for help.
-pub fn tool_list(others: bool, hub: Hub = Hub {}, linked: Vec<Linked> = [], browser: str = "", no_web: bool = false, post: Postman = Postman {}) -> Vec<genai.Tool> {
+/// The tools that every bot has, whatever is switched on. Only the bot that a person talks to can ask others for help.
+priv fn own_tools(others: bool) -> Vec<genai.Tool> {
     let tools: Vec<genai.Tool> = [
         genai.Tool {
             name: "list_files", description: "List a folder, also with all that lies in the folders inside if you want. Folder names end with a slash. Hidden files are in the list too, so you need no command to look around.",
@@ -300,14 +300,6 @@ pub fn tool_list(others: bool, hub: Hub = Hub {}, linked: Vec<Linked> = [], brow
             schema: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"minLength\":1},\"timeout_seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":600},$WHY},\"required\":[\"command\"],\"additionalProperties\":false}",
         },
         genai.Tool {
-            name: "search_web", description: "Search the web. Returns a few pages with their addresses and what they say about it. Use it for what may have changed since you learned it, and for what you are not sure about. Never put anything private about the person into it. If the task names an address, read that page with read_pages instead.",
-            schema: r#"{"type":"object","properties":{"query":{"type":"string","minLength":2,"maxLength":400,"description":"What you look for, in plain words"},"goal":{"type":"string","maxLength":400,"description":"What you want to find out with it, if that is more than the query says"}},"required":["query"],"additionalProperties":false}"#,
-        },
-        genai.Tool {
-            name: "read_pages", description: "Read pages on the public web as text, all that you need in one call. The person is asked before you read a site for the first time.",
-            schema: "{\"type\":\"object\",\"properties\":{\"addresses\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":5,\"items\":{\"type\":\"string\"},\"description\":\"Full addresses, such as https://example.com/page\"},\"part\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"For one long page: the part to go on with\"},$WHY},\"required\":[\"addresses\"],\"additionalProperties\":false}",
-        },
-        genai.Tool {
             name: "remember", description: "Save one short, lasting fact. Use the user book for facts about the person, the work book for facts about their work that every bot should know, and your own book for what only you need.",
             schema: r#"{"type":"object","properties":{"book":{"type":"string","enum":["own","user","work"]},"text":{"type":"string","minLength":1,"maxLength":500}},"required":["book","text"],"additionalProperties":false}"#,
         },
@@ -350,11 +342,7 @@ pub fn tool_list(others: bool, hub: Hub = Hub {}, linked: Vec<Linked> = [], brow
             schema: r#"{"type":"object","properties":{"errands":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","properties":{"bot":{"type":"string","description":"The name of the bot"},"task":{"type":"string","minLength":1}},"required":["bot","task"],"additionalProperties":false}}},"required":["errands"],"additionalProperties":false}"#,
         })
     }
-    for tool in mail_tools(post) { tools.push(tool.clone()) }
-    for tool in hub_tools(hub) { tools.push(tool.clone()) }
-    for tool in browser_tools(browser) { tools.push(tool.clone()) }
-    for tool in linked_tools(linked) { tools.push(tool.clone()) }
-    if no_web { [tool.clone() for tool in tools if !one_of(ON_THE_WEB[..], tool.name)] } else { tools }
+    tools
 }
 
 priv fn fold_path(path: str) -> str {
@@ -836,7 +824,8 @@ pub fn notebook(name: str) -> Notebook { match name { "user" => .User, "work" =>
 
 /// All the tools at a desk. A helper asks no other bots.
 priv fn desk_tools(desk: Desk, others: bool) -> Vec<genai.Tool> {
-    let all = tool_list(others, desk.hub, desk.linked, desk.browser, desk.no_web, desk.post)
+    let all = own_tools(others)
+    for part in every_part() { for tool in part.tools(desk) { all.push(tool.clone()) } }
     // A helper has no session of its own.
     if others && !desk.session.is_empty() { for tool in goal_tools(desk.goal) { all.push(tool.clone()) } }
     if others && !desk.job.is_empty() { all.push(cheaper_tool()) }
@@ -910,14 +899,15 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
     needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front, Others } fails { Refused }
 {
     // What a search or an address holds goes to somebody else than the model.
-    if (call.name == "search_web" || call.name == "read_pages" || is_hub_tool(call.name) || call.name == "mail_draft" || is_browser_tool(call.name) || is_server_tool(call.name)) && find_keys(call.arguments, desk.secrets).any({ leak => leak.own || leak.kind != "password" }) { fail Refused { why: "This holds what looks like a key, and a key does not belong on the web. Leave it out." } }
+    let part = part_of(call.name)
+    if (part is .Some(_) && !is_mail_tool(call.name) || call.name == "mail_draft") && find_keys(call.arguments, desk.secrets).any({ leak => leak.own || leak.kind != "password" }) { fail Refused { why: "This holds what looks like a key, and a key does not belong on the web. Leave it out." } }
     if desk.no_web && one_of(ON_THE_WEB[..], call.name) { fail Refused { why: "The person has switched the web off for you. Do without it, or say what you would have looked up." } }
     if desk.terms.brief && one_of(SAVING[..], call.name) { fail Refused { why: "The person wants to keep nothing of this session, so nothing is saved." } }
+    // A person can do that in the middle of a turn.
+    if part is .Some(one) && !(Config.load(desk.home) ?? Config {}).has(one) { fail Refused { why: "The person has just switched this off for every bot: ${one.title()}. Do without it, and say what you could not do." } }
     if pretend(desk, call)? is .Some(value) { return value.clone() }
-    if is_server_tool(call.name) { return use_server(desk, call)? }
+    if part is .Some(one) { return one.run(desk, call)? }
     match call.name {
-        "github_search" | "github_read" | "github_mine" | "github_write" => hub_step(desk, call)?,
-        "mail_search" | "mail_read" | "mail_save" | "mail_draft" => mail_step(desk, call)?,
         "list_files" => list_files(desk, read_input<ListInput>(call)?)?,
         "search_files" => search_files(desk, read_input<FindInput>(call)?)?,
         "search_notes" => search_notes(desk, read_input<NotesInput>(call)?)?,
@@ -939,11 +929,6 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
         "delete_files" => delete_files(desk, read_input<DeleteInput>(call)?)?,
         "move_files" => move_files(desk, read_input<MoveInput>(call)?)?,
         "run_command" => run_command(desk, read_input<CommandInput>(call)?)?,
-        "search_web" => search_web(desk, read_input<WebInput>(call)?)?,
-        "read_pages" => read_pages(desk, read_input<PagesInput>(call)?)?,
-        "open_page" => open_page(desk, read_input<OpenInput>(call)?)?,
-        "use_page" => use_page(desk, read_input<UseInput>(call)?)?,
-        "hand_over" => hand_page(desk, read_input<HandInput>(call)?)?,
         "add_job" => add_job(desk, read_input<JobInput>(call)?)?,
         "ask_bots" => ask_bots(desk, call)?,
         "remember" => {
@@ -1009,12 +994,8 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
 /// A short label for a step, such as the command, or the path below the workspace.
 pub fn call_label(call: genai.ToolCall, workspace: str) -> str {
     if call.name == "delete_files" || call.name == "move_files" || call.name == "photo_details" || call.name == SEE { return list_label(call, workspace) }
-    if call.name == "read_pages" { return pages_label(call) }
-    if is_browser_tool(call.name) { return browser_label(call) }
+    if part_of(call.name) is .Some(part) { return part.label(call) }
     if call.name == CHECK_WORK { let input = std.json.decode<WorkInput>(call.arguments) ?? WorkInput {}; return if input.checks.is_empty() { "" } else { count_of(input.checks.len(), "thing", "things") } }
-    if is_hub_tool(call.name) { return hub_label(call) }
-    if is_mail_tool(call.name) { return mail_label(call) }
-    if is_server_tool(call.name) { return server_label(call) }
     let input = std.json.Value.parse(call.arguments) catch { std.json.Bad { .. } => return "" }
     for key in ["command", "path", "name", "title", "query", "text"] {
         let .Some(value) = input.get_view(key) else { continue }

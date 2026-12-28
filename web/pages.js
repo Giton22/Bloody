@@ -6,7 +6,7 @@ import { DAYS, HUB, TABS, askFolder, browserOf, chosen, countModels, dayAfter, f
 import { goTools, serverCards, sourceCard, toolsLine } from "/servers.js";
 import { copiesPage, moverLine } from "/copies.js";
 import { skillPage } from "/trials.js";
-import { plugins } from "/plugins.js";
+import { OFF, asleep, isOff, offRow, plugins } from "/plugins.js";
 import { boxes, mailCard, mailLevel, mailRest } from "/mail.js";
 import { shownDialog } from "/shown.js";
 import { approvalsName, approvalsNote, chip, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
@@ -133,10 +133,10 @@ const choices = (bot) => {
     ["Limits", limitsOf(config.limits).note + (bot.day_tokens ? `, and after ${S.home.day_limits.find((one) => one.tokens === bot.day_tokens)?.title ?? `${bot.day_tokens} tokens in a day`}` : ""), limitsOf(config.limits).title, { kind: "limits", whose: "bot" }],
     ["By itself", callsOf(bot.calls).note, callsOf(bot.calls).title, { kind: "calls" }],
     ["Works in", "Where new sessions start", bot.folder ? folderName(bot.folder) : "The last one", { kind: "folder", whose: "bot" }], ["Skills", !all.length ? "Bots save one when something worked and may come up again" : on.length ? on.map((skill) => skill.name).join(", ") : "It uses none of them", all.length ? `${on.length} of ${all.length}` : "None yet", all.length ? { kind: "skills" } : undefined],
-    ["Web search", mate(bot.id).web, "", undefined, h("div.with-switch", {}, !bot.no_web && picker(S.bot.searches.find((one) => one.name === (bot.search ?? ""))?.title ?? bot.search, (event) => openMenu(event, { kind: "seek" })), toggle("Can search the web", !bot.no_web, () => saveBot(bot.id, { no_web: !bot.no_web })))],
-    ...(browser ? [["Browser", ...browser, { kind: "browser" }]] : []),
-    ...(boxes().length ? [["Mail", mailLevel(bot).note, mailLevel(bot).title, { kind: "mail", id: bot.id }]] : []),
-    ...(S.home.github.way ? [["GitHub", HUB[bot.github || "look"][1], HUB[bot.github || "look"][0], { kind: "hub", id: bot.id }]] : []), ...(tools ? [["Connections", tools[0], tools[1], () => goTools(bot.id)]] : [])];
+    isOff("web") ? offRow("Web search") : ["Web search", mate(bot.id).web, "", undefined, h("div.with-switch", {}, !bot.no_web && picker(S.bot.searches.find((one) => one.name === (bot.search ?? ""))?.title ?? bot.search, (event) => openMenu(event, { kind: "seek" })), toggle("Can search the web", !bot.no_web, () => saveBot(bot.id, { no_web: !bot.no_web })))],
+    ...(browser ? [isOff("browser") ? offRow("Browser") : ["Browser", ...browser, { kind: "browser" }]] : []),
+    ...(boxes().length ? [isOff("mail") ? offRow("Mail") : ["Mail", mailLevel(bot).note, mailLevel(bot).title, { kind: "mail", id: bot.id }]] : []),
+    ...(S.home.github.way ? [isOff("github") ? offRow("GitHub") : ["GitHub", HUB[bot.github || "look"][1], HUB[bot.github || "look"][0], { kind: "hub", id: bot.id }]] : []), ...(tools ? [isOff("programs") ? offRow("Connections") : ["Connections", tools[0], tools[1], () => goTools(bot.id)]] : [])];
 };
 const moreAbout = (bot) => button({ class: "small sign-only", "aria-label": `Copy or delete ${bot.name}`, title: `Copy or delete ${bot.name}`, onclick: (event) => openMenu(event, { kind: "bot", id: bot.id }) }, icon("dots", 16));
 
@@ -164,7 +164,7 @@ function phoneBotPage(all, text, own) {
   return h("div.phone-bot", { key: `bot-${bot.id}` }, h("header.head", {}, iconButton("left", "Back", () => goBot(bot.id), 20), h("span.grow"), iconButton("dots", `Copy or delete ${bot.name}`, (event) => openMenu(event, { kind: "bot", id: bot.id }), 20)),
     h("div.scroll", {}, button({ class: "looks", "aria-label": "Change its name and shape", onclick: () => goPage(bot.id, "look") }, face(bot.shape, 108, moodOf(all)), h("h1", {}, h("span.cut", {}, bot.name), icon("pen", 16))), h("p.job", {}, bot.job || "Does anything you ask"),
       h("div.card", {}, line("Instructions", S.bot.soul || "None yet", () => goPage(bot.id, "soul")), line("Places", S.bot.places.length ? S.bot.places.map((one) => folderName(one.folder)).join(", ") : "Only the folder of its session", () => goPage(bot.id, "places")), line("Its own memory", S.bot.notes.length ? count(S.bot.notes.length, "thing") : "Nothing yet", () => goPage(bot.id, "notes")), line("Does by itself", list.length ? `${list[0].job.text}, ${list[0].when.toLowerCase()}` : "Nothing yet", () => goPage(bot.id, "jobs"))),
-      h("div.card", {}, choices(bot).map(([what, , now, open, control]) => control ? h("div.choice", { key: what }, h("span.about", {}, h("b", {}, what)), control) : line(what, "", open && ((event) => (typeof open === "function" ? open() : openMenu(event, open))), now)))),
+      h("div.card", {}, choices(bot).map(([what, note, now, open, control]) => control ? h(`div.choice${note === OFF ? ".two" : ""}`, { key: what }, h("span.about", {}, h("b", {}, what), note === OFF && h("span.cut", {}, OFF)), control) : line(what, "", open && ((event) => (typeof open === "function" ? open() : openMenu(event, open))), now)))),
     h("div.foot", {}, button({ class: "huge", onclick: fresh }, "New session")));
 }
 
@@ -270,7 +270,7 @@ function connections() {
   const hub = S.hub ?? { token: "" }, link = hub.state?.link ?? S.home.github, gh = hub.state?.gh ?? "", there = Boolean(link.way), bad = there && link.problem, ready = gh === "ready", when = there && agoWords(link.checked_ms), busy = Boolean(hub.busy);
   const note = bad ? `${link.problem}. It last worked ${when}` : there ? `As ${link.account} · checked ${when}` : !gh ? "Looking for a login on that computer" : ready ? `GitHub CLI is signed in there as ${hub.state.gh_account}` : "Issues, pull requests, code and releases";
   const form = () => { Object.assign(hub, { open: !hub.open, token: "", problem: "" }); S.hub = hub; render(); }, act = (text, what, main) => button({ class: `small ${main ? "main" : ""}`, disabled: busy, onclick: () => (typeof what === "string" ? tendHub(what) : what()) }, text);
-  return [title("Connections", "What your bots can reach, and when they last could."), sourceCard(), mailCard(), mailRest(label, row, picker, word),
+  return [title("Connections", "What your bots can reach, and when they last could."), asleep(row), sourceCard(), mailCard(), mailRest(label, row, picker, word),
     h("div.card.reach", {}, h("div.setting.place", {}, icon("branch", 18), h("div.about", {}, h("b", {}, "GitHub"), h("span", { class: bad ? "plain" : "" }, note)), there && act(S.sure === "hub" ? "Really?" : "Disconnect", "drop"), !there && ready && act(hub.busy === "gh" ? "Asking" : "Use my GitHub login", "gh", true), bad && (ready || link.way === "token") && act("Sign in again", link.way === "token" ? form : "gh", true)),
       (!there || (bad && link.way === "gh")) && !ready && gh && h("div.setting.way", {}, gh === "out" ? [h("div.about", {}, h("p", {}, "Run ", h("code", {}, "gh auth login"), " in a terminal on that computer")), act("Copy", () => copyText("gh auth login")), act(hub.busy === "check" ? "Looking" : "Look again", "check")] : [h("div.about", {}, h("p", {}, "With GitHub’s own program you need no token")), h("a.small", { href: "https://cli.github.com", target: "_blank", rel: "noopener noreferrer" }, "Get GitHub CLI")]),
       hub.open && h("form.key-form", { key: "hub-form", onsubmit: (event) => { event.preventDefault(); if (hub.token.trim() && !busy) tendHub("token"); } }, h("div.typed", {}, field({ type: "password", value: hub.token, placeholder: "Paste a token", "aria-label": "Token", autocomplete: "off", ref: focused, oninput: (event) => { hub.token = event.target.value; hub.problem = ""; render(); } }), h("button.connect", { type: "submit", disabled: busy || !hub.token.trim() }, hub.busy === "token" ? "Asking" : "Connect")),
