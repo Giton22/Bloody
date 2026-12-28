@@ -42,7 +42,7 @@ export function serverPage(title, label, row, toggle) {
   if (now.lost) return [about, top, label("Connect it again"), connectCard(), h("p.hint", {}, "The phones and bots that you chose stay as they are.")];
   return [about, top,
     label("May answer for this computer"),
-    h("div.card", {}, now.phones.length ? now.phones.map((one) => row(one.name, `${allowed.includes(one.id) ? "Sees what a bot here asks, and can answer" : "Sees nothing of this computer"} · on the server ${agoWords(one.seen_ms)}`, toggle(one.name, allowed.includes(one.id), () => tend(allowed.includes(one.id) ? "no-phone" : "phone", one.id))))
+    h("div.card", {}, now.phones.length ? now.phones.map((one) => row(one.name, `${allowed.includes(one.id) ? "Sees what waits on you here, and can answer" : "Sees nothing of this computer"} · on the server ${agoWords(one.seen_ms)}`, toggle(one.name, allowed.includes(one.id), () => tend(allowed.includes(one.id) ? "no-phone" : "phone", one.id))))
       : h("p.none", {}, now.up ? "No phone is paired with your server yet" : "Your phones show up here once the server answers")),
     h("p.hint", {}, "A yes from a phone counts once. Whoever controls your home server could then also allow things on this computer."),
     label("Bots that may be asked"),
@@ -51,15 +51,19 @@ export function serverPage(title, label, row, toggle) {
     answers.length > 0 && [label("Answered on a phone"), h("div.card", {}, answers.map((one, i) => h("div.setting", { key: `${one.at_ms}-${i}` }, h("div.about", {}, h("b.cut", {}, `${one.bot}: ${one.what}`), h("span.cut", {}, `${one.said} · ${one.phone}, ${agoWords(one.at_ms)}`)))))]];
 }
 
+const foldersOf = (one) => one.on && button({ class: "word", onclick: () => goPage(one.id, phone() ? "places" : "") }, "Folders");
 /** The bots here that somebody on the other side may ask, and whether they answer by themselves. */
 export const askCard = (where, rows, toggle, act) => h("div.card.may-ask", {}, rows.length ? rows.map((one) => h("div", { key: one.id },
-  h("div.setting", {}, face(one.shape, 26, one.on ? "idle" : "sleep"), h("div.about", {}, h("b.cut", {}, one.name), h("span", {}, one.note)), one.on && button({ class: "word", onclick: () => goPage(one.id, phone() ? "places" : "") }, "Folders"), toggle(`${one.name} may be asked`, one.on, () => act(one.on ? "no-ask" : "ask", one.id))),
+  h("div.setting", {}, face(one.shape, 26, one.on ? "idle" : "sleep"), h("div.about", {}, h("b.cut", {}, one.name), h("span", {}, one.note), phone() && foldersOf(one)), !phone() && foldersOf(one), toggle(`${one.name} may be asked`, one.on, () => act(one.on ? "no-ask" : "ask", one.id))),
   one.on && h("div.setting.within", {}, h("div.about", {}, h("b", {}, "Answers by itself"), h("span", {}, one.reply ? "If it read only in open folders. Otherwise you see the answer first" : "You see each answer before it goes back")), toggle(`${one.name} answers by itself`, one.reply, () => act(one.reply ? "no-reply" : "reply", one.id))))) : h("p.none", {}, "No bot here can be asked"));
 
 /** Who asks: a bot here, or one on another computer. */
 export const asker = (one, mate) => (one.far ? { name: one.far.bot, shape: one.far.shape } : mate(one.bot).bot);
 /** Whether a tap can answer it now. */
 export const open = (one) => Boolean(one.ask) && !(one.far && (one.far.sent || one.far.here || !one.far.awake));
+
+/** Whether Ctrl Enter may answer it. What goes out to other people wants a tap. */
+export const byKeys = (one) => open(one) && !["draft", "event"].includes(one.ask.question.kind);
 
 /** The answer stays on its card until the computer has it. */
 export async function answerFar(one, choice, text = "") {

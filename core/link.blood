@@ -164,6 +164,69 @@ priv fn open_asks() -> Vec<(str, str, Approval, i64)> needs { Board } {
     all
 }
 
+/// What waits here for a word about GitHub or Discord, each as a question. The words of a draft are part of its mark, so a yes
+/// is only ever about what the phone showed.
+priv fn event_asks(home: Home, run: str) -> Vec<(EventRow, FarAsk)> needs { std.sys.Fs } {
+    let bots = list_bots(home)
+    let all: Vec<(EventRow, FarAsk)> = []
+    for one in event_matters(home, bots) {
+        let .Some(row) = one.event else { continue }
+        let who = Bot { name: "Your bot" }
+        for bot in bots { if bot.id == row.bot { who = bot.clone() } }
+        // The number says when it came. The page takes 0 for no question at all.
+        let ask = Approval { id: std.num.max(row.at_ms, 1).to_u64(), question: if row.state == "draft" { draft_question(row) } else { Question { tool: "", kind: "event", title: row.title.clone(), why: row.note.clone(), yes: row.yes.clone(), no: "Leave it" } } }
+        let there = far_ask(run, event_mark(row.id), ask, who, row.repo, row.at_ms)
+        if row.many > 0 { there.here = "Decide about all of them on the computer" }
+        all.push((row.clone(), there))
+    }
+    all
+}
+
+/// What the bot wrote, word for word, and where it would stand.
+priv fn draft_question(row: EventRow) -> Question {
+    let parts: Vec<str> = []
+    let sum = ""
+    let why = ""
+    for post in row.posts {
+        if !one_of(["waits", "failed", "unclear"][..], post.state) { continue }
+        if !post.why.is_empty() { why = post.why.clone() }
+        if post.action == "label" { parts.push("Adds the label “${post.label}”"); continue }
+        if post.action == "review" { sum = "Review${if post.notes.is_empty() { "" } else { " with ${count_of(post.notes.len(), "remark", "remarks")}" }}" }
+        if !post.text.is_empty() { parts.push(post.text.clone()) }
+        for note in post.notes { parts.push("${note.path}, line ${note.line}\n${note.text}") }
+    }
+    Question { tool: "", kind: "draft", title: "wrote something for ${row.name}", why, detail: std.text.join(parts, "\n\n"), sum, yes: if why.is_empty() { "Post it" } else { "Try again" }, no: "Don’t" }
+}
+
+/// Does what a person tapped on a phone about one of these. `post` sends a draft out and says what went wrong, or "".
+priv fn take_event_tap(home: Home, run: str, phones: Vec<LinkPhone>, tap: Tap, post: |str| -> str) -> bool needs { std.sys.Fs, std.sys.Clock, Board } {
+    if !tap.session.starts_with(event_mark("")) || !load_link(home).phones.contains(tap.phone) { return false }
+    for (row, ask) in event_asks(home, run) {
+        if ask.session != tap.session || ask.id != tap.id || ask.mark != tap.mark { continue }
+        if !ask.here.is_empty() || !(tap.choice == "once" || tap.choice == "no") { return false }
+        let draft = row.state == "draft"
+        let said = ""
+        if tap.choice == "no" {
+            if (try leave_event(home, row.id)) is .Err(_) { return false }
+            said = if draft { "Not posted" } else { "Left alone" }
+        } else if draft {
+            said = if post(row.id).is_empty() { "Posted" } else { "Said yes, but it did not work" }
+        } else {
+            if (try run_event(home, row.id)) is .Err(_) { return false }
+            said = "Started"
+        }
+        note_answer(home, PhoneAnswer { at_ms: std.sys.Clock.wall().ns / 1000000, phone: phone_name(phones, tap.phone), bot: ask.bot.clone(), what: one_line(if draft { "a draft for ${row.name}" } else { row.title }, 160), said })
+        Board.touch()
+        return true
+    }
+    false
+}
+
+priv fn phone_name(phones: Vec<LinkPhone>, id: str) -> str {
+    for known in phones { if known.id == id { return known.name.clone() } }
+    "your phone"
+}
+
 /// What the server hears now. Without a phone that may answer it hears of no question.
 priv fn pc_says(home: Home, link: Link, run: str) -> PcSays needs { std.sys.Fs, std.sys.Env, Board, Vault } {
     let (bots, tasks, back) = far_out(home, AT_SERVER)
@@ -174,6 +237,7 @@ priv fn pc_says(home: Home, link: Link, run: str) -> PcSays needs { std.sys.Fs, 
         let title = describe(session, load_entries(home.of(bot), session) ?? []).title
         says.asks.push(far_ask(run, session, ask, who, title, at_ms))
     }
+    for (_, ask) in event_asks(home, run) { says.asks.push(ask.clone()) }
     says
 }
 
@@ -197,8 +261,7 @@ priv fn take_tap(home: Home, run: str, phones: Vec<LinkPhone>, tap: Tap) -> bool
         let choice = if way { tap.choice.clone() } else if allow && ask.question.kind == "plan" { "time" } else { "" }
         let text = one_line(plain(tap.text), 4000)
         if !Board.answer(session, ask.id, Verdict { allow, way: choice, instead: if allow { "" } else { text.clone() } }) { return false }
-        let phone = "your phone"
-        for known in phones { if known.id == tap.phone { phone = known.name.clone() } }
+        let phone = phone_name(phones, tap.phone)
         let who = load_bot(home.of(if ask.question.bot.is_empty() { bot } else { ask.question.bot })) ?? Bot {}
         let what = one_line(if ask.question.kind == "run" { ask.question.detail } else { ask.question.title }, 160)
         note_answer(home, PhoneAnswer { at_ms: std.sys.Clock.wall().ns / 1000000, phone: phone.clone(), bot: who.name.clone(), what, said: if allow { "Allowed" } else if text.is_empty() { "Declined" } else { "Said: $text" } })
@@ -349,13 +412,13 @@ pub fn keep_server(home: Home) needs { std.sys.Fs, std.sys.Env, std.sys.Process,
 }
 
 /// What the server said last, taken in. Returns whether it knows how things are here.
-priv fn hear_server(home: Home, run: str, line: str, mark: str) -> bool needs { std.sys.Fs, std.sys.Clock, Board } {
+priv fn hear_server(home: Home, run: str, line: str, mark: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Board, Vault } {
     let says = std.json.decode<ServerSays>(line) catch { std.json.Bad { .. } => return true }
     let was = Board.link_now()
     let now = LinkNow { up: true, phones: [LinkPhone { name: one_line(plain(one.name), 40), ..one.clone() } for one in says.phones] }
     if was != now { Board.set_link_now(now) }
     hear_far(home, AT_SERVER, server_name(load_link(home).address), says.bots, says.tasks, says.back, std.sys.Clock.wall().ns / 1000000)
-    for tap in says.taps { let _ = take_tap(home, run, now.phones, tap) }
+    for tap in says.taps { if !take_event_tap(home, run, now.phones, tap, { id => post_event(home, id) }) { let _ = take_tap(home, run, now.phones, tap) } }
     says.mark == mark
 }
 

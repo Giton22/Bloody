@@ -2,7 +2,7 @@
 import { ends, slide } from "/slide.js";
 import { CTRL, ago, button, count, face, folderName, h, icon, iconButton, small } from "/kit.js";
 import { showSide, docked, S, answerMatter, bots, dropHeld, goSession, goSettings, mate, matters, modelName, ownReply, phone, render, replyTo, retry, runMissed, seeAll, seeMatter, sendHeld, skipMissed } from "/app.js";
-import { answerFar, asker, farNote, open as canAnswer } from "/far.js";
+import { answerFar, asker, byKeys, farNote } from "/far.js";
 import { eventMatter } from "/events.js";
 import { answers, diffView, haltActs, itemList } from "/talk.js";
 
@@ -11,6 +11,7 @@ const files = (path) => path.replaceAll("\\", "/").split("/").pop();
 
 /** What the bot wants, as the end of a sentence that begins with its name. */
 function wants({ question: q }) {
+  if (q.kind === "draft") return q.title;
   if (q.kind === "run") return "wants to run a command";
   if (q.kind === "reply") return `wants to ${q.title.replace("Send", "send").replace("?", "")}`;
   if (q.items.length && !q.title.startsWith("Do ")) return `wants to ${q.title[0].toLowerCase()}${q.title.slice(1, -1)}`;
@@ -22,7 +23,7 @@ function wants({ question: q }) {
 /** What happened, in a few words that begin with the bot. */
 export function matterTitle(one) {
   const { name } = asker(one, mate);
-  return { approval: () => `${name} ${wants(one.ask)}`, question: () => `${name} asks you`, failed: () => one.halt ? (one.halt.kind === "limit" ? `${name} reached a usage limit` : `${name} needs you to sign in`) : `${name} could not finish`, paused: () => `${name} ran out of steps`, cut: () => `${name} was cut short`, held: () => `Your message to ${name} was not sent`, missed: () => `${name} missed a job` }[one.kind]?.() ?? one.title;
+  return { approval: () => one.ask.question.kind === "event" ? one.ask.question.title : `${name} ${wants(one.ask)}`, question: () => `${name} asks you`, failed: () => one.halt ? (one.halt.kind === "limit" ? `${name} reached a usage limit` : `${name} needs you to sign in`) : `${name} could not finish`, paused: () => `${name} ran out of steps`, cut: () => `${name} was cut short`, held: () => `Your message to ${name} was not sent`, missed: () => `${name} missed a job` }[one.kind]?.() ?? one.title;
 }
 
 const row = (one, sign, name, about, ...kids) => h("article.matter", { key: `${one.kind}-${one.session || one.job}-${one.ask?.id ?? one.number}`, class: one.kind },
@@ -30,17 +31,17 @@ const row = (one, sign, name, about, ...kids) => h("article.matter", { key: `${o
 const open = (one) => button({ class: "word open", onclick: () => goSession(one.owner, one.session) }, "Open", icon("right", 13));
 
 /** What it is about, the same for a question of this Bloody and of another computer. */
-const about = (one, q, said, diff) => [said === "asks" && h("p", {}, q.title), q.why && h("p", {}, q.why), diff ? h("div.change", {}, diffView(q.diff)) : q.items.length ? itemList(q) : q.detail && h("pre", {}, q.detail),
+const about = (one, q, said, diff) => q.kind === "event" ? h("p", {}, q.why) : q.kind === "draft" ? h("div.wanted", {}, q.sum && h("small", {}, q.sum), h("p", {}, q.detail), q.why && h("small.why", {}, q.why)) : [said === "asks" && h("p", {}, q.title), q.why && h("p", {}, q.why), diff ? h("div.change", {}, diffView(q.diff)) : q.items.length ? itemList(q) : q.detail && h("pre", {}, q.detail),
   h("div.facts", {}, diff && h("span.add", {}, `+${q.diff.added}`), diff && q.diff.removed > 0 && h("span.del", {}, `−${q.diff.removed}`), q.sum && h("span.sum", {}, q.sum), q.folder && h("span", {}, icon("folder", 14), one.far ? q.folder : folderName(q.folder)), q.note && h("span", {}, icon("undo", 14), q.note), q.because && !(q.note && q.because.startsWith("This bot asks")) && h("span", {}, icon("shield", 14), q.because))];
 
 /** The question waits on another computer. There is no session to open here, so everything stands on the card. */
 function farApproval(one, first) {
   const { ask, far } = one, q = ask.question, note = farNote(one), text = S.replies[far.mark] ?? "", own = ownReply(q, text), tellIt = () => { if (text.trim()) answerFar(one, "no", text.trim()); };
-  return h("article.matter.approval.far", { key: far.mark }, h("div.sign-of", {}, face(far.shape, 30, far.awake ? "asks" : "sleep")), h("div.inside", {},
+  return h("article.matter.approval.far", { key: far.mark, class: ["draft", "event"].includes(q.kind) ? "event" : "" }, h("div.sign-of", {}, face(far.shape, 30, !far.awake ? "sleep" : q.kind === "draft" ? "done" : "asks")), h("div.inside", {},
     h("header", {}, h("h3.cut", {}, matterTitle(one)), h("small.cut", {}, [`On ${far.name}`, one.title, ago(one.at_ms)].filter(Boolean).join(" · "))), about(one, q, wants(ask), q.diff.lines.length > 0),
     note ? h("p.far-note", { role: "status" }, note) : [
       h("div.acts", {}, ends(q) ? slide({ id: far.mark, question: q, act: () => answerMatter(one, "once") }) : button({ class: "small yes", onclick: own ? tellIt : () => answerMatter(one, "once") }, own ? "Send my answer" : answers(ask), first && !phone() && !own && h("kbd", {}, `${CTRL} Enter`)), small(q.no || "Don’t", () => answerMatter(one, "no")), q.ways.map((way) => word(way.label, () => answerMatter(one, way.choice)))),
-      !["key", "limit", "plan"].includes(q.kind) && h("form.reply", { onsubmit: (event) => { event.preventDefault(); tellIt(); } }, h("input", { value: text, placeholder: q.other || "Or say what to do instead", "aria-label": q.other || "Say what to do instead", autocomplete: "off", enterkeyhint: "send", oninput: (event) => { S.replies[far.mark] = event.target.value; render(); } }), text.trim() && !own && button({ class: "small main", type: "submit" }, "Tell it"))]));
+      !["key", "limit", "plan", "draft", "event"].includes(q.kind) && h("form.reply", { onsubmit: (event) => { event.preventDefault(); tellIt(); } }, h("input", { value: text, placeholder: q.other || "Or say what to do instead", "aria-label": q.other || "Say what to do instead", autocomplete: "off", enterkeyhint: "send", oninput: (event) => { S.replies[far.mark] = event.target.value; render(); } }), text.trim() && !own && button({ class: "small main", type: "submit" }, "Tell it"))]));
 }
 
 function approval(one, first) {
@@ -84,7 +85,7 @@ export function summary() {
 }
 
 export function inbox() {
-  const all = matters(), mine = all.filter((one) => one.kind !== "done"), over = all.filter((one) => one.kind === "done"), first = mine.find(canAnswer);
+  const all = matters(), mine = all.filter((one) => one.kind !== "done"), over = all.filter((one) => one.kind === "done"), first = mine.find(byKeys);
   return h("div.session", { key: "inbox" }, h("div.main", {},
     h("header.head", {}, phone() ? iconButton("menu", "Bots and sessions", () => { S.drawer = true; render(); }, 20) : !docked() && iconButton("side", `Show the sidebar, ${CTRL} B`, showSide), h("b", {}, "Waiting on you"), h("span.title.cut", {}, phone() ? "" : summary())),
     h("div.log", { tabindex: "-1" }, all.length ? h("div.column.inbox", {},
