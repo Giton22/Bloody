@@ -10,11 +10,13 @@ pub struct PlugForm {
     pub bot: str = "",
     /// The plugin whose details show, and the thing whose words show, as "page/3" or "ID/3".
     pub open: str = "", pub read: str = "",
+    /// The address that Bloody looks at.
+    pub pick: str = "",
     /// The next tick puts the caret into the field.
     pub aim: bool = false,
 }
 
-pub enum PlugMove { Text { text: str }, Look, Pick { address: str }, Read { key: str }, Bot { plugin: str, to: str }, Add, Later, Open { id: str }, Turn { id: str, on: bool }, Remove { id: str }, Seek { id: str }, Back { id: str }, Every { on: bool }, Finish { id: str } }
+pub enum PlugMove { Text { text: str }, Look, Fetch, Pick { address: str }, Read { key: str }, Bot { plugin: str, to: str }, Add, Later, Open { id: str }, Turn { id: str, on: bool }, Remove { id: str }, Seek { id: str }, Back { id: str }, Every { on: bool }, Finish { id: str } }
 
 pub fn plug_field() -> ui.Id { panel_id().child("settings").child("page").child("inner").child("add").child("typed").child("place") }
 
@@ -24,8 +26,9 @@ pub fn change_plug(mut s: State, what: PlugMove, sure: str, mut cmds: ui.Cmds<Ms
     let free = s.plug.busy.is_empty()
     match what {
         .Text(text) => { s.plug.text = text.clone(); s.plug.state.problem = "" },
-        .Look => if free && !s.plug.text.trim().is_empty() { order_plug(mut s, bloody.PluginOrder { what: "look", text: s.plug.text.trim() }) },
-        .Pick(address) => if free { order_plug(mut s, bloody.PluginOrder { what: "look", text: address.clone() }) },
+        .Fetch => if free { order_plug(mut s, bloody.PluginOrder { what: "list" }) },
+        .Look => if free && !s.plug.text.trim().is_empty() { s.plug.pick = s.plug.text.trim(); order_plug(mut s, bloody.PluginOrder { what: "look", text: s.plug.text.trim() }) },
+        .Pick(address) => if free { s.plug.pick = address.clone(); order_plug(mut s, bloody.PluginOrder { what: "look", text: address.clone() }) },
         .Read(key) => s.plug.read = if s.plug.read == key { "" } else { key.clone() },
         .Bot { plugin, to } => { close_menu(mut s); if plugin.is_empty() { s.plug.bot = to.clone() } else if free { order_plug(mut s, bloody.PluginOrder { what: "scope", id: plugin.clone(), bot: to.clone() }) } },
         .Seek(id) => if free { order_plug(mut s, bloody.PluginOrder { what: "seek", id: id.clone() }) },
@@ -78,7 +81,8 @@ pub fn got_plug(mut s: State, what: str, next: bloody.PluginState) needs { std.s
         complain(mut s, "${next.problem}.")
         return
     }
-    if what == "" || what == "look" || what == "seek" || what == "later" { return }
+    if what == "list" { tell(mut s, next.said) }
+    if what == "" || what == "list" || what == "look" || what == "seek" || what == "later" { return }
     load_mates(mut s)
     s.config = bloody.Config.load(s.home) ?? s.config.clone()
     load_settings(mut s)
@@ -90,12 +94,12 @@ pub fn got_plug(mut s: State, what: str, next: bloody.PluginState) needs { std.s
             else {
                 let look = ""
                 for id in row.looks { if look.is_empty() { look = id.clone() } }
-                tell(mut s, "${row.name} is added${if row.bot_name.is_empty() { "" } else { " for ${row.bot_name}" }}", if look.is_empty() || !row.wants.is_empty() { .Nothing } else { .Wear { id: look } })
+                tell(mut s, "${row.name} is added${if row.bot_name.is_empty() { "" } else { " for ${row.bot_name}" }}", if !row.offers.is_empty() { .Made { order: bloody.PluginOrder { what: "use", id: row.id.clone() } } } else if look.is_empty() || !row.wants.is_empty() { .Nothing } else { .Wear { id: look } })
             }
             // The key is the next thing that a person wants to do.
             for want in row.wants { if s.seek.row(want) is .Some(_) { s.seek = SeekForm { open: want.clone(), state: s.seek.state.clone(), aim: true }; break } }
         }
-    } else if what == "update" || what == "back" { s.plug.read = ""; tell(mut s, next.said, .Version { plugin: next.added.clone() }) }
+    } else if what == "use" { tell(mut s, next.said) } else if what == "update" || what == "back" { s.plug.read = ""; tell(mut s, next.said, .Version { plugin: next.added.clone() }) }
     else if what == "remove" { s.plug.open = ""; for row in old.rows { if !next.rows.any({ one => one.id == row.id }) { tell(mut s, "${row.name} is removed") } } }
     if s.page == .Talk { load_session(mut s) }
     touch(mut s)
@@ -158,6 +162,7 @@ priv fn offer_lines(mut v: ui.View<Msg>, s: State, page: bloody.PluginPage, t: I
         v.text_box("from", page.origin, .Fixed(inner), .Hug, v.style(words(13.5, REGULAR, t.muted)))
         gap(mut v, "gap-first", 12.0)
         v.text_box("first", page.first, .Fixed(inner), .Hug, v.style(words(15.0, SEMIBOLD, t.ink)))
+        if page.read { v.text_box("read", "Somebody of us read this version", .Fixed(inner), .Hug, v.style(words(14.0, REGULAR, t.second))) }
         if page.risky { v.text_box("rights", "It can do what you can do, so only ${if page.update { "update" } else { "add" }} what you trust", .Fixed(inner), .Hug, v.style(words(14.0, REGULAR, t.second))) }
         gap(mut v, "gap-facts", 8.0)
         for i in 0..facts.len() { fact_line(mut v, i, facts[i], t, inner) }
@@ -240,6 +245,36 @@ priv fn added_row(mut v: ui.View<Msg>, s: State, row: bloody.PluginRow, t: Ink, 
     }
 }
 
+/// The list of what somebody of us read. A line leads to its page, or to the plugin if it is here.
+priv fn draw_list(mut v: ui.View<Msg>, s: State, t: Ink, room: f32) {
+    let all = s.plug.state.list
+    label(mut v, "list-label", "From the list", t, room) { mut v => plain_word(mut v, "fetch", if s.plug.busy == "list" { "Looking" } else { "Look for new ones" }, t, .Plug(.Fetch)) }
+    if !all.is_empty() { v.col("list", ui.Box { style: v.style(card(t, 14.0, ui.Insets.all(1.0))) }) { mut v =>
+        for i in 0..all.len() {
+            let one = all[i].clone()
+            let side = if s.plug.busy == "look" && s.plug.pick == one.address { "Looking" } else if one.added { "Added" } else { one.brings.clone() }
+            v.col(one.id, ui.Box {}) { mut v =>
+                if i > 0 { rule(mut v, "edge", t) }
+                v.row("line", ui.Box { h: .Fixed(t.row(62.0)), gap: 10.0, align: .Center, style: v.style(press(t, .None, t.raise, 12.0, 0.0)) }) { mut v =>
+                    v.on_click(.Plug(if one.added { .Open { id: one.id.clone() } } else { .Pick { address: one.address.clone() } }))
+                    v.spacer("edge", .Fixed(9.0), .Fixed(1.0))
+                    let wide = room - 90.0 - v.measure_text(side, font(13.5, REGULAR))
+                    v.col("about", ui.Box { w: .Fixed(wide) }) { mut v =>
+                        line(mut v, "name", one.name, words(15.0, MEDIUM, t.ink), wide)
+                        line(mut v, "what", one.about, words(13.5, REGULAR, t.muted), wide)
+                    }
+                    v.space()
+                    v.text("side", side, v.style(words(13.5, REGULAR, t.muted)))
+                    sign(mut v, "go", if one.added { .Check } else { .Right }, 14.0, t.muted)
+                    v.spacer("end", .Fixed(9.0), .Fixed(1.0))
+                }
+            }
+        }
+    } }
+    foot_note(mut v, "list-hint", "Somebody of us read these versions. You see what one brings before it is added", t, room)
+    gap(mut v, "gap-list", 24.0)
+}
+
 /// Above what comes with Bloody: what the person added, and the way to more.
 pub fn draw_added(mut v: ui.View<Msg>, s: State, t: Ink, room: f32) {
     let state = s.plug.state
@@ -271,7 +306,9 @@ pub fn draw_added(mut v: ui.View<Msg>, s: State, t: Ink, room: f32) {
             }
         }
     }
-    foot_note(mut v, "ask", "Or ask a bot to make one, such as “Add Kagi as a search”", t, room)
+    let free = state.picks.is_empty() && (if state.page is .Some(page) { page.update } else { true })
+    if free { foot_note(mut v, "ask", "Or ask a bot to make one, such as “Add Kagi as a search”", t, room) }
     gap(mut v, "gap-add", 24.0)
+    if free { draw_list(mut v, s, t, room) }
     draw_share_line(mut v, s, t, room)
 }

@@ -5,11 +5,12 @@ import { openShare, shareCard } from "/making.js";
 import { openMenu } from "/menus.js";
 import { mini, wear } from "/pages.js";
 
-const plug = () => (S.plug ??= { text: "", busy: "", bot: "", open: "", read: "", page: undefined, picks: [], problem: "" });
+const plug = () => (S.plug ??= { text: "", busy: "", pick: "", bot: "", open: "", read: "", page: undefined, picks: [], problem: "" });
 const nameOf = (bot) => bots().find((row) => row.bot.id === bot)?.bot.name ?? bot;
 
 /** Does it, and gives back what there is afterwards, or nothing if it went wrong. */
 async function order(plugin) {
+  S.settings ?? await loadSettings();
   const at = plug();
   if (at.busy) return undefined;
   at.busy = plugin.what; at.problem = ""; render();
@@ -31,7 +32,8 @@ async function change(plugin) {
 }
 
 async function look(text) {
-  if (!text.trim()) return;
+  if (!text.trim() || plug().busy) return;
+  plug().pick = text.trim();
   const next = await order({ what: "look", text: text.trim() }), at = plug();
   if (!next || next.said || next.page?.update) return;
   Object.assign(at, { text: "", open: "", read: "", bot: S.route.bot || "bloody", page: next.page, picks: next.picks });
@@ -56,10 +58,10 @@ async function swap(plugin) {
   tell(next.said, () => swap({ what: "back", id: next.added }));
   render();
 }
-/** Says that it is here. A look can be put on right away. */
+/** Says that it is here. A look can be put on right away, and a search of one place used. */
 export function told(row, text) {
   const look = row.things.find((one) => one.look)?.look;
-  tell(text, look && !row.wants.length ? () => wear(look) : undefined, "Use it");
+  tell(text, row.offers ? async () => { const next = await change({ what: "use", id: row.id }); if (next?.said) tell(next.said); } : look && !row.wants.length ? () => wear(look) : undefined, "Use it");
 }
 async function add(page) {
   const at = plug(), next = await change({ what: "add", hash: page.hash, bot: page.scoped ? at.bot : "" });
@@ -105,21 +107,30 @@ export function things(of, all) {
   }));
 }
 
+const READ = "Somebody of us read this version";
 /** What a new version would do differently, below the version that is here. */
 function newer(page) {
   const at = plug();
   return h("section.newcomer.newer", { key: "newer", ref: seen, "aria-label": `Update ${page.name}?` }, h("h3", {}, `Update ${page.name}?`), h("p.from", {}, page.origin),
-    h("p.claim", {}, page.first), page.risky && h("p", {}, "It can do what you can do, so only update what you trust"), facts(page.changes), things("page", page.things),
+    h("p.claim", {}, page.first), page.read && h("p", {}, READ), page.risky && h("p", {}, "It can do what you can do, so only update what you trust"), facts(page.changes), things("page", page.things),
     h("div.acts", {}, button({ class: "big yes", disabled: Boolean(at.busy), onclick: () => swap({ what: "update", hash: page.hash }) }, at.busy === "update" ? "Updating" : "Update"), button({ class: "big", onclick: later }, "Not now")));
 }
 function offer(page) {
   const at = plug(), who = at.bot ? nameOf(at.bot) : "all bots";
   return h("section.card.newcomer", { key: "offer", "aria-label": `Add ${page.name}?` }, h("h3", {}, `Add ${page.name}?`), h("p.from", {}, page.origin),
-    h("p.claim", {}, page.first), page.risky && h("p", {}, "It can do what you can do, so only add what you trust"),
+    h("p.claim", {}, page.first), page.read && h("p", {}, READ), page.risky && h("p", {}, "It can do what you can do, so only add what you trust"),
     facts([...page.facts, ...(page.about ? [{ about: "The author says", text: `“${page.about}”` }] : [])]), things("page", page.things),
     page.tells.length > 0 && h("div.tells", {}, h("p", {}, "Its text tells somebody to run something. A bot asks you before it does"), h("pre", {}, page.tells.map((one) => `${one.from}: ${one.line}`).join("\n"))),
     h("div.acts", {}, button({ class: "big yes", disabled: Boolean(at.busy), onclick: () => add(page) }, at.busy === "add" ? "Adding" : page.scoped ? `Add for ${who}` : "Add"), button({ class: "big", onclick: later }, "Not now"), h("span.grow"),
       page.scoped && button({ class: "picker", onclick: (event) => openMenu(event, { kind: "plug", id: "" }) }, h("span.cut", {}, at.bot ? `Try with ${who} first` : "For all bots"), icon("down", 13))));
+}
+/** The list of what somebody of us read. A line leads to its page, or to the plugin if it is here. */
+function listed(label) {
+  const at = plug(), all = S.settings.added.list;
+  const show = (one) => { if (!one.added) { look(one.address); return; } Object.assign(at, { open: one.id, read: "" }); render(); requestAnimationFrame(() => document.querySelector(".card.added [aria-expanded=true]")?.scrollIntoView({ block: "center" })); };
+  return [label("From the list", button({ class: "word", onclick: async () => { const next = await order({ what: "list" }); if (next) tell(next.said); } }, at.busy === "list" ? "Looking" : "Look for new ones")),
+    all.length > 0 && h("div.card.listed", { key: "listed" }, all.map((one) => button({ class: "line", key: one.id, "aria-label": `${one.name}. ${one.about}. ${one.added ? "Added" : one.brings}`, onclick: () => show(one) }, h("span.about", {}, h("b", {}, one.name), h("span", {}, one.about)), h("span.brings", {}, at.busy === "look" && at.pick === one.address ? "Looking" : one.added ? "Added" : one.brings), icon(one.added ? "check" : "right", 14)))),
+    h("p.hint", { key: "listed-hint" }, "Somebody of us read these versions. You see what one brings before it is added")];
 }
 const picks = (all) => h("section.card.newcomer.several", { key: "picks", "aria-label": "Several plugins" }, h("h3", {}, `There are ${all.length} plugins in there`),
   all.map((one) => button({ class: "one-of", key: one.address, onclick: () => look(one.address) }, h("b.cut", {}, one.name), icon("right", 14))), h("div.acts", {}, small("Not now", later)));
@@ -143,5 +154,6 @@ export function addedCards(label) {
     at.page && !at.page.update ? offer(at.page) : at.picks.length ? picks(at.picks) : h("form.card.add-plugin", { key: "add-plugin", onsubmit: (event) => { event.preventDefault(); look(at.text); } },
       h("div.typed", {}, h("input.field", { value: at.text, placeholder: "github.com/somebody/something", "aria-label": "Address on GitHub, or a folder on that computer", inputmode: "url", autocomplete: "off", autocapitalize: "off", spellcheck: "false", oninput: (event) => { at.text = event.target.value; at.problem = ""; render(); } }), button({ class: "connect", type: "submit", disabled: looks || !at.text.trim() }, looks ? "Looking" : "Look at it")),
       at.problem && h("p.bad", { role: "alert", key: at.problem, ref: seen }, `${at.problem}.`), h("p.under", {}, "You see what it brings before anything is added. A folder on that computer works too. Or ask a bot to make one, such as “Add Kagi as a search”")),
+    !offers() && listed(label),
     shareCard(label)];
 }
