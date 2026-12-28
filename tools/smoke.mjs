@@ -196,7 +196,7 @@ try {
   console.log("ok  a bot is made, helps another one, is deleted and comes back");
 
   await get("do/plan", { choice: "check" });
-  await until("the programs say how they are signed in", async () => (await get("settings")).plans.filter((one) => one.state === "ready").length === 2);
+  await until("the programs say how they are signed in", async () => (await get("settings")).plans.filter((one) => one.state === "ready").length === 3);
   for (const [id, provider, model] of [["claude", "claude-plan", "opus"], ["chatgpt", "chatgpt-plan", "luna"]]) {
     assert.deepEqual([last(await idle(await send("hi", { provider, model }))).state, readFileSync(join(makers, "log.txt"), "utf8").includes("hears")], ["failed", id !== "claude"], "nobody allowed that plan yet");
     await order("plan", { text: id, choice: "use" });
@@ -209,6 +209,22 @@ try {
     assert.deepEqual([refused.state, refused.answer_text], ["failed", ""], "a program with more tools than ours hears nothing");
   }
   console.log("ok  a plan answers through the program of its maker, with the tools of Bloody only");
+
+  const agent = (await order("plan", { text: "google", choice: "chat" })).id;
+  assert.equal((await call("/api/do/send", { bot: agent, text: "read: a.txt", folder: "" })).status, 503, "it works nowhere before somebody chose a folder");
+  assert.equal((await call("/api/do/agent-folder", { bot: agent, text: home })).status, 409, "nor where Bloody keeps its things");
+  await order("agent-folder", { bot: agent, text: work });
+  const whole = await send("edit: agent.txt true\nlie: other.txt words\ndo: echo hi", { bot: agent, folder: work });
+  const wish = await asked(whole, agent);
+  assert.deepEqual([wish.question.title, wish.question.yes], ["Run this command?", "Allow"]);
+  await order("decide", { bot: agent, session: whole, number: wish.id, choice: "once" });
+  assert.match(last(await idle(whole, agent)).answer_text, /I did/);
+  assert.deepEqual((await talk(whole, agent)).changed.map((one) => [one.label, one.locked]).sort(), [["agent.txt", false], ["other.txt", true]]);
+  assert.deepEqual((await order("undo", { bot: agent, session: whole })).left.length, 1);
+  assert.deepEqual([existsSync(join(work, "agent.txt")), existsSync(join(work, "other.txt"))], [false, true]);
+  rmSync(join(work, "other.txt"));
+  await order("delete-bot", { bot: agent });
+  console.log("ok  Antigravity works as a bot of its own in one folder, asks, and Undo covers what is true");
 
   writeFileSync(join(makers, "codex.txt"), "limit");
   const limited = await send("hi", { provider: "chatgpt-plan", model: "luna" });

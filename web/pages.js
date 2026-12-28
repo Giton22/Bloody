@@ -144,7 +144,8 @@ const choices = (bot) => {
 const moreAbout = (bot) => button({ class: "small sign-only", "aria-label": `Copy or delete ${bot.name}`, title: `Copy or delete ${bot.name}`, onclick: (event) => openMenu(event, { kind: "bot", id: bot.id }) }, icon("dots", 16));
 
 function botPage() {
-  const all = mate(S.route.bot), { bot } = all;
+  const all = mate(S.route.bot), { bot, agent } = all;
+  if (agent) return agentPage(all);
   if (S.bot?.id !== bot.id) return h("div.wait");
   const text = soul(), own = notes("own", S.bot.notes, "Nothing yet. It notes what it learns while it works");
   if (phone()) return phoneBotPage(all, text, own);
@@ -152,6 +153,18 @@ function botPage() {
     h("div.scroll", {}, h("div.room", {}, label("Instructions", text.acts), text.card,
       h("div.card.choices", {}, choices(bot).map(([what, note, now, open, control]) => row(what, note, control ?? (open ? picker(now, (event) => (typeof open === "function" ? open() : openMenu(event, open))) : h("span.dim", {}, now))))),
       label("Places", word("Add", "plus", addPlace)), places(), label("Its own memory", word("Add", "plus", () => own.open())), own.card, label("Does by itself", word("Add", "plus", () => editJob())), jobs())));
+}
+
+/** What a person can choose for a bot that is a program of its own. Everything else is up to that program. */
+function agentPage(all) {
+  const { bot, agent } = all, rows = [["Model", "Its models, and how hard they think", agent.model, { kind: "model", whose: "bot" }], ["Permissions", agent.mode.note, agent.mode.name, { kind: "mode", whose: "bot" }], ["Works in", "Where new sessions start", bot.folder ? folderName(bot.folder) : "The last one", { kind: "folder", whose: "bot" }]];
+  if (!phone()) return h("div.bot-page", { key: `bot-${bot.id}` }, h("section.who-is", {}, h("div.big-face", {}, face(bot.shape, S.high < 640 ? 96 : 132, moodOf(all))), name(bot), whatFor(bot), stateOf(all), shapes(bot.shape, (shape) => saveBot(bot.id, { shape })), h("span.grow"), h("div.acts", {}, small("New session", fresh, true), moreAbout(bot))),
+    h("div.scroll", {}, h("div.room", {}, h("p.of-agent", {}, agent.note), h("div.card.choices", {}, rows.map(([what, note, now, open]) => row(what, note, picker(now, (event) => openMenu(event, open))))))));
+  if (S.route.part === "look") return subPage("Name and shape", undefined, h("div.look", {}, face(bot.shape, 108, "idle"), name(bot), whatFor(bot)), shapes(bot.shape, (shape) => saveBot(bot.id, { shape }), "eight"));
+  return h("div.phone-bot", { key: `bot-${bot.id}` }, h("header.head", {}, iconButton("left", "Back", () => goBot(bot.id), 20), h("span.grow"), iconButton("dots", `Copy or delete ${bot.name}`, (event) => openMenu(event, { kind: "bot", id: bot.id }), 20)),
+    h("div.scroll", {}, button({ class: "looks", "aria-label": "Change its name and shape", onclick: () => goPage(bot.id, "look") }, face(bot.shape, 108, moodOf(all)), h("h1", {}, h("span.cut", {}, bot.name), icon("pen", 16))), h("p.job", {}, bot.job),
+      h("p.of-agent", {}, agent.note), h("div.card", {}, rows.map(([what, , now, open]) => line(what, "", (event) => openMenu(event, open), now)))),
+    h("div.foot", {}, button({ class: "huge", onclick: fresh }, "New session")));
 }
 
 const line = (what, note, open, side) => button({ class: side === undefined ? "choice two" : "choice", onclick: open }, h("span.about", {}, h("b", {}, what), side === undefined && h("span.cut", {}, note)), side !== undefined && h("span.side.cut", {}, side), icon("right", 15));
@@ -385,7 +398,7 @@ function renameDialog() {
 function rewindDialog() {
   const turn = S.rewind;
   if (!turn) return undefined;
-  const shut = () => { S.rewind = undefined; render(); }, files = S.talk.changed.filter((file) => file.turns.some((at) => at >= turn.at_ms)), after = S.talk.turns.filter((one) => one.at_ms >= turn.at_ms);
+  const shut = () => { S.rewind = undefined; render(); }, files = S.talk.changed.filter((file) => !file.locked && file.turns.some((at) => at >= turn.at_ms)), after = S.talk.turns.filter((one) => one.at_ms >= turn.at_ms);
   const ran = (pieces) => pieces.some((piece) => piece.Do?.did.tool === "run_command" || (piece.Help && ran(piece.Help.pieces)));
   return h("div.over-all.top", { key: "rewind" }, h("div.veil.dim", { onclick: shut }), h("div.dialog.asks-first", { role: "alertdialog", "aria-label": "Rewind to before this message?" }, h("h2", {}, "Rewind to before this message?"),
     h("p", {}, files.length === 1 ? "This file goes back to how it was:" : `These ${files.length} files go back to how they were:`), h("ul.paths", {}, files.slice(0, 6).map((file) => h("li.cut", {}, file.label)), files.length > 6 && h("li", {}, `and ${files.length - 6} more`)),

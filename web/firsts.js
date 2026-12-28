@@ -1,10 +1,10 @@
 // The first useful things: what a person could get out of it this week, instead of what could be set up.
 import { button, focused, h, icon, small } from "/kit.js";
-import { S, act, bots, configOf, focusWrite, fresh, go, hasModel, mate, phone, render, send, tell } from "/app.js";
+import { agentOf, S, act, bots, configOf, focusWrite, fresh, go, hasModel, mate, phone, render, send, tell } from "/app.js";
 import { askFolder, openMenu } from "/menus.js";
 
 /** True while the start page asks for one of them: at the very first start, or when somebody wants it. */
-export const wantsFirst = () => hasModel() && Boolean(S.home?.firsts?.length) && (S.first ? true : S.first === undefined && !S.running.length && bots().every((row) => !row.sessions.length));
+export const wantsFirst = () => hasModel() && !agentOf() && Boolean(S.home?.firsts?.length) && (S.first ? true : S.first === undefined && !S.running.length && bots().every((row) => !row.sessions.length));
 export function askFirst() { phone() ? go("/") : fresh(); S.first = { id: "" }; render(); }
 
 const thing = () => S.home.firsts.find((one) => one.id === S.first?.id);

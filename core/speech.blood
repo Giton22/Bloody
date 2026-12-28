@@ -1,6 +1,9 @@
 /// A turn that a program of a maker runs, see programs.blood. The program thinks, and Bloody does: it has only the tools of
 /// the bot, and every call to one of them goes through the same place as with any other model. What the lines of each program
-/// mean is in claude.blood and codex.blood. Here is what they have in common.
+/// mean is in claude.blood, codex.blood and acp.blood. Here is what they have in common.
+///
+/// A program that stays itself is different: it has a loop and tools of its own. Bloody shows its steps, puts its questions
+/// to the person and looks after a way back, see ledger.blood.
 namespace bloody
 
 /// A piece of a message.
@@ -25,6 +28,10 @@ enum Said {
     /// It took a message in, or it did not.
     Heard { id: str, yes: bool },
     Done { kind: str, why: str, back_ms: i64 },
+    /// It does something with a tool of its own.
+    Does { deed: Deed },
+    /// It asks before it does that. `ask` is what the answer has to name.
+    Wants { ask: str, deed: Deed, offers: Vec<Offer> },
 }
 
 /// What a talk needs to know about itself, and where it stands.
@@ -49,6 +56,22 @@ struct Speech {
     back_ms: i64 = 0,
     /// Why the maker did not let it in.
     trouble: str = "",
+    // For a program that stays itself.
+    /// How it should work, and what it can choose from.
+    mode: str = "", mode_now: str = "", modes: Vec<Offer> = [],
+    /// How many messages have no answer yet, and whether the one that began the turn has it.
+    open: u64 = 0, quiet: bool = false,
+    /// It said something already, and the person stopped it.
+    told: bool = false, stopped: bool = false,
+    /// What we asked, by its number.
+    asked: u64 = 0, waits: Map<str, str> = Map.new(),
+    /// What it does, by its own ID.
+    deeds: Map<str, Deed> = Map.new(),
+    /// What it said that the turn used until now.
+    counted_in: u64 = 0, counted_out: u64 = 0,
+    /// The command that gives it the tools of Bloody, or nothing.
+    bridge: Vec<str> = [],
+    ledger: Ledger = Ledger {},
 }
 
 priv fn json_str(text: str) -> str { std.json.encode(text) }
@@ -59,16 +82,16 @@ priv fn raw_at(value: std.json.Value, path: str) -> str { deep(value, path).enco
 fn Speech.offers(s: Speech, tool: str) -> bool { s.tools.any({ one => one.name == tool }) }
 
 /// What a new talk hears first.
-priv fn hello(s: Speech) -> Vec<str> { match s.maker.engine { .Codex => codex_hello(), _ => claude_hello() } }
+priv fn hello(mut s: Speech) -> Vec<str> { match s.maker.engine { .Codex => codex_hello(), .Acp => acp_hello(mut s), _ => claude_hello() } }
 priv fn understand(mut s: Speech, line: str) -> Vec<Said> {
     let value = std.json.Value.parse(line) catch { std.json.Bad { .. } => return [] }
-    match s.maker.engine { .Codex => codex_said(mut s, value), _ => claude_said(mut s, value) }
+    match s.maker.engine { .Codex => codex_said(mut s, value), .Acp => acp_said(mut s, value), _ => claude_said(mut s, value) }
 }
-priv fn message_line(mut s: Speech, id: str, blocks: Vec<Block>) -> str { match s.maker.engine { .Codex => codex_message(s, id, blocks), _ => claude_message(mut s, id, blocks) } }
+priv fn message_line(mut s: Speech, id: str, blocks: Vec<Block>) -> str { match s.maker.engine { .Codex => codex_message(s, id, blocks), .Acp => acp_message(mut s, blocks), _ => claude_message(mut s, id, blocks) } }
 /// A message in the middle of a turn.
-priv fn aside_line(s: Speech, id: str, blocks: Vec<Block>) -> str { match s.maker.engine { .Codex => codex_aside(s, id, blocks), _ => claude_aside(id, blocks) } }
+priv fn aside_line(mut s: Speech, id: str, blocks: Vec<Block>) -> str { match s.maker.engine { .Codex => codex_aside(s, id, blocks), .Acp => acp_aside(mut s, id, blocks), _ => claude_aside(id, blocks) } }
 priv fn result_line(s: Speech, ask: str, blocks: Vec<Block>, failed: bool) -> str { match s.maker.engine { .Codex => codex_result(ask, blocks, failed), _ => claude_result(ask, blocks, failed) } }
-priv fn stop_line(s: Speech) -> str { match s.maker.engine { .Codex => codex_stop(s), _ => claude_stop() } }
+priv fn stop_line(mut s: Speech) -> str { match s.maker.engine { .Codex => codex_stop(s), .Acp => acp_stop(mut s), _ => claude_stop() } }
 
 /// An ID that programs take for one of their own kind, always the same for the same words.
 priv fn uuid_of(text: str) -> str {
@@ -128,10 +151,12 @@ struct Asking {
     /// What `said_mark` says about the session before this message.
     said: str,
     pass: Pass = Pass {},
+    /// How a program that stays itself should work, and in which folder.
+    mode: str = "", folder: str = "",
 }
 
 /// What a talk began with. If any of this changes, a new one begins.
-fn Asking.mark(ask: Asking) -> str { talk_mark(ask.maker.id, ask.model, ask.as_it_is, ask.system, ask.tools) }
+fn Asking.mark(ask: Asking) -> str { talk_mark("${ask.maker.id} ${ask.mode} ${ask.folder}", ask.model, ask.as_it_is, ask.system, ask.tools) }
 
 priv fn talk_mark(maker: str, model: str, as_it_is: bool, system: str, tools: Vec<genai.Tool>) -> str {
     let all = "$maker\n$model\n$as_it_is\n$system"
@@ -162,6 +187,7 @@ priv fn new_start(home: Home, ask: Asking, key: str, id: str) -> TalkStart needs
     let files: Vec<str> = []
     let args = match ask.maker.engine {
         .Codex => codex_args(),
+        .Acp => ask.maker.args.clone(),
         _ => {
             // Windows would read a part of these words as an order if they stood in the command.
             let (words, tools) = ("$folder/${std.enc.hex_32(std.hash.blake3(std.bytes.of_str(id)))[0..16]}.md", "$folder/claude-tools.json")
@@ -193,6 +219,7 @@ priv fn talk_through(desk: Desk, ask: Asking) -> Talked needs { std.sys.Fs, std.
         id = "$key#${std.sys.Clock.wall().ns}"
         Others.talk_open(new_start(desk.base, ask, key, id)?)
     }
+    if ask.maker.itself { return itself_through(desk, ask, move id, fresh)? }
     errdefer Others.talk_end(id)
     let speech = Speech { maker: ask.maker.clone(), model: ask.model.clone(), system: ask.system.clone(), tools: ask.tools.clone(), as_it_is: ask.as_it_is, cwd: "${talks_dir(desk.base)}/${ask.maker.id}", before: if fresh { said_before(ask.history) } else { [] }, thread: if fresh { "" } else { Others.talk_memo(id).thread } }
     let messages = provide { Lines.Talk(id.clone()) } { have_turn(desk, ask, mut speech, fresh, id)? }
@@ -237,16 +264,18 @@ priv fn have_turn(desk: Desk, ask: Asking, mut s: Speech, fresh: bool, who: str)
     mind_limits(desk.reins, desk.branch)?
     take_login(desk, s.maker, who)?
     let ready = !fresh
-    if fresh { for line in hello(s) { Lines.say(line) } } else { Lines.say(message_line(mut s, uuid_of("$who ${desk.turn}"), blocks_of(ask.message))) }
+    if fresh { for line in hello(mut s) { Lines.say(line) } } else { Lines.say(message_line(mut s, uuid_of("$who ${desk.turn}"), blocks_of(ask.message))) }
     let far = Sofar {}
     let quiet_since = std.sys.Clock.wall().ns / 1000000000
     loop {
-        if Front.cancelled(desk.branch) { Lines.say(stop_line(s)); wait_for_end(mut s); fail .Cancelled }
+        if Front.cancelled(desk.branch) { Lines.say(stop_line(mut s)); wait_for_end(desk, mut s, mut far); fail .Cancelled }
         let .Some(line) = Lines.hear() else {
             let why = Lines.over()
             if !why.is_empty() { fail CallFailed { why: if ready { "${s.maker.runs} ended in the middle of it. $why." } else { "${s.maker.runs} did not start. $why." } } }
             if std.sys.Clock.wall().ns / 1000000000 - quiet_since > (if ready { SILENT_S } else { HELLO_S }) { fail CallFailed { why: "${s.maker.runs} does not answer." } }
-            if ready { pass_on(desk, s, mut far) }
+            if ready { pass_on(desk, mut s, mut far) }
+            // The last answer was to everything. What it does not answer any more does not keep the person waiting.
+            if s.quiet && std.sys.Clock.wall().ns / 1000000000 - quiet_since > 20 { return end_turn(desk, mut s, mut far) }
             continue
         }
         quiet_since = std.sys.Clock.wall().ns / 1000000000
@@ -267,11 +296,20 @@ priv fn have_turn(desk: Desk, ask: Asking, mut s: Speech, fresh: bool, who: str)
                     mind_limits(desk.reins, desk.branch)?
                     take_login(desk, s.maker, who)?
                     // What the person said in the meantime comes first, so that the next step knows it.
-                    pass_on(desk, s, mut far)
+                    pass_on(desk, mut s, mut far)
                     Lines.say(result_line(s, which, blocks, failed))
                     quiet_since = std.sys.Clock.wall().ns / 1000000000
                 },
+                .Does(deed) => show_deed(desk, mut s, mut far, deed),
+                .Wants { ask: which, deed, offers } => {
+                    show_deed(desk, mut s, mut far, deed)
+                    let (choice, instead) = put_question(desk, s, deed, offers)
+                    Lines.say(acp_choice(which, choice))
+                    if !instead.is_empty() { Lines.say(acp_aside(mut s, "instead", [.Words("I did not allow that. Do this instead: $instead")])) }
+                    quiet_since = std.sys.Clock.wall().ns / 1000000000
+                },
                 .Done { kind, why, back_ms } => {
+                    if s.maker.itself && kind.is_empty() { return end_turn(desk, mut s, mut far) }
                     // Whatever it writes at the end is the answer to all that was said.
                     far.put_due()
                     far.put_text()
@@ -288,22 +326,32 @@ priv fn have_turn(desk: Desk, ask: Asking, mut s: Speech, fresh: bool, who: str)
 }
 
 /// After a stop the program gets a moment to end its answer. What it still asks for is not done.
-priv fn wait_for_end(mut s: Speech) needs { std.sys.Clock, Lines } {
-    let until = std.sys.Clock.wall().ns / 1000000 + 1200
+priv fn wait_for_end(desk: Desk, mut s: Speech, mut far: Sofar) needs { std.sys.Fs, std.sys.Clock, Front, Lines } {
+    let until = std.sys.Clock.wall().ns / 1000000 + (if s.maker.itself { 4000 } else { 1200 })
     while std.sys.Clock.wall().ns / 1000000 < until && Lines.over().is_empty() {
-        if Lines.hear() is .Some(line) { for said in understand(mut s, line) { if said is .Done { .. } { return } } }
+        let .Some(line) = Lines.hear() else { continue }
+        for said in understand(mut s, line) {
+            match said {
+                .Done { .. } => return,
+                // What it did until now still counts, and its open questions get a no.
+                .Does(deed) => show_deed(desk, mut s, mut far, deed),
+                .Answer(line) => if s.maker.itself { Lines.say(line) },
+                _ => {},
+            }
+        }
     }
 }
 
 /// Gives the program what the person wrote in the meantime.
-priv fn pass_on(desk: Desk, s: Speech, mut far: Sofar) needs { std.sys.Fs, std.sys.Process, Front, Lines } {
+priv fn pass_on(desk: Desk, mut s: Speech, mut far: Sofar) needs { std.sys.Fs, std.sys.Process, Front, Lines } {
     // Helpers hear nothing, because the person talks to the bot that asked them.
     if !desk.branch.is_empty() || Front.cancelled("") || s.maker.engine is .Codex && s.turn.is_empty() { return }
     for message in Front.tidings() {
         let told = told_message(desk, message)
         let id = uuid_of("${desk.session} ${desk.turn} ${message.id}")
-        far.asides.push((id.clone(), message.id, message.text.clone()))
-        Lines.say(aside_line(s, id, blocks_in(told)))
+        Lines.say(aside_line(mut s, id, blocks_in(told)))
+        // Such a program never says that it heard something, only that it is done with it.
+        if s.maker.itself { far.due.push(message.text.clone()); Front.heard(message.id, true) } else { far.asides.push((id.clone(), message.id, message.text.clone())) }
     }
 }
 
@@ -347,6 +395,7 @@ priv layer NoHands: genai.Tools { fn execute(_call: genai.ToolCall) -> str fails
 /// Asks a program one thing without any tools, for a title or a summary.
 priv fn ask_program(home: Home, cause: Cause, service: Service, model: str, messages: Vec<genai.Message>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Others } fails { genai.Error, CallFailed } {
     let .Some(maker) = service.maker() else { fail .InvalidInput("service") }
+    if maker.itself { fail CallFailed { why: "${maker.runs} only does whole tasks." } }
     let ask = Asking { maker: maker.clone(), choice: service.choice.clone(), model: model.clone(), as_it_is: service.as_it_is, system: "You do one small writing task. Answer with the text that is asked for and nothing else.", tools: [], history: [], message: messages[messages.len() - 1].clone(), said: "", pass: provide { NoFront } { pass_for(home, cause, maker, service.as_it_is)? } }
     let who = "short-${std.sys.Clock.wall().ns}"
     let desk = Desk { home: home.clone(), workspace: home.root.clone(), base: home.clone(), session: who.clone() }
@@ -367,6 +416,7 @@ priv fn ask_program(home: Home, cause: Cause, service: Service, model: str, mess
 priv fn plan_catalog(home: Home, service: Service) -> Catalog needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let catalog = Catalog { choice: service.choice.clone() }
     let .Some(maker) = service.maker() else { return catalog }
+    if maker.itself { return agent_catalog(home, service, maker) }
     let ask = Asking { maker: maker.clone(), choice: service.choice.clone(), model: "", as_it_is: service.as_it_is, system: "", tools: [], history: [], message: genai.Message { role: .User, text: "" }, said: "" }
     let who = "list-${std.sys.Clock.wall().ns}"
     try {
@@ -386,7 +436,7 @@ priv fn plan_catalog(home: Home, service: Service) -> Catalog needs { std.sys.Fs
 
 priv fn list_plan(maker: Maker, as_it_is: bool, mut catalog: Catalog) needs { std.sys.Clock, Lines } {
     let speech = Speech { maker: maker.clone(), model: "", as_it_is }
-    for line in hello(speech) { Lines.say(line) }
+    for line in hello(mut speech) { Lines.say(line) }
     let until = std.sys.Clock.wall().ns / 1000000000 + 40
     while std.sys.Clock.wall().ns / 1000000000 < until {
         let .Some(line) = Lines.hear() else { if Lines.over().is_empty() { continue }; break }

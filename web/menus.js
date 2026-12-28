@@ -1,6 +1,6 @@
 // Menus, the search over everything, and the picker for a folder. On a phone they come up from the lower edge.
 import { ago, face, focused, folderName, h, icon, small } from "/kit.js";
-import { capOf, goMemory, dropGoal, goalOf, writeGoal, S, act, pauseAll, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, dropPlace, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, openSource, phone, readAs, remind, render, sameChoice, serviceName, saveBot, saveRules, search, setPlace, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
+import { agentOf, setAgentFolder, capOf, goMemory, dropGoal, goalOf, writeGoal, S, act, pauseAll, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, dropPlace, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, openSource, phone, readAs, remind, render, sameChoice, serviceName, saveBot, saveRules, search, setPlace, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
 import { askFirst } from "/firsts.js";
 import { settleSearch } from "/plugins.js";
 import { toolItems, whoseItems } from "/servers.js";
@@ -68,7 +68,15 @@ function best(open, query, all) {
   return all.map((item) => ({ ...item, fit: fit(item.found, item.group) })).filter((item) => item.fit).sort((a, b) => a.fit.i - b.fit.i);
 }
 
+/** The models of a program of its own, and how hard the chosen one can think. */
+function agentModels(agent, text) {
+  const query = text.trim(), pick = (one) => ({ found: `${one.name} ${one.id}`, group: "Model", title: one.name, on: one.on, act: () => saveBot(openBot().id, { model: one.id }) });
+  const all = agent.models.map(pick);
+  return query ? best(S.menu, query, all) : [...all, ...agent.efforts.map((one) => ({ ...pick(one), group: "How hard it thinks" }))];
+}
+
 function modelItems({ whose, search: text }) {
+  if (whose === "bot" && agentOf()) return agentModels(agentOf(), text);
   const [choice, model] = chosen(whose), query = text.trim(), list = [], every = S.home.config;
   if (!query && every.model) {
     if (whose === "bot" || whose === "draft") list.push({ title: "The same as new bots", side: modelName(every, every.model), on: !model, act: () => chooseModel(whose, {}, "") });
@@ -104,6 +112,8 @@ const goesLines = () => h("div.goes", {}, S.goes.map((one) => h("div", { key: on
 
 const setMode = (whose, mode) => { if (whose === "every") setting("approvals", mode); else if (whose === "draft") S.draft.approvals = mode; else saveBot(openBot().id, { approvals: mode }); };
 function modeItems({ whose }) {
+  const agent = whose === "bot" && agentOf();
+  if (agent) return agent.modes.map((one) => ({ title: one.name, note: one.note, on: one.id === agent.mode.id, act: () => saveBot(openBot().id, { agent_mode: one.id }) }));
   const own = whose === "bot" ? openBot().approvals : whose === "draft" ? S.draft.approvals : S.home.config.approvals;
   const list = ["ask", "edits", "auto"].map((mode) => ({ title: approvalsName(mode), note: approvalsNote(mode), on: mode === own, act: () => setMode(whose, mode) }));
   if (whose !== "every") list.push({ title: "The same as every bot", note: `Now: ${approvalsName(S.home.config.approvals)}`, on: !own, act: () => setMode(whose, "") });
@@ -139,7 +149,7 @@ const capItems = () => [...S.bot.caps.map((n) => ({ title: `Up to ${n} times a d
   { title: "Ask me each time", on: capOf(S.edit) === 0, act: () => { S.edit.cap = 0; render(); } }];
 const callItems = () => S.home.calls.map((one) => ({ title: one.title, note: one.note, on: one.name === (openBot().calls || "brief"), act: () => saveBot(openBot().id, { calls: one.name }) }));
 
-const setFolder = (whose, path) => { if (whose === "job") { S.edit.job.folder = path; render(); } else if (whose === "bot") saveBot(openBot().id, { folder: path }); else { S.folder = path; render(); } };
+const setFolder = (whose, path) => { if (agentOf() && path && whose !== "job") { if (whose === "bot") act("agent-folder", { bot: S.route.bot, text: path }).then((done) => done && saveBot(openBot().id, { folder: path })); else setAgentFolder(path); } else if (whose === "job") { S.edit.job.folder = path; render(); } else if (whose === "bot") saveBot(openBot().id, { folder: path }); else { S.folder = path; render(); } };
 function folderItems({ whose }) {
   const now = (whose === "job" ? S.edit?.job?.folder ?? "" : whose === "bot" ? openBot().folder : S.folder).replaceAll("\\", "/"), list = [];
   if (whose === "job") list.push({ title: "Its usual folder", note: `Now: ${openBot().folder || "the last one that you used"}`, on: !now, act: () => setFolder(whose, "") });
@@ -164,10 +174,10 @@ const ITEMS = {
   model: modelItems, goes: goesItems, mode: modeItems, limits: limitItems, cap: capItems, calls: callItems, browser: browserItems, folder: folderItems, always: alwaysItems, tool: toolItems, whose: whoseItems,
   mention: ({ list, from }) => list.map(({ bot }) => ({ title: bot.name, note: bot.job, shape: bot.shape, aside: true, act: () => name(bot, from) })),
   session: ({ id, bot }) => [
-    phone() && S.route.id === id && { icon: "cpu", title: "Model", side: modelName(configOf(openBot()), configOf(openBot()).model), stays: true, act: () => { S.menu = { ...S.menu, kind: "model", whose: "bot", at: -1, search: "" }; wantAllModels(); } },
-    phone() && S.route.id === id && { icon: "shield", title: "Permissions", side: approvalsName(configOf(openBot()).approvals), stays: true, act: () => { S.menu = { ...S.menu, kind: "mode", whose: "bot", at: -1 }; } },
+    phone() && S.route.id === id && { icon: "cpu", title: "Model", side: agentOf()?.model ?? modelName(configOf(openBot()), configOf(openBot()).model), stays: true, act: () => { S.menu = { ...S.menu, kind: "model", whose: "bot", at: -1, search: "" }; wantAllModels(); } },
+    phone() && S.route.id === id && { icon: "shield", title: "Permissions", side: agentOf()?.mode.name ?? approvalsName(configOf(openBot()).approvals), stays: true, act: () => { S.menu = { ...S.menu, kind: "mode", whose: "bot", at: -1 }; } },
     S.route.id === id && S.route.page === "talk" && { icon: "search", title: "Find in it", act: () => { S.drawer = false; findHere(); } },
-    { icon: "pen", title: "Rename", act: () => { S.edit = { kind: "rename", id, bot, text: info(id)?.title ?? "" }; S.drawer = phone() ? false : S.drawer; } }, ...goalItems(bot, id), { icon: "bin", title: "Delete", act: () => deleteSession(bot, id) }].filter(Boolean),
+    { icon: "pen", title: "Rename", act: () => { S.edit = { kind: "rename", id, bot, text: info(id)?.title ?? "" }; S.drawer = phone() ? false : S.drawer; } }, ...(agentOf(bot) ? [] : goalItems(bot, id)), { icon: "bin", title: "Delete", act: () => deleteSession(bot, id) }].filter(Boolean),
   bot: ({ id }) => [!(S.route.page === "bot" && S.route.bot === id) && { icon: "gear", title: "Open its page", act: () => goPage(id) }, { icon: "copy", title: "Copy", act: () => copyBot(id) }, id !== "bloody" && { icon: "bin", title: "Delete", act: () => deleteBot(id) }].filter(Boolean),
   skills: () => {
     const bot = openBot();
@@ -244,12 +254,12 @@ export function menu() {
   if (!S.menu) return undefined;
   const { kind } = S.menu, list = items(), sheet = phone() && kind !== "mention";
   if (!list.length) return undefined;
-  const usage = kind === "model" ? catalogOf(configOf(openBot())).usage : [];
+  const agent = S.menu.whose === "bot" && agentOf(), usage = kind !== "model" ? [] : agent ? agent.usage : catalogOf(configOf(openBot())).usage;
   return h("div.over-all", { key: "menu", class: `${sheet ? "sheet" : ""} ${kind === "mention" ? "through" : ""}` },
     kind !== "mention" && h("div.veil", { class: sheet ? "dim" : "", onclick: close, oncontextmenu: (event) => { event.preventDefault(); close(); } }),
     h("div.menu", { key: `menu-${kind}`, role: "menu", "aria-label": TITLE[kind] ?? "Menu", ref: (node) => { place(node); requestAnimationFrame(() => { if (node.isConnected && S.menu) place(node); }); } },
       sheet && h("div.grip", {}, h("b", {}, TITLE[kind] ?? (kind === "bot" ? bots().find((row) => row.bot.id === S.menu.id)?.bot.name : info(S.menu.id)?.title) ?? "")),
-      kind === "model" && h("label.find", {}, icon("search", 16), h("input", { value: S.menu.search, placeholder: `Search ${countModels()} models`, "aria-label": "Search models", autocomplete: "off", ref: phone() ? undefined : focused, oninput: (event) => { S.menu.search = event.target.value; S.menu.at = event.target.value ? 0 : -1; render(); } })),
+      kind === "model" && h("label.find", {}, icon("search", 16), h("input", { value: S.menu.search, placeholder: `Search ${agent ? agent.models.length - 1 : countModels()} models`, "aria-label": "Search models", autocomplete: "off", ref: phone() ? undefined : focused, oninput: (event) => { S.menu.search = event.target.value; S.menu.at = event.target.value ? 0 : -1; render(); } })),
       kind === "goes" && !sheet && h("b.about", {}, TITLE.goes), kind === "goes" && goesLines(),
       h("div.list", {}, itemList(list, S.menu.at, kind === "model" ? S.menu.search.trim() : "", TALL.has(kind), take)),
       usage.length > 0 && h("div.usage", {}, usage.map(usageBar))));
@@ -268,9 +278,9 @@ function paletteItems() {
   const mode = hasModel() && S.home ? configOf(bot).approvals : "ask", todo = [
     { icon: "check", title: "Waiting on you", side: matters().length ? String(matters().length) : "", act: goWaiting }, { icon: "plus", title: "New session", side: phone() ? "" : "Alt N", act: fresh }, S.home?.paused ? { icon: "right", title: "Resume all bots", act: () => pauseAll(false) } : { icon: "clock", title: "Pause all bots", note: S.running.length ? `${S.running.length} ${S.running.length === 1 ? "works" : "work"}` : "", act: () => pauseAll(true) }, { icon: "plus", title: "New bot", act: newBot }, S.home?.firsts?.length && hasModel() && { icon: "clock", title: "Set up one useful thing", act: askFirst },
     S.route.page === "talk" && S.route.id && { icon: "search", title: "Find in this session", act: findHere },
-    S.route.id && goalOf(S.route.id)?.goal.state !== "done" && { icon: "flag", title: ["open", "aside"].includes(goalOf(S.route.id)?.goal.state) ? "Change the goal" : "Keep this as a goal", act: () => writeGoal(S.route.bot, S.route.id) },
+    S.route.id && !agentOf() && goalOf(S.route.id)?.goal.state !== "done" && { icon: "flag", title: ["open", "aside"].includes(goalOf(S.route.id)?.goal.state) ? "Change the goal" : "Keep this as a goal", act: () => writeGoal(S.route.bot, S.route.id) },
     S.route.id && S.talk?.changed.length && { icon: "file", title: "See this session’s changes", act: () => { S.showChanges = true; loadChanges(); } },
-    mode !== "auto" && { icon: "shield", title: `Never ask in ${bot.name}’s sessions`, act: () => setMode("bot", "auto") }, mode !== "ask" && { icon: "shield", title: `Ask first in ${bot.name}’s sessions`, act: () => setMode("bot", "ask") },
+    !agentOf() && mode !== "auto" && { icon: "shield", title: `Never ask in ${bot.name}’s sessions`, act: () => setMode("bot", "auto") }, !agentOf() && mode !== "ask" && { icon: "shield", title: `Ask first in ${bot.name}’s sessions`, act: () => setMode("bot", "ask") },
     { icon: "sun", title: dark ? "Use the light look" : "Use the dark look", act: () => setting("theme", dark ? "light" : "dark") },
     { icon: "link", title: "What your bots can reach", act: () => goSettings("connections") },
     ...TABS.map(([tab, sign, title]) => ({ icon: sign, title: `Settings, ${title.toLowerCase()}`, act: () => goSettings(tab) })),

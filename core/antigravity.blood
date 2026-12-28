@@ -1,0 +1,152 @@
+/// What only Antigravity has: how it says who is signed in, which plan pays, its models and how much of the plan is left.
+/// Asking for these reaches no model and costs nothing. A session of its own is never opened just to look, because it
+/// would stand in the list of the person there.
+namespace bloody
+
+/// The model that the person chose in Antigravity itself.
+pub const OWN_MODEL: str = "own"
+/// The provider of the bots that are Antigravity.
+pub const GOOGLE_PLAN: str = "google-plan"
+
+/// It answers with a sentence that has the mail address in it, so nothing of it is kept but the way.
+priv fn antigravity_says(text: str) -> (str, str) {
+    let low = std.text.ascii_lower_str(text)
+    if low.contains("not signed in") || low.contains("not logged in") || low.contains("signed out") { ("out", "") }
+    else if low.contains("signed in as") { if low.contains("oauth") { ("ready", "") } else { ("other", "") } }
+    else { ("wrong", "") }
+}
+
+/// Why the plan would not pay for a session, or "". One that goes on may not say it again, and Bloody asked just before it.
+fn payer_problem(maker: Maker, session: std.json.Value, goes_on: bool) -> str {
+    if maker.id != "google" { return "" }
+    let tier = deep(session, "_meta.antigravity.tier.id").as_str() ?? ""
+    if !tier.is_empty() || goes_on { "" } else { "${maker.runs} does not say that a plan pays for this, so nothing was sent. Sign in there with your Google account, or use it as it is set up." }
+}
+
+/// The server and the tool that a step calls, or two empty texts.
+priv fn server_call(line: std.json.Value, input: std.json.Value) -> (str, str) { if text_of(line, "name") == "call_mcp_tool" { (one_line(plain(text_of(input, "ServerName")), 60), one_line(plain(text_of(input, "ToolName")), 80)) } else { ("", "") } }
+
+/// What the turn used until now, without what was read from a cache.
+priv fn turn_tokens(update: std.json.Value) -> (u64, u64) { let used = deep(update, "_meta.antigravity.turnUsage"); (count_at(used, "inputTokens"), count_at(used, "outputTokens")) }
+
+/// Lines such as "gemini-4-neon-high	Gemini Neon (High)".
+fn antigravity_models(text: str) -> Vec<ModelInfo> {
+    let found: Vec<ModelInfo> = []
+    for line in text.lines() {
+        let parts = line.split("\t")
+        if parts.len() < 2 || parts[0].trim().is_empty() || parts[0].contains(" ") { continue }
+        found.push(ModelInfo { id: parts[0].trim(), name: one_line(plain(parts[1]), 60), sees: true })
+    }
+    found
+}
+
+/// What is used up of the plan. Its models share limits in two groups, and each bar says which one it is about.
+fn antigravity_room(text: str) -> Vec<UsageBar> {
+    let value = std.json.Value.parse(text) ?? .Null
+    let bars: Vec<UsageBar> = []
+    for group in rows_of(deep(value, "command.data"), "groups") {
+        let name = one_line(plain(text_of(group, "name")).replace(" Models", "").replace(" models", "").replace(" and GPT", ""), 24)
+        for bucket in rows_of(group, "buckets") {
+            let Option.Some(left) = (bucket.get("remaining_fraction") ?? .Null).as_f64() else { continue }
+            let span = match text_of(bucket, "window") { "5h" => "last 5 hours", "weekly" => "this week", other => one_line(plain(other), 20) }
+            let resets = (std.time.parse_rfc3339(text_of(bucket, "reset_time")) ?? std.time.Timestamp { ns: 0 }).ns / 1000000
+            bars.push(UsageBar { label: "$name, $span", percent: std.num.clamp((1.0 - left) * 100.0 + 0.5, 0.0, 100.0).to_u64(), resets_ms: resets })
+        }
+    }
+    bars
+}
+
+/// When a model has something again, or 0. Only the limits of its own group count.
+fn agent_back(bars: Vec<UsageBar>, model: str) -> i64 { back_at([bar.clone() for bar in bars if bar.label.starts_with("Claude") == model.starts_with("claude")]) }
+
+/// The limits that count for the model of a bot, without whose they are. As long as Antigravity picks the model, those that are used most.
+pub fn agent_bars(bars: Vec<UsageBar>, model: str) -> Vec<UsageBar> {
+    let claude = [bar.clone() for bar in bars if bar.label.starts_with("Claude")]
+    let others = [bar.clone() for bar in bars if !bar.label.starts_with("Claude")]
+    let (a, b): (u64, u64) = (0, 0)
+    for bar in claude { a = std.num.max(a, bar.percent) }
+    for bar in others { b = std.num.max(b, bar.percent) }
+    let theirs = if model == OWN_MODEL || model.is_empty() { a > b } else { model.starts_with("claude") }
+    let found: Vec<UsageBar> = []
+    for bar in if theirs { claude } else { others } { let words = bar.label.split(", "); found.push(UsageBar { label: capital(words[words.len() - 1]), ..bar.clone() }) }
+    found
+}
+
+/// What such a program answers to one order, without a session. "" if it does not work.
+priv fn ask_maker(home: Home, maker: Maker, as_it_is: bool, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let cmd = started(maker.file, args) catch { Refused { .. } => return "" }
+    cmd.cwd = home.root.clone()
+    cmd.env = maker.surroundings(as_it_is)
+    cmd.timeout_ns = 30000000000
+    let done = std.sys.run_bytes(cmd, 1000000) catch { std.sys.IoError { .. } => return "" }
+    std.text.from_utf8_lossy(done.stdout)
+}
+
+/// How much of the plan is used up right now.
+fn agent_room(home: Home, maker: Maker, as_it_is: bool) -> Vec<UsageBar> needs { std.sys.Fs, std.sys.Env, std.sys.Process } { antigravity_room(ask_maker(home, maker, as_it_is, ["usage", "--json"])) }
+
+priv fn agent_catalog(home: Home, service: Service, maker: Maker) -> Catalog needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let catalog = Catalog { choice: service.choice.clone(), models: antigravity_models(ask_maker(home, maker, service.as_it_is, ["models"])) }
+    if catalog.models.is_empty() { catalog.problem = "${maker.runs} does not say which models it has"; return catalog }
+    catalog.usage = agent_room(home, maker, service.as_it_is)
+    catalog
+}
+
+// ---------- A model and how hard it thinks
+
+/// How hard a model can think, as the ends of the IDs and as words, from little to much.
+priv const EFFORTS: [(str, str); 7] = [("none", "Not at all"), ("minimal", "Hardly"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra"), ("max", "Most")]
+
+/// The model and the effort in an ID such as "gemini-4-neon-high".
+pub fn split_effort(id: str) -> (str, str) {
+    for (end, _) in EFFORTS { if id.ends_with("-$end") && id.len() > end.len() + 1 { return (id[0..id.len() - end.len() - 1].clone(), end.clone()) } }
+    (id.clone(), "")
+}
+
+pub fn effort_title(effort: str) -> str {
+    for (end, words) in EFFORTS { if end == effort { return words.clone() } }
+    effort.clone()
+}
+
+/// Its models without how hard they think. The ID of each one is what choosing it means, with the effort of `now` if it has that.
+pub fn agent_models(models: Vec<ModelInfo>, now: str) -> Vec<ModelInfo> {
+    let (_, want) = split_effort(now)
+    let found: Vec<ModelInfo> = []
+    let bases: Vec<str> = []
+    for one in models {
+        let (base, _) = split_effort(one.id)
+        if bases.contains(base) { continue }
+        let efforts = agent_efforts(models, one.id)
+        let pick = one.id.clone()
+        for effort in [want.clone(), "high", "medium"] { if efforts.contains(effort) { pick = "$base-$effort"; break } }
+        found.push(ModelInfo { id: pick, name: bare_name(one.name), ..one.clone() })
+        bases.push(base)
+    }
+    found
+}
+
+/// "Gemini Neon" of "Gemini Neon (High)", if what stands behind it is how hard it thinks.
+priv fn bare_name(name: str) -> str {
+    let Option.Some(at) = (try name.rfind(" (")).ok() else { return name.clone() }
+    let inner = std.text.ascii_lower_str(name[at + 2..name.len()].clone().replace(")", ""))
+    if EFFORTS.any({ one => one.0 == inner }) { name[0..at].clone() } else { name.clone() }
+}
+
+/// How hard the model behind this ID can think, from little to much.
+pub fn agent_efforts(models: Vec<ModelInfo>, id: str) -> Vec<str> {
+    let (base, _) = split_effort(id)
+    [end.clone() for (end, _) in EFFORTS if models.any({ one => one.id == "$base-$end" })]
+}
+
+/// The model of such a bot and how hard it thinks, as "Gemini Neon, high".
+pub fn agent_model_words(models: Vec<ModelInfo>, id: str) -> str {
+    let effort = if id == OWN_MODEL { "" } else { split_effort(id).1 }
+    "${agent_model_name(models, id)}${if effort.is_empty() { "" } else { ", ${std.text.ascii_lower_str(effort_title(effort))}" }}"
+}
+
+/// The name of the model that a bot of this kind has.
+pub fn agent_model_name(models: Vec<ModelInfo>, id: str) -> str {
+    if id == OWN_MODEL || id.is_empty() { return "As set in Antigravity" }
+    for one in models { if one.id == id { return bare_name(one.name) } }
+    split_effort(id).0
+}

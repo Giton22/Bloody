@@ -2,7 +2,7 @@
 import { draw, folderName } from "/kit.js";
 import { page } from "/pages.js";
 import { putBack } from "/firsts.js";
-import { menuShut } from "/menus.js";
+import { askFolder, menuShut } from "/menus.js";
 import { step as showNext } from "/shown.js";
 import { checkMail } from "/mail.js";
 import { openCopies } from "/copies.js";
@@ -102,6 +102,8 @@ function toast(next) { S.toast = next; render(); setTimeout(() => { if (S.toast 
 export const bots = () => S.home?.bots ?? [];
 export const mate = (id) => bots().find((row) => row.bot.id === id) ?? { bot: { id, name: "Bloody", shape: "drop", job: "", skills_off: [] }, sessions: [], days: [] };
 export const openBot = () => mate(S.route.bot).bot;
+/** A bot that is a program of its own has its own models, modes and one folder that the person chose. */
+export const agentOf = (id = S.route.bot) => mate(id).agent;
 export const turnOf = (id) => S.running.find((turn) => turn.session === id);
 export const info = (id) => { for (const row of bots()) for (const one of row.sessions) if (one.id === id) return { ...one, bot: row.bot.id }; return undefined; };
 export const hasModel = () => !S.home || Boolean(S.home.config.model || openBot().model);
@@ -114,6 +116,8 @@ export const sameChoice = (a, b) => a.provider === b.provider && (a.provider !==
 /** The name and the place of a service, which the page has from the start. */
 export const serviceName = (choice) => S.home?.services.find((one) => sameChoice(one.choice, choice)) ?? { name: choice.provider, title: choice.provider, here: false };
 export function modelName(choice, id) {
+  const agent = choice.provider === "google-plan" && bots().find((row) => row.bot.provider === choice.provider)?.agent;
+  if (agent && (id === "own" || agent.models.find((one) => one.on)?.id === id)) return id === "own" ? agent.models[0].name : agent.model;
   for (const catalog of S.home?.catalogs ?? []) if (sameChoice(catalog.choice, choice)) for (const model of catalog.models) if (model.id === id) return model.name;
   return (id ?? "").split("/").pop();
 }
@@ -301,6 +305,7 @@ export function jobOf({ job, clock, minute, cap }) {
 const pickFolder = (at = S.route) => {
   const own = mate(at.bot).bot.folder, open = at.id && info(at.id)?.folder;
   const latest = bots().flatMap((row) => row.sessions).sort((a, b) => b.updated_ms - a.updated_ms)[0]?.folder;
+  if (agentOf(at.bot)) return (open || agentOf(at.bot).folder).replaceAll("\\", "/");
   return (open || own || read("folder", "") || latest || S.home?.workspace || "").replaceAll("\\", "/");
 };
 /** The person has seen how the last turn of a session ended, on every device. */
@@ -338,7 +343,9 @@ export const checkPlans = (choice = "look") => call("/api/do/plan", { choice }).
 /** Does what the button of a plan says. */
 export async function tendPlan(plan, what = plan.act) {
   if (what === "key") { showProvider(plan.choice, true); return; }
-  if (!(await act("plan", { text: plan.id, choice: what }))) return;
+  const done = await act("plan", { text: plan.id, choice: what });
+  if (!done) return;
+  if (what === "chat") { await loadHome(); goBot(done.id); return; }
   await loadSettings();
   if (what === "know") return;
   if (what === "sign-in") {
@@ -524,6 +531,10 @@ function ring(item) {
 
 const plain = (files) => files.map(({ path, name, picture, state = "", about = "", charset = "" }) => ({ path, name, picture, state, about, charset }));
 
+/** Where a program of its own works. The first folder that somebody chooses becomes its own. */
+export async function setAgentFolder(path) { const { bot } = S.route; if (await act("agent-folder", { bot, text: path })) { await loadHome(); if (S.route.bot === bot) { S.folder = path; render(); focusWrite(); } } }
+export const askAgentFolder = () => askFolder(S.folder || S.home.workspace.replaceAll("\\", "/"), setAgentFolder, `Where ${openBot().name} works`);
+
 /** Whether the message was taken. */
 /** `now` tells it to the bot in the middle of its work. */
 export async function send(text = S.text.trim(), files = S.files, again = false, folder = S.folder, now = false) {
@@ -534,6 +545,7 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
   text = withRemarks(text, remarks);
   if (!text && !files.length) return false;
   if (!hasModel()) return false;
+  if (agentOf() && !folder) { askAgentFolder(); return false; }
   const { bot, id } = S.route, waits = busy(), redo = own ? S.redo : undefined, { talk } = S;
   again ||= Boolean(redo && !redo.waited);
   // It takes the place of this message and of everything after it.
@@ -690,7 +702,7 @@ export async function edit(turn) {
 const nameOf = (path) => path.replaceAll("\\", "/").split("/").pop();
 const some = (files) => (files.length === 1 ? nameOf(files[0]) : `${files.length} files`);
 /** The files that this turn and those after it changed. */
-export const filesSince = (at) => (S.talk?.changed ?? []).filter((file) => file.turns.some((turn) => turn >= at)).map((file) => file.path);
+export const filesSince = (at) => (S.talk?.changed ?? []).filter((file) => !file.locked && file.turns.some((turn) => turn >= at)).map((file) => file.path);
 export const keptName = () => `${S.talk.title.replace(/ · before rewind$/, "")} · before rewind`;
 /** Goes back to before a message. It asks only if files change with it. */
 export async function rewind(turn, sure = false) {
@@ -706,7 +718,7 @@ export async function rewind(turn, sure = false) {
   if (free) { S.text = done.text; S.files = done.files; S.folder = done.folder || S.folder; }
   S.follow = true;
   focusWrite();
-  tell(`Went back${done.restored.length ? `, ${some(done.restored)} ${done.restored.length === 1 ? "is" : "are"} as before` : ""}${done.left.length ? `. ${some(done.left)} ${done.left.length === 1 ? "was" : "were"} changed since and ${done.left.length === 1 ? "stays" : "stay"}` : ""}`, async () => {
+  tell(`Went back${done.restored.length ? `, ${some(done.restored)} ${done.restored.length === 1 ? "is" : "are"} as before` : ""}${done.left.length ? `. ${some(done.left)} ${done.left.length === 1 ? "stays as it is" : "stay as they are"}` : ""}`, async () => {
     if (!(await act("return", { bot, session: id, old: done.id }))) return;
     if (S.route.id === id && free && S.text === done.text) { S.text = ""; S.files = []; }
     await loadHome();
@@ -843,15 +855,18 @@ export async function sendHeld(one) {
 
 export async function undo(path = "", turn = 0) {
   if (!path && !turn && S.sure !== "undo") { S.sure = "undo"; render(); return; }
-  const about = S.talk.changed.filter((file) => !turn || file.turns.includes(turn)), count = about.length;
-  if (count === 1) ({ path } = about[0]);
+  const all = S.talk.changed.filter((file) => !turn || file.turns.includes(turn)), locked = all.filter((file) => file.locked), about = all.filter((file) => !file.locked), count = about.length;
+  if (!count) return;
+  if (count === 1 && !locked.length) ({ path } = about[0]);
   S.sure = "";
   const done = await act("undo", { bot: S.route.bot, session: S.route.id, path, turn });
   if (!done) return;
+  done.left = done.left.filter((one) => !locked.some((file) => file.path === one));
+  const stay = path || !locked.length ? "" : `. ${locked.length === 1 ? "One file stays as it is" : `${locked.length} files stay as they are`}`;
   await loadTalk();
   loadChanges();
   if (done.left.length) complain(path ? "That file was changed since, so it stays as it is." : `${done.left.length === 1 ? "One file was" : `${done.left.length} files were`} changed since and stay as they are.`);
-  else tell(path ? `Put back ${path.replaceAll("\\", "/").split("/").pop()}` : about.some((file) => ["moved", "deleted"].includes(file.state)) ? "Everything is back" : `Put back ${count} files`);
+  else tell(path ? `Put back ${path.replaceAll("\\", "/").split("/").pop()}` : about.some((file) => ["moved", "deleted"].includes(file.state)) ? `Everything is back${stay}` : `Put back ${count === 1 ? about[0].path.replaceAll("\\", "/").split("/").pop() : `${count} files`}${stay}`);
 }
 
 export async function attach(list) {

@@ -1,0 +1,247 @@
+/// What a program says and wants to hear that speaks the Agent Client Protocol, one JSON object in a line. Such a program
+/// has a loop and tools of its own and stays itself: Bloody shows what it does, asks the person what it asks, and keeps
+/// a way back for the changes that are true. Nothing here is about one maker. What only one of them has is in a file of
+/// its own, such as antigravity.blood.
+namespace bloody
+
+/// Something that the program does by itself, as far as it said until now.
+struct Deed {
+    id: str = "",
+    /// The step that it looks like here, such as "run_command", or "agent_step" for one that Bloody has no name for.
+    name: str = "agent_step",
+    /// What it works on, and all of it for a question.
+    label: str = "", detail: str = "",
+    output: str = "",
+    /// "" as long as it runs, "done" or "failed".
+    state: str = "",
+    path: str = "",
+    edits: Vec<Edit> = [],
+    /// A tool that Bloody gave it. That one has a step of its own.
+    ours: bool = false,
+    at_ms: i64 = 0,
+    /// Whether it is on the screen already, and whether it is over there.
+    shown: bool = false, closed: bool = false,
+}
+
+/// One answer that a question of the program allows, with its own words.
+@derive(Eq)
+struct Offer { id: str, label: str, kind: str }
+
+/// How a step of such a program is called if nothing else fits.
+pub const AGENT_STEP: str = "agent_step"
+/// The name under which it finds the tools of Bloody.
+priv const ACP_OURS: str = "bloody"
+
+priv fn acp_line(id: str, method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${json_str(method)},\"params\":$params}" }
+
+/// Asks for something, and remembers what the answer will be about.
+priv fn acp_ask(mut s: Speech, about: str, method: str, params: str) -> str {
+    s.asked += 1
+    s.waits.insert("${s.asked}", about.clone())
+    acp_line("${s.asked}", method, params)
+}
+
+priv fn acp_hello(mut s: Speech) -> Vec<str> {
+    [acp_ask(mut s, "hello", "initialize", "{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"bloody\",\"title\":\"Bloody\",\"version\":\"1\"}}")]
+}
+
+/// Where it finds the tools of Bloody, see bridge.blood.
+priv fn acp_servers(s: Speech) -> str {
+    if s.bridge.is_empty() { return "[]" }
+    "[{\"name\":${json_str(ACP_OURS)},\"command\":${json_str(s.bridge[0])},\"args\":[${std.text.join([json_str(s.bridge[i]) for i in 1..s.bridge.len()], ",")}],\"env\":[]}]"
+}
+
+priv fn acp_new(mut s: Speech) -> str { let params = "{\"cwd\":${json_str(s.cwd)},\"mcpServers\":${acp_servers(s)}}"; acp_ask(mut s, "session", "session/new", params) }
+
+priv fn acp_blocks(blocks: Vec<Block>) -> str {
+    let all: Vec<str> = []
+    for block in blocks {
+        match block {
+            .Words(text) => all.push("{\"type\":\"text\",\"text\":${json_str(text)}}"),
+            .Picture { media_type, data } => all.push("{\"type\":\"image\",\"mimeType\":${json_str(media_type)},\"data\":${json_str(data)}}"),
+        }
+    }
+    "[${std.text.join(all, ",")}]"
+}
+
+priv fn acp_prompt(mut s: Speech, about: str, blocks: Vec<Block>) -> str {
+    s.open += 1
+    let params = "{\"sessionId\":${json_str(s.thread)},\"prompt\":${acp_blocks(blocks)}}"
+    acp_ask(mut s, about, "session/prompt", params)
+}
+
+priv fn acp_message(mut s: Speech, blocks: Vec<Block>) -> str {
+    let all: Vec<Block> = []
+    if !s.system.is_empty() { all.push(.Words(s.system.clone())); s.system = "" }
+    for block in with_before(mut s, blocks) { all.push(block.clone()) }
+    acp_prompt(mut s, "prompt", all)
+}
+
+/// A message while it works goes into the same turn.
+priv fn acp_aside(mut s: Speech, id: str, blocks: Vec<Block>) -> str { acp_prompt(mut s, "aside $id", blocks) }
+priv fn acp_stop(mut s: Speech) -> str { s.stopped = true; "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${json_str(s.thread)}}}" }
+
+/// The answer to one of its questions. Without an offer nothing was chosen, which counts as a no.
+priv fn acp_choice(ask: str, offer: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$ask,\"result\":{\"outcome\":${if offer.is_empty() { "{\"outcome\":\"cancelled\"}" } else { "{\"outcome\":\"selected\",\"optionId\":${json_str(offer)}}" }}}}"
+}
+
+priv fn acp_said(mut s: Speech, line: std.json.Value) -> Vec<Said> {
+    let method = text_of(line, "method")
+    let params = line.get("params") ?? .Null
+    let id = if line.get_view("id") is .Some(one) { one.encode() } else { "" }
+    if !method.is_empty() {
+        if id.is_empty() { return if method == "session/update" && text_of(params, "sessionId") == s.thread { acp_update(mut s, params.get("update") ?? .Null) } else { [] } }
+        if method != "session/request_permission" { return [.Answer("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Not supported\"}}")] }
+        if text_of(params, "sessionId") != s.thread || s.stopped { return [.Answer(acp_choice(id, ""))] }
+        let deed = acp_deed(mut s, params.get("toolCall") ?? .Null)
+        return [.Wants { ask: id, deed, offers: [Offer { id: text_of(one, "optionId"), label: one_line(plain(text_of(one, "name")), 60), kind: text_of(one, "kind") } for one in rows_of(params, "options")] }]
+    }
+    let about = s.waits.lookup(id.replace("\"", "")) ?? ""
+    let _ = s.waits.remove(id.replace("\"", ""))
+    let trouble = line.get("error") ?? .Null
+    acp_answers(mut s, about, line.get("result") ?? .Null, trouble)
+}
+
+/// What an error says, for a person.
+priv fn acp_trouble(s: Speech, trouble: std.json.Value) -> Said {
+    let words = one_line(plain(deep(trouble, "data.details").as_str() ?? text_of(trouble, "message")), 240)
+    let low = std.text.ascii_lower_str(words)
+    if (trouble.get("code") ?? .Null).as_i64() == .Some(-32000) || low.contains("authentication required") { return .Wrong { kind: if s.told { "again" } else { "sign-in" }, why: "Nobody is signed in to ${s.maker.runs}. Sign in under Settings, Models." } }
+    if ["quota", "usage limit", "resource_exhausted", "resource exhausted", "rate limit"].any({ word => low.contains(word) }) { return .Wrong { kind: "limit", why: "Usage limit reached." } }
+    .Wrong { kind: "failed", why: if words.is_empty() { "${s.maker.runs} ended without an answer." } else { "${s.maker.runs} says: $words" } }
+}
+
+/// Its answers to us. One leads to the next, until it is set up as the bot is.
+priv fn acp_answers(mut s: Speech, about: str, result: std.json.Value, trouble: std.json.Value) -> Vec<Said> {
+    if about.starts_with("aside ") { s.open -= 1; return if s.quiet && s.open == 0 { [.Done { kind: "", why: "", back_ms: 0 }] } else { [] } }
+    match about {
+        "hello" => {
+            if !trouble.is_null() { return [acp_trouble(s, trouble)] }
+            if (result.get("protocolVersion") ?? .Null).as_u64() != .Some(1) { return [.Wrong { kind: "failed", why: "${s.maker.runs} speaks another version than Bloody. Update both, then try again." }] }
+            if s.thread.is_empty() || deep(result, "agentCapabilities.sessionCapabilities.resume").is_null() { s.thread = ""; return [.Answer(acp_new(mut s))] }
+            let params = "{\"sessionId\":${json_str(s.thread)},\"cwd\":${json_str(s.cwd)},\"mcpServers\":${acp_servers(s)}}"
+            [.Answer(acp_ask(mut s, "again", "session/resume", params))]
+        },
+        "again" => {
+            // It does not know that session any more, so it hears what was said there.
+            if !trouble.is_null() { s.thread = ""; return [.Answer(acp_new(mut s))] }
+            s.before = []
+            s.system = ""
+            acp_begins(mut s, result, true)
+        },
+        "session" => {
+            if !trouble.is_null() { return [acp_trouble(s, trouble)] }
+            s.thread = text_of(result, "sessionId")
+            if s.thread.is_empty() { return [.Wrong { kind: "failed", why: "${s.maker.runs} did not begin a session." }] }
+            acp_begins(mut s, result, false)
+        },
+        "model" => if trouble.is_null() { acp_mode(mut s) } else { [.Wrong { kind: "failed", why: "${s.maker.runs} does not offer this model any more. Pick another one on the page of the bot." }] },
+        "mode" => if trouble.is_null() { [.Ready] } else { [.Wrong { kind: "failed", why: "${s.maker.runs} does not offer this mode right now. Pick another one on the page of the bot." }] },
+        "prompt" => {
+            s.open -= 1
+            if s.stopped { return [.Done { kind: "", why: "", back_ms: 0 }] }
+            if !trouble.is_null() { return match acp_trouble(s, trouble) { .Wrong { kind, why } => [.Done { kind, why, back_ms: 0 }], other => [other] } }
+            let why = match text_of(result, "stopReason") {
+                "end_turn" | "" => "",
+                "refusal" => "${s.maker.runs} did not want to do this.",
+                "cancelled" => "${s.maker.runs} stopped by itself.",
+                "max_tokens" | "max_turn_requests" => "${s.maker.runs} used all that it may use for one message. Tell it to go on.",
+                other => "${s.maker.runs} ended early: ${one_line(plain(other), 60)}.",
+            }
+            // What the person said in between may still get its answer.
+            if why.is_empty() && s.open > 0 { s.quiet = true; return [] }
+            [.Done { kind: if why.is_empty() { "" } else { "failed" }, why, back_ms: 0 }]
+        },
+        _ => [],
+    }
+}
+
+/// The session is there. Before anything goes there, it has to say that the plan pays for it.
+priv fn acp_begins(mut s: Speech, result: std.json.Value, goes_on: bool) -> Vec<Said> {
+    if !s.as_it_is { let wrong = payer_problem(s.maker, result, goes_on); if !wrong.is_empty() { return [.Wrong { kind: "payer", why: wrong }] } }
+    s.modes = [Offer { id: text_of(one, "id"), label: text_of(one, "name"), kind: "" } for one in rows_of(result.get("modes") ?? .Null, "availableModes")]
+    s.mode_now = deep(result, "modes.currentModeId").as_str() ?? ""
+    let now = deep(result, "models.currentModelId").as_str() ?? ""
+    if s.model.is_empty() || s.model == OWN_MODEL || s.model == now { return acp_mode(mut s) }
+    let params = "{\"sessionId\":${json_str(s.thread)},\"modelId\":${json_str(s.model)}}"
+    [.Answer(acp_ask(mut s, "model", "session/set_model", params))]
+}
+
+priv fn acp_mode(mut s: Speech) -> Vec<Said> {
+    let want = if s.mode.is_empty() { "default" } else { s.mode.clone() }
+    if want == s.mode_now || s.modes.is_empty() && s.mode.is_empty() { return [.Ready] }
+    let params = "{\"sessionId\":${json_str(s.thread)},\"modeId\":${json_str(want)}}"
+    [.Answer(acp_ask(mut s, "mode", "session/set_mode", params))]
+}
+
+/// What it does while it works.
+priv fn acp_update(mut s: Speech, update: std.json.Value) -> Vec<Said> {
+    match text_of(update, "sessionUpdate") {
+        "agent_message_chunk" => { s.told = true; let text = deep(update, "content.text").as_str() ?? ""; if text.is_empty() { [] } else { [.Text(text)] } },
+        "tool_call" | "tool_call_update" => { s.told = true; [.Does { deed: acp_deed(mut s, update) }] },
+        "usage_update" => {
+            let (input, output) = turn_tokens(update)
+            let more_in = if input > s.counted_in { input - s.counted_in } else { 0 }
+            let more_out = if output > s.counted_out { output - s.counted_out } else { 0 }
+            if more_in + more_out == 0 { return [] }
+            s.counted_in += more_in
+            s.counted_out += more_out
+            [.Asks, .Used { input: more_in, output: more_out }]
+        },
+        _ => [],
+    }
+}
+
+/// The first of these texts that is there.
+priv fn first_text(value: std.json.Value, keys: Vec<str>) -> str {
+    for key in keys { let text = text_of(value, key); if !text.trim().is_empty() { return text } }
+    ""
+}
+
+/// Puts what a line says about one of its steps to what it said before.
+priv fn acp_deed(mut s: Speech, line: std.json.Value) -> Deed {
+    let id = text_of(line, "toolCallId")
+    let deed = s.deeds.lookup(id) ?? Deed { id: id.clone() }
+    let input = line.get("rawInput") ?? (line.get("args") ?? .Null)
+    let title = one_line(plain(text_of(line, "title")), 200)
+    match text_of(line, "kind") {
+        "execute" => deed.name = "run_command",
+        "read" => deed.name = "read_file",
+        "edit" => deed.name = "edit_file",
+        "search" => deed.name = "search_files",
+        "fetch" => deed.name = "read_pages",
+        "" => {},
+        _ => deed.name = AGENT_STEP,
+    }
+    // A call to a tool of a connected program has no kind of its own there.
+    let (server, tool) = server_call(line, input)
+    if !tool.is_empty() { deed.name = AGENT_STEP; deed.ours = server == ACP_OURS; title = "$tool${if server.is_empty() { "" } else { " of $server" }}"; deed.detail = shown_input(input.get("Arguments") ?? input.clone()) }
+    let place = first_text((line.get("locations") ?? .Null).at(0) ?? .Null, ["path"])
+    if place.is_empty() { place = first_text(input, ["path", "Path", "file_path", "AbsolutePath", "TargetFile"]) }
+    for one in rows_of(line, "content") {
+        match text_of(one, "type") {
+            "diff" => {
+                let edit = Edit { path: text_of(one, "path"), old: (one.get("oldText") ?? .Null).as_str(), new: text_of(one, "newText") }
+                if place.is_empty() { place = edit.path.clone() }
+                deed.edits = [other.clone() for other in deed.edits if other.path != edit.path]
+                deed.edits.push(edit)
+            },
+            "content" => { let text = deep(one, "content.text").as_str() ?? ""; if !text.is_empty() { deed.output = clip(plain(text), OUTPUT_SHOWN) } },
+            _ => {},
+        }
+    }
+    if !place.is_empty() { deed.path = plain_path(place) }
+    match deed.name {
+        "run_command" => { let command = plain(first_text(input, ["CommandLine", "command", "cmd"])); if !command.is_empty() { deed.label = one_line(command, 160); deed.detail = command } else if deed.label.is_empty() { deed.label = title.clone(); deed.detail = title.clone() } },
+        "read_file" | "edit_file" => if !deed.path.is_empty() { deed.label = short_path(s.cwd, deed.path); deed.detail = deed.path.clone() } else if !title.is_empty() { deed.label = title.clone() },
+        "search_files" | "read_pages" => { let words = one_line(plain(first_text(input, ["query", "Query", "pattern", "Pattern", "Url", "url"])), 160); if !words.is_empty() { deed.label = words } else if deed.label.is_empty() { deed.label = title.clone() } },
+        _ => if !title.is_empty() { deed.label = title.clone() },
+    }
+    match text_of(line, "status") { "completed" => deed.state = "done", "failed" => deed.state = "failed", _ => {} }
+    if !id.is_empty() { s.deeds.insert(id, deed.clone()) }
+    deed
+}
+
+/// The names and values that a tool gets, one in each line.
+priv fn shown_input(input: std.json.Value) -> str { let text = input.encode(); if text == "{}" || text == "null" { "" } else { clip(plain(std.json.format_pretty(text) ?? text), 4000) } }

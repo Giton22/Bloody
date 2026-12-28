@@ -1,0 +1,93 @@
+namespace bloody
+
+priv fn lay(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?; std.sys.write_text(path, text)? }
+priv fn said_edit(path: str, old: Option<str>, new: str) -> Edit { Edit { path: path.clone(), old: old.clone(), new: new.clone() } }
+
+test "a change counts only if the old text was there and the new one is there" {
+    provide { std.sys.MemFs } {
+        lay("/w/a.txt", "one\n")?
+        lay("/w/crlf.txt", "one\r\n")?
+        lay("/w/empty.txt", "")?
+        let ledger = open_ledger("/w")
+        lay("/w/a.txt", "two\n")?
+        let done = ledger.check(said_edit("/w/a.txt", .Some("one\n"), "two\n")) ?? (fail std.NotFound {})
+        assert done.before == .Some("one\n") && done.after == "two\n"
+        // The next one begins where this one ended.
+        lay("/w/a.txt", "three\n")?
+        assert ledger.check(said_edit("/w/a.txt", .Some("two\n"), "three\n")) is .Some(_)
+        // The ends of lines are the ones on the disk.
+        lay("/w/crlf.txt", "two\r\n")?
+        assert (ledger.check(said_edit("/w/crlf.txt", .Some("one\n"), "two\n")) ?? (fail std.NotFound {})).before == .Some("one\r\n")
+        // An empty file was there, and a new one was not.
+        lay("/w/empty.txt", "x")?
+        lay("/w/new.txt", "x")?
+        assert (ledger.check(said_edit("/w/empty.txt", .Some(""), "x")) ?? (fail std.NotFound {})).before == .Some("")
+        assert (ledger.check(said_edit("/w/new.txt", .None, "x")) ?? (fail std.NotFound {})).before is .None
+        assert ledger.loose().is_empty()
+    }
+}
+
+test "what a program says wrong or does not say has no way back" {
+    provide { std.sys.MemFs } {
+        for name in ["old", "now", "chain", "quiet", "gone", "same"] { lay("/w/$name.txt", "one\n")? }
+        lay("/w/.git/head", "one")?
+        lay("/out.txt", "one\n")?
+        let ledger = open_ledger("/w")
+        for name in ["old", "now", "chain", "quiet"] { lay("/w/$name.txt", "two\n")? }
+        std.sys.Fs.remove("/w/gone.txt")?
+        lay("/w/more/new.txt", "new")?
+        lay("/w/.git/head", "two")?
+        lay("/out.txt", "two\n")?
+        assert ledger.check(said_edit("/w/old.txt", .Some("something else\n"), "two\n")) is .None
+        assert ledger.check(said_edit("/w/now.txt", .Some("one\n"), "not this\n")) is .None
+        assert ledger.check(said_edit("/w/chain.txt", .None, "two\n")) is .None
+        // Once it broke, nothing after it counts.
+        lay("/w/chain.txt", "three\n")?
+        assert ledger.check(said_edit("/w/chain.txt", .Some("two\n"), "three\n")) is .None
+        for path in ["/out.txt", "/w/../out.txt", "/w/.git/head"] { assert ledger.check(said_edit(path, .Some("one\n"), "two\n")) is .None }
+        let left = ["$state $path" for (path, state) in ledger.loose()]
+        left.sort()
+        assert left == ["changed /w/chain.txt", "changed /w/now.txt", "changed /w/old.txt", "changed /w/quiet.txt", "gone /w/gone.txt", "new /w/more/new.txt"]
+    }
+}
+
+test "a file that changed again after its last true change is loose" {
+    provide { std.sys.MemFs } {
+        lay("/w/a.txt", "one\n")?
+        let ledger = open_ledger("/w")
+        lay("/w/a.txt", "two\n")?
+        assert ledger.check(said_edit("/w/a.txt", .Some("one\n"), "two\n")) is .Some(_)
+        lay("/w/a.txt", "by a command\n")?
+        assert ledger.loose().len() == 1
+    }
+}
+
+test "undo of such changes takes back only what is sure, and never brings back what a person deleted" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        for name in ["a", "b", "c", "d"] { lay("/w/$name.txt", "two")? }
+        note_change(home, "s", 1, "/w/a.txt", .Some("one"), "two", "", "", "google")?
+        note_change(home, "s", 1, "/w/b.txt", .Some("one"), "two", "", "", "google")?
+        note_change(home, "s", 1, "/w/c.txt", .Some("one"), "two", "", "", "google")?
+        note_loose(home, "s", 1, "/w/c.txt", "changed", "google")?
+        note_loose(home, "s", 1, "/w/d.txt", "changed", "google")?
+        // The tools of Bloody did this one at the same time.
+        lay("/w/e.txt", "two")?
+        note_change(home, "s", 1, "/w/e.txt", .Some("one"), "two")?
+        note_loose(home, "s", 1, "/w/e.txt", "changed", "google")?
+        std.sys.Fs.remove("/w/b.txt")?
+        let rows = list_changes(home, "s", "/w")?
+        assert ["${row.label} ${row.state} ${row.locked}" for row in rows] == ["a.txt changed false", "b.txt gone false", "c.txt changed true", "d.txt changed true", "e.txt changed false"]
+        assert rows[3].about == LOOSE && rows[3].diff.lines.is_empty() && !rows[2].diff.lines.is_empty()
+        let stayed = undo_changes(home, "s", "")?
+        stayed.sort()
+        assert stayed == ["/w/b.txt", "/w/c.txt", "/w/d.txt"]
+        assert std.sys.Fs.read_text("/w/a.txt")? == "one" && std.sys.Fs.read_text("/w/e.txt")? == "one"
+        assert !std.sys.Fs.exists("/w/b.txt")? && std.sys.Fs.read_text("/w/c.txt")? == "two"
+    }
+}
+
+test "paths of other programs" {
+    if std.os.target() is .Windows { assert plain_path("/C:/a/b.txt") == "C:/a/b.txt" && plain_path("file:///C:/a%20b.txt") == "C:/a b.txt" && plain_path("C:\\a\\b") == "C:/a/b" }
+    assert plain_path("/a/../b") == "/b"
+}

@@ -1,0 +1,335 @@
+/// Bots that are a whole program of a maker, such as Antigravity. Such a program keeps its loop, its tools and its settings,
+/// and works in one folder that the person chose. Bloody gives it a place in the window, puts its questions to the person and
+/// looks after a way back for what it changes.
+namespace bloody
+
+/// The program that a bot is, or `.None` for a bot that Bloody runs.
+pub fn Bot.itself(bot: Bot) -> Option<Maker> {
+    for one in makers() { if one.itself && one.provider == bot.provider { return .Some(one.clone()) } }
+    .None
+}
+
+/// Whether a service is such a program, so that nothing else asks its models.
+pub fn Service.itself(service: Service) -> bool { if service.maker() is .Some(maker) { maker.itself } else { false } }
+
+/// The bot that is this program. If there is none yet, it is made and the plan is switched on.
+pub fn agent_bot(home: Home, id: str, now_ms: i64) -> Bot needs { std.sys.Fs } fails { BotError, ConfigError, std.sys.IoError } {
+    let .Some(maker) = find_maker(id) else { fail BotError.Bad("There is no such plan.") }
+    if !maker.itself { fail BotError.Bad("${maker.runs} is no bot of its own.") }
+    let all = list_bots(home)
+    if !Config.load(home)?.plans.contains(id) { let _ = use_plan(home, id, true)? }
+    for bot in all { if bot.provider == maker.provider { return bot.clone() } }
+    let name = maker.runs.clone()
+    for n in 2..100 { if name_problem(all, "", name).is_empty() { break }; name = "${maker.runs} $n" }
+    make_bot(home, Bot { name, shape: "tile", job: "Works in one folder", provider: maker.provider.clone(), model: OWN_MODEL }, "", now_ms)?
+}
+
+/// Whether a bot is such a program and works by itself or in a folder that it must not have. Says why, or "".
+fn agent_send_problem(home: Home, turn: Turn) -> str needs { std.sys.Fs } {
+    let bot = load_bot(home.of(turn.bot)) ?? Bot {}
+    let .Some(maker) = bot.itself() else { return "" }
+    if turn.by_itself { return "${maker.runs} only works when you ask it yourself." }
+    let wrong = agent_folder_problem(home, turn.workspace, maker.runs)
+    if wrong.is_empty() { "" } else { "$wrong." }
+}
+
+/// The folder where such a bot begins: its own, or the one of its newest session. "" as long as nobody chose one.
+pub fn agent_folder(bot: Bot, sessions: Vec<SessionInfo>) -> str { if !bot.folder.is_empty() || sessions.is_empty() { bot.folder.clone() } else { sessions[0].folder.clone() } }
+
+/// Why one bot must not become such a program or stop being one, or "".
+fn agent_switch_problem(now: Bot, next: Bot) -> str {
+    let (was, will) = (now.itself(), next.itself())
+    if was is .Some(maker) && (if will is .Some(other) { other.id != maker.id } else { true }) { return "${now.name} is ${maker.runs} and stays it. Make another bot for other models." }
+    if will is .Some(maker) && was is .None { return "${maker.runs} is a bot of its own. Begin a chat with it under Settings, Models." }
+    if !next.agent_mode.is_empty() && !agent_modes().any({ mode => mode.id == next.agent_mode }) { return "There is no such mode." }
+    ""
+}
+
+// ---------- As a helper
+
+/// Asks whether another bot may let such a program work in its folder. The person says so once in a turn, or for good by
+/// giving the program this folder itself. Returns why it does not work, or "".
+priv fn lend_folder(desk: Desk, bot: Bot, maker: Maker, task: str, branch: str) -> str needs { std.sys.Fs, Front } {
+    if desk.alone { return "${maker.runs} only works when the person asks for it, and they are not here." }
+    if !desk.trial.is_empty() { return "${maker.runs} works in the real folder, so it does not help in a trial." }
+    let wrong = agent_folder_problem(desk.base, desk.workspace, maker.runs)
+    if !wrong.is_empty() { return "$wrong." }
+    if !bot.folder.is_empty() && fold_path(real_path(bot.folder)) == fold_path(real_path(desk.workspace)) { return "" }
+    let mark = "folder ${maker.id}"
+    if Front.may_pay(mark) { return "" }
+    let said = Front.approve(Question {
+        tool: HELP, kind: "other", title: "Let ${bot.name} work in this folder?", because: "${if bot.agent_mode == "plan" { "It only plans here" } else { "It changes files here without asking" }}, with your ${maker.name} plan"
+        detail: "${desk.workspace}
+
+${one_line(plain(task), 600)}", yes: "Allow for this task", branch: branch.clone(), step: branch.clone()
+    })
+    if !said.allow { return no_words(said.instead) }
+    Front.let_pay(mark)
+    ""
+}
+
+/// What the person should know once about such a bot.
+pub const AGENT_NOTE: str = "Uses its own tools and Antigravity settings. Undo covers verified edits only"
+
+/// How such a program can work.
+@derive(std.Json, Eq)
+pub struct AgentMode { pub id: str, pub name: str, pub note: str }
+
+pub fn agent_modes() -> Vec<AgentMode> {
+    [
+        AgentMode { id: "default", name: "Asks before commands", note: "Changes files in its folder without asking" }
+        AgentMode { id: "accept-edits", name: "Accepts all edits", note: "Changes files in its folder without asking, and asks before most commands" }
+        AgentMode { id: "auto", name: "Decides by itself", note: "Changes files and runs safe commands without asking. Not every computer has this" }
+        AgentMode { id: "plan", name: "Only plans", note: "Reads and writes a plan, and changes nothing" }
+    ]
+}
+
+pub fn agent_mode_name(id: str) -> str { for one in agent_modes() { if one.id == id { return one.name.clone() } }; agent_modes()[0].name.clone() }
+
+/// Why such a program must not work in this folder, or "". It changes files there without asking, and nothing of Bloody may
+/// be among them.
+pub fn agent_folder_problem(home: Home, folder: str, runs: str) -> str needs { std.sys.Fs } {
+    if folder.trim().is_empty() { return "Choose the folder that $runs works in" }
+    let there = std.sys.Fs.stat(folder) catch { std.sys.IoError { .. } => return "This folder is not there any more. Choose another one" }
+    if there.kind != .Dir { return "This is no folder. Choose another one" }
+    let (real, own) = (real_path(folder), real_path(home.root))
+    if inside(own, real) || inside(real, own) { return "Bloody keeps its own things there, and $runs changes files without asking. Choose another folder" }
+    ""
+}
+
+/// A model of such a program, or how hard it can think.
+@derive(std.Json, Eq)
+pub struct AgentChoice { pub id: str, pub name: str, pub on: bool = false }
+
+/// What a window shows of such a bot.
+@derive(std.Json, Eq)
+pub struct AgentView {
+    pub runs: str,
+    pub note: str,
+    /// Where it begins, or "" as long as nobody chose a folder.
+    pub folder: str,
+    /// Why it cannot work there, or "".
+    pub problem: str,
+    pub mode: AgentMode,
+    pub modes: Vec<AgentMode>,
+    pub model: str,
+    pub models: Vec<AgentChoice>,
+    pub efforts: Vec<AgentChoice>,
+    pub usage: Vec<UsageBar> = []
+}
+
+pub fn agent_view(home: Home, bot: Bot, sessions: Vec<SessionInfo>, models: Vec<ModelInfo>, bars: Vec<UsageBar> = []) -> Option<AgentView> needs { std.sys.Fs } {
+    let .Some(maker) = bot.itself() else { return .None }
+    let folder = agent_folder(bot, sessions)
+    let modes = agent_modes()
+    let mode = modes[0].clone()
+    for one in modes { if one.id == bot.agent_mode { mode = one.clone() } }
+    let own = bot.model == OWN_MODEL || bot.model.is_empty()
+    let (base, effort) = split_effort(bot.model)
+    let list: Vec<AgentChoice> = [AgentChoice { id: OWN_MODEL.clone(), name: agent_model_name([], OWN_MODEL), on: own }]
+    for one in agent_models(models, bot.model) { list.push(AgentChoice { id: one.id.clone(), name: one.name.clone(), on: !own && split_effort(one.id).0 == base }) }
+    let efforts: Vec<AgentChoice> = if own { [] } else { [AgentChoice { id: "$base-$one", name: effort_title(one), on: one == effort } for one in agent_efforts(models, bot.model)] }
+    .Some(AgentView {
+        runs: maker.runs.clone(), note: AGENT_NOTE.clone(), problem: agent_folder_problem(home, folder, maker.runs), folder: folder.replace("\\", "/"), mode, modes, model: agent_model_words(models, bot.model), models: list, efforts, usage: agent_bars(bars, bot.model)
+    })
+}
+
+/// Such a bot goes to work in this folder. The first one that a person chooses becomes its own. Returns why it cannot, or "".
+pub fn agent_goes_to(home: Home, bot: Bot, folder: str) -> str needs { std.sys.Fs } {
+    let .Some(maker) = bot.itself() else { return "" }
+    let wrong = agent_folder_problem(home, folder, maker.runs)
+    if wrong.is_empty() && bot.folder.is_empty() { save_bot(home, Bot { folder: folder.clone(), ..bot.clone() }) catch { _ => return "Could not remember this folder" } }
+    wrong
+}
+
+// ---------- Conversations that go on
+
+/// The conversation that a session has in such a program. It goes on there as long as the session is the same.
+@derive(std.Json, Eq)
+priv struct KeptThread { key: str, maker: str = "", folder: str = "", said: str = "", thread: str = "" }
+
+priv const MOST_THREADS: u64 = 200
+priv fn kept_path(home: Home) -> str { "${talks_dir(home)}/threads.json" }
+priv fn load_kept(home: Home) -> Vec<KeptThread> needs { std.sys.Fs } { std.json.decode<Vec<KeptThread>>(read_or_empty(kept_path(home)) ?? "") ?? [] }
+
+priv fn kept_thread(home: Home, key: str, maker: str, folder: str, said: str) -> str needs { std.sys.Fs } {
+    for one in load_kept(home) { if one.key == key && one.maker == maker && fold_path(one.folder) == fold_path(folder) && one.said == said { return one.thread.clone() } }
+    ""
+}
+
+/// Remembers it for the next message, also after Bloody was closed.
+fn keep_thread(home: Home, key: str, maker: str, folder: str, said: str, thread: str) needs { std.sys.Fs } {
+    let all = [one.clone() for one in load_kept(home) if one.key != key]
+    if all.len() >= MOST_THREADS { all = all.slice(all.len() - MOST_THREADS + 1, all.len()) }
+    if !thread.is_empty() { all.push(KeptThread { key: key.clone(), maker: maker.clone(), folder: folder.clone(), said: said.clone(), thread: thread.clone() }) }
+    let _ = try std.sys.Fs.make_dir_all(talks_dir(home))
+    let _ = try std.sys.Fs.write_atomic(kept_path(home), std.json.encode(all))
+}
+
+// ---------- The turn
+
+/// How a turn went, so that what it changed is written down in any case.
+priv enum WentHow { Well { messages: Vec<genai.Message> }, Halted { error: genai.Error }, Failed { failure: CallFailed } }
+
+/// A path as the programs of this computer write it.
+priv fn native(path: str) -> str { if std.os.target() is .Windows { path.replace("/", "\\") } else { path.clone() } }
+
+/// Runs one turn with a program that stays itself.
+priv fn itself_through(desk: Desk, ask: Asking, move id: str, fresh: bool) -> Talked needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Front, Others, genai.Tools } fails { genai.Error, CallFailed, std.sys.IoError } {
+    let maker = ask.maker.clone()
+    let speech = try {
+        let wrong = agent_folder_problem(desk.base, desk.workspace, maker.runs)
+        if !wrong.is_empty() { fail CallFailed { why: "$wrong." } }
+        // Somebody may have signed in there in another way since.
+        if fresh && !ask.as_it_is {
+            match look_at_maker(desk.base, maker, false).state {
+                "ready" => {},
+                "missing" => fail CallFailed { why: "${maker.runs} is not on this computer any more." },
+                "out" => fail CallFailed { why: "Nobody is signed in to ${maker.runs}. Sign in under Settings, Models.", kind: "sign-in" },
+                "other" => fail CallFailed { why: "${maker.runs} is signed in, but not with a plan, so nothing was sent.", kind: "payer" },
+                _ => fail CallFailed { why: "${maker.runs} does not say how it is signed in, so nothing was sent.", kind: "payer" },
+            }
+        }
+        let folder = real_path(desk.workspace)
+        let thread = if !fresh { Others.talk_memo(id).thread } else if desk.branch.is_empty() { kept_thread(desk.base, "${desk.session}/", maker.id, folder, ask.said) } else { "" }
+        Speech {
+            maker: maker.clone(), model: ask.model.clone(), system: if fresh { ask.system.clone() } else { "" }, as_it_is: ask.as_it_is, mode: ask.mode.clone(), cwd: native(folder)
+            before: if fresh { said_before(ask.history) } else { [] }, thread, ledger: open_ledger(folder)
+        }
+    } catch { CallFailed { why, kind, back_ms } => { Others.talk_end(id); fail CallFailed { why, kind, back_ms } } }
+    let went = try_turn(desk, ask, mut speech, fresh, id)
+    if !(went is .Well { .. }) {
+        // Nothing of it may still write while Bloody looks at what it left.
+        Others.talk_end(id)
+        for _ in 0..200 { if !Others.talk_over(id).is_empty() { break }; std.sys.Clock.sleep(std.time.millis(40)) }
+    }
+    // After a stop or an error it still knows what was said, so the next message goes on there.
+    if desk.branch.is_empty() && !speech.thread.is_empty() && !(went is .Well { .. }) && speech.told { keep_thread(desk.base, "${desk.session}/", maker.id, real_path(desk.workspace), said_mark(load_entries(desk.base, desk.session)?), speech.thread) }
+    for (path, state) in speech.ledger.loose() { note_loose(desk.base, desk.session, desk.turn, path, state, maker.id)? }
+    match went {
+        .Well(messages) => Talked { messages: messages.clone(), id, thread: speech.thread },
+        .Halted(error) => fail error.clone(),
+        .Failed(failure) => {
+            let CallFailed { why, kind, back_ms } = failure.clone()
+            if kind == "limit" {
+                let bars = agent_room(desk.base, maker, ask.as_it_is)
+                if !bars.is_empty() { Others.plan_used(ask.choice, bars); back_ms = agent_back(bars, ask.model) }
+            }
+            fail CallFailed { why, kind, back_ms }
+        },
+    }
+}
+
+priv fn try_turn(desk: Desk, ask: Asking, mut speech: Speech, fresh: bool, id: str) -> WentHow needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, Others, genai.Tools } {
+    provide { Lines.Talk(id.clone()) } { hear_out(desk, ask, mut speech, fresh, id) }
+}
+
+priv fn hear_out(desk: Desk, ask: Asking, mut speech: Speech, fresh: bool, id: str) -> WentHow needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, Others, Lines, genai.Tools } {
+    let messages = have_turn(desk, ask, mut speech, fresh, id) catch {
+        CallFailed { why, kind, back_ms } => return .Failed(CallFailed { why: why.clone(), kind: kind.clone(), back_ms }),
+        e => return .Halted(e),
+    }
+    .Well(messages)
+}
+
+/// Shows something that the program does by itself, and writes it down once it is over.
+priv fn show_deed(desk: Desk, mut s: Speech, mut far: Sofar, deed: Deed) needs { std.sys.Fs, std.sys.Clock, Front } {
+    if deed.ours || deed.closed || deed.id.is_empty() { return }
+    let now = std.sys.Clock.wall().ns / 1000000
+    let one = deed.clone()
+    if !one.shown {
+        one.shown = true
+        one.at_ms = now
+        if !far.due.is_empty() { far.put_text(); far.put_due() }
+    }
+    let step = Step { id: deed_id(desk, one), name: one.name.clone(), label: one.label.clone(), at_ms: one.at_ms, path: if one.name == "edit_file" { one.path.clone() } else { "" } }
+    if !one.state.is_empty() {
+        one.closed = true
+        step.over = true
+        step.failed = one.state == "failed"
+        step.ms = std.num.max(now - one.at_ms, 0).to_u64()
+        step.output = if one.name == "edit_file" && !step.failed { "" } else if one.output.is_empty() && step.failed { "It did not work" } else { one.output.clone() }
+        for edit in one.edits {
+            if step.failed { break }
+            let .Some(real) = s.ledger.check(edit) else { continue }
+            let _ = try note_change(desk.base, desk.session, desk.turn, real.path, real.before, real.after, "", "", s.maker.id)
+            let diff = compare_file(real.path, real.before ?? "", real.after)
+            step.added += diff.added
+            step.removed += diff.removed
+        }
+        let call = genai.ToolCall { id: step.id.clone(), name: step.name.clone(), arguments: deed_input(one) }
+        far.put_text([call.clone()])
+        far.messages.push(genai.Message { role: .User, text: "", results: [genai.ToolResult { id: call.id.clone(), name: call.name.clone(), json: deed_json(step) }] })
+    }
+    Front.on_step(desk.branch, step)
+    s.deeds.insert(one.id.clone(), one)
+}
+
+/// Its own IDs are only unlike each other within one conversation there.
+priv fn deed_id(desk: Desk, deed: Deed) -> str { "${desk.turn}${if desk.branch.is_empty() { "" } else { "-${desk.branch}" }}-${deed.id}" }
+
+/// A step of its own in the words of the ones that Bloody knows, so that a session reads the same later.
+priv fn deed_input(deed: Deed) -> str {
+    let out = std.json.object()
+    match deed.name {
+        "run_command" => out.push("command", text_value(deed.detail)),
+        "read_file" | "edit_file" => out.push("path", text_value(if deed.path.is_empty() { deed.label } else { deed.path })),
+        "search_files" => out.push("text", text_value(deed.label)),
+        _ => out.push("title", text_value(deed.label)),
+    }
+    out.finish().encode()
+}
+
+priv fn deed_json(step: Step) -> str {
+    let out = std.json.object()
+    if step.failed { out.push("error", text_value(step.output)) }
+    else if step.name == "edit_file" { out.push("ok", .Bool(true)); out.push("lines_added", count_value(step.added)); out.push("lines_removed", count_value(step.removed)) }
+    else { return json_str(step.output) }
+    out.finish().encode()
+}
+
+/// Puts a question of the program to the person, with the answers that it offers and no other ones. Returns the answer that
+/// it takes, or "" for none, and what the person wants instead.
+priv fn put_question(desk: Desk, s: Speech, deed: Deed, offers: Vec<Offer>) -> (str, str) needs { std.sys.Fs, Front } {
+    let (yes, no) = (offer_like(offers, "allow"), offer_like(offers, "reject"))
+    let .Some(allow) = yes else { return (if no is .Some(one) { one.id.clone() } else { "" }, "") }
+    // Bloody asks by itself before its own tools do something.
+    if deed.ours { return (allow.id.clone(), "") }
+    let refuse = if no is .Some(one) { one.id.clone() } else { "" }
+    let question = Question {
+        tool: deed.name.clone(), title: "", detail: if deed.detail.is_empty() { deed.label.clone() } else { deed.detail.clone() }, because: "${s.maker.runs} asks before this", strict: true
+        yes: allow.label.clone(), no: if no is .Some(one) { one.label.clone() } else { "" }, path: deed.path.clone()
+        ways: [Way { label: one.label.clone(), choice: "offer-${one.id}" } for one in offers if one.kind.starts_with("allow") && one.id != allow.id]
+    }
+    match deed.name {
+        "run_command" => { question.kind = "run"; question.title = "Run this command?" },
+        "edit_file" => {
+            question.kind = if inside(desk.workspace, deed.path) { "change" } else { "outside" }
+            question.title = if deed.path.is_empty() { "Change files?" } else { "Change ${name_of(deed.path)}?" }
+            if !deed.path.is_empty() { question.detail = short_path(desk.workspace, deed.path) }
+            if deed.edits.len() == 1 { question.diff = compare_file(deed.path, deed.edits[0].old ?? "", deed.edits[0].new) }
+        },
+        "read_file" => { question.kind = if inside(desk.workspace, deed.path) { "other" } else { "outside" }; question.title = "Let ${s.maker.runs} read this?" },
+        _ => question.title = "Let ${s.maker.runs} do this?",
+    }
+    let said = ask_first(Desk { step: deed_id(desk, deed), ..desk.clone() }, question) catch { Refused { .. } => return (refuse, "") }
+    if !said.allow { return (refuse, said.instead.trim()) }
+    for one in offers { if said.way == "offer-${one.id}" { return (one.id.clone(), "") } }
+    (allow.id.clone(), "")
+}
+
+/// The answer that means this once, or any other one of the same kind.
+priv fn offer_like(offers: Vec<Offer>, kind: str) -> Option<Offer> {
+    for one in offers { if one.kind == "${kind}_once" { return .Some(one.clone()) } }
+    for one in offers { if one.kind.starts_with(kind) { return .Some(one.clone()) } }
+    .None
+}
+
+/// Its answer is whole. What it left open does not run on for the person.
+priv fn end_turn(desk: Desk, mut s: Speech, mut far: Sofar) -> Vec<genai.Message> needs { std.sys.Fs, std.sys.Clock, Front } {
+    let ids = [id.clone() for id in s.deeds.keys_view()]
+    for id in ids { if s.deeds.lookup(id) is .Some(deed) { if deed.shown && !deed.closed { deed.state = "done"; show_deed(desk, mut s, mut far, deed) } } }
+    far.put_due()
+    far.put_text()
+    far.messages.clone()
+}

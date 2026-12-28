@@ -1,6 +1,6 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
 import { ago, agoWords, area, bleeding, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
-import { goOnLater, signIn, toBook, go, settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
+import { agentOf, askAgentFolder, goOnLater, signIn, toBook, go, settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu } from "/menus.js";
 import { askFirst, firsts, wantsFirst } from "/firsts.js";
@@ -77,6 +77,9 @@ function composer(tall) {
   const redo = S.redo && h("div.redo", { key: "redo" }, icon("pen", 14), h("span.cut.grow", {}, S.redo.waited ? "Changes a message that waits" : S.redo.says), button({ class: "small", onclick: cancelRedo }, "Cancel", !narrow && !S.talk?.asks.length && h("kbd", {}, "Esc")));
   const rests = S.home.paused > 0 && h("div.redo.rests", { key: "paused" }, icon("clock", 14), h("span.cut.grow", {}, `All bots are paused${S.running.length ? `, ${S.running.length} still ${S.running.length === 1 ? "stops" : "stop"}` : ""}`), button({ class: "small", onclick: () => pauseAll(false) }, "Resume"));
   const now = terms(), kept = (now.brief || now.no_notes) && !S.redo && h("div.redo", { key: "terms" }, icon("shield", 14), h("span.cut.grow", {}, now.brief ? (now.no_notes ? "Keeps nothing, and memory is left out" : narrow ? "Gone when you leave it" : "Keeps nothing, gone when you leave it") : "Memory is left out"), button({ class: "small", onclick: (event) => openMenu(event, { kind: "goes" }) }, "Change"));
+  const agent = agentOf(), bare = agent && !S.folder, news = agent && !mate(bot.id).sessions.length;
+  const says = bare ? h("div.redo.rests", { key: "agent" }, icon("folder", 14), h("span.cut.grow", {}, `Choose the folder that ${agent.runs} works in`), button({ class: "small", onclick: askAgentFolder }, phone() ? "Choose" : "Choose a folder"))
+    : agent && !S.route.id && h("div.redo.rests.agent", { key: "agent" }, icon("shield", 14), h("span.grow", {}, news ? `${agent.mode.note}. ${agent.note}` : agent.mode.note));
   if (works && ready) {
     // Where it works and with what is settled by now. Only when it hears this is open.
     const later = button({ class: "later", onclick: () => send() }, innerWidth < 430 ? "After this" : "When this is done", !narrow && h("kbd", {}, "Enter")), now = button({ class: "later now", onclick: tellNow }, "Tell it now", !narrow && h("kbd", {}, "Alt Enter"));
@@ -84,14 +87,14 @@ function composer(tall) {
     return h("div.composer", { key: "composer", onclick: (event) => { if (event.target === event.currentTarget) focusWrite(); } }, rests, redo, kept, said, fileChips(S.files, true), write, foot);
   }
   // On a phone one line is enough until somebody types more than that.
-  if (slim) return h("div.composer.slim", { key: "composer" }, rests, redo, kept, said, fileChips(S.files, true), h("div.one", {}, iconButton("clip", "Attach", pickFiles, 20), write, round));
-  return h("div.composer", { key: "composer", onclick: (event) => { if (event.target === event.currentTarget) focusWrite(); } }, rests, redo, kept, said, fileChips(S.files, true), write,
+  if (slim) return h("div.composer.slim", { key: "composer" }, rests, says, redo, kept, said, fileChips(S.files, true), h("div.one", {}, iconButton("clip", "Attach", pickFiles, 20), write, round));
+  return h("div.composer", { key: "composer", onclick: (event) => { if (event.target === event.currentTarget) focusWrite(); } }, rests, says, redo, kept, said, fileChips(S.files, true), write,
     h("div.tools", { key: "tools" },
       chip("clip", narrow ? "" : "Attach", pickFiles, false, "plain"),
-      chip("folder", folderName(S.folder), (event) => openMenu(event, { kind: "folder" })),
-      !narrow && chip("shield", approvalsName(config.approvals), (event) => openMenu(event, { kind: "mode", whose: "bot" })),
+      chip("folder", bare ? "No folder" : folderName(S.folder), (event) => openMenu(event, { kind: "folder" })),
+      !narrow && chip("shield", agent?.mode.name ?? approvalsName(config.approvals), (event) => openMenu(event, { kind: "mode", whose: "bot" })),
       h("span.grow"),
-      chip("cpu", modelName(config, config.model), (event) => openMenu(event, { kind: "model", whose: "bot" }), true, "model"),
+      chip("cpu", agent?.model ?? modelName(config, config.model), (event) => openMenu(event, { kind: "model", whose: "bot" }), true, "model"),
       round));
 }
 
@@ -124,7 +127,7 @@ function away(news, shown) {
 
 function pickUp(row, most, told = []) {
   const others = helps(row.bot.id), goals = (row.goals ?? []).filter((one) => one.goal.state === "open"), goalIn = (id) => goals.find((one) => one.goal.session === id);
-  if (!row.sessions.length && !others.length) return h("div.again", {}, h("div.over", {}, h("span.grow", {}, "Something to begin with"), button({ class: "word", onclick: askFirst }, "Set up one useful thing")), (IDEAS[row.bot.job] ?? ["Look around this folder and tell me what is in it", "Find files that I can delete", "Remember how I like to work"]).map((idea) => button({ class: "pick", onclick: () => suggest(idea) }, h("b", {}, idea))));
+  if (!row.sessions.length && !others.length) return h("div.again", {}, h("div.over", {}, h("span.grow", {}, "Something to begin with"), !row.agent && button({ class: "word", onclick: askFirst }, "Set up one useful thing")), (IDEAS[row.bot.job] ?? ["Look around this folder and tell me what is in it", "Find files that I can delete", row.agent ? "Write tests for what changed last" : "Remember how I like to work"]).map((idea) => button({ class: "pick", onclick: () => suggest(idea) }, h("b", {}, idea))));
   const steps = row.days.reduce((a, b) => a + b, 0), fresh = row.sessions.filter((one) => !told.includes(one.id)), quietOnes = fresh.filter((one) => !turnOf(one.id)), order = [...fresh.filter((one) => turnOf(one.id)), ...goals.map(({ goal }) => quietOnes.find((one) => one.id === goal.session)).filter(Boolean), ...quietOnes.filter((one) => !goalIn(one.id))];
   if (!order.length && !others.length) return undefined;
   return h("div.again", {}, h("div.over", {}, h("span.grow", {}, "Pick up again"), steps > 0 && `28 days, ${count(steps, "step")}`),
@@ -281,7 +284,7 @@ function mine(turn) {
 
 /** The way back from what one turn changed, if it changed something. */
 function undoOf(turn) {
-  const made = S.talk.changed.filter((file) => file.turns.includes(turn.at_ms));
+  const made = S.talk.changed.filter((file) => !file.locked && file.turns.includes(turn.at_ms));
   return made.length > 0 && small(`Undo ${made.length === 1 ? made[0].path.replaceAll("\\", "/").split("/").pop() : countOf(made)}`, () => undo("", turn.at_ms));
 }
 
@@ -500,8 +503,8 @@ function changesPanel() {
   const open = files.find((file) => file.path === S.file) ?? files[0], covers = !roomy(), shut = () => { S.showChanges = S.openedChanges = false; render(); };
   const plain = open?.about && !open.diff.lines.length;
   const yes = (key) => button({ class: "big yes", onclick: () => decide(S.talk.asks[0].id, "once") }, answers(S.talk.asks[0]), key), no = button({ class: "big", onclick: () => decide(S.talk.asks[0].id, "no") }, saysInstead() ? "Tell it" : "Don’t");
-  return h("aside.changes", { key: "changes", class: `${covers ? "covers" : ""} ${plain ? "plain" : ""}`, "aria-label": "Changes" }, h("header", {}, h("b", {}, "Changes"), h("span.grow", {}, countOf(files)), S.talk.changed.length > 0 && button({ class: "word", onclick: () => undo() }, icon("undo", 14), S.sure === "undo" ? "Undo all of them?" : "Undo all"), iconButton("x", "Close the changes", shut, phone() ? 18 : 14)),
-    h("div.names", {}, files.map((file) => h("div.name", { key: file.path, class: `${file === open ? "on" : ""} ${file.to ? "moves" : ""}` }, button({ class: "open", onclick: () => { S.file = file.path; render(); } }, file.waits ? h("i.dot") : icon("check", 13), file.to ? h("span.both", {}, pathOf(file.label), pathOf(`→ ${file.to}`)) : pathOf(file.label), h("span", {}, file.note), file.diff.added > 0 && h("small.add", {}, `+${file.diff.added}`), file.diff.removed > 0 && h("small.del", {}, `−${file.diff.removed}`)), !file.waits && iconButton("undo", `Undo ${file.label}`, () => undo(file.path), 14)))),
+  return h("aside.changes", { key: "changes", class: `${covers ? "covers" : ""} ${plain ? "plain" : ""}`, "aria-label": "Changes" }, h("header", {}, h("b", {}, "Changes"), h("span.grow", {}, countOf(files)), S.talk.changed.some((file) => !file.locked) && button({ class: "word", onclick: () => undo() }, icon("undo", 14), S.sure === "undo" ? "Undo all of them?" : "Undo all"), iconButton("x", "Close the changes", shut, phone() ? 18 : 14)),
+    h("div.names", {}, files.map((file) => h("div.name", { key: file.path, class: `${file === open ? "on" : ""} ${file.to ? "moves" : ""}` }, button({ class: "open", onclick: () => { S.file = file.path; render(); } }, file.waits ? h("i.dot") : icon("check", 13), file.to ? h("span.both", {}, pathOf(file.label), pathOf(`→ ${file.to}`)) : pathOf(file.label), h("span", {}, file.note), file.diff.added > 0 && h("small.add", {}, `+${file.diff.added}`), file.diff.removed > 0 && h("small.del", {}, `−${file.diff.removed}`)), !file.waits && !file.locked && iconButton("undo", `Undo ${file.label}`, () => undo(file.path), 14)))),
     open && h("div.lines", { key: open.path }, plain ? h("p.about", {}, open.about) : diffView(open.diff, open)),
     // The question lies below, so its answers come along.
     covers && waits && h("div.acts", {}, phone() ? [no, yes()] : [yes(!saysInstead() && h("kbd", {}, "Ctrl Enter")), no, h("span.grow"), small("Back to the question", shut)]));

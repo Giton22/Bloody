@@ -1,0 +1,175 @@
+namespace bloody
+
+priv struct Acting { out: Vec<str> = [], heard: Vec<str> = [], open: str = "" }
+
+/// Plays a program that stays itself, in the folder /work. `kind` says what it does.
+priv layer Agent(kind: str): Lines, Listened {
+    let state: std.sync.Mutex<Acting> = std.sync.Mutex.new(Acting {})
+    fn hear() -> Option<str> { state.with { mut s => if s.out.is_empty() { .None } else { let line = s.out[0].clone(); s.out = s.out.slice(1, s.out.len()); .Some(line) } } }
+    fn over() -> str { "" }
+    fn heard() -> str { state.with { s => std.text.join(s.heard, "\n") } }
+    fn say(line: str) { state.with { mut s => { s.heard.push(line.clone()); for answer in act(mut s, kind, line) { s.out.push(answer.clone()) } } } }
+}
+
+priv fn told_of(update: str) -> str { "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s-1\",\"update\":$update}}" }
+priv fn it_wrote(text: str) -> str { told_of("{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"$text\"}}") }
+priv fn edits(old: str, new: str) -> str { told_of("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"c1\",\"status\":\"completed\",\"kind\":\"edit\",\"title\":\"Edit\",\"content\":[{\"type\":\"diff\",\"path\":\"/work/a.txt\",\"oldText\":\"$old\",\"newText\":\"$new\"}]}") }
+priv const WANTS: str = r#"{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"s-1","toolCall":{"toolCallId":"c2","kind":"execute","title":"npm test","rawInput":{"CommandLine":"npm test"}},"options":[{"optionId":"a1","name":"Allow","kind":"allow_once"},{"optionId":"d1","name":"Deny","kind":"reject_once"}]}}"#
+
+priv fn act(mut s: Acting, kind: str, line: str) -> Vec<str> {
+    let ask = std.json.Value.parse(line) ?? .Null
+    let id = (ask.get("id") ?? .Null).encode()
+    let reply = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":"
+    match text_of(ask, "method") {
+        "initialize" => ["$reply{\"protocolVersion\":${if kind == "newer" { "2" } else { "1" }},\"agentCapabilities\":{\"sessionCapabilities\":{\"resume\":{}}}}}"],
+        "session/resume" => ["{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32002,\"message\":\"Session not found\"}}"],
+        "session/new" => [if kind == "out" { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}" } else { "$reply{\"sessionId\":\"s-1\",\"models\":{\"currentModelId\":\"m-high\"},\"modes\":{\"currentModeId\":\"auto\",\"availableModes\":[{\"id\":\"default\",\"name\":\"Default\"}]},\"_meta\":{\"antigravity\":{\"tier\":${if kind == "payer" { "null" } else { "{\"id\":\"pro\"}" }}}}}}" }],
+        "session/set_model" | "session/set_mode" => [if kind == "model" { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32602,\"message\":\"no\"}}" } else { "$reply{}}" }],
+        "session/prompt" => {
+            s.open = reply.clone()
+            let all: Vec<str> = [it_wrote("I begin.")]
+            if kind == "limit" { return ["{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32603,\"message\":\"You have exhausted your quota on this model.\"}}"] }
+            if kind == "asks" { all.push(WANTS.clone()); return all }
+            if kind == "edit" || kind == "lie" {
+                all.push(told_of(r#"{"sessionUpdate":"tool_call","toolCallId":"c1","status":"in_progress","kind":"edit","title":"Edit","rawInput":{"TargetFile":"/work/a.txt"}}"#))
+                all.push(edits(if kind == "lie" { "nothing" } else { "one" }, "two"))
+            }
+            all.push(told_of(r#"{"sessionUpdate":"usage_update","used":10,"_meta":{"antigravity":{"turnUsage":{"inputTokens":9,"outputTokens":1}}}}"#))
+            all.push(it_wrote("Done."))
+            all.push("$reply{\"stopReason\":\"end_turn\"}}")
+            all
+        },
+        "" => if line.contains("outcome") { [
+            told_of("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"c2\",\"status\":\"${if line.contains("a1") { "completed" } else { "failed" }}\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"fine\"}}]}")
+            it_wrote("Done."), "${s.open}{\"stopReason\":\"end_turn\"}}"
+        ] } else { [] },
+        _ => [],
+    }
+}
+
+/// One turn: what became of it, what it heard, and what may be taken back.
+priv fn act_out(kind: str, yes: bool = true, thread: str = "", mode: str = "") -> (str, str, str) fails { std.NotFound } {
+    let maker = find_maker("google") ?? (fail std.NotFound {})
+    let ask = Asking { maker: maker.clone(), choice: Choice { provider: GOOGLE_PLAN }, model: "m-low", as_it_is: false, system: "", tools: [], history: [], message: genai.Message { role: .User, text: "Go" }, said: "", pass: Pass { maker: "google" }, mode: mode.clone() }
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, NoOthers, TestFront(yes), Agent(kind), Counting } {
+        let _ = try std.sys.Fs.make_dir_all("/work")
+        let _ = try std.sys.write_text("/work/a.txt", "one")
+        let desk = Desk { home: test_home(), base: test_home(), workspace: "/work", session: "s", turn: 1 }
+        let speech = Speech { maker, model: "m-low", cwd: "/work", mode: mode.clone(), thread: thread.clone(), before: [(genai.Role.User, [Block.Words("Earlier words")])], ledger: open_ledger("/work") }
+        // As if the program had written it a moment later.
+        if kind == "edit" || kind == "lie" { let _ = try std.sys.write_text("/work/a.txt", "two") }
+        let end = try {
+            let made = have_turn(desk, ask, mut speech, true, "s#1")?
+            std.text.join(["${if one.role == .User { ">" } else { "<" }}${one.text}${std.text.join([" ${call.name} ${call.arguments}" for call in one.calls], "")}${std.text.join([" ${result.json}" for result in one.results], "")}" for one in made], "|")
+        } catch { CallFailed { why, kind: which, .. } => "$which: $why", e => explain_error(e) }
+        let changes = std.text.join(["${one.path} ${one.before} ${one.after}" for one in load_changes(desk.base, "s") ?? []], "|")
+        for (path, state) in speech.ledger.loose() { changes.push("$state $path") }
+        if kind == "asks" { changes = "${Tally.last().title} ${Tally.last().detail} ${Tally.last().yes} ${Tally.last().no} ${Tally.last().ways.len()} ${Tally.last().strict}" }
+        (end, Listened.heard(), changes)
+    }
+}
+
+test "a program that stays itself works in its folder, and its true changes can be taken back" {
+    let (end, heard, changes) = act_out("edit")?
+    assert end == "<I begin. edit_file {\"path\":\"/work/a.txt\"}|> {\"ok\":true,\"lines_added\":1,\"lines_removed\":1}|<Done."
+    assert changes == "/work/a.txt one two"
+    // It gets the model and the mode of the bot, and what was said before.
+    assert heard.contains("\"modelId\":\"m-low\"") && heard.contains("\"modeId\":\"default\"") && heard.contains("Earlier words") && heard.contains("\"mcpServers\":[]")
+    let (_, _, lied) = act_out("lie")?
+    assert lied == "changed /work/a.txt"
+}
+
+test "the person answers its questions with what it offers" {
+    let (end, heard, asked) = act_out("asks")?
+    assert asked == "Run this command? npm test Allow Deny 0 true"
+    assert heard.contains(r#""id":7,"result":{"outcome":{"outcome":"selected","optionId":"a1"}}"#) && end.contains("run_command {\"command\":\"npm test\"}|> \"fine\"|<Done.")
+    let (no, refused, _) = act_out("asks", false)?
+    assert refused.contains(r#""optionId":"d1""#) && no.contains("{\"error\":\"fine\"}")
+}
+
+test "nothing goes to such a program if the plan does not pay or it is not as it should be" {
+    for (kind, why) in [("out", "sign-in: "), ("payer", "payer: "), ("newer", "failed: "), ("model", "failed: ")] {
+        let (end, heard, _) = act_out(kind)?
+        assert end.starts_with(why) && !heard.contains("session/prompt")
+    }
+    assert act_out("limit")?.0 == "limit: Usage limit reached."
+}
+
+test "a conversation that it forgot begins again with what was said" {
+    let (end, heard, _) = act_out("", true, "s-0")?
+    assert end == "<I begin.Done." && heard.contains("session/resume") && heard.contains("session/new") && heard.contains("Earlier words")
+}
+
+test "such a program never works where Bloody keeps its things" {
+    provide { std.sys.MemFs } {
+        let home = Home { root: "/me/.bloody" }
+        for folder in ["/me/.bloody/bots", "/me/work"] { std.sys.Fs.make_dir_all(folder)? }
+        for folder in ["/me/.bloody", "/me/.bloody/bots", "/me", "/", "", "/me/gone"] { assert !agent_folder_problem(home, folder, "Antigravity").is_empty() }
+        assert agent_folder_problem(home, "/me/work", "Antigravity") == ""
+        keep_thread(home, "s/", "google", "/me/work", "x", "t-1")
+        assert kept_thread(home, "s/", "google", "/me/work", "x") == "t-1" && kept_thread(home, "s/", "google", "/me/work", "y") == "" && kept_thread(home, "s/", "google", "/me", "x") == ""
+    }
+}
+
+test "the bot that is Antigravity is made once and stays it" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        std.sys.Fs.make_dir_all(home.root)?
+        let bot = agent_bot(home, "google", 5)?
+        assert bot.name == "Antigravity" && bot.itself() is .Some(_) && Config.load(home)?.plans.contains("google")
+        assert agent_bot(home, "google", 9)?.id == bot.id
+        assert (try save_bot(home, Bot { provider: "", model: "", ..bot.clone() })) is .Err(_)
+        assert (try save_bot(home, Bot { agent_mode: "all", ..bot.clone() })) is .Err(_)
+        save_bot(home, Bot { agent_mode: "plan", model: "gemini-neon-low", ..bot.clone() })?
+        let other = make_bot(home, Bot { name: "Patch" }, "", 6)?
+        assert (try save_bot(home, Bot { provider: GOOGLE_PLAN, model: OWN_MODEL, ..other })) is .Err(_)
+        let refused: Option<Config> = try choose_model(home, Choice { provider: GOOGLE_PLAN }, OWN_MODEL)
+        assert refused is .None
+        assert !Config.load(home)?.services().any({ one => one.itself() })
+    }
+}
+
+test "it goes to work only where a person sent it, and never by itself" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = test_home()
+        for folder in [home.root.clone(), "/work", "/other"] { std.sys.Fs.make_dir_all(folder)? }
+        let bot = agent_bot(home, "google", 5)?
+        let turn = Turn { bot: bot.id.clone(), session: "s-1", text: "Go", workspace: "" }
+        assert agent_send_problem(home, turn).starts_with("Choose the folder")
+        assert agent_view(home, bot, [], []) is .Some(one) && !one.problem.is_empty() && one.folder.is_empty() && one.models[0].on
+        // The first folder becomes its own, and another one is only for that session.
+        assert agent_goes_to(home, bot, "/work") == "" && !agent_goes_to(home, bot, home.root).is_empty()
+        let settled = load_bot(home.of(bot.id)) ?? Bot {}
+        assert settled.folder == "/work" && agent_goes_to(home, settled, "/other") == "" && (load_bot(home.of(bot.id)) ?? Bot {}).folder == "/work"
+        assert agent_folder(settled, []) == "/work" && agent_folder(bot, [SessionInfo { id: "s-1", title: "", updated_ms: 0, folder: "/other" }]) == "/other"
+        assert agent_send_problem(home, Turn { workspace: "/work", ..turn.clone() }) == ""
+        assert agent_send_problem(home, Turn { workspace: "/work", by_itself: true, ..turn.clone() }).contains("yourself")
+    }
+}
+
+test "another bot asks before it sends Antigravity into a folder" {
+    for (yes, alone, want) in [(true, false, ""), (false, false, "no"), (true, true, "no")] {
+        provide { std.sys.MemFs, TestFront(yes) } {
+            for folder in [test_home().root, "/work"] { std.sys.Fs.make_dir_all(folder)? }
+            let maker = find_maker("google") ?? (fail std.NotFound {})
+            let desk = Desk { home: test_home(), base: test_home(), workspace: "/work", session: "s", alone }
+            let bot = Bot { id: "antigravity", name: "Antigravity", provider: GOOGLE_PLAN }
+            assert lend_folder(desk, bot, maker, "Write tests", "b").is_empty() == want.is_empty()
+            if !alone { assert Tally.last().title == "Let Antigravity work in this folder?" && Tally.last().detail.contains("Write tests") }
+            // Its own folder needs no question.
+            if !alone { assert lend_folder(desk, Bot { folder: "/work", ..bot }, maker, "Write tests", "b") == "" }
+        }
+    }
+}
+
+test "what Antigravity says about itself" {
+    assert antigravity_says("Signed in as anna@example.com (Google OAuth).").0 == "ready" && antigravity_says("Signed in as anna@example.com (Gemini API key).").0 == "other" && antigravity_says("Not signed in.").0 == "out" && antigravity_says("?").0 == "wrong"
+    let models = antigravity_models("Fetching available models...\ngemini-neon-low\tGemini Neon (Low)\ngemini-neon-high\tGemini Neon (High)\ngpt-oss\tGPT OSS\n")
+    assert [one.id.clone() for one in agent_models(models, "gemini-neon-low")] == ["gemini-neon-low", "gpt-oss"] && agent_models(models, OWN_MODEL)[0].id == "gemini-neon-high" && agent_models(models, "")[0].name == "Gemini Neon"
+    assert agent_efforts(models, "gemini-neon-low") == ["low", "high"] && agent_efforts(models, "gpt-oss").is_empty()
+    let two: Vec<UsageBar> = [UsageBar { label: "Gemini, this week", percent: 31 }, UsageBar { label: "Claude, this week", percent: 40 }]
+    assert agent_bars(two, "gemini-neon-low")[0] == UsageBar { label: "This week", percent: 31 } && agent_bars(two, OWN_MODEL)[0].percent == 40 && agent_bars(two, "claude-opus-high").len() == 1
+    let bars = antigravity_room(r#"{"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0,"reset_time":"1970-01-01T00:00:02Z"}]},{"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":0.75,"reset_time":"1970-01-01T00:00:09Z"}]}]}}}"#)
+    assert ["${bar.label} ${bar.percent}" for bar in bars] == ["Gemini, last 5 hours 100", "Claude, this week 25"]
+    assert agent_back(bars, "gemini-neon-low") == 2000 && agent_back(bars, "claude-opus-high") == 0
+}

@@ -21,6 +21,10 @@ pub struct Change {
     pub charset: str = "",
     /// What is in a new file that is no text, for a person to read.
     pub words: str = "",
+    /// The maker whose program did it by itself, or "" for the tools of Bloody.
+    pub by: str = "",
+    /// Nobody can say what was there before, so there is no way back.
+    pub loose: bool = false,
 }
 
 /// One line of a comparison. `mark` is "+", "-", " " or "…" where lines were left out.
@@ -54,6 +58,8 @@ pub struct FileChange {
     pub diff: Diff = Diff {},
     /// What there is to say if no text changed.
     pub about: str = "",
+    /// There is no way back for it.
+    pub locked: bool = false,
 }
 
 /// After this many changed lines the rest of a file counts as replaced.
@@ -205,7 +211,7 @@ priv fn save_changes(home: Home, session: str, list: Vec<Change>) needs { std.sy
 
 /// Remembers a file before a turn writes `after` to it. Only the first version of each turn counts. `made` is
 /// the first folder that had to be made for it.
-pub fn note_change(home: Home, session: str, turn: i64, path: str, before: Option<str>, after: str, charset: str = "", made: str = "") needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn note_change(home: Home, session: str, turn: i64, path: str, before: Option<str>, after: str, charset: str = "", made: str = "", by: str = "") needs { std.sys.Fs } fails { std.sys.IoError } {
     let list = load_changes(home, session)?
     let known = false
     for n in 0..list.len() {
@@ -214,7 +220,23 @@ pub fn note_change(home: Home, session: str, turn: i64, path: str, before: Optio
         if list[i].moves() && (relocated(path, list[i].path, "") is .Some(_) || relocated(path, list[i].moved, "") is .Some(_)) { break }
         if !list[i].moves() && list[i].path == path && list[i].turn == turn { list[i].after = after.clone(); known = true; break }
     }
-    if !known { list.push(Change { path: path.clone(), existed: before is .Some(_), before: before.clone() ?? "", after: after.clone(), turn, charset: charset.clone(), made: made.clone() }) }
+    if !known { list.push(Change { path: path.clone(), existed: before is .Some(_), before: before.clone() ?? "", after: after.clone(), turn, charset: charset.clone(), made: made.clone(), by: by.clone() }) }
+    save_changes(home, session, list)?
+}
+
+/// Remembers that a program changed a file by itself and that nobody can say what was in it. `state` is "new", "changed" or
+/// "gone".
+fn note_loose(home: Home, session: str, turn: i64, path: str, state: str, by: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let list = load_changes(home, session)?
+    for i in 0..list.len() {
+        if list[i].moves() || list[i].turn != turn || fold_path(list[i].path) != fold_path(path) { continue }
+        // The tools of Bloody did that at the same time, and it is as they left it.
+        if list[i].by.is_empty() && look_at(path, list[i].charset) == .Text(list[i].after.clone()) { return }
+        list[i].loose = true
+        save_changes(home, session, list)?
+        return
+    }
+    list.push(Change { path: path.clone(), existed: state != "new", turn, by: by.clone(), loose: true })
     save_changes(home, session, list)?
 }
 
@@ -256,6 +278,7 @@ priv fn count_letters(text: str) -> u64 {
 }
 
 /// What is at a path right now.
+@derive(Eq)
 priv enum Present { Text { text: str }, Gone, Unreadable }
 
 priv fn look_at(path: str, charset: str) -> Present needs { std.sys.Fs } {
@@ -271,6 +294,8 @@ priv struct Thing {
     path: str, place: str,
     /// The first time that its text changed.
     first: Option<u64> = .None,
+    /// Something in between has no way back.
+    loose: bool = false,
     moved: bool = false, binned: bool = false, turns: Vec<i64> = [], steps: Vec<u64> = [],
 }
 
@@ -283,7 +308,8 @@ priv fn things_in(all: Vec<Change>) -> Vec<Thing> {
         for k in 0..things.len() { if things[k].place == one.path { at = k } }
         if at == things.len() { things.push(Thing { path: one.path.clone(), place: one.path.clone() }) }
         things[at].steps.push(i)
-        if (one.moves() || one.before != one.after || !one.existed) && !things[at].turns.contains(one.turn) { things[at].turns.push(one.turn) }
+        if (one.moves() || one.before != one.after || !one.existed || one.loose) && !things[at].turns.contains(one.turn) { things[at].turns.push(one.turn) }
+        if one.loose { things[at].loose = true }
         if !one.moves() { if things[at].first is .None { things[at].first = .Some(i) }; continue }
         things[at].moved = true
         for k in 0..things.len() {
@@ -332,6 +358,18 @@ pub fn list_changes(home: Home, session: str, folder: str) -> Vec<FileChange> ne
             continue
         }
         let first = all[at]
+        if thing.loose {
+            row.locked = true
+            row.about = LOOSE.clone()
+            // Its text from before is only known if a change that could be checked came first.
+            if first.loose && first.before.is_empty() && first.after.is_empty() {
+                let there = std.sys.Fs.exists(thing.place)?
+                if !there && !first.existed { continue }
+                row.state = if !there { "gone" } else if first.existed { "changed" } else { "new" }
+                found.push(row)
+                continue
+            }
+        }
         let (now, state) = match look_at(thing.place, first.charset) {
             .Text(text) => (text.clone(), if thing.binned { "deleted" } else if away { "moved" } else if first.existed { "changed" } else { "new" }),
             .Gone => ("", "gone"),
@@ -341,11 +379,14 @@ pub fn list_changes(home: Home, session: str, folder: str) -> Vec<FileChange> ne
         if state != "unreadable" && !away && now == first.before && (state == "gone") != first.existed { continue }
         row.state = state.clone()
         if !thing.binned { row.diff = compare_file(thing.place, first.before, now) }
-        if row.diff.lines.is_empty() { row.about = change_words(row, thing) }
+        if row.diff.lines.is_empty() && !row.locked { row.about = change_words(row, thing) }
         found.push(row)
     }
     found
 }
+
+/// What stands behind a file without a way back.
+pub const LOOSE: str = "Changed during this task · Undo unavailable"
 
 /// Removes a folder that has nothing but empty folders in it. True if it is gone.
 priv fn drop_hollow(path: str) -> bool needs { std.sys.Fs } {
@@ -440,9 +481,11 @@ pub fn undo_changes(home: Home, session: str, path: str, turn: i64 = 0, later: b
         let safe = match look_at(one.path, one.charset) {
             // A later turn may have built on what this one did.
             .Text(text) => text == first[i] || (!blocked && (text == one.after || settled.contains(one.path))),
-            .Gone => !blocked,
+            // What such a program changed is only put back if it still lies there. Somebody may have deleted it since.
+            .Gone => !blocked && (one.by.is_empty() || !one.existed),
             .Unreadable => false,
         }
+        if one.loose { safe = false }
         if safe {
             try {
                 if one.existed { std.sys.Fs.make_dir_all(std.path.parent(one.path) ?? "")?; write_words(one.path, one.before, one.charset)? }

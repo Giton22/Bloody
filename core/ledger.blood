@@ -1,0 +1,152 @@
+/// What a folder held before a program with tools of its own worked in it. Such a program only says what it changed, so
+/// Bloody takes its word for nothing: a change can be undone if the old text is the one that was there and the new one is
+/// what lies on the disk now. Everything else that changed is shown too, without a way back.
+namespace bloody
+
+/// One file as it was.
+priv struct Print {
+    path: str, len: u64
+    /// When it was changed, as the disk says.
+    modified: i64 = 0, changed: i64 = 0,
+    /// What is in it, or "" if it is too large to look.
+    mark: str = "",
+}
+
+struct Ledger {
+    /// The folder with all links followed, or "" for a ledger of nothing.
+    root: str = "",
+    /// By the path in one spelling, see `fold_path`.
+    files: Map<str, Print> = Map.new(),
+    /// There are more files than it knows.
+    full: bool = false,
+    /// What the last change that could be checked left in a file.
+    last: Map<str, str> = Map.new(),
+    /// Files with a change that could not be checked. The ones after it say nothing any more.
+    lost: Set<str> = Set.new(),
+}
+
+/// A change that a program says it made. `old` is `.None` if it does not say what was there.
+@derive(Eq)
+pub struct Edit { pub path: str, pub old: Option<str> = .None, pub new: str = "" }
+
+/// A change that is true, with the texts as they are on the disk. `before` is `.None` for a file that is new.
+struct TrueEdit { path: str, before: Option<str>, after: str }
+
+/// How many files it knows, how large each one may be, and all of them together.
+priv const LEDGER_FILES: u64 = 20000
+priv const LEDGER_FILE: u64 = 2000000
+priv const LEDGER_ALL: u64 = 400000000
+/// How many changes without a way back a turn shows.
+priv const LOOSE_SHOWN: u64 = 200
+
+/// The path that such a program means, which may be "/C:/a" or "file:///C:/a".
+fn plain_path(path: str) -> str {
+    let at = if path.starts_with("file://") { std.text.from_utf8_lossy(std.enc.percent_decode_bytes(std.bytes.of_str(path[7..path.len()])) ?? std.bytes.of_str(path[7..path.len()])) } else { path.clone() }
+    std.path.normalize(forward(if at.len() > 2 && at.starts_with("/") && at.byte(2) == ':' { at[1..at.len()].clone() } else { at }))
+}
+
+/// Every file below a folder, without the ones that nobody writes by hand. What a link leads to is not part of it.
+priv fn prints_in(root: str) -> (Vec<Print>, bool) needs { std.sys.Fs } {
+    let found: Vec<Print> = []
+    let left: Vec<str> = [root.clone()]
+    loop {
+        let folder = left.pop() catch { NotFound { .. } => break }
+        if folder != root { if fold_path(real_path(folder)) != fold_path(folder) { continue } }
+        for entry in std.sys.Fs.list(folder) ?? [] {
+            let path = std.path.join(folder, entry.name)
+            if entry.kind == .Dir { if !one_of(SKIPPED[..], entry.name) { left.push(move path) }; continue }
+            if entry.kind != .File { continue }
+            if found.len() >= LEDGER_FILES { return (found, true) }
+            let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+            found.push(Print { path, len: stat.len, modified: stat.modified.ns, changed: stat.changed.ns })
+        }
+    }
+    (found, false)
+}
+
+/// The same file as before, as far as the disk can tell without reading it.
+priv fn Print.like(one: Print, other: Print) -> bool { one.len == other.len && one.modified == other.modified && one.changed == other.changed && one.changed != 0 }
+
+/// Writes down what is in a folder.
+fn open_ledger(folder: str) -> Ledger needs { std.sys.Fs } {
+    let ledger = Ledger { root: real_path(folder) }
+    let (found, full) = prints_in(ledger.root)
+    ledger.full = full
+    let read: u64 = 0
+    for one in found {
+        let key = fold_path(one.path)
+        let print = one.clone()
+        if one.len <= LEDGER_FILE && read < LEDGER_ALL {
+            if (try std.sys.Fs.read(one.path)) is .Ok(bytes) { print.mark = mark_of(bytes); read += bytes.len() }
+        }
+        ledger.files.insert(key, print)
+    }
+    ledger
+}
+
+/// Whether the ledger would know a file at this path.
+priv fn Ledger.covers(ledger: Ledger, path: str) -> bool needs { std.sys.Fs } {
+    if ledger.root.is_empty() || !inside(ledger.root, path) || fold_path(ledger.root) == fold_path(path) { return false }
+    let below = path[std.num.min(ledger.root.len(), path.len())..path.len()].clone()
+    for name in below.split("/") { if one_of(SKIPPED[..], name) { return false } }
+    fold_path(real_path(path)) == fold_path(path)
+}
+
+/// The same text with the other ends of lines, for a program that reads them all as one kind.
+priv fn as_kept(text: str) -> Vec<str> { if text.contains("\r") || !text.contains("\n") { [text.clone()] } else { [text.clone(), text.replace("\n", "\r\n")] } }
+
+/// Looks whether a change is what the program says. If not, the file has no way back in this turn.
+fn Ledger.check(mut ledger: Ledger, edit: Edit) -> Option<TrueEdit> needs { std.sys.Fs } {
+    let path = plain_path(edit.path)
+    let key = fold_path(path)
+    if !ledger.covers(path) || ledger.lost.contains(key) { let _ = ledger.lost.insert(key); return .None }
+    let _ = ledger.lost.insert(key.clone())
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    if bytes.len() > LEDGER_FILE { return .None }
+    let now = mark_of(bytes)
+    let after = ""
+    let true_now = false
+    for text in as_kept(edit.new) { if !true_now && mark_of(std.bytes.of_str(text)) == now { after = text.clone(); true_now = true } }
+    if !true_now { return .None }
+    let first = ledger.files.get_view(key) is .None && ledger.last.get_view(key) is .None
+    let before: Option<str> = .None
+    if first {
+        // Nobody wrote down that it was there. That only says something if there is room for all of them.
+        if ledger.full || !(edit.old ?? "").is_empty() { return .None }
+    } else {
+        let was = ledger.last.lookup(key) ?? (if ledger.files.get_view(key) is .Some(print) { print.mark.clone() } else { "" })
+        for text in as_kept(edit.old ?? "") { if before is .None && !was.is_empty() && mark_of(std.bytes.of_str(text)) == was { before = .Some(text.clone()) } }
+        if before is .None { return .None }
+    }
+    let _ = ledger.lost.remove(key)
+    ledger.last.insert(key, now)
+    .Some(TrueEdit { path, before, after })
+}
+
+/// What changed in the folder and has no way back: the path with "new", "changed" or "gone".
+fn Ledger.loose(ledger: Ledger) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let all: Vec<(str, str)> = []
+    if ledger.root.is_empty() { return all }
+    let (found, full) = prints_in(ledger.root)
+    let there: Set<str> = Set.new()
+    for one in found {
+        let key = fold_path(one.path)
+        let _ = there.insert(key.clone())
+        let known = ledger.files.get_view(key)
+        if ledger.last.get_view(key) is .Some(left) {
+            if ledger.lost.contains(key) || mark_of(std.sys.Fs.read(one.path) ?? []) != left { all.push((one.path.clone(), if known is .None { "new" } else { "changed" })) }
+            continue
+        }
+        let .Some(old) = known else { if !ledger.full { all.push((one.path.clone(), "new")) }; continue }
+        if old.like(one) { continue }
+        // A file that somebody only touched is the same.
+        let same = if old.mark.is_empty() { old.len == one.len && old.modified == one.modified } else { one.len == old.len && mark_of(std.sys.Fs.read(one.path) ?? []) == old.mark }
+        if !same { all.push((one.path.clone(), "changed")) }
+    }
+    for key in ledger.files.keys_view() {
+        if there.contains(key) || full { continue }
+        if ledger.files.get_view(key) is .Some(old) { all.push((old.path.clone(), "gone")) }
+    }
+    if all.len() > LOOSE_SHOWN { all = all.slice(0, LOOSE_SHOWN) }
+    all
+}
