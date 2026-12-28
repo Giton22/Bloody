@@ -8,7 +8,7 @@ pub enum EventMove {
     Posts { on: bool }, Model { at: u64 }, Day { n: u64 }, Try, Save, Drop, Flip { id: str },
     Start { row: bloody.EventRow }, Leave { row: bloody.EventRow }, LeaveAll { row: bloody.EventRow }, Sum { row: bloody.EventRow }, Post { row: bloody.EventRow },
     /// Opens the field with the words of a draft, and closes it again.
-    Change { row: bloody.EventRow }, Keep
+    Change { row: bloody.EventRow }, Keep { id: str }
     /// The way to this computer.
     Door, Address { text: str }, Tend { what: str },
 }
@@ -35,6 +35,8 @@ pub struct EventsForm {
     pub problem: str = "",
     pub read_ms: i64 = 0,
     pub words: Option<Reworded> = .None,
+    /// What was changed in other drafts, and waits there.
+    pub others: Vec<Reworded> = [],
     /// The draft that is on its way to GitHub.
     pub posts: str = "",
     /// How GitHub gets here, on the page of the connections.
@@ -139,7 +141,8 @@ priv fn change_rule(mut s: State, change: |mut bloody.EventRule| -> ()) needs { 
 
 /// Opens the page of the events of the open bot.
 priv fn go_events(mut s: State, rule: str) needs { std.sys.Fs, std.sys.Clock } {
-    s.events = EventsForm { open: true, door: s.events.door.clone() }
+    put_words_by(mut s)
+    s.events = EventsForm { open: true, door: s.events.door.clone(), others: s.events.others.clone() }
     read_events(mut s)
     let page = s.events.page.clone()
     for one in page.rules { if one.rule.id == rule { edit_rule(mut s, one.rule); return } }
@@ -182,7 +185,7 @@ pub fn got_events(mut s: State, ask: bloody.EventAsk, next: bloody.EventsPage) n
         if bad { complain(mut s, next.problem) } else { match ask.act {
             "run" => tell(mut s, "${bot.name} looks at it. You see the draft before it is posted"),
             "sum" => tell(mut s, "${bot.name} sums them up for you. Nothing is posted"),
-            "post" => { s.events.words = .None; for row in next.last { if row.id == ask.id { tell(mut s, if row.site == "Discord" { "Answered ${row.short}" } else { "Posted on ${row.short}" }) } } },
+            "post" => { drop_words(mut s, ask.id); for row in next.last { if row.id == ask.id { tell(mut s, if row.site == "Discord" { "Answered ${row.short}" } else { "Posted on ${row.short}" }) } } },
             _ => {},
         } }
     }
@@ -219,7 +222,7 @@ pub fn change_events(mut s: State, step: EventMove, mut cmds: ui.Cmds<Msg>) need
         .Flip(id) => for one in if s.on_events() { s.events.page.rules.clone() } else { s.event_rules.clone() } { if one.rule.id == id { tend_rule(mut s, if one.rule.on { "off" } else { "on" }, id) } },
         .Start(row) => if !s.just_moved() { send_event(mut s, bloody.EventAsk { act: "run", bot: row.bot.clone(), id: row.id.clone() }) },
         .Leave(row) => {
-            s.events.words = .None
+            drop_words(mut s, row.id)
             send_event(mut s, bloody.EventAsk { act: "leave", bot: row.bot.clone(), id: row.id.clone() })
             tell(mut s, if row.state == "draft" { "Not posted" } else { "Left alone" }, .Event { ask: bloody.EventAsk { act: "undo", bot: row.bot.clone(), id: row.id.clone() } })
         },
@@ -235,11 +238,14 @@ pub fn change_events(mut s: State, step: EventMove, mut cmds: ui.Cmds<Msg>) need
         },
         .Change(row) => for one in row.posts {
             if !waits_there(one) || one.action == "label" || one.text.is_empty() { continue }
-            s.events.words = .Some(Reworded { id: row.id.clone(), at_ms: one.at_ms, text: Area.with(one.text) })
+            let mine = s.words_for(row.id)
+            put_words_by(mut s)
+            drop_words(mut s, row.id)
+            s.events.words = .Some(if mine is .Some(words) { if words.at_ms == one.at_ms { words.clone() } else { Reworded { id: row.id.clone(), at_ms: one.at_ms, text: Area.with(one.text) } } } else { Reworded { id: row.id.clone(), at_ms: one.at_ms, text: Area.with(one.text) } })
             cmds.focus(reword_id(s))
             return
         },
-        .Keep => s.events.words = .None,
+        .Keep(id) => drop_words(mut s, id),
         .Door => { s.events.door_open = !s.events.door_open; s.events.door_problem = ""; s.events.allow = "" },
         .Address(text) => { s.events.address = text.clone(); s.events.door_problem = "" },
         .Tend(what) => if what != "tell" || !s.events.address.trim().is_empty() { tend_way(mut s, what) },
@@ -265,7 +271,44 @@ priv fn big_first(text: str) -> str { if text.is_empty() { return "" }; let (fir
 // ---------- What a bot wants to write there
 
 priv fn waits_there(one: bloody.HubPost) -> bool { one.state == "waits" || one.state == "failed" || one.state == "unclear" }
-priv fn State.words_for(s: State, id: str) -> Option<Reworded> { if s.events.words is .Some(open) { if open.id == id { return .Some(open.clone()) } }; .None }
+/// Whether the words of this draft are open to be changed.
+priv fn State.rewords(s: State, id: str) -> bool { if s.events.words is .Some(open) { open.id == id } else { false } }
+/// What the person made of the words of this draft, open or put by.
+priv fn State.words_for(s: State, id: str) -> Option<Reworded> {
+    if s.events.words is .Some(open) { if open.id == id { return .Some(open.clone()) } }
+    for one in s.events.others { if one.id == id { return .Some(one.clone()) } }
+    .None
+}
+
+priv fn drop_words(mut s: State, id: str) {
+    if s.rewords(id) { s.events.words = .None }
+    s.events.others = [one.clone() for one in s.events.others if one.id != id]
+}
+
+/// A draft on any of the pages that show some.
+priv fn State.draft_row(s: State, id: str) -> Option<bloody.EventRow> {
+    if s.event is .Some(row) { if row.id == id { return .Some(row.clone()) } }
+    for one in s.matters { if one.event is .Some(row) { if row.id == id { return .Some(row.clone()) } } }
+    if s.events.page.trial is .Some(row) { if row.id == id { return .Some(row.clone()) } }
+    .None
+}
+
+/// Closes the field with the words of a draft. What was changed in it stays with the draft.
+pub fn put_words_by(mut s: State) {
+    let .Some(open) = s.events.words else { return }
+    let mine = open.clone()
+    drop_words(mut s, mine.id)
+    if s.draft_row(mine.id) is .Some(row) { for one in row.posts { if one.at_ms == mine.at_ms && one.text.trim() == mine.text.text.trim() { return } } }
+    s.events.others.push(Reworded { text: Area.with(mine.text.text), ..mine.clone() })
+}
+
+/// Ctrl Enter in the words of a draft posts this draft, and nothing else on the page.
+pub fn post_words(s: State, mut cmds: ui.Cmds<Msg>) -> bool {
+    let .Some(open) = s.events.words else { return false }
+    if !open.text.focused { return false }
+    if !open.text.is_blank() { if s.draft_row(open.id) is .Some(row) { cmds.send(.Event(.Post(row))) } }
+    true
+}
 
 /// Words the way they will stand there, with a limit to how high they get.
 priv fn draw_said(mut v: ui.View<Msg>, key: str, text: str, t: Ink, wide: f32) { draw_told(mut v, key, text, t.ink, 420.0, t, wide) }
@@ -285,10 +328,13 @@ priv fn draw_wish_there(mut v: ui.View<Msg>, s: State, row: bloody.EventRow, one
     else if one.action == "review" { v.text("what", "Review${if one.notes.is_empty() { "" } else { " with ${one.notes.len()} ${if one.notes.len() == 1 { "remark" } else { "remarks" }}" }}", v.style(small)) }
     let mine: Option<Reworded> = .None
     if s.words_for(row.id) is .Some(open) { if open.at_ms == one.at_ms { mine = .Some(open.clone()) } }
+    let changes = s.rewords(row.id)
     if one.action != "comment" { gap(mut v, "gap-what", 4.0) }
     if one.action == "label" { draw_said(mut v, "text", one.label, t, wide) }
     else if mine is .Some(open) {
+        if !changes { draw_said(mut v, "text", open.text.text, t, wide) } else {
         v.col("change", ui.Box { style: v.style(ui.Style { bg: .Some(paint(t.panel)), radius: 10.0, border_w: 1.0, border: .Some(paint(t.muted)) }) }) { mut v => draw_area(mut v, "area", open.text, .Reword, "What it says", t, 14.5, wide - 28.0, 3, 16, s.now_ms) }
+        }
     }
     else if !one.text.is_empty() { draw_said(mut v, "text", one.text, t, wide) }
     for i in 0..one.notes.len() {
@@ -312,7 +358,7 @@ priv fn draw_draft_of(mut v: ui.View<Msg>, s: State, row: bloody.EventRow, t: In
     let mine = s.words_for(row.id)
     for i in 0..shown.len() {
         // The one that is being changed has a name, because its field has to be found.
-        let changes = if mine is .Some(words) { words.at_ms == shown[i].at_ms } else { false }
+        let changes = if mine is .Some(words) { s.rewords(row.id) && words.at_ms == shown[i].at_ms } else { false }
         v.col(if changes { "wanted" } else { "wanted-$i" }, ui.Box {}) { mut v => draw_wish_there(mut v, s, row, shown[i], !open.is_empty(), t, wide) }
     }
     gap(mut v, "gap-acts", 14.0)
@@ -323,8 +369,8 @@ priv fn draw_draft_of(mut v: ui.View<Msg>, s: State, row: bloody.EventRow, t: In
             if busy || empty { small_button(mut v, "yes", if busy { "Posting" } else { "Post it" }, t, false, .Stay, false) }
             else { yes_button(mut v, if open.any({ one => one.state != "waits" }) { "Try again" } else { "Post it" }, false, t, .Event(.Post(row.clone()))) }
             small_button(mut v, "no", "Don’t", t, false, .Event(.Leave(row.clone())), !busy)
-            if mine is .Some(_) { plain_word(mut v, "keep", "Keep its words", t, .Event(.Keep)) }
-            else if open.any({ one => one.action != "label" && !one.text.is_empty() }) { plain_word(mut v, "change", "Change it", t, .Event(.Change(row.clone()))) }
+            if mine is .Some(_) { plain_word(mut v, "keep", "Keep its words", t, .Event(.Keep(row.id.clone()))) }
+            if !s.rewords(row.id) && open.any({ one => one.action != "label" && !one.text.is_empty() }) { plain_word(mut v, "change", "Change it", t, .Event(.Change(row.clone()))) }
         }
         v.space()
         plain_word(mut v, "there", "On ${row.site}", t, .Visit(there(row)))

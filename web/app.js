@@ -1467,8 +1467,11 @@ function keys(event) {
     const ask = S.route.page === "talk" && S.talk?.asks[0];
     if (S.route.page === "waiting" && !S.palette && !S.menu && !S.ask && !S.drawer && !S.draft) {
       const one = matters().find(byKeys);
-      if (/^input$/i.test(document.activeElement?.tagName ?? "")) return;
+      if (/^(input|textarea)$/i.test(document.activeElement?.tagName ?? "")) return;
       event.preventDefault();
+      // What is scrolled away comes back into view first.
+      const yes = document.querySelector(".inbox .approval:not(.event) .yes"), place = yes?.getBoundingClientRect();
+      if (place && (place.top < 0 || place.bottom > innerHeight)) { yes.closest(".matter").scrollIntoView({ block: "start" }); top.since = Date.now(); return; }
       // Two quick presses must not allow something that nobody has read.
       if (one && one.ask.id === top.id && Date.now() - top.since > 700 && !onlyFirst(one.ask)) answerMatter(one, "once");
       return;

@@ -112,7 +112,7 @@ function wanted(row, one, among) {
   const mine = words()[row.id], editing = mine?.at_ms === one.at_ms;
   return h("div.wanted", { key: `${one.action}-${one.at_ms}` },
     one.action !== "comment" && h("small", {}, one.action === "label" ? "Adds the label" : `${KIND[one.action]}${one.notes.length ? ` with ${count(one.notes.length, "remark")}` : ""}`),
-    one.action === "label" ? h("p", {}, one.label) : editing ? area({ class: "field", value: mine.text, "aria-label": "What it says", ref: focused, oninput: (event) => { mine.text = event.target.value; render(); } }) : one.text && h("p", {}, one.text),
+    one.action === "label" ? h("p", {}, one.label) : editing ? area({ class: "field", value: mine.text, "aria-label": "What it says", ref: focused, oninput: (event) => { mine.text = event.target.value; render(); }, onkeydown: (event) => { if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) { event.preventDefault(); event.stopPropagation(); if (mine.text.trim() && S.posting !== row.id) post(row); } } }) : one.text && h("p", {}, one.text),
     one.notes.map((note) => h("div.noted", { key: `${note.path}-${note.line}` }, h("small", {}, `${note.path}, line ${note.line}`), h("p", {}, note.text))),
     among && one.state === "posted" && h("small.went", {}, icon("check", 13), "Posted"), one.why && one.state !== "posted" && h("small.why", {}, one.why));
 }
