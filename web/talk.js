@@ -382,11 +382,19 @@ function foldRow(fold) {
   return h("div.earlier-row", { key: "fold" }, icon("note", 15), h("p", {}, good ? `${fold.messages} earlier messages are folded into a summary` : `${openBot().name} does not see ${fold.messages} earlier messages, because the summary did not work`), button({ class: "word", onclick: open }, fold.text ? "Open it" : "Write one"));
 }
 
+/** Whether the bot writes something right now, which says enough about what it does. A text that stands still for a while is over. */
+let wrote = { size: 0, at: 0 };
+function writing(turn, end) {
+  const size = turn.answer.length ? JSON.stringify(turn.answer).length : end?.Say ? JSON.stringify(end.Say).length : 0;
+  if (size !== wrote.size) wrote = { size, at: Date.now() };
+  return size > 0 && Date.now() - wrote.at < 2500;
+}
+
 function turnView(turn, last) {
   const live = turn.state === "live", asks = turn.state === "asks", done = !live && !asks, steps = S.home.config.steps, key = `${turn.id}-work`;
   const shows = !done || steps === "full" || S.unfolded.has(key), end = turn.work.at(-1);
   const helped = turn.work.some(helps_now), want = goalOf(S.route.id);
-  const moves = end && (end.Say || helped || end.Do?.did.state === "live");
+  const writes = live && writing(turn, end);
   const work = steps === "hidden" && !done ? turn.work.filter((piece) => !piece.Do || piece.Do.did.state === "live" || piece.Do.did.tool === "told") : turn.work;
   return h("article.turn", { key: turn.id, id: turn.id, class: `${turn.state} ${helped ? "helped" : ""}` }, turn.fold && foldRow(turn.fold), mine(turn),
     h("div.work", {}, !done && h("i.vein"), live && !helped && h("div.at-end", {}, face(openBot().shape, 26, "live")),
@@ -394,8 +402,10 @@ function turnView(turn, last) {
       !shows && turn.work.filter((piece) => piece.Do?.did.tool === "told").map((piece) => did(piece.Do.did)),
       done && turn.took && steps !== "full" && button({ class: "took", "aria-expanded": String(shows), onclick: () => unfold(key) }, turn.took, icon(shows ? "down" : "right", 13)),
       shows && turn.work.length > 0 && h("div.steps", {}, pieces(work)),
-      live && !moves && h("div.thinks", {}, bleeding("Thinks"), !turn.work.length && h("span", {}, lasts(S.talk?.began_ms || turn.at_ms))),
-      h("div.said", {}, passages(turn.answer, true, done)), done && sites(turn.sites), done && shots(turn.pictures, turn.ended_ms), done && proof(turn, last), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.plans.map(planned), done && last && !busy() && S.talk?.page?.ready && readyCard(), done && want?.goal.state === "offered" && want.goal.turn === turn.at_ms && !(S.edit?.kind === "goal") && wanted(want), done && S.talk?.cheap?.turn === turn.at_ms && S.talk.cheap.state !== "no" && cheaper(S.talk.cheap), done && ending(turn, last)));
+      h("div.said", {}, passages(turn.answer, true, done)),
+      // It stays from the first moment to the first words of the answer, whatever the bot does in between.
+      live && !writes && h("div.thinks", { key: "thinks" }, bleeding("Working", `${S.route.id} ${turn.id}`), h("span", {}, lasts(S.talk?.began_ms || turn.at_ms))),
+      done && sites(turn.sites), done && shots(turn.pictures, turn.ended_ms), done && proof(turn, last), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.plans.map(planned), done && last && !busy() && S.talk?.page?.ready && readyCard(), done && want?.goal.state === "offered" && want.goal.turn === turn.at_ms && !(S.edit?.kind === "goal") && wanted(want), done && S.talk?.cheap?.turn === turn.at_ms && S.talk.cheap.state !== "no" && cheaper(S.talk.cheap), done && ending(turn, last)));
 }
 
 // ---------- A question that waits for the person

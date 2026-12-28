@@ -1,9 +1,9 @@
-// The word that bleeds while a bot thinks. desktop/bleed.blood does the same in the window, with the same numbers.
+// The word that bleeds while a bot works. desktop/bleed.blood does the same in the window, with the same numbers.
 // Lengths are points for a word of 20, times are seconds.
 
-/** Where blood can hang from the letters of "Thinks": the letter, how far across it, and how fast it gathers there. */
-const FEET = [[0, 0.5, 1], [1, 0.2, 0.55], [1, 0.82, 0.8], [2, 0.5, 0.7], [3, 0.2, 0.9], [3, 0.82, 0.45], [4, 0.2, 0.75], [5, 0.48, 0.95]];
-const STEM = 1.1, PULL = 900, STEP = 1 / 240, COAT = 1.1;
+/** Where blood can hang from the letters of "Working": the letter, how far across it, how fast it gathers there, and how far below the line that is. */
+const FEET = [[0, 0.285, 1, 0], [0, 0.715, 0.6, 0], [1, 0.5, 0.75, 0.2], [2, 0.27, 0.5, 0], [3, 0.195, 0.9, 0], [3, 0.85, 0.45, 0], [4, 0.5, 0.7, 0], [5, 0.185, 0.8, 0], [5, 0.815, 0.5, 0], [6, 0.5, 0.95, 4.5]];
+const STEM = 1.1, PULL = 900, STEP = 1 / 240, COAT = 1.1, DEEP = 21;
 
 /** A number between 0 and 1 that is the same in both clients. */
 const chance = (seed) => { seed.n = (seed.n * 16807) % 2147483647; return seed.n / 2147483647; };
@@ -13,7 +13,7 @@ class Bleed {
   constructor(edges, seed = 7) {
     this.seed = { n: seed }; this.floor = 60; this.corner = { x: -1e6, r: 0 }; this.age = 0; this.wide = edges.at(-1);
     // A foot has a drop with a radius that grows, and hangs `long` below the letter with the speed `v`.
-    this.feet = FEET.map(([letter, part, flow], i) => ({ x: edges[letter] + (edges[letter + 1] - edges[letter]) * part, flow, r: 0, most: 0, long: 0, v: 0, back: false, rest: i ? COAT * 0.75 + chance(this.seed) * 3.2 : COAT * 0.6 }));
+    this.feet = FEET.map(([letter, part, flow, low], i) => ({ x: edges[letter] + (edges[letter + 1] - edges[letter]) * part, low, flow, r: 0, most: 0, long: 0, v: 0, back: false, rest: i ? COAT * 0.75 + chance(this.seed) * 3.2 : COAT * 0.6 }));
     this.feet.forEach((foot) => this.size(foot));
     this.drops = []; this.stains = []; this.left = 0;
   }
@@ -59,9 +59,9 @@ class Bleed {
   neck(foot) { const free = foot.long - foot.r * 0.5; return free <= 0 ? STEM : STEM * (3.6 / (3.6 + free)) ** 0.95; }
 
   snap(foot) {
-    this.drops.push({ x: foot.x, y: foot.long, v: foot.v, r: foot.r, side: 0, age: 0, tail: 1 });
+    this.drops.push({ x: foot.x, y: foot.low + foot.long, v: foot.v, r: foot.r, side: 0, age: 0, tail: 1 });
     // The thread itself leaves a tiny one that follows.
-    if (chance(this.seed) < 0.6) this.drops.push({ x: foot.x, y: foot.long - foot.r * 2.6, v: foot.v * 0.35, r: foot.r * 0.3, side: 0, age: 0, tail: 0 });
+    if (chance(this.seed) < 0.6) this.drops.push({ x: foot.x, y: foot.low + foot.long - foot.r * 2.6, v: foot.v * 0.35, r: foot.r * 0.3, side: 0, age: 0, tail: 0 });
     foot.long *= 0.55; foot.v = -90; foot.r = 0.6; foot.back = true; foot.rest = 0.2 + chance(this.seed) * 2.6; this.size(foot);
     foot.flow *= 0.8 + chance(this.seed) * 0.45; foot.flow = Math.min(Math.max(foot.flow, 0.4), 1.1);
   }
@@ -93,7 +93,7 @@ function hangs(foot, neck, y) {
 function word(g, blood, text) {
   if (blood.age > COAT * 1.5) { g.fillText(text, 0, 0); return; }
   g.save(); g.beginPath(); g.moveTo(-1, -18);
-  for (let x = -1; x <= blood.wide + 1; x++) g.lineTo(x, -16 + blood.front(x, 18));
+  for (let x = -1; x <= blood.wide + 1; x++) g.lineTo(x, -16 + blood.front(x, DEEP));
   g.lineTo(blood.wide + 1, -18); g.clip(); g.fillText(text, 0, 0); g.restore();
 }
 
@@ -101,11 +101,11 @@ function paint(g, blood) {
   for (const foot of blood.feet) {
     if (foot.r <= 0) continue;
     const neck = foot.back ? Math.min(STEM, foot.r) : blood.neck(foot), end = foot.long + foot.r, right = [];
-    g.beginPath(); g.moveTo(foot.x - STEM, -1.6);
+    g.save(); g.translate(0, foot.low); g.beginPath(); g.moveTo(foot.x - STEM, -1.6);
     for (let y = 0; y <= end; y += 0.25) { const r = hangs(foot, neck, y); g.lineTo(foot.x - r, y); right.push([foot.x + r, y]); }
     g.lineTo(foot.x, end);
     for (const [x, y] of right.reverse()) g.lineTo(x, y);
-    g.lineTo(foot.x + STEM, -1.6); g.fill();
+    g.lineTo(foot.x + STEM, -1.6); g.fill(); g.restore();
   }
   for (const { x, y, v, r, age, tail } of blood.drops) {
     const long = 1 + Math.min(Math.abs(v) / 1400, 0.5), left = tail * Math.exp(-age / 0.05), up = y - r - r * 2.4 * left;
@@ -124,17 +124,21 @@ function paint(g, blood) {
 
 const still = matchMedia("(prefers-reduced-motion: reduce)"), SIDE = 40;
 
-/** Lets the word in `node`'s parent bleed for as long as it is there, down to the message field. */
-export function run(node, text) {
+/** What hangs from the word of the last turn. Between two steps it does not begin again. */
+let kept = {};
+
+/** Lets the word in `node`'s parent bleed for as long as it is there, down to the message field. `turn` names what it belongs to. */
+export function run(node, text, turn) {
   const g = node.getContext("2d"), look = getComputedStyle(node);
-  let blood, then = 0;
+  let blood = kept.turn === turn ? kept.blood : undefined, then = 0, was;
+  if (blood) { blood.drops = []; blood.stains = []; }
   const step = (now) => {
     if (!node.isConnected) return;
     requestAnimationFrame(step);
     const box = node.parentElement.getBoundingClientRect(), field = document.querySelector(".foot .composer"), log = node.closest("#log")?.getBoundingClientRect(), under = field?.getBoundingClientRect();
     const shows = document.documentElement.dataset.motion === "on" && !still.matches && log && under && box.top > log.top - 8 && box.bottom < under.top + 6;
     node.hidden = !shows;
-    if (!shows) { blood = undefined; node.previousElementSibling.style.opacity = 1; return; }
+    if (!shows) { if (blood) { blood.drops = []; blood.stains = []; was = undefined; } node.previousElementSibling.style.opacity = 1; return; }
     const size = parseFloat(look.fontSize) / 20, font = `${look.fontWeight} ${look.fontSize} ${look.fontFamily}`, sharp = devicePixelRatio || 1;
     g.font = font;
     const m = g.measureText(text), base = box.top + box.height / 2 + (m.fontBoundingBoxAscent - m.fontBoundingBoxDescent) / 2, top = Math.floor(box.top) - 4;
@@ -144,6 +148,10 @@ export function run(node, text) {
     // A new size makes a canvas forget its font.
     g.font = font;
     blood ??= new Bleed([...text, ""].map((_, i) => g.measureText(text.slice(0, i)).width / size));
+    kept = { turn, blood };
+    // A step above it pushes the word down, and what falls already does not mind.
+    if (was !== undefined) for (const drop of blood.drops) drop.y -= (base - was) / size;
+    was = base;
     blood.floor = (under.top - base) / size; blood.corner = { x: (under.left - box.left) / size, r: parseFloat(getComputedStyle(field).borderTopLeftRadius) / size };
     blood.go(then ? (now - then) / 1000 : 0); then = now;
     // Under red letters the grey ones would show at the edges.

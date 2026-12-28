@@ -137,8 +137,8 @@ export function drips(wide, high, days, { shape, mood, size, solid = 0, bar = 0,
     h("div.land", { style: `left: ${n(x)}px; top: ${n(ends[at] - size * 0.24 - 6)}px` }, face(shape, size, mood, "bloody")));
 }
 
-/** The word that bleeds for as long as it is there. Without motion it is just the word. */
-export const bleeding = (word) => h("span.bleeds", { key: "bleeds" }, h("b", {}, word), h("canvas", { "aria-hidden": "true", ref: (node, fresh) => { if (fresh) run(node, word); } }));
+/** The word that bleeds for as long as `turn` works. Without motion it is just the word. */
+export const bleeding = (word, turn) => h("span.bleeds", { key: "bleeds" }, h("b", {}, word), h("canvas", { "aria-hidden": "true", ref: (node, fresh) => { if (fresh) run(node, word, turn); } }));
 
 export const button = (props, ...kids) => h("button", { type: "button", ...props }, ...kids);
 export const small = (label, act, main) => button({ class: `small ${main ? "main" : ""}`, onclick: act }, label);
