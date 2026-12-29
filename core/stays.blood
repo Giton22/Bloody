@@ -33,6 +33,8 @@ pub struct StayView {
 /// The same on the board.
 struct StayHeld {
     ask: StayAsk, view: StayView, taken: bool = false, quits: bool = false
+    /// When Bloody last looked at which ports it listens, and whether somebody wants to know that anew.
+    seen_ms: i64 = 0, look: bool = false
     /// What it wrote, without the beginning if that got long, and how much of it the bot has read.
     text: str = "", read: u64 = 0, cut: bool = false,
 }
@@ -110,6 +112,29 @@ fn move_stay(mut all: Vec<StayHeld>, id: str, now: str, ports: Vec<u64>, code: O
     }
 }
 
+/// Whether a command of this session listens at a port: "yes", "no", or "look" if the last look is too old. The command may
+/// have let the port go since, and then it can belong to any other program.
+fn ask_port(mut all: Vec<StayHeld>, session: str, port: u64, now_ms: i64) -> str {
+    let said = "no"
+    for i in 0..all.len() {
+        if all[i].ask.session != session || all[i].view.state != "runs" || !all[i].view.ports.contains(port) { continue }
+        let age = now_ms - all[i].seen_ms
+        if age > PORT_FRESH_MS / 2 { all[i].look = true }
+        if age <= PORT_FRESH_MS { return "yes" }
+        said = "look"
+    }
+    said
+}
+priv const PORT_FRESH_MS: i64 = 20000
+
+/// The same, after a new look if it needs one.
+fn listens_for(session: str, port: u64) -> bool needs { std.sys.Clock, Board } {
+    for _ in 0..80 {
+        match Board.ask_port(session, port, std.sys.Clock.wall().ns / 1000000) { "yes" => return true, "no" => return false, _ => std.sys.Clock.sleep(std.time.millis(100)) }
+    }
+    false
+}
+
 // ---------- The worker
 
 /// Looks after one command after another until the board closes.
@@ -151,15 +176,17 @@ priv fn keep_stay(ask: StayAsk) needs { std.sys.Fs, std.sys.Process, std.sys.Clo
         if now - checked > 2000000000 {
             checked = now
             let there = ask.file.is_empty() || (std.sys.Fs.exists(ask.file) ?? true)
-            if been && !there { why = "Its session is gone"; break }
+            // It may be gone before the first look, too.
+            if !there && (been || now - began > 6000000000) { why = "Its session is gone"; break }
             been = been || there
         }
         let due = !looks.is_empty() && now - began > looks[0] * 1000000000
-        if (wants && now - looked > 1500000000) || due {
+        if (wants && now - looked > 1500000000) || due || Board.stay_looks(ask.id) {
             if due { looks = looks.slice(1, looks.len()) }
             wants = false
             looked = now
             let found = ports_of(pid)
+            Board.saw_ports(ask.id, std.sys.Clock.wall().ns / 1000000)
             if found != ports { ports = found.clone(); Board.set_stay(ask.id, "runs", ports, .None, "") }
             // A server often says its address a moment before it listens.
             if found.is_empty() && !due && now - began < 30000000000 { wants = true }
@@ -227,28 +254,32 @@ priv fn family_of(text: str, pid: u64) -> Vec<u64> {
     mine
 }
 
-/// From `netstat -ano`, whose words are in the language of Windows. What listens has nobody at the other end.
+/// From `netstat -ano`, whose words are in the language of Windows. What listens has nobody at the other end. A port at which
+/// another program listens too, on another address of this computer, is not ours: a browser could end up there.
 priv fn windows_ports(text: str, pids: Vec<u64>) -> Vec<u64> {
-    let found: Vec<u64> = []
+    let (found, others): (Vec<u64>, Vec<u64>) = ([], [])
     for line in text.lines() {
         let words = [word.clone() for word in line.trim().split(" ") if !word.is_empty()]
         if words.len() != 5 || words[0] != "TCP" || !(words[2] == "0.0.0.0:0" || words[2] == "[::]:0") { continue }
-        if !pids.contains(std.num.parse_u64(words[4]) ?? 0) { continue }
-        add_port(mut found, words[1])
+        if pids.contains(std.num.parse_u64(words[4]) ?? 0) { add_port(mut found, words[1]) } else { add_port(mut others, words[1]) }
     }
-    found.sort()
-    found
+    only_ours(found, others)
+}
+
+priv fn only_ours(found: Vec<u64>, others: Vec<u64>) -> Vec<u64> {
+    let ours = [port for port in found if !others.contains(port)]
+    ours.sort()
+    ours
 }
 
 /// From `lsof -Fpn`: a line with "p" and the process, and lines with "n" and an address for each that it has.
 priv fn unix_ports(text: str, pids: Vec<u64>) -> Vec<u64> {
-    let (found, mine): (Vec<u64>, bool) = ([], false)
+    let (found, others, mine): (Vec<u64>, Vec<u64>, bool) = ([], [], false)
     for line in text.lines() {
         if line.starts_with("p") { mine = pids.contains(std.num.parse_u64(line[1..line.len()].trim()) ?? 0) }
-        else if mine && line.starts_with("n") { add_port(mut found, line[1..line.len()].trim()) }
+        else if line.starts_with("n") { if mine { add_port(mut found, line[1..line.len()].trim()) } else { add_port(mut others, line[1..line.len()].trim()) } }
     }
-    found.sort()
-    found
+    only_ours(found, others)
 }
 
 priv fn add_port(mut found: Vec<u64>, address: str) {

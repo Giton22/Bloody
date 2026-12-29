@@ -32,6 +32,7 @@ test "ports count for a command and what it started, and for nothing else" {
     std.test.assert_eq("the family", mine, [10u64, 20, 30])
     let table = "  Proto  Local Address          Foreign Address        State           PID\r\n  TCP    0.0.0.0:5173           0.0.0.0:0              ABHÖREN         30\r\n  TCP    127.0.0.1:11434        0.0.0.0:0              LISTENING       99\r\n  TCP    [::1]:5174             [::]:0                 LISTENING       20\r\n  TCP    127.0.0.1:50000        127.0.0.1:5173         ESTABLISHED     30\r\n  UDP    0.0.0.0:500            *:*                                    30\r\n"
     std.test.assert_eq("windows", windows_ports(table, mine), [5173u64, 5174])
+    std.test.assert_eq("another program on the other address", windows_ports("$table  TCP    [::1]:5173             [::]:0                 LISTENING       99\r\n", mine), [5174u64])
     std.test.assert_eq("elsewhere", unix_ports("p30\nn*:5173\nn[::1]:5174\np99\nn127.0.0.1:11434\n", mine), [5173u64, 5174])
 }
 
@@ -42,7 +43,7 @@ test "an address of this computer has its port in its name" {
 }
 
 test "a page of this computer loads only from the ports of its session" {
-    provide { std.sys.MemFs, std.sys.Dns.Memory, Board.Memory } {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Clock.Fixed, Board.Memory } {
         let home = test_home()
         let _ = Board.start_stay(stay_ask("a", "s-1"))
         let t = EdgeTab { home, session: "s-1" }
@@ -51,6 +52,10 @@ test "a page of this computer loads only from the ports of its session" {
         std.test.assert_eq("a page that leads there", weigh_request(mut t, "http://localhost:5173/", true), "ask")
         std.test.assert_eq("a public page that looks around", weigh_request(mut t, "http://localhost:5173/data", false), "stop")
         t.near = true
+        let now = std.sys.Clock.wall().ns / 1000000
+        Board.saw_ports("a", now - 11000)
+        assert !Board.stay_looks("a") && Board.ask_port("s-1", 5173, now) == "yes" && Board.stay_looks("a") && !Board.stay_looks("a") && Board.ask_port("s-1", 5173, now + 10000) == "look"
+        Board.saw_ports("a", now)
         std.test.assert_eq("its own page", weigh_request(mut t, "http://127.0.0.1:5173/", true), "go")
         std.test.assert_eq("what that loads", weigh_request(mut t, "http://localhost:5173/app.js", false), "go")
         std.test.assert_eq("another program here", weigh_request(mut t, "http://localhost:11434/api", false), "stop")
@@ -91,9 +96,12 @@ priv fn stay_trial(home: Home) needs { std.sys.Fs, std.sys.Dns, std.sys.Process,
         let at = (made.get("listens_at") ?? .Null).as_str() ?? ""
         std.test.assert_eq("it says where it listens", "ready on ${at.replace("http://", "")}\n", (made.get("new_output") ?? .Null).as_str() ?? "")
         let port = near_port(near_site(at))
-        assert Board.owns_port("s-1", port) && !Board.owns_port("s-2", port)
+        assert listens_for("s-1", port) && !listens_for("s-2", port)
+        // What was seen long ago is looked up anew.
+        Board.saw_ports(id, 0)
+        assert Board.ask_port("s-1", port, std.sys.Clock.wall().ns / 1000000) == "look" && listens_for("s-1", port)
         let over = run_tool(desk, genai.ToolCall { id: "d", name: "running_command", arguments: "{\"id\":\"$id\",\"stop\":true}" })?
-        assert (over.get("state") ?? .Null).as_str() == .Some("over") && (over.get("why") ?? .Null).as_str() == .Some("Stopped") && !Board.owns_port("s-1", port)
+        assert (over.get("state") ?? .Null).as_str() == .Some("over") && (over.get("why") ?? .Null).as_str() == .Some("Stopped") && !listens_for("s-1", port)
         // It ends with its session, too.
         let _ = run_tool(desk, genai.ToolCall { id: "e", name: "run_command", arguments: r#"{"stays":true,"command":"Write-Output hi; Start-Sleep 600"}"# })?
         std.sys.Fs.remove(session_path(home, "s-1")?)?
