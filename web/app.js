@@ -249,6 +249,8 @@ export const fresh = () => go(`/${S.route.bot || "bloody"}`);
 
 /** On the first page of a phone the field belongs to the chat, whichever bot was open last. No bot can have "@" in its ID. */
 const draftKey = (r = S.route) => (r.page === "home" && chat() ? "@chat/" : `${r.bot}/${r.id}`);
+/** Whether this page has the field. On the others `S` still holds what stood in it last, which belongs to its draft and to nobody else. */
+const writes = (r = S.route) => r.page === "talk" || r.page === "home";
 /** Drafts for sessions that keep nothing. They are gone with the tab. */
 const briefDrafts = () => { try { return JSON.parse(sessionStorage.getItem("bloody.drafts")) ?? {}; } catch { return {}; } };
 /** The sessions that keep nothing, as far as this page ever knew. They may be gone from every list when a draft still needs a place. */
@@ -308,7 +310,7 @@ function arrive() {
       const typed = !was.id && next.id && S.sent?.id === next.id ? { text: S.text, files: S.files } : {};
       if (typed.text !== undefined) saveDraft(draftKey(was), nothing);
       const draft = draftOf(draftKey(next)) ?? nothing;
-      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: draft.instead ?? "", changes: undefined, farJob: "", showChanges: false, showPage: false, sight: undefined, file: "", files: begun && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: opens(draft.folder) || pickFolder(next), remarks: draft.remarks ?? [], remark: undefined, terms: typed.text !== undefined ? S.terms : !next.id && draft.brief ? { brief: true } : {}, redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
+      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: draft.instead ?? "", changes: undefined, farJob: "", showChanges: false, showPage: false, sight: undefined, file: "", files: begun && writes(was) && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: opens(draft.folder) || pickFolder(next), remarks: draft.remarks ?? [], remark: undefined, terms: typed.text !== undefined ? S.terms : !next.id && draft.brief ? { brief: true } : {}, redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
       soon = undefined;
       redos.delete(next.id);
       S.unfolded.clear();
@@ -1107,13 +1109,23 @@ export async function attach(list) {
   for (const { file, name, chip } of chosen) {
     try {
       const kept = await call(`/api/bots/${bot}/files/${encodeURIComponent(name)}`, file, true);
-      if (S.files.includes(chip)) S.files = S.files.map((one) => (one === chip ? kept : one));
-      else if (draftKey() === key) S.files = [...S.files, kept];
-      else { const draft = draftOf(key) ?? nothing; saveDraft(key, { ...draft, files: [...draft.files, kept], passes: Boolean(quiet || draft.brief) }); }
-    } catch (problem) { S.files = S.files.filter((one) => one !== chip); complain(problem.message); }
+      // The chip itself becomes the file, wherever it stands: in the field, or below a message that is being changed.
+      Object.assign(chip, kept);
+      delete chip.loading;
+      if (writes() && draftKey() === key) {
+        if (!S.files.includes(chip) && !S.redo?.files.includes(chip)) {
+          // They were elsewhere in the meantime, and nothing was written down of a file on its way.
+          if (S.redo) S.redo.files = [...S.redo.files, chip]; else S.files = [...S.files, chip];
+          if (quiet && !id) S.terms = { ...S.terms, brief: true };
+        }
+      } else { const draft = draftOf(key) ?? nothing; saveDraft(key, { ...draft, files: [...draft.files, kept], passes: Boolean(quiet || draft.brief) }); }
+    } catch (problem) {
+      for (const at of [S, S.redo, ...[...redos.values()].flatMap((one) => [one, one.redo])]) if (at?.files) at.files = at.files.filter((one) => one !== chip);
+      complain(problem.message);
+    }
     render();
   }
-  if (draftKey() !== key) return;
+  if (!writes() || draftKey() !== key) return;
   if (S.files.filter((file) => file.picture).length > 8) complain("A bot sees 8 pictures at once, so it will not see the last ones.");
   if (!phone()) requestAnimationFrame(() => document.getElementById("write")?.focus());
 }

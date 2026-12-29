@@ -190,6 +190,7 @@ node tools/smoke.mjs dist/bloody-gateway.exe
 - A package from outside is pinned to a commit and gets only the `caps` that it needs. Read its code first, and add its licence to `docs/licences.txt`.
 - Leaving a page saves notes, names and instructions, but never a rule or a job: what allows or starts something takes its own button. `Undo.Form` and `reopen` in `web/app.js` bring the form back.
 - Copy what you need from the state before you change it. A view into it must not be alive then.
+- Some tests run the real Git many times, which is slow on Windows. If one ends with a timeout, set `BLOOD_TEST_TIMEOUT_MS=90000`.
 - Run one `blood` command at a time. Parallel builds of changed source stop each other, and a program that runs cannot be built over.
 - `std.sys.Env.arg(0)` is the first argument, not the program.
 - Windows commands run in Windows PowerShell 5.1. `shell` in `core/tools.blood` sets UTF-8 for output and for `>`.
