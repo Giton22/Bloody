@@ -1,0 +1,158 @@
+namespace bloody.phone
+
+priv fn a_job(can: Vec<str>, tip: str) -> bloody.CodeView { bloody.CodeView { id: "j1", title: "Fix the pump", project: "pump", bot: "bloody", child: "c-1", state: "done", line: "Done", files: 2, added: 3, removed: 1, tip: tip.clone(), can: can.clone(), place: "your computer" } }
+priv fn a_chat(jobs: Vec<bloody.CodeView>, mark: str) -> str { std.json.encode(bloody.ChatSays { mark: mark.clone(), bot: "bloody", name: "Bloody", turns: [bloody.TurnView { id: "t1", text: "Fix it", state: "done", codes: jobs.clone() }] }) }
+priv fn an_app(jobs: Vec<bloody.CodeView>) -> App {
+    let app = App.new()
+    let _ = app.hear(HELLO, "{\"address\":\"home.example.ts.net\",\"now_ms\":5000}", 1000)
+    let _ = app.hear(SAID, a_chat(jobs, "a"), 0)
+    app.out = []
+    app
+}
+/// The whole answer of the server has far more in it than the phone knows.
+priv fn answer(state: bloody.CodeState) -> str { "{\"id\":\"\",\"files\":[],\"undo\":{\"x\":1},\"code\":${std.json.encode(state)}}" }
+priv fn a_change() -> bloody.FileChange { bloody.FileChange { path: "C:/x/pump/core/a.blood", label: "core/a.blood", state: "changed", diff: bloody.Diff { added: 1, removed: 1, lines: [bloody.DiffLine { mark: "-", line: 4, text: "old" }, bloody.DiffLine { mark: "+", line: 4, text: "new" }] } } }
+
+test "a card brings in the commit that it shows, and two taps are one" {
+    let app = an_app([a_job(["in", "pr", "back"], "abc")])
+    app.act(.Code { what: "in", id: "j1" })
+    app.act(.Code { what: "in", id: "j1" })
+    app.act(.Code { what: "pr", id: "j1" })
+    assert app.out.len() == 1 && app.out[0].what == "code" && app.out[0].body.contains("\"what\":\"in\"") && app.out[0].body.contains("\"text\":\"abc\"")
+    assert app.hear(TENDED, answer(bloody.CodeState { what: "in", id: "j1", problem: "Your computer is asleep." }), 0) && app.desk.wrong == "Your computer is asleep." && app.desk.doing == ""
+    assert !app.lost && app.hear(UNTENDED, "No connection to your server", 0) && !app.lost
+    // One that is not on any card does nothing.
+    app.out = []
+    app.act(.Code { what: "in", id: "other" })
+    assert app.out.is_empty()
+}
+
+test "the changes come in their own time, and those of an older round go away" {
+    let app = an_app([a_job(["in", "back"], "abc")])
+    app.act(.Code { what: "see", id: "j1" })
+    assert app.deep() && app.out.len() == 1 && app.out[0].body.contains("\"what\":\"changes\"") && app.out[0].body.contains("\"session\":\"c-1\"")
+    assert !app.hear(TENDED, answer(bloody.CodeState { what: "changes", id: "j1", waits: true }), 0)
+    // The next look at the chat asks once more.
+    app.out = []
+    let _ = app.hear(SAID, std.json.encode(bloody.ChatSays { mark: "a", same: true }), 0)
+    assert app.out.any({ ask => ask.what == "code" })
+    assert app.hear(TENDED, answer(bloody.CodeState { what: "changes", id: "j1", changes: [a_change()] }), 0) && app.desk.changes.len() == 1 && !app.desk.waits
+    app.out = []
+    let _ = app.hear(SAID, std.json.encode(bloody.ChatSays { mark: "a", same: true }), 0)
+    assert !app.out.any({ ask => ask.what == "code" })
+    let _ = app.hear(SAID, a_chat([a_job(["in", "back"], "def")], "b"), 0)
+    assert app.out.any({ ask => ask.what == "code" }) && app.desk.tip == "def"
+    // What belongs to another job is not shown here.
+    assert !app.hear(TENDED, answer(bloody.CodeState { what: "changes", id: "j2" }), 0) && app.desk.changes.len() == 1
+    app.act(.Back)
+    assert !app.deep()
+}
+
+test "what is said about a line goes back with the job, and stays until it got through" {
+    let app = an_app([a_job(["in", "back"], "abc")])
+    app.act(.Code { what: "see", id: "j1" })
+    let _ = app.hear(TENDED, answer(bloody.CodeState { what: "changes", id: "j1", changes: [a_change()] }), 0)
+    app.act(.File { path: "C:/x/pump/core/a.blood" })
+    app.act(.Line { at: 1 })
+    app.words.set("Name it better", 0, 0)
+    app.act(.Post)
+    assert app.desk.letter == .None && app.desk.remarks.len() == 1 && app.remark_on("C:/x/pump/core/a.blood", a_change().diff.lines[1]) == "Name it better" && app.remark_on("C:/x/pump/core/a.blood", a_change().diff.lines[0]) == ""
+    // Pressing it again shows what stands there.
+    app.act(.Line { at: 1 })
+    assert app.words.value == "Name it better"
+    app.act(.Back)
+    app.out = []
+    app.act(.Code { what: "back", id: "j1" })
+    app.words.set("Almost", 0, 0)
+    app.act(.Post)
+    app.act(.Post)
+    assert app.out.len() == 1 && app.out[0].body.contains("Almost") && app.out[0].body.contains("core/a.blood:4")
+    assert app.hear(UNTENDED, "No connection to your server", 0) && app.desk.letter == .ToJob && app.words.value == "Almost" && app.desk.remarks.len() == 1
+    app.act(.Post)
+    assert app.hear(TENDED, answer(bloody.CodeState { what: "back", id: "j1" }), 0) && !app.deep() && app.desk.remarks.is_empty()
+}
+
+test "remarks wait while the person looks at another job" {
+    let other = bloody.CodeView { id: "j2", ..a_job(["in", "back"], "x") }
+    let app = an_app([a_job(["in", "back"], "abc"), other])
+    app.act(.Code { what: "back", id: "j1" })
+    app.words.set("Half a sentence", 0, 0)
+    app.act(.Back)
+    app.act(.Code { what: "in", id: "j2" })
+    let _ = app.hear(TENDED, answer(bloody.CodeState { what: "in", id: "j2" }), 0)
+    app.act(.Code { what: "back", id: "j1" })
+    assert app.words.value == "Half a sentence" && app.desk.id == "j1"
+}
+
+test "a pull request is read before it opens, and carries what was read" {
+    let app = an_app([a_job(["in", "pr"], "abc")])
+    app.act(.Code { what: "pr", id: "j1" })
+    assert app.out[0].body.contains("\"what\":\"draft\"")
+    let draft = bloody.PullDraft { repo: "mona/pump", branch: "bloody/fix", base: "main", title: "Fix the pump", body: "It ran dry", tip: "abc", mark: "m1" }
+    assert app.hear(TENDED, answer(bloody.CodeState { what: "draft", id: "j1", draft: .Some(draft) }), 0) && app.title.value == "Fix the pump" && app.words.value == "It ran dry"
+    app.out = []
+    app.title.set("", 0, 0)
+    app.act(.Post)
+    assert app.out.is_empty() && !app.desk.wrong.is_empty()
+    app.title.set("Mend the pump", 0, 0)
+    app.act(.Post)
+    assert app.out.len() == 1 && app.out[0].body.contains("\"what\":\"pr\"") && app.out[0].body.contains("Mend the pump") && app.out[0].body.contains("m1")
+    let _ = app.hear(TENDED, answer(bloody.CodeState { what: "pr", id: "j1" }), 0)
+    assert !app.deep()
+}
+
+test "a question takes words instead of a yes, and they come back if the line broke" {
+    let app = an_app([])
+    let says = bloody.ChatSays { mark: "q", bot: "bloody", name: "Bloody", live: bloody.LiveView { busy: true, asks: [bloody.Approval { id: 7, question: bloody.Question { tool: "write_file", title: "Create it?" } }] } }
+    let _ = app.hear(SAID, std.json.encode(says), 0)
+    app.out = []
+    app.act(.Instead { id: 7 })
+    app.act(.Post)
+    assert app.out.is_empty() && app.deep()
+    app.words.set("In the other folder", 0, 0)
+    app.act(.Post)
+    assert !app.deep() && app.out.len() == 1 && app.out[0].body.contains("\"choice\":\"no\"") && app.out[0].body.contains("In the other folder")
+    let _ = app.hear(TROUBLE, "No connection to your server", 0)
+    let _ = app.hear(SAID, std.json.encode(says), 0)
+    app.act(.Instead { id: 7 })
+    assert app.words.value == "In the other folder"
+}
+
+test "what another app shares only stands in the field" {
+    let app = an_app([])
+    app.entry.set("Look at this:", 0, 0)
+    assert app.hear(SHARED, "https://example.com/a", 0) && app.entry.value == "Look at this:\nhttps://example.com/a" && !app.out.any({ ask => ask.body.contains("\"send\"") })
+}
+
+test "the buttons of a card, and a page only if it is one" {
+    let names = [one.label.clone() for one in deeds(a_job(["in", "pr", "back"], "abc"))]
+    assert names == ["Bring it in", "See changes", "Open a PR", "Send it back"]
+    let waits = bloody.CodeView { asks: true, files: 0, added: 0, removed: 0, ..a_job(["back", "stop"], "") }
+    assert [one.label.clone() for one in deeds(waits)] == ["Answer", "Stop"]
+    let app = an_app([bloody.CodeView { link: "javascript:alert(1)", ..a_job(["in"], "abc") }])
+    app.act(.Code { what: "web", id: "j1" })
+    assert app.out.is_empty() && !deeds(bloody.CodeView { link: "javascript:alert(1)", ..a_job(["in"], "abc") }).any({ one => one.what == "web" })
+    assert parts_of("core/a.blood") == ("core", "a.blood") && parts_of("a.blood") == ("", "a.blood")
+}
+
+test "what was typed and not sent survives a new start of the page" {
+    let app = an_app([a_job(["in", "back"], "abc")])
+    app.entry.set("Half a message", 0, 0)
+    app.act(.Code { what: "see", id: "j1" })
+    let _ = app.hear(TENDED, answer(bloody.CodeState { what: "changes", id: "j1", changes: [a_change()] }), 0)
+    app.act(.Line { at: 1 })
+    app.words.set("Name it better", 0, 0)
+    app.act(.Post)
+    app.act(.Code { what: "back", id: "j1" })
+    app.words.set("Almost", 0, 0)
+    let next = App.new()
+    next.bring_back(app.save())
+    assert next.entry.value == "Half a message" && next.words.value == "Almost" && next.desk.letter == .ToJob && next.desk.remarks.len() == 1 && next.desk.path == app.desk.path
+    // The changes come once more, as soon as the chat is there.
+    let _ = next.hear(HELLO, "{\"address\":\"home.example.ts.net\"}", 0)
+    let _ = next.hear(SAID, a_chat([a_job(["in", "back"], "abc")], "a"), 0)
+    assert next.out.any({ ask => ask.what == "code" })
+    let old = App.new()
+    old.bring_back("Words of an older version")
+    assert old.entry.value == "Words of an older version" && !old.deep()
+}

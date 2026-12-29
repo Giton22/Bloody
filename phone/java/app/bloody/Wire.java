@@ -29,7 +29,7 @@ import org.json.JSONObject;
 /** The line to the server, and the key for it. What to ask and what the answers mean is up to Blood. */
 final class Wire {
     // The codes that phone/state.blood knows.
-    private static final int HELLO = 1, SAID = 2, PAIRED = 3, TROUBLE = 4;
+    private static final int HELLO = 1, SAID = 2, PAIRED = 3, TROUBLE = 4, TENDED = 5, UNTENDED = 6, SHARED = 7;
     private static final String COOKIE = "__Host-bloody";
     private static final int MOST = 8 << 20;
 
@@ -38,6 +38,7 @@ final class Wire {
     private static BloodView view;
     private static SharedPreferences kept;
     private static boolean dark, shown;
+    private static String shared = "";
     private static ScheduledFuture<?> look;
 
     private Wire() {}
@@ -56,6 +57,12 @@ final class Wire {
         if (look != null) look.cancel(false);
     }
 
+    static synchronized void look(boolean isDark) {
+        if (dark == isDark) return;
+        dark = isDark;
+        if (shown && view != null) view.post(Wire::hello);
+    }
+
     /** Nothing asks the server while nobody looks at the app. */
     static synchronized void shown(boolean now) {
         shown = now;
@@ -71,8 +78,20 @@ final class Wire {
             JSONObject say = new JSONObject().put("address", key().isEmpty() ? "" : kept.getString("address", "")).put("now_ms", now)
                 .put("zone_ms", TimeZone.getDefault().getOffset(now)).put("dark", dark);
             // A view that is not on the screen yet takes no event.
-            if (!view.postEvent(HELLO, say.toString().getBytes(StandardCharsets.UTF_8))) view.postDelayed(Wire::hello, 30);
+            if (!view.postEvent(HELLO, say.toString().getBytes(StandardCharsets.UTF_8))) { view.postDelayed(Wire::hello, 30); return; }
+            if (!shared.isEmpty() && view.postEvent(SHARED, shared.getBytes(StandardCharsets.UTF_8))) shared = "";
         } catch (Exception e) { throw new IllegalStateException(e); }
+    }
+
+    /** Text from another app. It waits until the app is on the screen, and then it only stands in the field. */
+    static synchronized void share(String text) { shared = text.length() > 20000 ? text.substring(0, 20000) : text; if (shown && view != null) view.post(Wire::hello); }
+
+    /** Opens a page in the browser. Nothing else than a page can be opened. */
+    private static synchronized void browse(String address) {
+        android.net.Uri page = android.net.Uri.parse(address);
+        if (owner == null || !"https".equals(page.getScheme())) return;
+        try { owner.startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW, page).addCategory(android.content.Intent.CATEGORY_BROWSABLE)); }
+        catch (android.content.ActivityNotFoundException e) { tell(UNTENDED, "There is no browser on this phone"); }
     }
 
     /** Called by Blood on the thread of the view. */
@@ -93,14 +112,18 @@ final class Wire {
     }
 
     private static void carry(JSONObject ask) {
+        // What a coding job was asked to do has its own answer, so that it does not look like a lost server.
+        int bad = ask.optString("what").equals("code") ? UNTENDED : TROUBLE;
         try {
             switch (ask.optString("what")) {
                 case "pair": pair(ask.optString("address"), ask.optString("code")); break;
-                case "chat": chat(ask.optString("body")); break;
+                case "chat": order("/api/link/chat", ask.optString("body"), SAID, bad); break;
+                case "code": order("/api/do/code", ask.optString("body"), TENDED, bad); break;
+                case "web": browse(ask.optString("body")); break;
                 case "leave": kept.edit().clear().commit(); break;
             }
-        } catch (IOException e) { tell(TROUBLE, "No connection to your server"); }
-        catch (Exception e) { tell(TROUBLE, "Something went wrong in the app"); }
+        } catch (IOException e) { tell(bad, "No connection to your server"); }
+        catch (Exception e) { tell(bad, "Something went wrong in the app"); }
     }
 
     private static void pair(String address, String code) throws Exception {
@@ -117,15 +140,15 @@ final class Wire {
         } finally { to.disconnect(); }
     }
 
-    private static void chat(String body) throws Exception {
+    private static void order(String path, String body, int good, int bad) throws Exception {
         String address = kept.getString("address", ""), key = key();
         if (address.isEmpty() || key.isEmpty()) return;
-        HttpURLConnection to = post(address, "/api/link/chat", key, body);
+        HttpURLConnection to = post(address, path, key, body);
         int status = to.getResponseCode();
-        if (status == 200) { tell(SAID, new String(read(to.getInputStream()), StandardCharsets.UTF_8)); return; }
+        if (status == 200) { tell(good, new String(read(to.getInputStream()), StandardCharsets.UTF_8)); return; }
         // A server that does not know this phone any more is one to connect with again.
         if (status == 401) { kept.edit().remove("key").commit(); tell(PAIRED, ""); }
-        tell(TROUBLE, problem(to));
+        tell(bad, problem(to));
     }
 
     private static HttpURLConnection post(String address, String path, String key, String body) throws IOException {

@@ -1,0 +1,280 @@
+/// Coding jobs on the phone: what a card can do, the changes of a job file by file, and words about a line. The server does
+/// all of it with the same orders as for the browser.
+namespace bloody.phone
+
+/// The answers to "code" from Java.
+pub const TENDED: i32 = 5
+pub const UNTENDED: i32 = 6
+/// Words that another app shared.
+pub const SHARED: i32 = 7
+
+/// So many lines of a file at once.
+pub const PAGE: u64 = 160
+
+@derive(std.Json)
+priv struct CodeAsk { code: bloody.CodeOrder }
+/// Of the whole answer only this part is for us.
+@derive(std.Json)
+priv struct CodeSaid { code: bloody.CodeState = bloody.CodeState {} }
+
+/// What the person writes on a page of its own.
+@derive(std.Json, Eq)
+pub enum Letter {
+    None
+    /// To a coding job, with the remarks behind it.
+    ToJob
+    /// About one line of the open file.
+    AboutLine { line: bloody.DiffLine }
+    /// Instead of a yes or a no.
+    Instead { id: u64, title: str }
+    /// What goes to GitHub.
+    Pull { draft: bloody.PullDraft }
+}
+
+/// The job that the person looks at.
+pub struct Desk {
+    pub id: str = "",
+    /// Its changes are open, and which file of them.
+    pub open: bool = false,
+    pub path: str = "",
+    pub changes: Vec<bloody.FileChange> = [],
+    /// The commit that they belong to, and whether they are still on their way.
+    pub tip: str = "",
+    pub waits: bool = false,
+    pub lines: u64 = PAGE,
+    pub remarks: Vec<bloody.Remark> = [],
+    /// Words to the job that were not sent.
+    pub draft: str = "",
+    pub letter: Letter = .None,
+    /// The order that runs, such as "in".
+    pub doing: str = "",
+    /// Why it did not work.
+    pub wrong: str = "",
+}
+
+/// What the person wrote for another job, until they come back to it.
+@derive(std.Json)
+pub struct Kept { pub id: str, pub remarks: Vec<bloody.Remark>, pub draft: str }
+
+/// What has to survive when Android starts the page again, such as after a change to the dark look: all that was typed and not
+/// sent, and where the person was.
+@derive(std.Json)
+priv struct Saved {
+    entry: str = "",
+    kept: Vec<Kept> = [],
+    id: str = "",
+    open: bool = false,
+    path: str = "",
+    letter: Letter = .None,
+    title: str = "",
+    words: str = "",
+    reply: str = "",
+    reply_to: u64 = 0,
+}
+
+pub fn App.save(app: App) -> str {
+    let kept = [Kept { id: one.id.clone(), remarks: one.remarks.clone(), draft: one.draft.clone() } for one in app.kept if one.id != app.desk.id]
+    kept.push(Kept { id: app.desk.id.clone(), remarks: app.desk.remarks.clone(), draft: app.desk.draft.clone() })
+    std.json.encode(Saved { entry: app.entry.value.clone(), kept, id: app.desk.id.clone(), open: app.desk.open, path: app.desk.path.clone(), letter: app.desk.letter.clone(), title: app.title.value.clone(), words: app.words.value.clone(), reply: app.reply.clone(), reply_to: app.reply_to })
+}
+
+pub fn App.bring_back(mut app: App, text: str) {
+    if text.is_empty() { return }
+    // An older version kept only the words of the message.
+    let old = std.json.decode<Saved>(text) catch { _ => Saved { entry: text.clone() } }
+    app.entry.set(old.entry.clone(), old.entry.len(), old.entry.len())
+    app.title.set(old.title.clone(), old.title.len(), old.title.len())
+    app.words.set(old.words.clone(), old.words.len(), old.words.len())
+    app.reply = old.reply.clone()
+    app.reply_to = old.reply_to
+    // The changes themselves come from the server again.
+    app.desk = Desk { id: old.id.clone(), open: old.open, path: old.path.clone(), letter: old.letter.clone(), waits: true }
+    for one in old.kept { if one.id == old.id { app.desk.remarks = one.remarks.clone(); app.desk.draft = one.draft.clone() } else { app.kept.push(Kept { id: one.id.clone(), remarks: one.remarks.clone(), draft: one.draft.clone() }) } }
+}
+
+/// The job on the newest card of it.
+pub fn App.job(app: App, id: str) -> Option<bloody.CodeView> {
+    let found: Option<bloody.CodeView> = .None
+    for turn in app.view.says.turns { for one in turn.codes { if one.id == id { found = .Some(one.clone()) } } }
+    found
+}
+pub fn App.file(app: App) -> Option<bloody.FileChange> {
+    for one in app.desk.changes { if one.path == app.desk.path { return .Some(one.clone()) } }
+    .None
+}
+/// Something lies over the chat, so Back closes it.
+pub fn App.deep(app: App) -> bool { app.desk.open || app.desk.letter != .None }
+
+/// Another job has other changes, and what was said about lines belongs to one of them.
+priv fn App.take_desk(mut app: App, id: str) {
+    app.desk.wrong = ""
+    if app.desk.id == id { return }
+    let next = Desk { id: id.clone(), doing: app.desk.doing.clone() }
+    let kept = [Kept { id: one.id.clone(), remarks: one.remarks.clone(), draft: one.draft.clone() } for one in app.kept if one.id != id && one.id != app.desk.id]
+    if !app.desk.remarks.is_empty() || !app.desk.draft.is_empty() { kept.push(Kept { id: app.desk.id.clone(), remarks: app.desk.remarks.clone(), draft: app.desk.draft.clone() }) }
+    for one in app.kept { if one.id == id { next.remarks = one.remarks.clone(); next.draft = one.draft.clone() } }
+    app.kept = move kept
+    app.desk = move next
+}
+
+priv fn App.tend(mut app: App, order: bloody.CodeOrder) { app.out.push(Ask { what: "code", body: std.json.encode(CodeAsk { code: order.clone() }) }) }
+
+/// Asks for the changes. The bot and the session are for a computer, a server only needs the job.
+priv fn App.look_changes(mut app: App) {
+    let .Some(job) = app.job(app.desk.id) else { return }
+    app.desk.tip = job.tip.clone()
+    app.desk.waits = true
+    app.tend(bloody.CodeOrder { what: "changes", id: job.id.clone(), bot: job.bot.clone(), session: job.child.clone() })
+}
+
+/// The chat said something new. Changes that are on their way, or of an older round, are asked for again.
+pub fn App.mind_desk(mut app: App) {
+    if !app.desk.open { return }
+    let tip = if app.job(app.desk.id) is .Some(job) { job.tip.clone() } else { app.desk.tip.clone() }
+    // A letter about a line stays about that line.
+    if app.desk.waits || (tip != app.desk.tip && app.desk.letter == .None) { app.look_changes() }
+}
+
+pub fn App.write(mut app: App, letter: Letter, text: str) {
+    app.desk.letter = letter.clone()
+    app.desk.wrong = ""
+    app.words.set(text.clone(), text.len(), text.len())
+    app.words.height = 44.0
+}
+
+/// One order at a time, so two taps are one.
+pub fn App.do_code(mut app: App, what: str, id: str, text: str) {
+    if !app.desk.doing.is_empty() { return }
+    app.take_desk(id)
+    app.desk.doing = what.clone()
+    app.tend(bloody.CodeOrder { what: what.clone(), id: id.clone(), text: text.clone() })
+}
+
+pub fn App.press_code(mut app: App, what: str, id: str) {
+    let .Some(job) = app.job(id) else { return }
+    match what {
+        "see" => { app.take_desk(id); app.desk.open = true; app.desk.path = ""; app.look_changes() },
+        "back" => { app.take_desk(id); let draft = app.desk.draft.clone(); app.write(.ToJob, draft) },
+        "web" => if job.link.starts_with("https://") { app.out.push(Ask { what: "web", body: job.link.clone() }) },
+        // The commit goes along that this card is about.
+        "in" => app.do_code("in", id, job.tip),
+        "push" => app.do_code("draft", id, ""),
+        "pr" => app.do_code("draft", id, ""),
+        _ => app.do_code(what, id, ""),
+    }
+}
+
+/// What an order brought. Whether there is something new to draw.
+pub fn App.tended(mut app: App, data: str) -> bool {
+    let said = std.json.decode<CodeSaid>(data) catch { _ => return app.untended("Your server has another version of Bloody") }
+    let code = said.code
+    if code.what == "changes" {
+        // Somebody may look at another job by now.
+        if !app.desk.open || (code.id != app.desk.id && !code.id.is_empty()) { return false }
+        let had = app.desk.waits
+        app.desk.waits = code.waits
+        if code.waits { return false }
+        let new = app.desk.changes != code.changes
+        // One file needs no list.
+        if had && app.desk.changes.is_empty() && code.changes.len() == 1 && app.desk.path.is_empty() { app.desk.path = code.changes[0].path.clone() }
+        app.desk.changes = code.changes.clone()
+        return had || new
+    }
+    let did = app.desk.doing.clone()
+    app.desk.doing = ""
+    if !code.problem.is_empty() { app.desk.wrong = code.problem.clone(); app.look(0); return true }
+    if code.draft is .Some(draft) {
+        // Whoever went on to something else by now is not pulled away from it.
+        if code.id == app.desk.id && !app.deep() {
+            app.title.set(draft.title.clone(), draft.title.len(), draft.title.len())
+            app.write(.Pull { draft: draft.clone() }, draft.body)
+        }
+        return true
+    }
+    if did == "back" {
+        app.kept = [Kept { id: one.id.clone(), remarks: one.remarks.clone(), draft: one.draft.clone() } for one in app.kept if one.id != code.id]
+        if app.desk.id == code.id { app.desk.remarks = []; app.desk.draft = ""; app.desk.open = false }
+    }
+    if app.desk.id == code.id && ((did == "back" && app.desk.letter == .ToJob) || (did == "pr" && app.desk.letter is .Pull { .. })) { app.desk.letter = .None }
+    app.look(0)
+    true
+}
+
+/// The words stay in their field, so nothing is typed twice.
+pub fn App.untended(mut app: App, why: str) -> bool {
+    app.desk.doing = ""
+    app.desk.wrong = why.clone()
+    if app.desk.open { app.desk.waits = false }
+    true
+}
+
+pub fn App.send_letter(mut app: App) {
+    let text = app.words.value.trim().clone()
+    match app.desk.letter.clone() {
+        .None => {},
+        .ToJob => {
+            let whole = bloody.with_remarks(text, app.desk.remarks)
+            if whole.is_empty() { app.desk.wrong = "Say what should be different"; return }
+            let id = app.desk.id.clone()
+            app.do_code("back", id, whole)
+        },
+        .AboutLine { line } => {
+            if app.file() is .Some(file) { bloody.put_remark(mut app.desk.remarks, bloody.Remark { path: file.path.clone(), label: file.label.clone(), line: line.line, mark: line.mark.clone(), code: line.text.clone(), text: text.clone() }) }
+            app.desk.letter = .None
+        },
+        .Instead { id, .. } => {
+            if text.is_empty() { app.desk.wrong = "Say what to do instead"; return }
+            app.desk.letter = .None
+            let ask = app.view.answer(id, "no", text)
+            app.order(ask)
+        },
+        .Pull { draft } => {
+            let title = app.title.value.trim().clone()
+            if title.is_empty() && !draft.again { app.desk.wrong = "Give it a title"; return }
+            let id = app.desk.id.clone()
+            app.do_code("pr", id, std.json.encode(bloody.PullText { title, body: app.words.value.clone(), tip: draft.tip.clone(), mark: draft.mark.clone() }))
+        },
+    }
+}
+
+/// Back closes what lies on top: the letter, then the file, then the changes.
+pub fn App.back(mut app: App) {
+    app.desk.wrong = ""
+    if app.desk.letter == .ToJob { app.desk.draft = app.words.value.clone() }
+    if app.desk.letter != .None { app.desk.letter = .None } else if !app.desk.path.is_empty() && app.desk.changes.len() > 1 { app.desk.path = "" } else { app.desk.open = false }
+}
+
+/// What was said about a line, or "".
+pub fn App.remark_on(app: App, path: str, line: bloody.DiffLine) -> str {
+    for one in app.desk.remarks { if one.path == path && one.line == line.line && (one.mark == "-") == (line.mark == "-") { return one.text.clone() } }
+    ""
+}
+
+/// The file behind the open one, or "".
+pub fn App.next_file(app: App) -> str {
+    for i in 0..app.desk.changes.len() { if app.desk.changes[i].path == app.desk.path && i + 1 < app.desk.changes.len() { return app.desk.changes[i + 1].path.clone() } }
+    ""
+}
+
+/// One button of a card.
+pub struct Deed { pub what: str, pub label: str, pub main: bool = false }
+
+/// The buttons of a card in the order of the browser, and the first one is the main one.
+pub fn deeds(job: bloody.CodeView) -> Vec<Deed> {
+    let all: Vec<Deed> = []
+    let can = job.can
+    if can.contains("in") { all.push(Deed { what: "in", label: "Bring it in", main: true }) }
+    if can.contains("fix") { all.push(Deed { what: "fix", label: "Fix this", main: !can.contains("in") }) }
+    if job.asks && can.contains("back") { all.push(Deed { what: "back", label: "Answer", main: true }) }
+    if job.files > 0 || job.busy { all.push(Deed { what: "see", label: "See changes" }) }
+    if can.contains("push") { all.push(Deed { what: "push", label: "Push to the PR" }) }
+    if can.contains("pr") { all.push(Deed { what: "pr", label: "Open a PR" }) }
+    if can.contains("out") { all.push(Deed { what: "out", label: "Take it out again" }) }
+    if !job.asks && can.contains("back") { all.push(Deed { what: "back", label: "Send it back" }) }
+    if can.contains("stop") { all.push(Deed { what: "stop", label: "Stop" }) }
+    if job.link.starts_with("https://") { all.push(Deed { what: "web", label: if job.pull.is_empty() { "On GitHub" } else { job.pull.clone() } }) }
+    all
+}
+
+/// The person can say something about the lines only while the job can go back.
+pub fn App.can_remark(app: App) -> bool { if app.job(app.desk.id) is .Some(job) { job.can.contains("back") } else { false } }

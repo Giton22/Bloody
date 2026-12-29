@@ -131,8 +131,10 @@
 
 ## The app for Android
 
-- A trial until the person says that they like it: only the chat with the assistant, a question and the way to the server. `phone/` is the app, drawn by Blood, and its tests run anywhere. `phone/shell/` is what Android calls. `phone/java/` has the page and the line to the server, with the key sealed by the phone.
+- A trial until the person says that they like it: only the chat with the assistant, its questions, its coding jobs and the way to the server. `phone/` is the app, drawn by Blood, and its tests run anywhere. `phone/shell/` is what Android calls. `phone/java/` has the page and the line to the server, with the key sealed by the phone.
 - `phone/state.blood` takes in what the server said and puts what to ask into `App.out`. Java only carries it, and never looks at what is in it. The chat is `ChatView` from the core, the same as in the window. `phone/look.blood` is a copy of what the window has in `theme.blood`, `parts.blood` and `flow.blood`.
+- `phone/code.blood` is what a card of a coding job does, `phone/codepages.blood` draws it and the pages over the chat: the changes, one file, and the page to write on. `App.deep` says whether one is open, and then Back belongs to it. The orders are those of the browser (`/api/do/code`), and their answers are apart from those of the chat, so that a refusal never looks like a lost server.
+- Whatever somebody typed and did not send goes into `App.save`. Android may end the app at any time while it is not on the screen. It must not start the page again for a change such as the dark look, because the view then opens before it has its words back: `configChanges` in the manifest names those, and `Main.onConfigurationChanged` tells Blood.
 - `node tools/phone.mjs` builds `dist/bloody.apk` without Gradle. It copies the parts of Blood in C from the source of the same version, so nothing of them is in Git. It runs on arm64 only, or on an emulator that lists `arm64-v8a`.
 - For a trial `adb reverse tcp:PORT tcp:PORT` and the address `localhost:PORT`: only there the app goes without https.
 
