@@ -10,6 +10,11 @@ import assert from "node:assert/strict";
 
 const [program] = process.argv.slice(2).map((p) => resolve(p));
 const root = resolve(import.meta.dirname, "..");
+// Blood refuses a workspace with a member that is not there, so the container has to copy all of them.
+const members = JSON.parse(readFileSync(join(root, "workspace.blood"), "utf8").match(/members:\s*(\[[^\]]*\])/)[1].replace(/,\s*\]/, "]"));
+const copied = readFileSync(join(root, "server/Dockerfile"), "utf8").split(/^RUN blood /m)[0].split("\n").filter((line) => /^COPY (?!--from)/.test(line)).flatMap((line) => line.trim().split(/\s+/).slice(1, -1));
+const left = members.filter((one) => !copied.some((from) => from === "." || one === from || one.startsWith(`${from}/`)));
+assert.deepEqual(left, [], `server/Dockerfile does not copy these members of workspace.blood: ${left.join(", ")}`);
 const home = mkdtempSync(join(tmpdir(), "bloody-home-"));
 const work = mkdtempSync(join(tmpdir(), "bloody-work-"));
 const port = 20000 + Math.floor(Math.random() * 20000);
