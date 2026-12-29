@@ -171,13 +171,20 @@ priv struct Meter {
     calls: u64 = 0,
     /// Tokens times price, so a millionth of `Spent.cost`.
     cost: u64 = 0,
+    /// What of that was too much, because the service had some of it from before.
+    less: u64 = 0,
+    /// How many tokens that were in the last call of each bot.
+    had: Map<str, u64> = Map.new(),
     waited_ms: u64 = 0,
+    counts: TurnCounts = TurnCounts {},
     more: Vec<str> = [],
     /// Somebody asks about a limit right now.
     held: bool = false,
     /// Why the person ended the turn in an answer, or "".
     why: str = "",
     failed: Map<str, u64> = Map.new(),
+    /// What happens once in a turn and did already.
+    onces: Vec<str> = [],
 }
 
 /// Work that waits for a helper.
@@ -247,7 +254,13 @@ pub shareable service Board {
     fn add_call(session: str)
     /// `cost` is tokens times price.
     fn add_tokens(session: str, input: u64, output: u64, cost: u64)
+    fn had_before(session: str, branch: str, tokens: u64)
+    /// Takes those tokens out again, at so much less for each.
+    fn costs_less(session: str, branch: str, less: u64)
     fn add_wait(session: str, ms: u64)
+    /// Adds to the numbers of the turn, and what they are now.
+    fn count(session: str, more: TurnCounts)
+    fn counts(session: str) -> TurnCounts
     /// What the turn looked at outside, each source once, with how it went the last time.
     fn add_source(session: str, one: Attempt)
     fn sources(session: str) -> Vec<Attempt>
@@ -259,6 +272,8 @@ pub shareable service Board {
     /// What `end_here` said, or "".
     fn ended_why(session: str) -> str
     fn failed_again(session: str, mark: str) -> u64
+    /// True the first time that somebody asks this in a turn.
+    fn once(session: str, what: str) -> bool
     /// What is at work in a turn and changes things. `end_doing` says whether that was one of them.
     fn begin_doing(session: str, one: Doing)
     fn end_doing(session: str, step: str) -> bool
@@ -521,6 +536,10 @@ pub layer Board.Memory: Board {
     }
     fn add_source(session: str, one: Attempt) { state.with { mut s => change_slot(mut s, session) { mut slot => slot.tried = with_source(slot.tried, one) } } }
     fn sources(session: str) -> Vec<Attempt> { state.with { s => if s.slots.get_view(session) is .Some(slot) { slot.tried.clone() } else { [] } } }
+    fn had_before(session: str, branch: str, tokens: u64) { state.with { mut s => change_slot(mut s, session) { mut slot => slot.meter.had.insert(branch.clone(), tokens) } } }
+    fn costs_less(session: str, branch: str, less: u64) {
+        state.with { mut s => change_slot(mut s, session) { mut slot => { slot.meter.less += (slot.meter.had.lookup(branch) ?? 0) * less; let _ = slot.meter.had.remove(branch) } } }
+    }
     fn add_wait(session: str, ms: u64) { state.with { mut s => change_slot(mut s, session) { mut slot => slot.meter.waited_ms += ms } } }
     fn spent(session: str, now_ms: i64) -> Spent {
         state.with { s =>
@@ -528,10 +547,12 @@ pub layer Board.Memory: Board {
             let all = std.num.max(now_ms - slot.view.began_ms, 0).to_u64()
             Spent {
                 calls: slot.meter.calls, tokens: slot.view.input_tokens + slot.view.output_tokens, ms: if all > slot.meter.waited_ms { all - slot.meter.waited_ms } else { 0 }
-                cost: slot.meter.cost / 1000000, more: slot.meter.more.clone(), waited_ms: slot.meter.waited_ms
+                cost: (slot.meter.cost - std.num.min(slot.meter.cost, slot.meter.less)) / 1000000, more: slot.meter.more.clone(), waited_ms: slot.meter.waited_ms
             }
         }
     }
+    fn count(session: str, more: TurnCounts) { state.with { mut s => change_slot(mut s, session) { mut slot => slot.meter.counts.add(more) } } }
+    fn counts(session: str) -> TurnCounts { state.with { s => if s.slots.get_view(session) is .Some(slot) { TurnCounts { calls: slot.meter.calls, ..slot.meter.counts.clone() } } else { TurnCounts {} } } }
     fn hold_limit(session: str, take: bool) -> bool {
         state.with { mut s =>
             let slot = s.slots.get(session) ?? Slot {}
@@ -563,6 +584,13 @@ pub layer Board.Memory: Board {
     fn own(name: str) { state.with { mut s => s.owner = name.clone() } }
     fn owner() -> str { state.with { s => s.owner.clone() } }
     fn count_from(number: u64) { state.with { mut s => s.next_id = std.num.max(s.next_id, number) } }
+    fn once(session: str, what: str) -> bool {
+        state.with { mut s =>
+            let first = false
+            change_slot(mut s, session) { mut slot => if !slot.meter.onces.contains(what) { slot.meter.onces.push(what.clone()); first = true } }
+            first
+        }
+    }
     fn failed_again(session: str, mark: str) -> u64 {
         state.with { mut s =>
             let n: u64 = 0
@@ -576,7 +604,11 @@ pub layer Board.Memory: Board {
             let id = s.next_id
             s.next_id += 1
             let slot = s.slots.get(session) ?? Slot {}
-            slot.view.asks.push(Approval { id, question: question.clone() })
+            // What a turn waits for comes before what it only wants to know.
+            let (first, last) = ([one.clone() for one in slot.view.asks if question.later || !one.question.later], [one.clone() for one in slot.view.asks if !question.later && one.question.later])
+            first.push(Approval { id, question: question.clone() })
+            first.append_cloned(last)
+            slot.view.asks = move first
             s.slots.insert(session.clone(), move slot)
             id
         }
@@ -1055,6 +1087,14 @@ pub layer BoardFront(home: Home, session: str): Front needs { Board, std.sys.Fs,
             std.sys.Clock.sleep(std.time.millis(50))
         }
     }
+    fn ask_later(question: Question) -> bool {
+        let live = Board.view(session)
+        if live.asks.any({ ask => ask.question.later }) { return false }
+        let _ = Board.ask(session, question)
+        jot(home, session)
+        Board.tell(home.bot_id(), session, "asks", question.title, live.by_itself, false, live.began_ms)
+        true
+    }
     fn on_text(branch: str, delta: str) { Board.add_text(session, branch, delta, std.sys.Clock.wall().ns / 1000000) }
     fn on_step(branch: str, step: Step) {
         Board.add_step(session, branch, step, std.sys.Clock.wall().ns / 1000000)
@@ -1067,12 +1107,20 @@ pub layer BoardFront(home: Home, session: str): Front needs { Board, std.sys.Fs,
     }
     fn on_output(branch: str, step: str, text: str) { Board.show_output(session, branch, step, text) }
     fn on_call() { Board.add_call(session) }
+    fn count(more: TurnCounts) { Board.count(session, more) }
+    fn kept() { jot(home, session) }
+    fn unsure(branch: str) -> bool { is_unsure_in(Board.view(session).steps, branch) }
+    fn used_up(config: Config) -> bool { used_up_plan(config) }
+    fn once(what: str) -> bool { Board.once(session, what) }
+    fn steps() -> Vec<Step> { Board.view(session).steps }
     fn waits(text: str) { Board.show_wait(session, text) }
     fn read_outside() -> bool { Board.view(session).steps.any({ step => from_outside(step) }) }
     fn on_usage(choice: Choice, model: str, input: u64, output: u64) {
         let price = if Board.catalog(choice) is .Some(catalog) { catalog.price(model) } else { (0u64, 0u64) }
         Board.add_tokens(session, input, output, input * price.0 + output * price.1)
     }
+    fn had_before(branch: str, tokens: u64) { Board.had_before(session, branch, tokens); Board.count(session, TurnCounts { cached: tokens }) }
+    fn costs_less(branch: str, choice: Choice, model: str) { Board.costs_less(session, branch, if Board.catalog(choice) is .Some(catalog) { catalog.less_for_kept(model) } else { 0 }) }
     fn spent() -> Spent { Board.spent(session, std.sys.Clock.wall().ns / 1000000) }
     fn hold_limit(take: bool) -> bool { Board.hold_limit(session, take) }
     fn allow_more(kind: str) { Board.allow_more(session, kind) }
@@ -1111,7 +1159,9 @@ pub layer BoardFront(home: Home, session: str): Front needs { Board, std.sys.Fs,
 /// Whether the question offers `choice`. What it does not offer is no answer, whoever sends it.
 pub fn offers(question: Question, choice: str) -> bool {
     match choice {
-        "once" | "no" => true,
+        "no" => true,
+        // Words are no permission.
+        "once" => question.kind != "ask",
         "command" | "commands" => question.kind == "run" && !question.strict,
         "like" => question.kind == "run" && !question.strict && !words_like(question.detail).is_empty(),
         "changes" => question.kind == "change" && !question.strict,
@@ -1126,6 +1176,7 @@ pub fn decide(home: Home, session: str, id: u64, choice: str, instead: str) -> b
     for ask in Board.view(session).asks { if ask.id == id { open = .Some(ask.question.clone()) } }
     let .Some(question) = open else { return false }
     if !offers(question, choice) { return false }
+    if question.kind == "ask" { return tell_answer(session, Approval { id, question }, instead) }
     match choice {
         "once" => { if question.kind != "site" { return Board.answer(session, id, Verdict { allow: true }) }; Board.grant(session, "site", question) },
         "site" => {
@@ -1175,16 +1226,16 @@ pub fn decide(home: Home, session: str, id: u64, choice: str, instead: str) -> b
 priv fn missed_in(session: str) -> Vec<Attempt> needs { Board } { [one.clone() for one in Board.sources(session) if !one.problem.is_empty()] }
 
 /// Says how a turn ended, and keeps its steps.
-priv fn close_turn(home: Home, session: str, state: str, error: str, unfinished: bool, config: Config, halt: Halt) -> Vec<Step> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Board } {
+priv fn close_turn(home: Home, session: str, state: str, error: str, unfinished: bool, config: Config, halt: Halt, ended: WhyEnded = .Unknown) -> Vec<Step> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Board } {
     let now = std.sys.Clock.wall().ns / 1000000
     let live = Board.view(session)
     let steps = live.steps.clone()
     end_steps(mut steps, now)
     let end = TurnEnd {
-        state: state.clone(), error: error.clone(), halt: halt.clone(), model: config.model.clone(), unfinished, input_tokens: live.input_tokens, output_tokens: live.output_tokens
-        cost: Board.spent(session, now).cost, steps: steps.clone(), ask: if state == "cut" { late_question([ask.question.clone() for ask in live.asks]) } else { .None }, missed: missed_in(session), proofs: if state == "done" { prove(home, steps) } else { [] }, ms: std.num.max(now - live.began_ms, 0).to_u64()
+        state: state.clone(), error: error.clone(), halt: halt.clone(), counts: TurnCounts { ended, ..Board.counts(session) }, model: config.model.clone(), unfinished, input_tokens: live.input_tokens, output_tokens: live.output_tokens
+        cost: Board.spent(session, now).cost, steps: steps.clone(), ask: if state == "cut" { late_question([ask.question.clone() for ask in live.asks]) } else if state == "done" { open_later(live.asks) } else { .None }, missed: missed_in(session), proofs: if state == "done" { prove(home, steps) } else { [] }, ms: std.num.max(now - live.began_ms, 0).to_u64()
     }
-    if end.ask is .Some(ask) { for i in 0..end.steps.len() { if end.steps[i].id == ask.step { end.steps[i].output = NOT_YET } } }
+    if end.ask is .Some(ask) { if !ask.later { for i in 0..end.steps.len() { if end.steps[i].id == ask.step { end.steps[i].output = NOT_YET } } } }
     // The turn is over, so there is nobody left to tell about a second problem.
     let _ = try append_entries(home, session, [Entry { speaker: .Note, at_ms: now, end: .Some(move end) }])
     drop_trace(home, session)
@@ -1208,6 +1259,11 @@ pub fn run_claimed(home: Home, first: Turn)
     let own = home.of(first.bot)
     let turn = first.clone()
     loop {
+        if just_a_look(own, turn) is .Some(job) {
+            look_for_it(own, job, turn.workspace)
+            let _ = Board.finish(turn.session, "", false, std.sys.Clock.wall().ns / 1000000)
+            return
+        }
         // What needs no model does not wake the bot.
         if turn.by_itself && !turn.job.is_empty() {
             let spent = (load_jobs(own) ?? []).any({ job => job.id == turn.job && job.is_spent(today()) })
@@ -1237,6 +1293,7 @@ pub fn run_claimed(home: Home, first: Turn)
         let state = "failed"
         let unfinished = false
         let halt = Halt {}
+        let ended = WhyEnded.Failed
         let error = try {
             if coding {
                 let .Some(job) = code_of(home, turn.session) else { fail CallFailed { why: "Bloody does not know this coding job any more, so nothing was sent." } }
@@ -1262,18 +1319,19 @@ pub fn run_claimed(home: Home, first: Turn)
             started = true
             let answer = run_streaming(own, config, model, turn)?
             state = "done"
-            unfinished = answer.out_of_steps
+            unfinished = answer.out_of_steps || answer.cut_off
+            ended = if answer.cut_off { .CutOff } else if answer.out_of_steps { .Steps } else { .Answer }
             if errand && !unfinished { send_back(home, turn, config, answer.text) }
-            if answer.out_of_steps { "Used all $MOST_CALLS steps." } else { "" }
+            if answer.cut_off { CUT_OFF } else if answer.out_of_steps { "Used all $MOST_CALLS steps." } else { "" }
         } catch {
             std.sys.IoError { path, .. } => "Could not use $path.",
             genai.Error.Cancelled => { state = "stopped"; "" },
-            CallFailed { why, kind, back_ms } => { if halts(kind) { halt = Halt { kind: kind.clone(), choice: used.choice(), back_ms } }; why },
-            genai.Error.Http(429) => if used_up_plan(used) { halt = Halt { kind: "limit", choice: used.choice() }; "Usage limit reached." } else { explain_error(.Http(429)) },
-            e => explain_error(e),
+            CallFailed { why, kind, back_ms } => { ended = ending_kind(kind); if halts(kind) { halt = Halt { kind: kind.clone(), choice: used.choice(), back_ms } }; why },
+            genai.Error.Http(429) => if used_up_plan(used) { halt = Halt { kind: "limit", choice: used.choice() }; ended = .Plan; "Usage limit reached." } else { ended = .Broken; explain_error(.Http(429)) },
+            e => { ended = if passing(e) { .Broken } else { .Failed }; explain_error(e) },
         }
         // Whoever closes Bloody can break the connection a moment before the board knows about it.
-        let broke = state == "failed" && error == explain_error(.TransportFailed(.None))
+        let broke = state == "failed" && error.starts_with(explain_error(.TransportFailed(.None)))
         for _ in 0..10 { if broke && !Board.stopping(turn.session) { std.sys.Clock.sleep(std.time.millis(50)) } }
         // Stopping can look like any other failure to the code that was interrupted.
         if state == "failed" && Board.stopping(turn.session) { state = "stopped"; error = "" }
@@ -1282,13 +1340,20 @@ pub fn run_claimed(home: Home, first: Turn)
         let paused = state == "stopped" && paused_since(home) != 0
         let cut = paused || (state == "stopped" && Board.closing())
         if paused { error = BY_PAUSE } else if state == "stopped" && !cut { error = Board.ended_why(turn.session) }
+        if paused { ended = .Paused } else if cut { ended = .Closed } else if state == "stopped" { ended = if error.contains("model calls") { .Limit } else { .Stopped } }
         let missed = missed_in(turn.session)
         let used_up = Board.view(turn.session).input_tokens + Board.view(turn.session).output_tokens
         // Whoever asked hears that it ended, and nothing of what went wrong here.
         if errand && !cut { end_taken(home, turn.session, if state == "stopped" { "stopped" } else { "failed" }, "") }
-        let steps = close_turn(own, turn.session, if cut { "cut" } else { state }, error, unfinished, used, if state == "failed" { halt } else { Halt {} })
+        let steps = close_turn(own, turn.session, if cut { "cut" } else { state }, error, unfinished, used, if state == "failed" { halt } else { Halt {} }, ended)
         let said = answer_of(steps)
-        let quiet = turn.by_itself && std.text.ascii_lower_str(said.trim()).starts_with("nothing to report") && missed.is_empty()
+        let waits = state == "done" && late_ask(load_entries(own, turn.session) ?? []) is .Some(_)
+        // What happened on GitHub has steps that are closed on purpose, so only its words count.
+        let ends: Option<str> = if turn.event is .Some(_) { if says_nothing_new(said) { .Some("") } else { .None } } else { quiet_end(steps, said) }
+        let quiet = state == "done" && !unfinished && !waits && turn.by_itself && ends is .Some(_) && missed.is_empty()
+        let reason = ends ?? ""
+        // It says that all is well, and something was not.
+        if state == "done" && turn.by_itself && turn.event is .None && !quiet && says_nothing_new(said) && !failed_still(steps).is_empty() { said = "${failed_still(steps)}." }
         // An offer is news, even if the rest is not.
         let offers = state == "done" && offers_cheaper(own, turn, began_ms)
         if offers && quiet { said = "I can do this without a model"; quiet = false }
@@ -1296,8 +1361,10 @@ pub fn run_claimed(home: Home, first: Turn)
         if state != "done" || paused_since(home) != 0 { Board.hold_back(turn.session) }
         let end = ending_of(own.bot_id(), turn.session, std.sys.Clock.wall().ns / 1000000, state, error, unfinished, said, turn.by_itself)
         if end.kind == "done" { end.text = with_missed(end.text, missed) }
+        if waits { if late_ask(load_entries(own, turn.session) ?? []) is .Some((_, q)) { end.kind = "asks"; end.asks = true; end.text = q.title.clone() } }
         // Closing Bloody stops it too, and then the job says that it was cut short.
-        if !cut || paused { let _ = try job_ended(own, turn.session, if paused { "cut" } else if quiet { "quiet" } else if state == "stopped" { state } else { end.kind }, end.text, used_up, answer_of(steps)) }
+        if !cut || paused { let _ = try job_ended(own, turn.session, if paused { "cut" } else if quiet { "quiet" } else if state == "stopped" { state } else { end.kind }, if quiet { reason } else { end.text }, used_up, if quiet && !reason.is_empty() { "Nothing to report: $reason" } else { answer_of(steps) }) }
+        if !turn.job.is_empty() { drop_once(own, turn.job) }
         // What a bot found out about an event has its own line in the list, if it wants something from the person.
         let event = turn.event is .Some(_) && event_over(home, turn, if paused { "cut" } else if cut { "cut" } else { state }, error, if state == "failed" { halt } else { Halt {} }, quiet)
         if errand || coding {}
@@ -1448,6 +1515,10 @@ pub fn start_jobs(queue: std.sync.Channel<Turn>, home: Home, workspace: str) nee
                 let turn = brief_turn(home, workspace)
                 if turn is .Some(one) { if send(queue, home, one).is_empty() { continue } }
                 let _ = try hand_back_job(own, job)
+                continue
+            }
+            if job.kind == AGAIN_KIND {
+                if again_turn(own, bot, job, workspace) is .Some(one) { if !send(queue, home, one).is_empty() { let _ = try hand_back_job(own, job) } }
                 continue
             }
             // It is still due if it cannot start, so the next look at the clock tries again.

@@ -17,6 +17,7 @@ priv struct Trace {
     model: str = "",
     input_tokens: u64 = 0,
     output_tokens: u64 = 0,
+    counts: TurnCounts = TurnCounts {},
     steps: Vec<Step> = [],
     doing: Vec<Doing> = [],
     asks: Vec<Question> = [],
@@ -65,8 +66,12 @@ priv fn comes_back(q: Question) -> bool { !one_of(["press", "hand", "key", "limi
 
 /// The first question that is still worth an answer after a restart.
 priv fn late_question(asks: Vec<Question>) -> Option<Question> {
-    for q in asks { if comes_back(q) { return .Some(Question { strict: true, ways: [], wait_s: 0, because: "This waited for you when Bloody closed", ..q.clone() }) } }
-    .None
+    let last: Option<Question> = .None
+    for q in asks {
+        if q.later { last = .Some(q.clone()) }
+        else if comes_back(q) { return .Some(Question { strict: true, ways: [], wait_s: 0, because: if q.kind == "ask" { "" } else { "This waited for you when Bloody closed" }, ..q.clone() }) }
+    }
+    last
 }
 
 priv fn trace_path(home: Home, session: str) -> str fails { std.sys.IoError } {
@@ -84,7 +89,7 @@ priv fn jot(home: Home, session: str) needs { std.sys.Fs, std.sys.Clock, Board }
         let path = trace_path(home, session)?
         std.sys.Fs.make_dir_all(home.sessions_dir())?
         save_json(path, Trace {
-            owner: Board.owner(), at_ms: std.sys.Clock.wall().ns / 1000000, began_ms: live.began_ms, model, input_tokens: live.input_tokens, output_tokens: live.output_tokens
+            owner: Board.owner(), at_ms: std.sys.Clock.wall().ns / 1000000, began_ms: live.began_ms, model, input_tokens: live.input_tokens, output_tokens: live.output_tokens, counts: Board.counts(session)
             steps: live.steps.clone(), doing, asks: [ask.question.clone() for ask in live.asks]
         })?
     }
@@ -140,6 +145,7 @@ pub fn recover(home: Home) needs { std.sys.Fs, Board } {
     let found = false
     for bot in list_bots(home) {
         let own = home.of(bot.id)
+        drop_once(own, "")
         for file in std.sys.Fs.list(own.sessions_dir()) ?? [] {
             if !file.name.ends_with(".now.json") { continue }
             let session = file.name[0..file.name.len() - 9].clone()
@@ -154,7 +160,7 @@ pub fn recover(home: Home) needs { std.sys.Fs, Board } {
             if open {
                 let steps = trace.steps.clone()
                 settle_steps(own, session, mut steps, trace.doing, trace.asks, trace.at_ms)
-                let end = TurnEnd { state: "cut", model: trace.model.clone(), ms: std.num.max(trace.at_ms - trace.began_ms, 0).to_u64(), input_tokens: trace.input_tokens, output_tokens: trace.output_tokens, steps, ask: late_question(trace.asks) }
+                let end = TurnEnd { state: "cut", model: trace.model.clone(), ms: std.num.max(trace.at_ms - trace.began_ms, 0).to_u64(), input_tokens: trace.input_tokens, output_tokens: trace.output_tokens, counts: TurnCounts { ended: .Closed, ..trace.counts.clone() }, steps, ask: late_question(trace.asks) }
                 if (try append_entries(own, session, [Entry { speaker: .Note, at_ms: trace.at_ms, end: .Some(move end) }])) is .Err(_) { continue }
                 keep_ended(home, Ended { bot: bot.id.clone(), session, at_ms: trace.at_ms, kind: "cut", text: CLOSED, asks: late_question(trace.asks) is .Some(_) })
                 found = true
@@ -230,10 +236,10 @@ pub fn speak(home: Home, bot: str, session: str, said: Spoken, at_ms: i64) needs
     let own = home.of(bot)
     rule_on(own, session, said, at_ms)?
     let entries = load_entries(own, session)?
-    if late_ask(entries) is .Some((_, _)) {
+    if late_ask(entries) is .Some((_, q)) {
         let ended = at_ms
         for entry in entries { if entry.end is .Some(_) { ended = entry.at_ms } }
-        keep_ended(home, Ended { bot: bot.clone(), session: session.clone(), at_ms: ended, kind: "cut", text: CLOSED, asks: true })
+        keep_ended(home, Ended { bot: bot.clone(), session: session.clone(), at_ms: ended, kind: if q.later { "asks" } else { "cut" }, text: if q.later { q.title.clone() } else { CLOSED.clone() }, asks: true })
     } else { drop_ended(home, session) }
     Board.touch()
 }
@@ -289,7 +295,7 @@ pub fn answer_late(home: Home, bot: str, session: str, id: u64, choice: str, ins
     if !offers(ask, choice) { fail Refused { why: "That question is no longer open." } }
     if choice == "no" {
         speak(home, bot, session, Spoken { turn, step: ask.step.clone(), say: "no" }, std.sys.Clock.wall().ns / 1000000)?
-        return if instead.trim().is_empty() { .None } else { .Some(Turn { bot: bot.clone(), session: session.clone(), text: instead.trim(), workspace: folder }) }
+        return if instead.trim().is_empty() { .None } else { .Some(Turn { bot: bot.clone(), session: session.clone(), text: if ask.kind == "ask" { with_question(ask, instead.trim()) } else { instead.trim() }, workspace: folder }) }
     }
     .Some(Turn { bot: bot.clone(), session: session.clone(), text: GO_ON, workspace: folder, allowed: .Some(ask) })
 }

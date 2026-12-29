@@ -1,0 +1,163 @@
+namespace bloody
+
+/// A stand-in for Anthropic, OpenAI and Gemini. It thinks, then writes a file, then answers. What it got stands in /sent, and how
+/// long the library waited in /sent/waited. `begins` is what happens at the first call: "", "busy", "broke" or "cut".
+priv layer Thinkers(kind: str, begins: str): genai.StreamTransport needs { genai.Observer, std.sys.Fs } {
+    fn pause(ms: u64) { let _ = try std.sys.write_text("/sent/waited", "${std.sys.Fs.read_text("/sent/waited") ?? ""}$ms ") }
+    fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        let count: u64 = 1
+        while std.sys.Fs.exists("/sent/$count") ?? false { count += 1 }
+        let _ = try std.sys.Fs.make_dir_all("/sent")
+        let _ = try std.sys.write_text("/sent/$count", request.body)
+        if count == 1 && begins == "busy" {
+            stream.begin(genai.Response { status: 429, body: r#"{"error":{"message":"Too many at once"}}"#, headers: std.json.Value.parse(r#"{"retry-after":"7"}"#) ?? .Null })?
+            fail .Http(429)
+        }
+        stream.begin(genai.Response { status: 200, body: "" })?
+        let done = request.body.contains("lines_added")
+        let lines: Vec<str> = match kind {
+            "anthropic" => anthropic_says(done, count == 1 && begins == "cut")
+            "responses" => openai_says(done, count == 1 && begins == "cut")
+            _ => gemini_says(done, count == 1 && begins == "cut")
+        }
+        for i in 0..lines.len() {
+            if begins == "broke" && done && !(std.sys.Fs.exists("/sent/broken") ?? false) { let _ = try std.sys.write_text("/sent/broken", "x"); fail .TransportFailed(.None) }
+            stream.feed("data: ${lines[i]}\n\n")?
+        }
+    }
+}
+
+priv const FILE_INPUT: str = r#"{\"path\":\"note.txt\",\"content\":\"hello\"}"#
+
+priv fn anthropic_says(done: bool, cut: bool) -> Vec<str> {
+    let start = r#"{"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"model":"c","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":30,"cache_read_input_tokens":900,"output_tokens":1}}}"#
+    if done { return [start.clone(), r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#, r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Written."}}"#, r#"{"type":"content_block_stop","index":0}"#, r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":9}}"#, r#"{"type":"message_stop"}"#] }
+    [
+        start.clone()
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"mark-1"}}"#
+        r#"{"type":"content_block_stop","index":0}"#
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"w1","name":"write_file","input":{}}}"#
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"$FILE_INPUT\"}}"
+        r#"{"type":"content_block_stop","index":1}"#
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"${if cut { "max_tokens" } else { "tool_use" }}\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":9}}"
+        r#"{"type":"message_stop"}"#
+    ]
+}
+
+priv fn openai_says(done: bool, cut: bool) -> Vec<str> {
+    if done { return [r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"t"}}"#, r#"{"type":"response.output_text.delta","output_index":0,"item_id":"t","delta":"Written."}"#, r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"t"}}"#, r#"{"type":"response.completed","response":{"id":"r2","status":"completed","usage":{"input_tokens":1000,"output_tokens":9,"input_tokens_details":{"cached_tokens":900}}}}"#] }
+    let call = "{\"type\":\"function_call\",\"id\":\"f1\",\"call_id\":\"w1\",\"name\":\"write_file\",\"arguments\":\"$FILE_INPUT\",\"status\":\"completed\"}"
+    [
+        r#"{"type":"response.created","response":{"id":"r1","created_at":1,"model":"g"}}"#
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"mark-1","summary":[]}}"#
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"mark-1","summary":[]}}"#
+        r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"f1","call_id":"w1","name":"write_file","arguments":""}}"#
+        "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"item_id\":\"f1\",\"delta\":\"$FILE_INPUT\"}"
+        "{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":$call}"
+        if cut { r#"{"type":"response.incomplete","response":{"id":"r1","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":1000,"output_tokens":9}}}"# } else { r#"{"type":"response.completed","response":{"id":"r1","status":"completed","usage":{"input_tokens":1000,"output_tokens":9,"input_tokens_details":{"cached_tokens":900}}}}"# }
+    ]
+}
+
+priv fn gemini_says(done: bool, cut: bool) -> Vec<str> {
+    let used = r#""usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":9,"totalTokenCount":1009,"cachedContentTokenCount":900}"#
+    if done { return ["{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Written.\"}]},\"finishReason\":\"STOP\",\"index\":0}],$used}"] }
+    ["{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"I need a file.\",\"thought\":true},{\"functionCall\":{\"id\":\"w1\",\"name\":\"write_file\",\"args\":{\"path\":\"note.txt\",\"content\":\"hello\"}},\"thoughtSignature\":\"mark-1\"}]},\"finishReason\":\"${if cut { "MAX_TOKENS" } else { "STOP" }}\",\"index\":0}],$used}"]
+}
+
+priv const THINKERS: [(str, str); 3] = [("anthropic", "claude-opus-5-6"), ("responses", "gpt-6.2-sol"), ("gemini", "gemini-4-argon")]
+
+/// One turn with such a provider in a home of its own.
+priv fn think_turn(home: Home, kind: str, model: str, begins: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Board, Vault }
+{
+    let _ = try std.sys.Fs.make_dir_all("/work")
+    let config = Config { provider: kind.clone(), model: model.clone(), approvals: "auto" }
+    let ready = config.model_with_key("k") catch { e => return e.explain() }
+    if !Board.begin(FIRST_BOT, "s-1", 5) { return "busy" }
+    provide { BoardFront(home, "s-1") } { provide { Relay(""), NoOthers } { provide { Thinkers(kind, begins) } {
+        try { run_with(home, config, ready, Turn { bot: FIRST_BOT, session: "s-1", text: "write a note", workspace: "/work" })?.text } catch { CallFailed { why, .. } => why, std.sys.IoError { path, .. } => path.clone(), e => explain_error(e) }
+    } } }
+}
+
+test "Claude, OpenAI and Gemini get their thoughts back after a tool, and the session keeps none of them" {
+    for (kind, model) in THINKERS { for begins in ["", "broke"] {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+            let home = test_home()
+            home.prepare()?
+            assert think_turn(home, kind, model, begins) == "Written."
+            assert !got(1).contains("mark-1") && got(2).contains("mark-1") && got(2).contains("lines_added") && (kind != "gemini" || got(2).contains("I need a file."))
+            // It goes on after a broken connection with the same thoughts, and no step runs twice.
+            assert begins.is_empty() || got(3) == got(2)
+            let saved = load_entries(home, "s-1")?
+            assert saved.all({ entry => entry.thought.is_empty() }) && saved.any({ entry => !entry.calls.is_empty() })
+            assert Board.counts("s-1").cached == 1800
+        }
+    } }
+}
+
+test "a step that was cut off does not run, and half a thought does not go back" {
+    for (kind, model) in THINKERS {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+            let home = test_home()
+            home.prepare()?
+            assert think_turn(home, kind, model, "cut") == "Written."
+            assert got(2).contains("cut off") && !got(2).contains("lines_added") && !got(2).contains("mark-1") && got(3).contains("mark-1")
+        }
+    }
+}
+
+test "a busy provider gets the time that it asks for" {
+    for (kind, model) in THINKERS {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+            let home = test_home()
+            home.prepare()?
+            assert think_turn(home, kind, model, "busy") == "Written." && std.sys.Fs.read_text("/sent/waited")? == "7000 "
+        }
+    }
+}
+
+test "the person reads what the provider said, without the key" {
+    for (kind, model) in THINKERS {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, TestFront(true), Vault.File } {
+            test_home().prepare()?
+            let key = "sk-${"Zq7LmT2vXc9R".clone()}${"w4Kp8NsB1dHy6JfG3uEa5"}"
+            let _ = save_key(test_home(), Config {}.service(Choice { provider: kind.clone() }), key)?
+            let config = Config { provider: kind.clone(), model: model.clone() }
+            let ready = config.model_with_key("k")?
+            let said = try { provide { Relay(""), NoOthers } { provide { Refusing(400, "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"The conversation is too long for $key now\"}}") } { run_with(test_home(), config, ready, Turn { session: "s-1", text: "hello", workspace: "/work" })?.text } } }
+                catch { CallFailed { why, .. } => why, std.sys.IoError { path, .. } => path.clone(), e => explain_error(e) }
+            assert said.starts_with("The provider answered with HTTP 400. It says: The conversation is too long for ") && !said.contains(key)
+        }
+    }
+}
+
+test "thoughts go once a search changed the tools" {
+    let message = genai.Message { role: .Assistant, text: "Hi", response_text: [genai.ResponseText { text: "Hm", reasoning_provider: .Some("anthropic"), after_calls: 0 }, genai.ResponseText { text: "Hi", after_calls: 0 }] }
+    drop_thoughts(mut message)
+    assert message.response_text.is_empty() && message.text == "Hi"
+}
+
+test "a plan with a key that is used up ends the turn at once, and other words about too many requests do not" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+        test_home().prepare()?
+        let config = Config { provider: OPENCODE_GO.clone(), model: "deepseek" }
+        let ready = config.model_with_key("k")?
+        for full in [false, true] {
+            if full { Board.set_catalog(Catalog { choice: config.choice(), usage: [UsageBar { label: "This week", percent: 100 }] }) }
+            let session = "s-$full"
+            assert Board.begin(FIRST_BOT, session, 5)
+            let ended = try { provide { BoardFront(test_home(), session) } { provide { Relay(""), NoOthers } { provide { Refusing(429, r#"{"error":{"message":"Slow down"}}"#) } { run_with(test_home(), config, ready, Turn { session: session.clone(), text: "hello", workspace: "/work" })?.text } } } }
+                catch { genai.Error.Http(429) => "used up", CallFailed { why, .. } => why, std.sys.IoError { path, .. } => path.clone(), e => explain_error(e) }
+            assert if full { ended == "used up" } else { ended.contains("It says: Slow down") && ended.contains("more tries did not help") }
+        }
+    }
+}
+
+test "a search that the provider refuses says why" {
+    provide { TestFront(true) } {
+        let finder = Finder { name: "X", service: Config {}.service(Choice { provider: "anthropic" }), models: ["m"], key: "k" }
+        let why = try { let _ = provide { Hushed("") } { provide { Refusing(400, r#"{"error":{"message":"This model cannot search"}}"#) } { find_with(finder, "m", "cats", "")? } }; "" } catch { CallFailed { why, .. } => why, e => explain_error(e) }
+        assert why.ends_with("It says: This model cannot search")
+    }
+}

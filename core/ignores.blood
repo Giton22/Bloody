@@ -1,0 +1,227 @@
+namespace bloody
+
+// Which files a search leaves out: names such as `*.md`, and what `.gitignore` says.
+
+/// Whether one name fits a pattern with `*`, `?` and `[a-z]`. A star never goes over a slash, because names have none.
+priv fn name_fits(pattern: [u8], name: [u8]) -> bool {
+    let p: u64 = 0
+    let n: u64 = 0
+    // Where the last star stood, and how much it has taken so far.
+    let star: Option<u64> = .None
+    let taken: u64 = 0
+    while n < name.len() {
+        if p < pattern.len() && pattern[p] == '*' { star = .Some(p); taken = n; p += 1; continue }
+        if p < pattern.len() { if one_fits(pattern, p, name[n]) is .Some(next) { p = next; n += 1; continue } }
+        let .Some(back) = star else { return false }
+        taken += 1
+        n = taken
+        p = back + 1
+    }
+    while p < pattern.len() && pattern[p] == '*' { p += 1 }
+    p == pattern.len()
+}
+
+/// Where the pattern goes on if the piece at `p` takes this byte.
+priv fn one_fits(pattern: [u8], p: u64, byte: u8) -> Option<u64> {
+    let first = pattern[p]
+    if first == '?' { return .Some(p + 1) }
+    if first == '\\' && p + 1 < pattern.len() { return if pattern[p + 1] == byte { .Some(p + 2) } else { .None } }
+    if first == '[' {
+        let at = p + 1
+        let not = at < pattern.len() && (pattern[at] == '!' || pattern[at] == '^')
+        if not { at += 1 }
+        let start = at
+        let hit = false
+        while at < pattern.len() && (pattern[at] != ']' || at == start) {
+            if at + 2 < pattern.len() && pattern[at + 1] == '-' && pattern[at + 2] != ']' {
+                if pattern[at] <= byte && byte <= pattern[at + 2] { hit = true }
+                at += 3
+            } else {
+                if pattern[at] == byte { hit = true }
+                at += 1
+            }
+        }
+        // Without its end it is only a bracket.
+        if at < pattern.len() { return if hit != not { .Some(at + 1) } else { .None } }
+    }
+    if first == byte { .Some(p + 1) } else { .None }
+}
+
+/// Whether a path with `/` fits a pattern whose `**` stands for any number of folders.
+priv fn path_fits(pattern: str, path: str) -> bool {
+    let wants = pattern.split("/")
+    let has = path.split("/")
+    let p: u64 = 0
+    let n: u64 = 0
+    let star: Option<u64> = .None
+    let taken: u64 = 0
+    while n < has.len() {
+        if p < wants.len() && wants[p] == "**" {
+            // What ends with it means all that lies inside, and not the folder itself.
+            if p + 1 == wants.len() { return true }
+            star = .Some(p); taken = n; p += 1
+            continue
+        }
+        if p < wants.len() && name_fits(std.bytes.of_str(wants[p]), std.bytes.of_str(has[n])) { p += 1; n += 1; continue }
+        let .Some(back) = star else { return false }
+        taken += 1
+        n = taken
+        p = back + 1
+    }
+    p == wants.len()
+}
+
+/// The patterns in `*.{js,ts}, docs/**`, each without its braces.
+priv fn patterns_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let part = ""
+    let deep: u64 = 0
+    for c in text.replace("\\", "/").chars() {
+        if c == '{' { deep += 1 }
+        if c == '}' && deep > 0 { deep -= 1 }
+        if deep == 0 && (c == ',' || c == ' ') { spread(part, mut out); part = ""; continue }
+        std.text.push_char(mut part, c)
+    }
+    spread(part, mut out)
+    out
+}
+
+/// One pattern for each choice in braces, 100 at most.
+priv fn spread(part: str, mut out: Vec<str>) {
+    let left: Vec<str> = [part.clone()]
+    while left.len() > 0 && out.len() < 100 {
+        let one = left.pop() ?? ""
+        let open = one.find("{") ?? one.len()
+        let shut = one.find_from("}", open) ?? one.len()
+        if shut < one.len() && left.len() < 100 {
+            let (head, middle, tail) = (one[0..open].clone(), one[open + 1..shut].clone(), one[shut + 1..one.len()].clone())
+            for choice in middle.split(",") { left.push("$head$choice$tail") }
+            continue
+        }
+        let bare = if one.starts_with("./") { one[2..one.len()].clone() } else if one.starts_with("/") { one[1..one.len()].clone() } else { one.clone() }
+        if !bare.is_empty() { out.push(move bare) }
+    }
+}
+
+/// Whether a file is one that the search is for. A pattern without a slash looks at the name alone.
+priv fn is_wanted(patterns: Vec<str>, path: str) -> bool {
+    if patterns.is_empty() { return true }
+    let low = std.text.ascii_lower_str(path.replace("\\", "/"))
+    patterns.any({ pattern => {
+        let bare = std.text.ascii_lower_str(pattern)
+        if bare.contains("/") { path_fits(bare, low) } else { path_fits(bare, name_of(low)) }
+    } })
+}
+
+/// One line of a `.gitignore`. `folder` is where that file lies.
+priv struct Ignore { folder: str, pattern: str, not: bool = false, folders: bool = false }
+
+/// The lines of a `.gitignore` that mean something.
+priv fn ignores_in(folder: str, text: str) -> Vec<Ignore> {
+    let out: Vec<Ignore> = []
+    for raw in text.lines() {
+        // Spaces at the end only count behind a backslash.
+        let line = raw.replace("\r", "")
+        while line.ends_with(" ") && !line.ends_with("\\ ") { line = line[0..line.len() - 1].clone() }
+        if line.is_empty() || line.starts_with("#") { continue }
+        let not = line.starts_with("!")
+        if not { line = line[1..line.len()].clone() }
+        let folders = line.ends_with("/")
+        if folders { line = line[0..line.len() - 1].clone() }
+        if line.is_empty() { continue }
+        // A slash ties it to this folder, otherwise it fits on every level.
+        let tied = line.contains("/")
+        if line.starts_with("/") { line = line[1..line.len()].clone() }
+        out.push(Ignore { folder: folder.replace("\\", "/"), pattern: if tied { line.clone() } else { "**/$line" }, not: not, folders: folders })
+    }
+    out
+}
+
+/// Whether Git leaves this out, going by the last line that fits.
+priv fn is_ignored(rules: Vec<Ignore>, path: str, folder: bool) -> bool {
+    let full = path.replace("\\", "/")
+    let at = rules.len()
+    while at > 0 {
+        at -= 1
+        if rules[at].folders && !folder { continue }
+        let base = if rules[at].folder.ends_with("/") { rules[at].folder.clone() } else { "${rules[at].folder}/" }
+        if !full.starts_with(base) { continue }
+        let short = full[base.len()..full.len()].clone()
+        // Windows does not tell large letters from small ones, and Git goes by that there.
+        let fits = if std.os.target() is .Windows { path_fits(std.text.ascii_lower_str(rules[at].pattern), std.text.ascii_lower_str(short)) } else { path_fits(rules[at].pattern, short) }
+        if fits { return !rules[at].not }
+    }
+    false
+}
+
+priv fn ignores_at(folder: str) -> Vec<Ignore> needs { std.sys.Fs } {
+    let path = std.path.join(folder, ".gitignore")
+    let stat = std.sys.Fs.stat(path) catch { _ => return [] }
+    if stat.kind != .File || stat.len > 200000 { return [] }
+    ignores_in(folder, std.sys.Fs.read_text(path) catch { _ => return [] })
+}
+
+/// What the folders above say, up to the one with the repository. Somebody who looks into a folder that Git leaves out
+/// wants to see it, so then nothing from above counts.
+priv fn ignores_above(root: str) -> Vec<Ignore> needs { std.sys.Fs } {
+    let above: Vec<str> = []
+    let at = root.replace("\\", "/")
+    while !(std.sys.Fs.exists(std.path.join(at, ".git")) ?? false) {
+        let up = std.path.parent(at) catch { NotFound { .. } => return [] }
+        if up == at || up.is_empty() || above.len() == 40 { return [] }
+        above.push(up.clone())
+        at = up
+    }
+    let rules: Vec<Ignore> = []
+    let i = above.len()
+    while i > 0 {
+        i -= 1
+        for rule in ignores_at(above[i]) { rules.push(rule.clone()) }
+        let next = if i == 0 { root.clone() } else { above[i - 1].clone() }
+        if is_ignored(rules, next, true) { return [] }
+    }
+    rules
+}
+
+/// Larger files are not searched.
+priv const SEARCHED: u64 = 1000000
+
+/// What a search is after: a text, or a pattern for one line.
+priv struct Hunt { text: str, matcher: Option<regex.Matcher> = .None }
+
+priv fn hunt_for(input: FindInput) -> Hunt fails { Refused } {
+    if input.text.trim().is_empty() { fail Refused { why: "Say which text to find." } }
+    if !input.pattern { return Hunt { text: fold(input.text) } }
+    if input.text.len() > 1000 { fail Refused { why: "This pattern is too long." } }
+    let matcher = regex.Matcher.compile("(?i)${input.text}", regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { why, .. } => fail Refused { why: "This is no pattern that Bloody can use: $why. References to groups and looking ahead or behind are not known here. Leave pattern out to find the text as it is." }
+    }
+    Hunt { text: "", matcher: .Some(move matcher) }
+}
+
+/// The lines that fit, counted from 0.
+priv fn lines_that_fit(hunt: Hunt, text: str) -> Vec<u64> {
+    let lines = text.lines()
+    match hunt.matcher {
+        .Some(matcher) => [i for i in 0..lines.len() if regex.is_match(matcher, if lines[i].ends_with("\r") { lines[i][0..lines[i].len() - 1].clone() } else { lines[i].clone() })],
+        .None => if fold(text).contains(hunt.text) { [i for i in 0..lines.len() if fold(lines[i]).contains(hunt.text)] } else { [] },
+    }
+}
+
+/// Where each line begins.
+priv fn line_starts(text: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() { if bytes[i] == '\n' && i + 1 < bytes.len() { out.push(i + 1) } }
+    out
+}
+
+/// What a search did not look into, so that nobody takes it for "it is not there".
+priv fn left_out_words(below: Below, large: Vec<str>, strange: u64) -> str {
+    let out: Vec<str> = []
+    if below.sealed > 0 { out.push("${count_of(below.sealed, "file", "files")} that may hold passwords") }
+    if !large.is_empty() { out.push("${count_of(large.len(), "file", "files")} over 1 MB (${std.text.join([large[i].clone() for i in 0..std.num.min(large.len(), 5)], ", ")}${if large.len() > 5 { " and more" } else { "" }})") }
+    if below.ignored > 0 { out.push("${count_of(below.ignored, "file or folder", "files or folders")} that .gitignore names") }
+    if strange > 0 { out.push("${count_of(strange, "file", "files")} without readable text") }
+    std.text.join(out, ", ")
+}

@@ -1,0 +1,108 @@
+namespace bloody
+
+priv fn once_more(desk: Desk, json: str) -> str needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front } {
+    try { come_again(desk, std.json.decode<AgainInput>(json) ?? AgainInput { why: "" })?.encode() } catch { Refused { why } => why }
+}
+
+test "a bot names a time in minutes or a day, and one that is over is refused" {
+    let now = at("2026-12-31T23:50")?
+    assert again_time(20, "", "", now)? == ("2027-01-01", 10) && again_time(1, "", "", now)?.1 == 1435
+    assert again_time(0, "2027-01-02", "14:30", now)? == ("2027-01-02", 870) && again_time(0, "2027-01-02", "", now)?.1 == REMIND_AT
+    for (day, time) in [("", ""), ("2026-12-31", "23:00"), ("soon", ""), ("2027-01-02", "25:00"), ("2029-01-02", "")] { assert (try again_time(0, day, time, now)) is .Err(_) }
+}
+
+test "the first time in a session asks, two can be open, and nobody comes back forever" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        let home = test_home()
+        home.prepare()?
+        std.sys.Fs.make_dir_all("/work/in")?
+        append_entries(home, "s-1", [Entry { speaker: .User, at_ms: 1, text: "Is it done?" }])?
+        let desk = Desk { home: home.clone(), base: home.clone(), workspace: "/work", session: "s-1", turn: 1 }
+        assert once_more(desk, r#"{"why":"The build","minutes":20}"#).contains("\"ok\":true") && Tally.asked() == 1 && Tally.last().detail.contains("The build")
+        assert once_more(desk, r#"{"why":"A new receipt","minutes":60,"watch":"in"}"#).contains("a file in in changes, at the latest") && Tally.asked() == 1
+        assert once_more(desk, r#"{"why":"Three","minutes":60}"#).contains("2 are open here already")
+        let open = agains_in(home, "s-1", local_now())
+        assert open.len() == 2 && open[0].why == "The build" && open[0].when.starts_with("Looks again ") && agains_in(home, "s-2", local_now()).is_empty()
+        // Somebody else's terms do not take the yes away, and nobody can write one.
+        set_terms(home, "s-1", Terms { no_notes: true })?
+        assert terms_of(load_entries(home, "s-1")?).again == "free" && terms_of(load_entries(home, "s-1")?).no_notes
+        for one in open { delete_job(home, one.job.id)? }
+        for i in 0..AGAIN_ROW { append_entries(home, "s-1", [Entry { speaker: .User, at_ms: 10 + i.to_i64(), text: "${AGAIN_TEXT}x", by_itself: true }])? }
+        assert once_more(desk, r#"{"why":"Once more","minutes":20}"#).contains("without a word from the person")
+        append_entries(home, "s-1", [Entry { speaker: .User, at_ms: 100, text: "Keep looking" }])?
+        assert once_more(desk, r#"{"why":"Once more","minutes":20}"#).contains("\"ok\":true")
+    }
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(false) } {
+        test_home().prepare()?
+        let desk = Desk { home: test_home(), base: test_home(), workspace: "/work", session: "s-1" }
+        assert once_more(desk, r#"{"why":"The build","minutes":20}"#).contains("declined") && load_jobs(test_home())?.is_empty()
+        for one in [Desk { branch: "c", ..desk.clone() }, Desk { morning: true, ..desk.clone() }, Desk { terms: Terms { errand: "pc" }, ..desk.clone() }, Desk { terms: Terms { code: "j" }, ..desk.clone() }] { assert once_more(one, r#"{"why":"The build","minutes":20}"#).contains("cannot come back here") && !desk_tools(one, one.branch.is_empty()).any({ tool => tool.name == AGAIN_TOOL }) }
+        assert Tally.asked() == 1
+    }
+}
+
+test "a bot that came back only reads" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/a.txt", "one")?
+        let desk = Desk { home: test_home(), base: test_home(), workspace: "/work", session: "s-1", alone: true, again: true, mode: "auto" }
+        for (name, input) in [("write_file", r#"{"path":"b.txt","content":"x"}"#), ("edit_file", r#"{"path":"a.txt","edits":[{"old":"one","new":"x"}]}"#), ("run_command", r#"{"command":"ls"}"#), ("ask_bots", r#"{"errands":[{"bot":"Scout","task":"x"}]}"#), ("add_job", r#"{"text":"x","days":"daily","at":"08:00"}"#), ("use_page", "{}")] { assert at_place(desk, name, input).contains("you only read") }
+        assert at_place(desk, "read_file", r#"{"path":"a.txt"}"#).contains("one") && !(std.sys.Fs.exists("/work/b.txt") ?? true) && Tally.asked() == 0
+    }
+}
+
+test "it comes back into its session at its time, and waits while somebody talks there" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        append_entries(home, "s-1", [Entry { speaker: .User, at_ms: 1, text: "Is it done?" }])?
+        let now = local_now()
+        let job = Job { id: "again-1", kind: AGAIN_KIND.clone(), text: "${AGAIN_TEXT}The build", days: "once", day: std.time.format_date(now.date), at: 0, into: "s-1", folder: "/work", plans: ["claude"] }
+        save_job(home, job, now, "")?
+        let due = claim_jobs(home, now)?
+        // It stays until it ran, because the word for the plan stands in it, but nobody sees it as open.
+        assert due.len() == 1 && load_jobs(home)?.len() == 1 && agains_in(home, "s-1", now).is_empty() && claim_jobs(home, now)?.is_empty()
+        assert Board.begin(home.bot_id(), "s-1", 1)
+        assert again_turn(home, Bot { id: FIRST_BOT.clone() }, due[0], "/work") is .None
+        assert load_jobs(home)?.len() == 1 && agains_in(home, "s-1", now).len() == 1
+        let _ = Board.finish("s-1", "", true, 2)
+        let next = claim_jobs(home, now)?
+        assert again_turn(home, Bot { id: FIRST_BOT.clone() }, next[0], "/work") is .Some(turn) && turn.session == "s-1" && turn.by_itself && turn.job == "again-1"
+        drop_once(home, "again-1")
+        assert load_jobs(home)?.is_empty()
+        // Without its session there is nothing to come back to.
+        save_job(home, Job { into: "gone", ..job.clone() }, now, "")?
+        assert again_turn(home, Bot { id: FIRST_BOT.clone() }, claim_jobs(home, now)?[0], "/work") is .None && load_jobs(home)?.is_empty()
+    }
+}
+
+test "a look without a model wakes the bot only for a change, for trouble that stays, or at the end" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, Board.Memory, TestFront(true) } {
+        let home = test_home()
+        home.prepare()?
+        std.sys.Fs.make_dir_all("/work/in")?
+        append_entries(home, "s-1", [Entry { speaker: .User, at_ms: 1, text: "Is it there?" }])?
+        let desk = Desk { home: home.clone(), base: home.clone(), workspace: "/work", session: "s-1" }
+        let _ = once_more(desk, r#"{"why":"A new receipt","minutes":60,"watch":"in"}"#)
+        let job = load_jobs(home)?[0]
+        assert job.days == "other" && job_when(job).contains("until ") && !was_missed(job, local_now())
+        assert again_turn(home, Bot { id: FIRST_BOT.clone() }, job, "/work") is .Some(look) && look.session != "s-1" && just_a_look(home, look) is .Some(_)
+        look_for_it(home, job, "/work")
+        assert load_jobs(home)?[0].days == "other"
+        std.sys.write_text("/work/in/march.pdf", "x")?
+        look_for_it(home, job, "/work")
+        let woken = load_jobs(home)?[0]
+        assert woken.days == "once" && woken.looks() is .None && woken.text.contains("march.pdf") && claim_jobs(home, local_now())?.len() == 1
+        // A place that is gone for a moment is no news. One that stays away is.
+        delete_job(home, job.id)?
+        save_job(home, Job { last: "", ..job.clone() }, local_now(), "")?
+        std.sys.Fs.rename("/work/in", "/work/away")?
+        for left in 1..=2 { look_for_it(home, load_jobs(home)?[0], "/work"); assert load_jobs(home)?[0].runs == left && load_jobs(home)?[0].days == "other" }
+        look_for_it(home, load_jobs(home)?[0], "/work")
+        assert load_jobs(home)?[0].days == "once" && load_jobs(home)?[0].text.contains(LOOK_TROUBLE)
+        // At its last moment it comes back in any case.
+        delete_job(home, job.id)?
+        save_job(home, Job { day: std.time.format_date(local_now().date), at: 0, ..job.clone() }, local_now(), "")?
+        assert again_turn(home, Bot { id: FIRST_BOT.clone() }, load_jobs(home)?[0], "/work") is .None && load_jobs(home)?[0].text.contains("Nothing changed there until now")
+    }
+}

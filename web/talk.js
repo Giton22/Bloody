@@ -4,7 +4,7 @@ import { ALT, CTRL, ago, agoWords, area, bleeding, button, count, drips, face, f
 import { canRead, readOut } from "/aloud.js";
 import { asker } from "/far.js";
 import { eventInTalk } from "/events.js";
-import { stopStay, chat, goChat, inChat, isUnseen, sessionsOf, tell, ownReply, refuse, agentOf, askAgentFolder, goOnLater, signIn, toBook, go, settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goConnection, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
+import { stopStay, chat, goChat, inChat, isUnseen, sessionsOf, tell, dropAgain, ownReply, refuse, agentOf, askAgentFolder, goOnLater, signIn, toBook, go, settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goConnection, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu, pickHere } from "/menus.js";
 import { isShown, shot, shots } from "/shown.js";
@@ -297,7 +297,7 @@ export function passages(all, lead, acts) {
   });
 }
 
-const TOOL = { write_calendar: "pen", write_spreadsheet: "pen", open_page: "globe", use_page: "globe", hand_over: "globe", github_search: "branch", github_read: "branch", github_mine: "branch", github_write: "branch", run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_notes: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", look_at_pictures: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note", held: "shield", told: "up", check_work: "check" };
+const TOOL = { write_calendar: "pen", write_spreadsheet: "pen", open_page: "globe", use_page: "globe", hand_over: "globe", github_search: "branch", github_read: "branch", github_mine: "branch", github_write: "branch", run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_notes: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", look_at_pictures: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note", held: "shield", told: "up", again: "right", hint: "chat", ask_person: "chat", look_again: "clock", end_quietly: "check", check_work: "check" };
 
 function did(one) {
   const no = one.state === "declined", more = no ? "" : one.output.trim(), there = !more && one.path && S.talk?.changed.some((file) => file.path === one.path), live = one.state === "live" || one.state === "asks", open = more && (live || S.unfolded.has(one.id)), folds = more && !live, bad = one.state === "failed";
@@ -487,6 +487,13 @@ function writing(turn, end) {
   return size > 0 && Date.now() - wrote.at < 2500;
 }
 
+/** Where the bot is in its own list of steps. It is one line that changes, and a press shows all of it. */
+function todoList(turn, live) {
+  const key = `${turn.id}-todos`, open = S.unfolded.has(key), { line, items } = turn.todos;
+  return h("div.todos", { key: "todos" }, button({ class: "todo-line", "aria-expanded": String(open), onclick: () => unfold(key) }, h("span.cut", {}, line), icon(open ? "down" : "right", 13)),
+    open && h("ol", { "aria-label": "The steps" }, items.map((one, i) => h("li", { key: i, class: live && one.state === "doing" ? "doing" : one.state === "done" ? "done" : "" }, h("span.mark", { role: "img", "aria-label": one.state === "done" ? "Done" : one.state === "doing" ? "At work" : "Open" }, one.state === "done" ? icon("check", 13) : h("i")), h("span", {}, one.text)))));
+}
+
 function turnView(turn, last) {
   const live = turn.state === "live", asks = turn.state === "asks", done = !live && !asks, steps = S.home.config.steps, key = `${turn.id}-work`;
   const shows = !done || steps === "full" || S.unfolded.has(key), end = turn.work.at(-1);
@@ -499,6 +506,7 @@ function turnView(turn, last) {
       !shows && turn.work.some((piece) => piece.Do?.did.tool === "told") && h("div.steps", {}, pieces(turn.work.filter((piece) => piece.Say?.kept || piece.Do?.did.tool === "told"))),
       done && turn.took && steps !== "full" && button({ class: "took", "aria-expanded": String(shows), onclick: () => unfold(key) }, turn.took, icon(shows ? "down" : "right", 13)),
       shows && turn.work.length > 0 && h("div.steps", {}, pieces(work)),
+      turn.todos?.line && (shows || turn.todos.left > 0) && todoList(turn, live),
       h("div.said", {}, passages(turn.answer, true, done)),
       // It stays from the first moment to the first words of the answer, whatever the bot does in between.
       live && !writes && h("div.thinks", { key: "thinks" }, bleeding("Working", `${S.route.id} ${turn.id}`), h("span", {}, S.talk?.waits || lasts(S.talk?.began_ms || turn.at_ms))),
@@ -518,7 +526,27 @@ export const itemList = (q) => [h("div.items", { class: q.items[0].to ? "moves" 
 
 /** An answer that stands next to the yes, like `Way.near` in core/tools.blood. */
 const near = (way) => ["one", "another", "time"].includes(way.choice);
+/** What the person chose and wrote, as words. A copy of `picked_words` in the core. */
+const pickedWords = (points, picks, own) => [...points.map((point, i) => picks[i] && (points.length === 1 ? picks[i] : `${point.ask} ${picks[i]}`)), own.trim()].filter(Boolean).join("\n");
+/** The questions of a bot with their answers. They are only words, so nothing here is red, and nothing is a yes. */
+export function pointList(key, { points }, { own, change, send, skip }) {
+  const picks = S.picks[key] ?? [], one = points.length === 1, words = pickedWords(points, picks, own), go = (chosen) => { const said = pickedWords(points, chosen, own); if (said) { delete S.picks[key]; send(said); } };
+  return [h("div.points", {}, points.map((point, i) => h("div.point", { key: i, role: "group", "aria-label": point.ask }, !one && h("h3", {}, point.ask), h("div.picks", {}, point.picks.map((pick) => button({ key: pick, class: `pick-one ${picks[i] === pick ? "on" : ""}`, "aria-pressed": one ? undefined : `${picks[i] === pick}`, onclick: () => { if (one) return go([pick]); S.picks[key] = points.map((_, at) => (at === i ? (picks[i] === pick ? "" : pick) : picks[at] ?? "")); render(); } }, pick)))))),
+    h("form.instead", { onsubmit: (event) => { event.preventDefault(); go(picks); } }, h("input", { id: key.startsWith("ask-") ? "instead" : undefined, value: own, placeholder: one ? "Or write your own answer" : "Anything to add", "aria-label": "Your own answer", autocomplete: "off", enterkeyhint: "send", oninput: (event) => { change(event.target.value); render(); } }),
+      button({ class: "word", type: "button", onclick: () => { delete S.picks[key]; skip(); } }, "Skip"), (!one || own.trim()) && button({ class: "small main", type: "submit", disabled: !words }, "Send"))];
+}
+/** How many things a bot wants to know, or the one thing. */
+const pointsTitle = (q) => (q.points.length > 1 ? `${q.points.length} questions` : q.title);
+
+function wantCard(ask) {
+  const q = ask.question, who = openBot(), more = S.talk.asks.length;
+  return h("section.ask.wants", { key: `ask-${ask.id}`, "aria-label": q.title }, h("i.thread"), h("div.asker", {}, face(who.shape, phone() ? 48 : 36, "asks")),
+    h("h2", {}, h("span.grow", {}, pointsTitle(q)), more > 1 && h("small", {}, `1 of ${more}`)), q.why && h("p", {}, q.why),
+    pointList(`ask-${ask.id}`, q, { own: S.instead, change: (text) => { S.instead = text; }, send: (said) => { S.instead = said; decide(ask.id, "no"); }, skip: () => refuse(ask) }));
+}
+
 function askCard(ask) {
+  if (ask.question.kind === "ask") return wantCard(ask);
   const q = ask.question, run = q.kind === "run", diff = q.diff.lines.length > 0, who = q.bot ? mate(q.bot).bot : openBot(), narrow = phone(), inside = diff && !roomy();
   const offers = !q.strict && (run || q.kind === "change"), own = ownReply(q), yes = own ? "Send my answer" : answers(ask), no = q.no || "Don’t", agree = () => decide(ask.id, own ? "no" : "once");
   // To try one is a step on the way, and the others are for those who look for them.
@@ -646,10 +674,11 @@ export function session() {
       h("div.log", { id: "log", key: "log", class: `${ask ? "asked" : ""} ${S.find ? "sought" : ""}`, tabindex: "-1", onscroll: (event) => scrolled(event.target) }, h("div.column", {},
         talk && !talk.from && partBefore() && h("div.earlier", {}, small("Show what came before", () => goSession(S.route.bot, partBefore()))),
         talk?.from > 0 && h("div.earlier", {}, small(`Show ${Math.min(talk.from, 30)} earlier messages`, earlier)), turns.map((turn, i) => turnView(turn, i === turns.length - 1)), talk && !busy() && (writes ? goalForm() : goal && goal.goal.state !== "offered" && goalCard(goal, turns.at(-1)?.ended_ms ?? 0)),
+        (talk?.agains ?? []).map((one) => h("section.goal-line", { key: one.job.id, "aria-label": "It comes back by itself" }, icon("clock", 15), h("p", {}, h("b", {}, one.when), h("span", {}, one.why)), button({ class: "word", "aria-label": `Remove: ${one.when}`, onclick: () => dropAgain(one) }, "Remove"))),
         talk && partNow(),
         !busy() && eventInTalk(talk?.event),
         !busy() && (talk?.far ?? []).map((line, i) => h("p.far-wait", { key: `far-${i}`, role: "status" }, icon("home", 14), line)))),
       findBar(),
-      h("div.foot", { key: "foot" }, !S.atEnd && button({ key: "latest", class: "latest", onclick: () => { S.follow = true; render(); } }, busy() ? "Follow along" : "Latest", icon("down", 13)), ask ? [askCard(ask), !phone() && [queue(), S.typing && composer()]] : [queue(), stays(), composer()])),
+      h("div.foot", { key: "foot" }, !S.atEnd && button({ key: "latest", class: "latest", onclick: () => { S.follow = true; render(); } }, busy() ? "Follow along" : "Latest", icon("down", 13)), ask ? [askCard(ask), ask.question.later ? [queue(), stays(), composer()] : !phone() && [queue(), S.typing && composer()]] : [queue(), stays(), composer()])),
     talk && (S.showChanges ? changesPanel() : pageShows() && talk.page.whose && pagePanel()));
 }

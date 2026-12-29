@@ -1,0 +1,99 @@
+namespace bloody
+
+/// The messages that the model got with this call, each as it was sent.
+priv fn sent_messages(count: u64) -> Vec<str> needs { std.sys.Fs } {
+    let list = (std.json.Value.parse(got(count)) ?? .Null).get("messages") ?? .Null
+    [std.json.encode(list.at(i) ?? .Null) for i in 0..list.len()]
+}
+
+/// One more message in the same session, whose answer is only words.
+priv fn say_more(home: Home, text: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Board, Vault }
+{
+    let _ = whole_turn(home, Vec.filled(asked_times() + 1, "say Fine."), text)
+    sent_messages(asked_times())
+}
+
+test "the beginning of the prompt stays the same while notes, the goal and jobs change, and what is deleted is gone" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        std.sys.write_text(chat_path(home), std.json.encode(Chat { bot: FIRST_BOT.clone(), sessions: ["s-1"] }))?
+        let _ = remember(home, .User, "Name is Ada", "")?
+        let _ = remember(home, .Work, "Builds boats", "")?
+        let first = say_more(home, "one")
+        assert first[0].contains("Name is Ada") && first[0].contains("Builds boats") && first[0].contains("Thursday, 1970-01-01") && !first[1].contains("From Bloody")
+        // A note, a goal and a coding job come in between.
+        let _ = remember(home, .User, "Likes tea", "")?
+        put_goal(home, Goal { session: "s-1", title: "Sell the boat", finish: "the money is there", state: "open" })?
+        let jobs: Vec<CodeJob> = [CodeJob { id: "j1", project: "p", title: "Fix the sail", state: "works" }]
+        std.sys.write_text(home.code_path(), std.json.encode(jobs))?
+        let second = say_more(home, "two")
+        assert second[0] == first[0] && second[1] == first[1]
+        let last = second[second.len() - 1]
+        assert last.contains("two") && last.contains("From Bloody, not from the person") && last.contains("Likes tea") && last.contains("Sell the boat") && last.contains("Fix the sail") && !last.contains("Builds boats")
+        // Said once, it is not said again, and everything before stays byte for byte.
+        let third = say_more(home, "three")
+        for i in 0..second.len() { assert third[i] == second[i] }
+        assert !third[third.len() - 1].contains("From Bloody")
+        // A job that ended is told, and nothing else.
+        std.sys.write_text(home.code_path(), "[]")?
+        let fourth = say_more(home, "four")
+        assert fourth[0] == first[0] && fourth[fourth.len() - 1].contains("No coding job is open any more") && !fourth[fourth.len() - 1].contains("Likes tea")
+        // What is deleted is nowhere any more, whether it stood in the beginning or came later.
+        let _ = forget(home, .User, "tea")?
+        let fifth = say_more(home, "five")
+        assert fifth[0] == first[0] && !std.text.join(fifth, "").contains("Likes tea")
+        let _ = forget(home, .User, "Ada")?
+        let sixth = say_more(home, "six")
+        assert !std.text.join(sixth, "").contains("Ada") && sixth[0].contains("Builds boats")
+        assert !std.sys.Fs.read_text("${home.sessions_dir()}/s-1.jsonl")?.contains("Likes tea")
+        // The goal is closed.
+        assert turn_goal(home, "s-1", "done")? == ""
+        assert !std.text.join(say_more(home, "seven"), "").contains("Sell the boat")
+    }
+}
+
+test "what the bot noted itself is not told to it, and a summary makes a new beginning" {
+    let lines: Vec<Shifting> = [Shifting { title: "About the person", text: "- Likes tea (2026-12-29)" }, Shifting { title: "About the person", text: "- Has a “boat”" }]
+    let begun = Entry { speaker: .Note, fresh: .Some(Fresh { begins: true, day: "Monday" }) }
+    let ask = Entry { speaker: .User, text: "go" }
+    let noted = Entry { speaker: .Agent, calls: [SavedCall { id: "c", name: "remember", arguments: r#"{"note":"Likes tea"}"# }] }
+    let entries: Vec<Entry> = [ask.clone(), begun.clone(), noted, ask.clone()]
+    let .Some(next) = freshen(entries, lines, "", "Tuesday", "") else { assert false; return }
+    assert next.lines == [line_mark(lines[1].title, lines[1].text)] && next.day == "Tuesday" && next.jobs is .None && !next.begins
+    entries.push(Entry { speaker: .Note, fresh: .Some(next) })
+    let told = with_fresh(entries, lines)
+    assert told[0].beside == "" && told[3].beside.contains("Today is Tuesday.") && told[3].beside.contains("Has a “boat”") && !told[3].beside.contains("tea")
+    assert freshen(entries, lines, "", "Tuesday", "") is .None
+    entries.push(Entry { speaker: .Note, fold: .Some(Fold { turns: 1, messages: 1 }) })
+    entries.push(ask)
+    assert freshen(entries, lines, "", "Tuesday", "") is .Some(anew) && anew.begins && anew.lines.len() == 2
+}
+
+test "a service is asked to keep the beginning if its description says that it can, and kept tokens cost what they are" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        for (provider, kept) in [("anthropic", true), ("openai", false)] {
+            let config = Config { provider: provider.clone(), model: "m" }
+            let model = config.model_with_key("k")?
+            let _ = try std.sys.Fs.remove("/sent/1")
+            let _ = try { provide { Relay(""), NoOthers, TestFront(true) } { provide { ByScript(["http 400"]) } { run_with(home, config, model, Turn { session: "s-$provider", text: "hello", workspace: "/work" })?.text } } } catch { e => "" }
+            assert got(1).contains("hello") && got(1).contains(r#""cache_control":{"type":"ephemeral"}"#) == kept
+        }
+        // 1000 tokens at 3 dollars a million, of which 800 cost a tenth.
+        let choice = Choice { provider: "openrouter" }
+        Board.set_catalog(Catalog { choice: choice.clone(), models: [ModelInfo { id: "m", name: "M", price_in: 3000000, price_kept: 300000 }] })
+        assert Board.begin("", "s-2", 0)
+        provide { BoardFront(home, "s-2") } {
+            Front.had_before("", 800)
+            Front.on_usage(choice, "m", 1000, 0)
+            Front.costs_less("", choice, "m")
+            assert Front.spent().cost == 840 && Board.counts("s-2").cached == 800
+            Front.on_usage(choice, "m", 1000, 0)
+            Front.costs_less("", choice, "m")
+            assert Front.spent().cost == 3840
+        }
+    }
+}

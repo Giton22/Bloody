@@ -1,0 +1,86 @@
+/// What a bot asks while it works. The answer is only words: it always travels as a "no" with them, so it can never become a yes
+/// to anything, whoever sends it and from wherever.
+namespace bloody
+
+pub const ASK_PERSON: str = "ask_person"
+
+/// One short question and what could be the answer, the best one first.
+@derive(std.Json, Eq)
+pub struct Point { pub ask: str, pub picks: Vec<str> = [] }
+
+@derive(std.Json)
+priv struct PointInput { ask: str, answers: Vec<str> = [] }
+@derive(std.Json)
+priv struct PersonInput { questions: Vec<PointInput>, assume: str = "" }
+
+priv fn person_tool() -> genai.Tool {
+    genai.Tool {
+        name: ASK_PERSON.clone(), description: "Ask the person when their answer changes the result and nothing that you can read says it. Decide small things yourself and mention them. The best answer comes first, and they can also write their own. With assume you go on with that at once, and the answer reaches you later as a message: do this whenever a wrong guess is easy to put right. Without it your turn waits. An answer never allows a step.",
+        schema: r#"{"type":"object","properties":{"questions":{"type":"array","minItems":1,"maxItems":3,"items":{"type":"object","properties":{"ask":{"type":"string","minLength":1,"maxLength":200},"answers":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"string","minLength":1,"maxLength":80}}},"required":["ask","answers"],"additionalProperties":false}},"assume":{"type":"string","maxLength":200,"description":"What you go on with until they answer"}},"required":["questions"],"additionalProperties":false}"#,
+    }
+}
+
+priv fn points_of(input: PersonInput) -> Vec<Point> {
+    let all: Vec<Point> = []
+    for one in input.questions {
+        let picks: Vec<str> = []
+        for pick in one.answers { let text = one_line(plain(pick), 80); if !text.is_empty() && !picks.contains(text) { picks.push(move text) } }
+        let ask = one_line(plain(one.ask), 200)
+        if !ask.is_empty() && all.len() < 3 { all.push(Point { ask, picks }) }
+    }
+    all
+}
+
+priv fn asked_title(points: Vec<Point>) -> str { if points.is_empty() { "" } else if points.len() == 1 { points[0].ask.clone() } else { "${points.len()} questions: ${points[0].ask}" } }
+
+priv fn asked_label(call: genai.ToolCall) -> str { asked_title(points_of(std.json.decode<PersonInput>(call.arguments) ?? PersonInput { questions: [] })) }
+
+/// What somebody chose, as words. `picks` has one for each question, or "". `own` is what they wrote themselves.
+pub fn picked_words(points: Vec<Point>, picks: Vec<str>, own: str) -> str {
+    let lines: Vec<str> = []
+    for i in 0..std.num.min(points.len(), picks.len()) { if !picks[i].is_empty() { lines.push(if points.len() == 1 { picks[i].clone() } else { "${points[i].ask} ${picks[i]}" }) } }
+    if !own.trim().is_empty() { lines.push(own.trim()) }
+    std.text.join(lines, "\n")
+}
+
+/// The same as a message that can stand for itself, for a bot that went on in the meantime.
+priv fn with_question(question: Question, said: str) -> str {
+    if question.points.is_empty() || question.points.any({ point => said.contains(point.ask) }) { return said.clone() }
+    "${std.text.join([point.ask.clone() for point in question.points], " ")} $said"
+}
+
+/// Gives the answer to the turn that asked. If that went on already, it hears it like any message in between.
+priv fn tell_answer(session: str, ask: Approval, said: str) -> bool needs { Board } {
+    if !Board.answer(session, ask.id, Verdict { allow: false, instead: said.trim() }) { return false }
+    if ask.question.later && !said.trim().is_empty() { let _ = Board.queue(session, Waiting { id: 0, text: with_question(ask.question, said.trim()), now: true }) }
+    true
+}
+
+/// The question that stays when its turn is over.
+priv fn open_later(asks: Vec<Approval>) -> Option<Question> {
+    for ask in asks { if ask.question.later { return .Some(ask.question.clone()) } }
+    .None
+}
+
+/// What the person reads below such a step.
+priv const WAITS_FOR_YOU: str = "It waits for you."
+priv const NOBODY_HERE: str = "Nobody is here now, and the question waits for them. Do everything that does not depend on the answer. Then end your turn, and say what still waits."
+
+priv fn ask_person(desk: Desk, input: PersonInput) -> std.json.Value needs { Front } fails { Refused } {
+    if !desk.branch.is_empty() || !desk.terms.errand.is_empty() || !desk.terms.code.is_empty() || desk.terms.event.on() || desk.morning { fail Refused { why: "Nobody can be asked from here. Decide it yourself, and say what you assumed." } }
+    let points = points_of(input)
+    if points.is_empty() || points.any({ point => point.picks.len() < 2 }) { fail Refused { why: "Each question needs a few words and two or three different answers." } }
+    let assume = one_line(plain(input.assume), 200)
+    let later = desk.alone || !assume.is_empty()
+    let question = Question { tool: ASK_PERSON.clone(), kind: "ask", title: asked_title(points), why: if assume.is_empty() { "" } else { "Without an answer it is this: $assume" }, points, later, step: desk.step.clone() }
+    let out = std.json.object()
+    if later {
+        if !Front.ask_later(question) { fail Refused { why: "An earlier question of yours is still open, and one is enough. Go on with what you assume, and name it in your last message." } }
+        out.push("waits", .Bool(true))
+        out.push("next", .Str(if desk.alone { NOBODY_HERE.clone() } else { "Go on with what you assume." }))
+        return out.finish()
+    }
+    let said = Front.approve(question).instead.trim()
+    if said.is_empty() { out.push("next", .Str("They gave no answer. Decide it yourself, and say what you assumed.")) } else { out.push("answer", text_value(said)) }
+    out.finish()
+}

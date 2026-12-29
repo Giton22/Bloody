@@ -35,8 +35,8 @@ function begin() {
 }
 begin();
 
-async function until(what, check) {
-  for (const end = Date.now() + 15000; Date.now() < end; await pause(50)) {
+async function until(what, check, ms = 15000) {
+  for (const end = Date.now() + ms; Date.now() < end; await pause(50)) {
     const value = await check();
     if (value) return value;
   }
@@ -114,6 +114,73 @@ try {
   assert.equal((await call("/api/do/decide", { session: id, number: question.id, choice: "once" })).status, 409);
   console.log("ok  an allowed command runs and a declined one does not");
 
+  // What a bot wants to know is answered with words. No way of answering makes a yes of it.
+  const wants = await send("want: Which colour? Blue/Green");
+  question = await asked(wants);
+  assert.deepEqual([question.question.kind, question.question.later, question.question.points], ["ask", false, [{ ask: "Which colour?", picks: ["Blue", "Green"] }]]);
+  assert.equal((await call("/api/do/decide", { session: wants, number: question.id, choice: "once", text: "Blue" })).status, 409);
+  await order("decide", { session: wants, number: question.id, choice: "no", text: "Blue" });
+  assert.match(JSON.stringify(last(await idle(wants)).answer), /Then it is this.*Blue/);
+  const guesses = await send("want: Which size? Small/Large => Small");
+  question = await asked(guesses);
+  assert.deepEqual([question.question.later, last(await talk(guesses)).state], [true, "live"]);
+  await order("decide", { session: guesses, number: question.id, choice: "no", text: "Large" });
+  assert.match(JSON.stringify((await idle(guesses)).turns), /Which size\? Large/);
+  // Nobody answers, so it finishes with its guess, and the question stays in the list until somebody does.
+  const left = await send("want: Which paper? Thin/Thick => Thin");
+  assert.match(JSON.stringify(last(await idle(left)).answer), /I went on with Thin/);
+  const matter = () => get("home").then(({ matters }) => matters.find((one) => one.session === left));
+  assert.equal((await matter()).ask.question.title, "Which paper?");
+  console.log("ok  a bot asks and waits, or goes on with a guess, and an answer is no permission");
+
+  // A bot comes back to its session. The first time asks, and nobody is there when it is time, so it only reads.
+  const jobsFile = join(home, "jobs.json"), jobsNow = () => JSON.parse(readFileSync(jobsFile, "utf8"));
+  // Bloody looks at the clock every 20 seconds.
+  const TICK = 30000;
+  const due = (change) => writeFileSync(jobsFile, JSON.stringify(jobsNow().map((job) => (job.kind === "again" ? { ...job, last: "", ...change } : job))));
+  const later = await send("again in 20: write what came of it", { folder: work });
+  question = await asked(later);
+  assert.match(question.question.title, /Come back here/);
+  await order("decide", { session: later, number: question.id, choice: "once" });
+  const waiting = (await idle(later)).agains;
+  assert.equal(waiting.length, 1);
+  assert.match(waiting[0].when, /^Looks again/);
+  due({ day: "2026-01-01" });
+  await until("it comes back", async () => (await talk(later)).turns.length === 2, TICK);
+  assert.match(last(await idle(later)).answer_text, /could not write it.*only read/s);
+  assert(!existsSync(join(work, "from-again.txt")));
+  assert.deepEqual((await talk(later)).agains, []);
+  // It does not ask again here. Bloody looks at the file without a model, and only a change wakes the bot.
+  writeFileSync(join(work, "watched.txt"), "one\n");
+  await send("again when watched.txt: tell me what is new", { session: later });
+  assert.equal((await idle(later)).agains.length, 1);
+  due({});
+  await until("a look", () => jobsNow().some((job) => job.kind === "again" && job.last), TICK);
+  await pause(500);
+  assert.equal((await talk(later)).turns.length, 3);
+  writeFileSync(join(work, "watched.txt"), "one\ntwo is new\n");
+  due({});
+  await until("it wakes", async () => (await talk(later)).turns.length === 4, 2 * TICK);
+  assert.match(last(await idle(later)).answer_text, /There is news/);
+  await send("again in 30: this is not needed", { session: later });
+  const [spare] = (await idle(later)).agains;
+  await order("delete-job", { job: spare.job });
+  assert.deepEqual((await talk(later)).agains, []);
+  console.log("ok  a bot comes back to its session, only reads then, and a look without a model wakes it for a change");
+
+  // Five runs with news in one, and a sixth that cannot read its file: two messages, and four times quiet.
+  for (const n of [1, 2, 3, 4, 5]) writeFileSync(join(work, `news-${n}.txt`), n === 3 ? "NEW\n" : "old\n");
+  for (const n of [1, 2, 3, 4, 5, 6]) await order("save-job", { job: { text: `news in news-${n}.txt`, days: "daily", at: 0, folder: work } });
+  writeFileSync(jobsFile, JSON.stringify(jobsNow().map((job) => ({ ...job, last: "" }))));
+  await until("six runs", () => jobsNow().filter((job) => /^(quiet|done)$/.test(job.outcome)).length === 6, TICK);
+  assert.deepEqual(jobsNow().map((job) => job.outcome), ["quiet", "quiet", "done", "quiet", "quiet", "done"]);
+  assert.equal(jobsNow()[0].said, "Nothing new in news-1.txt");
+  const outcome = (await get("home")).matters.filter((one) => jobsNow().some((job) => job.session === one.session));
+  assert.equal(outcome.length, 2);
+  assert(outcome.some((one) => /There is news in news-3/.test(JSON.stringify(one))) && outcome.some((one) => /Something is wrong/.test(JSON.stringify(one))));
+  for (const job of jobsNow()) await order("delete-job", { job });
+  console.log("ok  a job with nothing new ends quietly, and never hides news or a failure");
+
   // A question waits as long as the person wants. That must not keep others from working, helpers included.
   const helper = (await order("make-bot", { made: { name: "Scribe" }, text: "Write." })).id;
   const waits = [];
@@ -144,9 +211,17 @@ try {
   await order("set", { choice: "approvals", text: "auto" });
   await send("write: list.txt", { session: id });
   await idle(id);
-  await send("edit: list.txt two => zwei", { session: id });
+  await send("edit: list.txt two => zwei | one => eins", { session: id });
   await idle(id);
-  assert.match(readFileSync(join(work, "list.txt"), "utf8"), /zwei/);
+  const edits = readFileSync(join(work, "list.txt"), "utf8");
+  assert.match(edits, /eins[^]*zwei/);
+  // One of two does not fit, so neither happens, and the bot sees what is there instead.
+  await send("edit: list.txt eins => 1 | zwei, => 2", { session: id });
+  await idle(id);
+  assert.equal(readFileSync(join(work, "list.txt"), "utf8"), edits);
+  assert.match(last(await talk(id)).answer_text + JSON.stringify(last(await talk(id)).work), /Edit 2 of 2/);
+  const sought = await send('use: search_files {"text":"^(eins|zwei)$","pattern":true,"files":"*.txt","around":1}');
+  assert.match(last(await idle(sought)).answer_text, /list.txt:\d: eins[^]*list.txt[:-]\d[:-] zwei/);
   assert.equal((await get(`bots/bloody/sessions/${id}/changes`)).length, 1);
   assert.deepEqual((await order("undo", { session: id, path: "" })).left, []);
   assert(!existsSync(join(work, "list.txt")));
@@ -246,6 +321,28 @@ try {
   await Promise.all(many.map((session, i) => order("decide", { session, number: questions[i].id, choice: "once" })));
   for (const [i, id] of many.entries()) assert.match(last(await idle(id)).answer_text, new RegExp(`number-${i}`));
   await order("set", { choice: "approvals", text: "auto" });
+
+  const steps = await send("work in steps");
+  const line = (words) => until(words, async () => { const turn = last(await talk(steps)); return turn?.todos.line === words && turn; });
+  assert.deepEqual((await line("1 of 3: Write the numbers")).todos.items.map((one) => one.state), ["doing", "open", "open"]);
+  await until("it says that it goes on", async () => /This goes on in \d+ seconds/.test((await talk(steps)).waits));
+  await line("3 of 3: Run it");
+  const worked = last(await idle(steps)), acts = worked.work.filter((piece) => piece.Do).map((piece) => piece.Do.did);
+  assert.deepEqual([worked.state, worked.todos.line, worked.todos.left], ["done", "3 of 3 done", 0]);
+  assert.deepEqual(acts.map((one) => one.tool), ["write_file", "again", "write_file", "hint", "run_command"], "nothing was done twice");
+  assert.equal(acts.at(-1).output.trim(), "6");
+  assert.match(worked.answer_text, /the sum is \*\*6\*\*/);
+  const noted = readFileSync(join(home, "sessions", `${steps}.jsonl`), "utf8").trim().split("\n").map((one) => JSON.parse(one)), end = noted.findLast((one) => one.end).end;
+  assert.deepEqual([noted.filter((one) => one.hint).length, end.counts.retries], [1, 1]);
+  assert(end.counts.cached > end.input_tokens * 0.8, `the beginning stays the same: ${end.counts.cached} of ${end.input_tokens}`);
+  assert(noted.some((one) => one.hint && /Nothing ran the code[^]*On your own list of steps this is not done: “Run it”/.test(one.text)));
+  console.log("ok  a turn goes on after a broken connection, does nothing twice, keeps its list, and hears once what is open");
+
+  const short = await idle(await send("cut off: words"));
+  assert.deepEqual([last(short).answer_text, last(short).unfinished], ["Here is the short one.", false]);
+  const written = await idle(await send("cut off: call"));
+  assert.deepEqual([last(written).answer_text, readFileSync(join(work, "long.txt"), "utf8")], ["It is written.", "Short.\n"]);
+  console.log("ok  an answer that was cut off is not taken for whole");
   console.log("ok  sessions on a plan that wait for a person do not keep others from starting");
 
   // Noise, so that it is as large as a screenshot can be. Nobody has to draw it.
@@ -364,6 +461,8 @@ try {
   await until("it answers", async () => (await talk(cut)).busy);
   await send("and this", { session: cut });
   await until("the message is written down", () => existsSync(join(home, "waiting.json")) && readFileSync(join(home, "waiting.json"), "utf8").includes("and this"));
+  const open = await send("want: Which door? Left/Right");
+  await asked(open);
   gateway.kill();
   await new Promise((done) => gateway.once("exit", done));
   begin();
@@ -371,6 +470,16 @@ try {
   const after = await until("the message is back", async () => { const page = await talk(cut); return page.queue.length && page; });
   assert.deepEqual([after.busy, after.queue[0].text, after.queue[0].held, last(after).state], [false, "and this", true, "cut"]);
   assert((await get("home")).waiting.includes(cut));
+  for (const [id, said] of [[open, "Left"], [left, "Thick"]]) {
+    question = await asked(id);
+    assert.equal(question.question.kind, "ask");
+    assert.equal((await call("/api/do/decide", { session: id, number: question.id, choice: "once" })).status >= 400, true);
+    await order("decide", { session: id, number: question.id, choice: "no", text: said });
+    const page = await until("the answer is there", async () => { const now = await talk(id); return !now.busy && now.turns.length === 2 && now; });
+    assert.match(page.turns[1].text, new RegExp(`Which (door|paper)\\? ${said}`));
+  }
+  assert.equal((await get("home")).matters.some((one) => one.session === left && one.ask), false);
+  console.log("ok  questions are still open after a crash, and their answers go on from there");
   console.log("ok  a message that waited comes back after a crash, and is not sent by itself");
 } finally {
   gateway.kill();

@@ -26,7 +26,7 @@ pub struct Question {
     pub tool: str,
     /// "run" for a command, "change" for a file in the folder, "delete" for files that go, "outside" for what is
     /// not in the folder, "site" for the web, "github" for a text that goes there, "tool" for one of a connected program, "press" for a button in the browser, "hand" for something that the person does there, "key" for a key on its way to a
-    /// model, "limit" when a task used what it may, "plan" when nobody said yet that a plan may pay for this, "stuck" when the same thing failed too often, "other" for the rest.
+    /// model, "ask" for something that the bot wants to know, see asking.blood, "limit" when a task used what it may, "plan" when nobody said yet that a plan may pay for this, "stuck" when the same thing failed too often, "other" for the rest.
     pub kind: str = "other",
     /// The question itself, such as "Run this command?".
     pub title: str,
@@ -62,6 +62,9 @@ pub struct Question {
     pub no: str = "",
     pub other: str = "",
     pub ways: Vec<Way> = [],
+    /// What the bot wants to know, for "ask", and whether it goes on without the answer.
+    pub points: Vec<Point> = [],
+    pub later: bool = false,
     /// The folder that the way "place" gives to the bot with the ID `asker`.
     pub place: str = "",
     pub asker: str = "",
@@ -95,6 +98,8 @@ pub struct Verdict {
 pub shareable service Front {
     /// Asks the person before something with side effects.
     fn approve(question: Question) -> Verdict
+    /// Keeps a question open while the turn goes on. False if there is one already, or nobody to ask.
+    fn ask_later(_question: Question) -> bool { false }
     /// The next piece of the answer.
     fn on_text(_branch: str, _delta: str) {}
     /// A step that begins, or the same step once it is over.
@@ -108,6 +113,21 @@ pub shareable service Front {
     /// Says what the turn waits for before it can go on, or "" once it does.
     fn waits(_text: str) {}
     fn on_usage(_choice: Choice, _model: str, _input: u64, _output: u64) {}
+    /// The service had so many tokens of the last call of this bot from before. `on_usage` says right after it which model that was.
+    fn had_before(_branch: str, _tokens: u64) {}
+    fn costs_less(_branch: str, _choice: Choice, _model: str) {}
+    /// Something for the numbers of the turn, see counts.blood.
+    fn count(_more: TurnCounts) {}
+    /// Finished steps went into the session, see steady.blood.
+    fn kept() {}
+    /// Whether nobody knows how a step of the bot in `_branch` ended.
+    fn unsure(_branch: str) -> bool { false }
+    /// Whether the plan of these settings says that it has nothing left.
+    fn used_up(_config: Config) -> bool { false }
+    /// What the turn did until now.
+    fn steps() -> Vec<Step> { [] }
+    /// True the first time that somebody asks this in a turn.
+    fn once(_what: str) -> bool { false }
     /// What the task used until now.
     fn spent() -> Spent { Spent {} }
     /// Takes the right to ask about a limit, or gives it back. False if somebody else has it.
@@ -257,6 +277,8 @@ pub struct Desk {
     pub base: Home = Home { root: "" },
     /// The time of the message, which names the turn.
     pub turn: i64 = 0,
+    /// The list of steps that this turn goes on with.
+    pub todos: Vec<Todo> = [],
     pub branch: str = "",
     /// The bot that asks, if it helps another one.
     pub helper: str = "",
@@ -270,6 +292,10 @@ pub struct Desk {
     pub secrets: Vec<str> = [],
     /// Nobody is here to answer, so what looks like a key is left out at once.
     pub alone: bool = false,
+    /// The bot came back by itself, see again.blood, so it only reads.
+    pub again: bool = false,
+    /// A job began this session, see quiet.blood.
+    pub quiet: bool = false,
     /// Who or what began this, for whoever pays for it.
     pub cause: Cause = .Nobody,
     /// What the person wrote for this turn, or "" if somebody or something else began it.
@@ -295,15 +321,15 @@ priv const OUTPUT_LIMIT: u64 = 30000
 @derive(std.Json)
 priv struct ListInput { path: str = ".", deep: bool = false }
 @derive(std.Json)
-priv struct ReadInput { path: str, offset: u64 = 0, charset: str = "" }
+priv struct ReadInput { path: str, line: u64 = 0, lines: u64 = 0, offset: u64 = 0, charset: str = "" }
 @derive(std.Json)
 priv struct PaperInput { path: str, page: u64 = 1, charset: str = "", look: bool = false }
 @derive(std.Json)
-priv struct FindInput { text: str, path: str = "." }
+priv struct FindInput { text: str, pattern: bool = false, path: str = ".", files: str = "", around: u64 = 0 }
 @derive(std.Json)
 priv struct WriteInput { path: str, content: str, why: str = "" }
 @derive(std.Json)
-priv struct EditInput { path: str, old: str, new: str, why: str = "", charset: str = "" }
+priv struct EditInput { path: str, edits: Vec<Swap> = [], old: str = "", new: str = "", why: str = "", charset: str = "" }
 @derive(std.Json)
 priv struct CommandInput { command: str, timeout_seconds: u64 = 120, stays: bool = false, why: str = "" }
 @derive(std.Json)
@@ -334,16 +360,16 @@ priv fn own_tools(others: bool) -> Vec<genai.Tool> {
             schema: r#"{"type":"object","properties":{"path":{"type":"string","description":"Use . for the workspace"},"deep":{"type":"boolean","description":"true for the folders inside as well. Up to 500 names, and folders that programs fill are only named"}},"required":["path"],"additionalProperties":false}"#,
         },
         genai.Tool {
-            name: "search_files", description: "Find the lines that contain a text in all text files below a folder. Upper and lower case count as the same. Folders that Git usually ignores are left out. Search the workspace first, and the other places you may read only if it is not there.",
-            schema: r#"{"type":"object","properties":{"text":{"type":"string","minLength":2},"path":{"type":"string","description":"Use . for the workspace"}},"required":["text"],"additionalProperties":false}"#,
+            name: "search_files", description: "Find the lines that contain a text in one text file or all below a folder. Upper and lower case count as the same. What .gitignore names and folders that programs fill are left out. Search the workspace first, and the other places you may read only if it is not there.",
+            schema: r#"{"type":"object","properties":{"text":{"type":"string","minLength":2},"pattern":{"type":"boolean","description":"true if text is a regular expression, for one line"},"path":{"type":"string","description":"Use . for the workspace"},"files":{"type":"string","description":"Only files that fit, such as *.ts or src/**/*.{js,css}"},"around":{"type":"integer","minimum":0,"maximum":10,"description":"Lines to show before and after each"}},"required":["text"],"additionalProperties":false}"#,
         },
         genai.Tool {
             name: "search_notes", description: "Find the passages in the notes and documents of the person that fit a question best: PDF, Word, tables, slides, books, mails and texts, but no code. Without a path it looks in the workspace and in every other place you have. Use it first when something may stand in what the person keeps. It goes by words and knows no meanings, so give several words that could stand there, also in the language of the notes. Each passage comes with a link that the person can check.",
             schema: r#"{"type":"object","properties":{"query":{"type":"string","minLength":2,"maxLength":400,"description":"Words that could stand there, such as: rent notice period Kündigungsfrist Miete"},"path":{"type":"string","description":"Only to look in one folder"}},"required":["query"],"additionalProperties":false}"#,
         },
         genai.Tool {
-            name: "read_file", description: "Read a text file. For a long file, pass the offset from the previous result to continue.",
-            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"charset":{"type":"string","description":"Only for an old file whose letters came out wrong or that the person named one for, such as windows-1250, windows-1251 or shift_jis"}},"required":["path"],"additionalProperties":false}"#,
+            name: "read_file", description: "Read a text file. Each line comes with its number and a tab in front, which are not in the file.",
+            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer","minimum":1,"description":"The first line that you want"},"lines":{"type":"integer","minimum":1,"description":"How many, if not all"},"offset":{"type":"integer","minimum":0,"description":"Only to go on from next_offset"},"charset":{"type":"string","description":"Only for an old file whose letters came out wrong or that the person named one for, such as windows-1250, windows-1251 or shift_jis"}},"required":["path"],"additionalProperties":false}"#,
         },
         genai.Tool {
             name: "read_document", description: "Read a PDF, a text document, a spreadsheet, slides, a book, a saved mail, a calendar file or a table as text, from one page on. The person can check what you take from it if a link stands right behind it, as the result shows: the page, and a few exact words from it.",
@@ -359,8 +385,8 @@ priv fn own_tools(others: bool) -> Vec<genai.Tool> {
             schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},$WHY},\"required\":[\"path\",\"content\"],\"additionalProperties\":false}",
         },
         genai.Tool {
-            name: "edit_file", description: "Replace one piece of a file. The old text must appear exactly once.",
-            schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\",\"minLength\":1},\"new\":{\"type\":\"string\"},\"charset\":{\"type\":\"string\",\"description\":\"Only for an old file: the charset that read_file read it with and that gave the right words. The file keeps it.\"},$WHY},\"required\":[\"path\",\"old\",\"new\"],\"additionalProperties\":false}",
+            name: "edit_file", description: "Replace one or more pieces of a file, all or none. Each old text must be exactly as in the file and appear there once.",
+            schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"edits\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"properties\":{\"old\":{\"type\":\"string\",\"minLength\":1},\"new\":{\"type\":\"string\"}},\"required\":[\"old\",\"new\"],\"additionalProperties\":false}},\"charset\":{\"type\":\"string\",\"description\":\"Only for an old file: the charset that read_file read it with and that gave the right words. The file keeps it.\"},$WHY},\"required\":[\"path\",\"edits\"],\"additionalProperties\":false}",
         },
         dates_tool()
         book_tool()
@@ -373,7 +399,7 @@ priv fn own_tools(others: bool) -> Vec<genai.Tool> {
             schema: "{\"type\":\"object\",\"properties\":{\"moves\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":500,\"items\":{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\",\"description\":\"The new path, or a folder with a slash at the end\"}},\"required\":[\"from\",\"to\"],\"additionalProperties\":false}},\"unclear\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Files that you leave alone because you are not sure about them, each with a few words why\"},$WHY},\"required\":[\"moves\"],\"additionalProperties\":false}",
         },
         genai.Tool {
-            name: "run_command", description: "Run a shell command in the workspace and return its output. PowerShell on Windows, sh elsewhere. The person usually has to read each command and say yes, so never use one to list, find, read, write, move or delete files: other tools do that.",
+            name: "run_command", description: "Run a shell command in the workspace and return its output. Windows PowerShell 5.1 on Windows, which knows ; but not &&, and sh elsewhere. The person usually has to read each command and say yes, so never use one to list, find, read, write, move or delete files: other tools do that.",
             schema: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"minLength\":1},\"timeout_seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600,\"description\":\"120 if you leave it out. Give a build or a test run enough\"},\"stays\":{\"type\":\"boolean\",\"description\":\"True for something that does not end by itself, such as a development server or a watcher. You get its first words, and it goes on. Never start such a thing without this\"},$WHY},\"required\":[\"command\"],\"additionalProperties\":false}",
         },
         genai.Tool {
@@ -406,6 +432,9 @@ priv fn own_tools(others: bool) -> Vec<genai.Tool> {
         },
     ]
     if others {
+        tools.push(todos_tool())
+        tools.push(person_tool())
+        tools.push(again_tool())
         tools.push(genai.Tool {
             name: "offer_skill", description: "Offer to save a procedure that worked and may come up again. The person sees it below your answer and decides whenever they want, so do not ask about it.",
             schema: r#"{"type":"object","properties":{"name":{"type":"string","description":"Lowercase words joined by hyphens"},"description":{"type":"string","description":"When to use it"},"body":{"type":"string","description":"Steps in Markdown"}},"required":["name","description","body"],"additionalProperties":false}"#,
@@ -587,9 +616,13 @@ priv fn change_file(desk: Desk, tool: str, path: str, why: str, writing: Writing
     loop {
         let before = read_if_there(path, charset)?
         let old = before.clone() ?? ""
-        let text = match writing { .All(all) => all.clone(), .Piece(edit) => edited(before, edit, path) catch {
-            // Even that a text is not there says something about a file.
-            Refused { why } => { let _ = permit_read(desk, tool, path)?; fail Refused { why } }
+        let text = match writing { .All(all) => all.clone(), .Piece(edit) => {
+            if before is .None { let _ = permit_read(desk, tool, path)?; fail Refused { why: io_reason(.NotFound, path) } }
+            swapped(old, edit.swaps()) catch {
+                // Even that a text is not there says something about a file.
+                Unfit { at, count } => { let _ = permit_read(desk, tool, path)?; fail Refused { why: unfit_words(desk, old, path, edit.swaps(), Unfit { at, count }) } }
+                Refused { why } => fail Refused { why }
+            }
         } }
         if text.contains(LEFT_OUT) && !old.contains(LEFT_OUT) { fail Refused { why: "Your text says \"$LEFT_OUT\" where a key stood that you did not get. Use edit_file and leave the lines with keys alone, or the key is lost." } }
         if before is .Some(_) && old == text { return changed(0, 0) }
@@ -798,11 +831,12 @@ priv fn read_file(desk: Desk, input: ReadInput) -> std.json.Value needs { std.sy
         Unread { why } => fail Refused { why: if why != "Not text" { "$why: $path" } else if paper_kind(path).is_empty() { "$path is not a text file." } else { "$path is not a text file. Use read_document." } }
     }
     let text = words.text.clone()
-    let start = text.floor_char_boundary(std.num.min(input.offset, text.len()))
-    let end = text.floor_char_boundary(std.num.min(start + READ_LIMIT, text.len()))
+    let shown = lines_to_show(text, input)
+    let start = shown.start
     let out = std.json.object()
-    out.push("text", text_value(sift(desk, text, name_of(path), start, end, true)))
-    if end < text.len() { out.push("next_offset", count_value(end)) }
+    out.push("text", text_value(std.text.join(numbered(desk, text, name_of(path), shown), "\n")))
+    if shown.cut { out.push("next_offset", count_value(shown.end)) }
+    if shown.end < text.len() || (shown.start == shown.end && input.line > 1) { out.push("lines_in_all", count_value(text.lines().len())) }
     if !words.charset.is_empty() {
         out.push("charset", text_value(words.charset))
         if start == 0 && words.charset != "utf-8" && input.charset.is_empty() { out.push("note", text_value("An old file that does not say how its letters are kept. If words look wrong, take the charset from readings that gives real words, and tell the person which one was right. edit_file takes it too."))
@@ -911,7 +945,7 @@ priv fn list_files(desk: Desk, input: ListInput) -> std.json.Value needs { std.s
 /// The tools that write one file, which their `path` names.
 priv const WRITERS: [str; 4] = ["write_file", "edit_file", "write_calendar", WRITE_BOOK]
 priv const ON_THE_WEB: [str; 2] = ["search_web", "read_pages"]
-priv const SAVING: [str; 9] = ["remember", "forget", "save_skill", "offer_skill", "offer_date", "offer_goal", "note_progress", "offer_cheaper", "offer_plugin"]
+priv const SAVING: [str; 10] = [AGAIN_TOOL, "remember", "forget", "save_skill", "offer_skill", "offer_date", "offer_goal", "note_progress", "offer_cheaper", "offer_plugin"]
 
 /// Folders that hold what programs made, not what people wrote.
 priv const SKIPPED: [str; 11] = [".git", ".hg", ".blood", "node_modules", "target", "dist", "build", "out", ".next", ".venv", "__pycache__"]
@@ -923,42 +957,58 @@ priv fn search_files(desk: Desk, input: FindInput) -> std.json.Value needs { std
     let ground = ground_of(desk)
     // The person said yes to all of this folder, if it is no place.
     let open = reach_at(ground, real) is .Outside
-    let wanted = fold(input.text)
-    if wanted.trim().is_empty() { fail Refused { why: "Say which text to find." } }
-    let hits: Vec<str> = []
+    let hunt = hunt_for(input)?
+    let around = std.num.min(input.around, 10)
+    let shown: Vec<str> = []
+    let hits: u64 = 0
+    let size: u64 = 0
     let full = false
+    let large: Vec<str> = []
+    let strange: u64 = 0
     // Looked up once, and only if there is an old file.
     let own = ""
-    // Files that may hold keys are left out, and the bot knows how many.
-    let below = files_below(ground, root, real, open)
+    // Files that may hold keys are left out, and the bot knows how many. A file that the bot names itself was allowed by now.
+    let single = if (try std.sys.Fs.stat(root)) is .Ok(stat) { stat.kind == .File } else { false }
+    let below = if single { Below { paths: [root.clone()] } } else { files_below(ground, root, real, open, true, patterns_of(input.files)) }
     for path in below.paths {
         if full { break }
-        let stat = std.sys.Fs.stat(path) catch { _ => continue }
-        if stat.len > 1000000 { continue }
-        // What is not text is passed over in silence.
-        let bytes = std.sys.Fs.read(path) catch { _ => continue }
-        let known = sure_words(bytes.view_of()) catch { Unread { .. } => continue }
+        let label = if single { name_of(path) } else { short_path(root, path) }
+        let stat = std.sys.Fs.stat(path) catch { _ => { strange += 1; continue } }
+        if stat.len > SEARCHED { large.push(label); continue }
+        let bytes = std.sys.Fs.read(path) catch { _ => { strange += 1; continue } }
+        let known = sure_words(bytes.view_of()) catch { Unread { .. } => { strange += 1; continue } }
         if known is .None && own.is_empty() { own = own_charset() }
-        let words = if known is .Some(sure) { sure.clone() } else { old_words(bytes.view_of(), own) catch { Unread { .. } => continue } }
+        let words = if known is .Some(sure) { sure.clone() } else { old_words(bytes.view_of(), own) catch { Unread { .. } => { strange += 1; continue } } }
         let text = words.text
-        if !fold(text).contains(wanted) { continue }
+        let spots = lines_that_fit(hunt, text)
+        if spots.is_empty() { continue }
         // Keys are found in the whole file, because a line alone does not always show one.
-        let keys = !find_keys(text, desk.secrets).is_empty()
-        let lines = text.lines()
-        let at: u64 = 0
-        for i in 0..lines.len() {
-            let start = at
-            at = std.num.min((text.find_from("\n", start) ?? text.len()) + 1, text.len())
-            if !fold(lines[i]).contains(wanted) { continue }
-            if hits.len() == 200 { full = true; break }
-            hits.push("${short_path(root, path)}:${i + 1}: ${one_line(if keys { sift(desk, text, short_path(root, path), start, at, true) } else { lines[i].clone() }, 200)}")
+        let leaks = find_keys(text, desk.secrets)
+        let starts = line_starts(text)
+        let next: u64 = 0
+        for k in 0..spots.len() {
+            if hits == 200 || size > OUTPUT_LIMIT { full = true; break }
+            hits += 1
+            let spot = spots[k]
+            let from = std.num.max(next, if spot > around { spot - around } else { 0 })
+            if around > 0 && !shown.is_empty() && (k == 0 || from > next) { shown.push("--") }
+            // The lines behind this one end where the next one is found.
+            let to = std.num.min(std.num.min(spot + around + 1, starts.len()), if k + 1 < spots.len() { std.num.max(spots[k + 1], spot + 1) } else { starts.len() })
+            for i in from..to {
+                let end = if i + 1 < starts.len() { starts[i + 1] } else { text.len() }
+                let line = one_line(sift_known(desk, text, leaks, label, starts[i], end, true), 200)
+                shown.push(if i == spot { "$label:${i + 1}: $line" } else { "$label-${i + 1}- $line" })
+                size += shown[shown.len() - 1].len()
+            }
+            next = to
         }
     }
     let out = std.json.object()
-    out.push("matches", count_value(hits.len()))
-    out.push("text", text_value(std.text.join(hits, "\n")))
+    out.push("matches", count_value(hits))
+    out.push("text", text_value(std.text.join(shown, "\n")))
     if full || below.full { out.push("truncated", .Bool(true)) }
-    if below.sealed > 0 { out.push("left_out", text_value("${count_words(below.sealed)} ${if below.sealed == 1 { "file" } else { "files" }} that may hold passwords")) }
+    let left = left_out_words(below, large, strange)
+    if !left.is_empty() { out.push("left_out", text_value(left)) }
     let others = [place.folder.clone() for place in ground.places if !inside(real, place.folder) && !inside(place.folder, real)]
     if !others.is_empty() { out.push("not_searched", text_value(std.text.join(others, "\n"))) }
     out.finish()
@@ -968,18 +1018,10 @@ priv fn edit_file(desk: Desk, input: EditInput) -> std.json.Value needs { std.sy
     change_file(desk, "edit_file", desk.full(input.path), input.why, .Piece(input.clone()))?
 }
 
-/// The text of a file with one piece replaced.
-priv fn edited(before: Option<str>, input: EditInput, path: str) -> str fails { Refused } {
-    let .Some(text) = before else { fail Refused { why: io_reason(.NotFound, path) } }
-    // Models write \n even for a file with Windows line ends.
-    let crlf = text.contains("\r\n") && !input.old.contains("\r\n")
-    let (old, new) = if crlf { (input.old.replace("\n", "\r\n"), input.new.replace("\n", "\r\n")) } else { (input.old.clone(), input.new.clone()) }
-    if old.is_empty() { fail Refused { why: "Say which text to replace." } }
-    let at = text.find(old) catch { NotFound { .. } => fail Refused { why: "The old text is not in $path." } }
-    if (try text.find_from(old, at + 1)) is .Ok(_) {
-        fail Refused { why: "The old text appears more than once in $path. Include more of the lines around it." }
-    }
-    "${text[0..at]}$new${text[at + old.len()..text.len()]}"
+/// What to replace. Sessions from before have one pair without a list.
+priv fn EditInput.swaps(input: EditInput) -> Vec<Swap> {
+    if input.edits.is_empty() || !input.old.is_empty() { let all: Vec<Swap> = [Swap { old: input.old.clone(), new: input.new.clone() }]; for one in input.edits { all.push(one.clone()) }; return all }
+    input.edits.clone()
 }
 
 priv fn done() -> std.json.Value {
@@ -1006,6 +1048,7 @@ priv fn desk_tools(desk: Desk, others: bool) -> Vec<genai.Tool> {
     // A helper has no session of its own.
     if others && !desk.session.is_empty() { for tool in goal_tools(desk.goal) { all.push(tool.clone()) } }
     if others && !desk.job.is_empty() { all.push(cheaper_tool()) }
+    if others && desk.quiet { all.push(quiet_tool()) }
     if others && !desk.far.is_empty() { all.push(far_tool()) }
     if others { for tool in code_tools(desk) { all.push(tool.clone()) } }
     all
@@ -1105,6 +1148,7 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
     if desk.terms.brief && one_of(SAVING[..], call.name) { fail Refused { why: "The person wants to keep nothing of this session, so nothing is saved." } }
     // A person can do that in the middle of a turn.
     if part is .Some(one) && !(Config.load(desk.home) ?? Config {}).has(one) { fail Refused { why: "The person has just switched this off for every bot: ${one.title()}. Do without it, and say what you could not do." } }
+    if desk.again && (if part is .Some(_) { call.name == "use_page" || call.name == "hand_over" } else { !one_of(AGAIN_TOOLS[..], call.name) }) { fail Refused { why: "You came back by yourself and the person is not here, so you only read. Put what you would do into your answer, ready to use, and they decide." } }
     if part is .Some(one) { return one.run(desk, call)? }
     match call.name {
         "list_files" => list_files(desk, read_input<ListInput>(call)?)?,
@@ -1131,9 +1175,12 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
         "running_command" => running_command(desk, read_input<StayInput>(call)?)?,
         "read_output" => read_output(desk, read_input<LogInput>(call)?)?,
         "add_job" => add_job(desk, read_input<JobInput>(call)?)?,
+        "end_quietly" => end_quietly(desk, read_input<QuietInput>(call)?)?,
+        "look_again" => come_again(desk, read_input<AgainInput>(call)?)?,
         "ask_bots" => ask_bots(desk, call)?,
         "ask_far" => ask_far(desk, call)?,
         "start_coding" | "continue_coding" | "coding_jobs" => { if !desk.branch.is_empty() || desk.terms.brief { fail Refused { why: "Coding jobs do not go from here." } }; code_step(desk, call)? },
+        "ask_person" => ask_person(desk, read_input<PersonInput>(call)?)?,
         "ask_lead" => { if desk.terms.code.is_empty() || !desk.branch.is_empty() { fail Refused { why: "Ask the person." } }; code_step(desk, call)? },
         "remember" => {
             let input = read_input<NoteInput>(call)?
@@ -1181,6 +1228,7 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
         "offer_cheaper" => offer_cheaper(desk, read_input<CheaperInput>(call)?)?,
         "note_progress" => { note_progress(desk, read_input<ProgressInput>(call)?)?; done() },
         "check_work" => check_work(desk, read_input<WorkInput>(call)?)?,
+        "plan_steps" => todos_kept(read_input<TodoInput>(call)?.steps),
         "offer_date" => {
             let input = read_input<DateInput>(call)?
             let plan = Plan { session: desk.session.clone(), turn: desk.turn, kind: if input.kind == "reminder" { "reminder" } else { "event" }, title: one_line(plain(input.title), 120), day: input.day.trim(), at: input.at.trim(), minutes: input.minutes, place: one_line(plain(input.place), 200) }
@@ -1205,9 +1253,10 @@ pub fn call_label(call: genai.ToolCall, workspace: str) -> str {
     if call.name == "delete_files" || call.name == "move_files" || call.name == "photo_details" || call.name == SEE { return list_label(call, workspace) }
     if part_of(call.name) is .Some(part) { return part.label(call) }
     if call.name == CHECK_WORK { let input = std.json.decode<WorkInput>(call.arguments) ?? WorkInput {}; return if input.checks.is_empty() { "" } else { count_of(input.checks.len(), "thing", "things") } }
+    if call.name == ASK_PERSON { return one_line(asked_label(call), 160) }
     if call.name == "ask_far" { let input = std.json.decode<FarInput>(call.arguments) catch { _ => return "" }; return one_line(plain("${input.bot}: ${input.task}"), 160) }
     let input = std.json.Value.parse(call.arguments) catch { std.json.Bad { .. } => return "" }
-    for key in ["command", "path", "name", "title", "query", "text", "question"] {
+    for key in ["command", "path", "name", "title", "query", "text", "question", "why"] {
         let .Some(value) = input.get_view(key) else { continue }
         // Where a search looked says less than what it looked for.
         if key == "path" && (call.name == "search_files" || call.name == "search_notes") { continue }
@@ -1243,6 +1292,7 @@ priv fn written_path(desk: Desk, call: genai.ToolCall) -> str {
 pub layer DeskTools(desk: Desk): genai.Tools needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front, Others } {
     /// Nothing is repaired. The model hears what is wrong, in place of its whole input once more.
     fn repair_call(call: genai.ToolCall, issue: genai.SDKError, _history: Vec<genai.Message>) -> genai.ToolRepair {
+        Front.count(TurnCounts { clumsy: 1 })
         if issue.kind != .Some(.InvalidToolInput) { return .Default }
         for tool in desk_tools(desk, true) {
             if tool.name != call.name { continue }
@@ -1271,6 +1321,7 @@ pub layer DeskTools(desk: Desk): genai.Tools needs { std.sys.Fs, std.sys.Dns, st
         let json = value.encode()
         if quiet { return json }
         let (output, failed) = output_of(json)
+        if failed { Front.count(fault_of(value, output)) }
         step.output = move output
         step.failed = failed
         step.over = true
@@ -1281,6 +1332,11 @@ pub layer DeskTools(desk: Desk): genai.Tools needs { std.sys.Fs, std.sys.Dns, st
         if is_browser_tool(call.name) { if value.get_view("did") is .Some(did) { step.label = one_line(plain(did.as_str() ?? step.label), 160) } }
         if call.name == "search_web" || call.name == "read_skill" { if value.get_view("by") is .Some(who) { step.by = plain(who.as_str() ?? "").replace("‹", "").replace("›", "") } }
         if value.get_view("way") is .Some(way) { step.label = "${step.label}, ${way.as_str() ?? ""}" }
+        if call.name == ASK_PERSON && !failed {
+            if value.get_view("answer") is .Some(said) { step.label = one_line("${step.label} ${plain(said.as_str() ?? "")}", 300) }
+            else { step.output = if value.get_view("waits") is .None { "You gave no answer." } else if desk.alone { WAITS_FOR_YOU.clone() } else { "It goes on without the answer for now." } }
+        }
+        if call.name == PLAN_STEPS && !failed { step.todos = todos_in_call(call.arguments) }
         if call.name == "check_work" && !failed {
             let input = std.json.decode<WorkInput>(call.arguments) ?? WorkInput {}
             step.checks = [Check { path: desk.full(check.path), ..check.clone() } for check in input.checks]

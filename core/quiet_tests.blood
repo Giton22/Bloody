@@ -1,0 +1,44 @@
+namespace bloody
+
+priv fn one_step(name: str, label: str, failed: bool, output: str = "") -> Step { Step { id: "$name-$label", name: name.clone(), label: label.clone(), failed, output: output.clone(), over: true } }
+
+test "a failure is never quiet, whatever the bot says" {
+    let quiet = one_step(END_QUIETLY, "No new invoices since Monday", false)
+    let reads = one_step("read_file", "a.md", true, "It is gone.")
+    assert quiet_end([quiet.clone()], "Done.") == .Some("No new invoices since Monday")
+    // Older bots say it in words.
+    assert quiet_end([], " Nothing to report, all as before") == .Some("") && quiet_end([], "Three are new") == .None
+    assert quiet_end([reads.clone(), quiet.clone()], "Nothing to report") == .None && quiet_end([reads.clone()], "Nothing to report") == .None
+    assert failed_still([reads.clone()]) == "Could not read a.md" && failed_still([one_step("run_command", "make test", true)]) == "“make test” did not work"
+    // It worked the second time, but another file is no help.
+    assert failed_still([reads.clone(), one_step("read_file", "a.md", false)]).is_empty() && !failed_still([reads.clone(), one_step("read_file", "b.md", false)]).is_empty()
+    // A no of the person, a call that was written wrong and the tool itself are no failures.
+    assert failed_still([one_step("write_file", "a.md", true, DECLINED), one_step("read_file", "", true, "$BAD_INPUT x"), one_step(END_QUIETLY, "", true)]).is_empty()
+    // The tool was refused, or somebody said something in between.
+    assert quiet_end([one_step(END_QUIETLY, "x", true)], "All fine") == .None && quiet_end([one_step("told", "And mine?", false), quiet], "Done.") == .None
+}
+
+priv layer AfterSteps(steps: Vec<Step>): Front {
+    fn approve(_question: Question) -> Verdict { Verdict { allow: false } }
+    fn steps() -> Vec<Step> { steps.clone() }
+}
+
+test "only a job that nobody waits for can end quietly" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, NoOthers } {
+        let home = test_home()
+        let desk = Desk { home: home.clone(), base: home.clone(), workspace: "/work", session: "s-1", alone: true, quiet: true, job: "j" }
+        let ends = genai.ToolCall { id: "c", name: END_QUIETLY.clone(), arguments: r#"{"why":"No new invoices"}"# }
+        assert desk_tools(desk, true).any({ tool => tool.name == END_QUIETLY }) && !desk_tools(Desk { quiet: false, ..desk.clone() }, true).any({ tool => tool.name == END_QUIETLY })
+        provide { AfterSteps([]) } {
+            assert run_tool(desk, ends)?.encode().contains("The person is not told")
+            for other in [Desk { alone: false, ..desk.clone() }, Desk { quiet: false, ..desk.clone() }] { assert (try run_tool(other, ends)) is .Err(_) }
+        }
+        provide { AfterSteps([one_step("read_pages", "news.example", true, "Not reached")]) } {
+            let why = try { let _ = run_tool(desk, ends)?; "" } catch { Refused { why } => why }
+            assert why.contains("news.example") && why.contains("say it in your answer")
+        }
+        assert by_a_job([Entry { speaker: .User, text: "Look", by_itself: true }, Entry { speaker: .User, text: "Thanks" }])
+        assert !by_a_job([Entry { speaker: .User, text: "Hi" }, Entry { speaker: .User, text: "Look again: x", by_itself: true }])
+        assert quiet_words(desk).contains("call end_quietly") && quiet_words(Desk { quiet: false, ..desk.clone() }).ends_with("Nothing to report")
+    }
+}

@@ -19,6 +19,19 @@ pub fn tool_line(step: bloody.Step) -> str {
     "  ${if step.failed { "! " } else { "" }}${what.trim()}  $count"
 }
 
+/// What the list of steps says now: all of it when it is new, and one line when only its marks changed.
+priv fn list_line(steps: Vec<bloody.Step>, at: u64) -> str {
+    let step = steps[at]
+    if step.failed || step.todos.is_empty() { return "" }
+    let view = bloody.todo_view(step.todos, true)
+    let before: Vec<bloody.Todo> = []
+    for i in 0..at { if steps[i].name == bloody.PLAN_STEPS && !steps[i].failed { before = steps[i].todos.clone() } }
+    if [one.text.clone() for one in before] == [one.text.clone() for one in view.items] { return if bloody.todo_view(before, true).line == view.line { "" } else { "  ${view.line}\n" } }
+    let out = "  ${view.line}\n"
+    for one in view.items { out.push("    ${match one.state { "done" => "x", "doing" => ">", _ => "-" }} ${one.text}\n") }
+    out
+}
+
 /// The text without the addresses of its sources. A link that is still on its way waits.
 priv fn readable(text: str, whole: bool) -> str {
     let end = text.len()
@@ -43,7 +56,7 @@ pub fn news(steps: Vec<bloody.Step>, mut shown: Shown, over: bool) -> str {
             if !step.text.is_empty() && !step.text.ends_with("\n") { out.push("\n") }
         } else {
             if !step.over && !over { return out }
-            out.push("${tool_line(step)}\n")
+            if step.name == bloody.PLAN_STEPS { out.push(list_line(steps, shown.steps)) } else { out.push("${tool_line(step)}\n") }
         }
         shown.steps += 1
         shown.letters = 0
@@ -53,6 +66,7 @@ pub fn news(steps: Vec<bloody.Step>, mut shown: Shown, over: bool) -> str {
 
 /// The question with everything that is needed to answer it.
 pub fn question_text(question: bloody.Question) -> str {
+    if question.kind == "ask" { return points_text(question, "${if question.points.len() == 1 { "A number" } else { "A number for each question, such as 1 2," }} or your own words. Enter skips it: ") }
     let out = "\n${if question.bot.is_empty() { "" } else { "${question.bot}: " }}${question.title}\n"
     if !question.why.is_empty() { out.push("${question.why}\n") }
     if question.diff.lines.is_empty() { if !question.detail.is_empty() { out.push("\n  ${question.detail.replace("\n", "\n  ")}\n") } }
@@ -71,8 +85,33 @@ pub fn question_text(question: bloody.Question) -> str {
     out
 }
 
+/// What the bot wants to know. No "yes" is offered, because the answer is only words.
+priv fn points_text(question: bloody.Question, how: str) -> str {
+    let out = "\n"
+    for point in question.points {
+        out.push("${point.ask}\n")
+        for i in 0..point.picks.len() { out.push("  ${i + 1} ${point.picks[i]}\n") }
+    }
+    if !question.why.is_empty() { out.push("${question.why}\n") }
+    out.push("\n$how")
+    out
+}
+
+/// Numbers stand for the answers in the list, one for each question. Everything else is what the person writes themselves.
+priv fn points_answer(answer: str, question: bloody.Question) -> str {
+    let picks: Vec<str> = []
+    for word in answer.replace(",", " ").split(" ") {
+        if word.trim().is_empty() { continue }
+        let number = std.num.parse_u64(word.trim()) catch { _ => return answer.clone() }
+        if picks.len() >= question.points.len() || number == 0 || number > question.points[picks.len()].picks.len() { return answer.clone() }
+        picks.push(question.points[picks.len()].picks[number - 1].clone())
+    }
+    bloody.picked_words(question.points, picks, "")
+}
+
 /// What an answer in the terminal means, as a choice and what to do instead.
 pub fn meaning(answer: str, question: bloody.Question) -> (str, str) {
+    if question.kind == "ask" { return ("no", points_answer(answer, question)) }
     for way in question.ways { if way.choice == std.text.ascii_lower_str(answer) { return (way.choice.clone(), "") } }
     match std.text.ascii_lower_str(answer) {
         "y" | "yes" => ("once", ""),
@@ -105,7 +144,8 @@ pub fn follow(home: bloody.Home, session: str) -> bool
         if !live.busy { break }
         say(news(live.steps, mut shown, false))
         if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { bloody.Board.stop(session) }
-        else if !live.asks.is_empty() {
+        // What it only wants to know waits for the end, because it goes on in the meantime.
+        else if !live.asks.is_empty() && !live.asks[0].question.later {
             let ask = live.asks[0].clone()
             say(question_text(ask.question))
             let (choice, instead) = meaning((Console.read_line() ?? "").trim(), ask.question)
@@ -120,5 +160,6 @@ pub fn follow(home: bloody.Home, session: str) -> bool
     say(news(end.steps, mut shown, true))
     if end.state == "stopped" { say("Stopped.\n") }
     if !end.error.is_empty() { std.sys.Stdio.eprintln(if end.unfinished { "${end.error} Say \"go on\" and it does." } else { end.error.clone() }) }
+    if end.ask is .Some(ask) { if ask.later { say(points_text(ask, "Your next message answers it.\n")) } }
     end.state != "failed"
 }

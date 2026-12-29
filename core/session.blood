@@ -78,6 +78,7 @@ pub struct TurnEnd {
     pub ask: Option<Question> = .None,
     /// What stopped it, if a person can do something about that.
     pub halt: Halt = Halt {},
+    pub counts: TurnCounts = TurnCounts {},
 }
 
 /// One line of a session file.
@@ -97,6 +98,8 @@ pub struct Entry {
     pub by_itself: bool = false,
     /// The person said this in the middle of a turn, so it belongs to that one.
     pub told: bool = false,
+    /// With `told`: Bloody said it and not the person, see steady.blood.
+    pub hint: bool = false,
     /// The bot that gave this task to the bot of the session, or "" for the person.
     pub asked_by: str = "",
     /// Who it is from if another Bloody sent it, such as "Answer from Patch on Desktop PC", or "".
@@ -115,6 +118,10 @@ pub struct Entry {
     pub terms: Option<Terms> = .None,
     /// The lines below an earlier answer, checked again, in a note.
     pub proven: Option<Proven> = .None,
+    /// What the bot got to know with the message before it, in a note, see fresh.blood.
+    pub fresh: Option<Fresh> = .None,
+    /// The same in words, for the model. It is made anew for each turn and never written down.
+    pub beside: str = "",
     /// What a person said about a step from before a restart, in a note.
     pub ruling: Option<Spoken> = .None,
 }
@@ -338,13 +345,34 @@ pub fn Entry.size(entry: Entry) -> u64 {
     size
 }
 
-/// What the model is told about a turn that did not finish.
-pub fn TurnEnd.report(end: TurnEnd, refused: Vec<str> = []) -> str {
+/// The calls of the turn before entry `at` whose results are in the session.
+priv fn results_before(entries: Vec<Entry>, at: u64) -> Vec<str> {
+    let ids: Vec<str> = []
+    let i = at
+    while i > 0 { i -= 1; if entries[i].is_prompt() { break }; for result in entries[i].results { ids.push(result.id.clone()) } }
+    ids
+}
+
+/// How much a model hears of what a step gave that did not make it into the session.
+priv const REPORTED: u64 = 3000
+
+/// What the model is told about a turn that did not finish. The steps in `known` stand in the session with their results, so
+/// only what came after the last of them is told here, and whatever has no clear end.
+pub fn TurnEnd.report(end: TurnEnd, refused: Vec<str> = [], known: Vec<str> = []) -> str {
     let parts: Vec<str> = []
-    for step in end.steps {
+    let from: u64 = 0
+    for i in 0..end.steps.len() { if known.contains(end.steps[i].id) || end.steps[i].name == HELP && known.any({ id => end.steps[i].id.starts_with("$id-") }) { from = i + 1 } }
+    for i in 0..end.steps.len() {
+        let step = end.steps[i]
+        if i < from && step.unclear.is_empty() { continue }
         if step.name.is_empty() { if !step.text.trim().is_empty() { parts.push(step.text.trim()) } }
         else if step.name == TOLD { parts.push("[The person said in the middle of it: ${step.text.trim()}]") }
-        else { parts.push("[${tool_title(step.name, false)} ${step.label}${if !step.unclear.is_empty() { ". Bloody closed while it ran, so nobody knows whether it was done. ${if refused.contains(step.id) { "The person does not want it to run again" } else { "Find out before you do it again" }}." } else if step.output == NOT_YET { if refused.contains(step.id) { ", but the person said no to it" } else { ", but the person had not answered yet, so it was not done" } } else if step.failed { ", which failed" } else { "" }}]") }
+        else if is_aside(step.name) { continue }
+        else if step.name == PLAN_STEPS { if !step.failed && !step.todos.is_empty() { parts.push("[Your list of steps then:\n${todo_words(step.todos)}]") } }
+        else {
+            let gave = if step.output.trim().is_empty() || !step.unclear.is_empty() || [NOT_YET, UNKNOWN, STOPPED][..].any({ one => step.output == one }) { "" } else { ". It gave: ‹${clip(step.output.trim(), REPORTED).replace("‹", "'").replace("›", "'")}›" }
+            parts.push("[${tool_title(step.name, false)} ${step.label}${if !step.unclear.is_empty() { ". Bloody closed while it ran, so nobody knows whether it was done. ${if refused.contains(step.id) { "The person does not want it to run again" } else { "Find out before you do it again" }}." } else if step.output == NOT_YET { if refused.contains(step.id) { ", but the person said no to it" } else { ", but the person had not answered yet, so it was not done" } } else if step.failed { ", which failed$gave" } else { gave }}]")
+        }
     }
     parts.push(if end.state == "stopped" && end.error == TOOK_OVER { "[The person took over here and may have done this step. Look how things are before you go on.]" } else if end.state == "stopped" { "[The person stopped this turn here.]" } else if end.state == "cut" && !end.error.is_empty() { "[The person paused all bots here, before this was done. A question that was open got no answer.]" } else if end.state == "cut" { "[Bloody was closed here, before this was done. A question that was open got no answer.]" } else { "[This turn ended here with an error.]" })
     std.text.join(parts, "\n\n")
@@ -361,10 +389,11 @@ priv fn with_files(entry: Entry) -> str {
 pub fn to_messages(entries: Vec<Entry>, thoughts: bool) -> Vec<genai.Message> {
     let messages: Vec<genai.Message> = []
     let turn: i64 = 0
-    for entry in entries {
+    for i in 0..entries.len() {
+        let entry = entries[i]
         if entry.is_prompt() { turn = entry.at_ms }
         if entry.speaker == .Note {
-            if entry.end is .Some(end) && end.state != "done" { messages.push(genai.Message { role: .Assistant, text: end.report([step.id.clone() for step in end.steps if ruling_on(entries, turn, step.id) == "no"]) }) }
+            if entry.end is .Some(end) && end.state != "done" { messages.push(genai.Message { role: .Assistant, text: end.report([step.id.clone() for step in end.steps if ruling_on(entries, turn, step.id) == "no"], results_before(entries, i)) }) }
             continue
         }
         let calls = [genai.ToolCall {
@@ -379,9 +408,10 @@ pub fn to_messages(entries: Vec<Entry>, thoughts: bool) -> Vec<genai.Message> {
             response_text.push(genai.ResponseText { text: entry.thought.clone(), reasoning_provider: .Some("compatible"), after_calls: 0 })
             if !entry.text.is_empty() { response_text.push(genai.ResponseText { text: entry.text.clone(), after_calls: 0 }) }
         }
+        let text = if !entry.event.is_empty() { event_told(entry) } else if entry.far.is_empty() { with_files(entry) } else { far_told(entry) }
         messages.push(genai.Message {
             role: if entry.speaker == .User { genai.Role.User } else { genai.Role.Assistant },
-            text: if !entry.event.is_empty() { event_told(entry) } else if entry.far.is_empty() { with_files(entry) } else { far_told(entry) }, calls, results, response_text,
+            text: if entry.beside.is_empty() { text } else { "$text\n\n${entry.beside}" }, calls, results, response_text,
         })
     }
     messages
@@ -408,6 +438,7 @@ pub fn from_messages(messages: Vec<genai.Message>, from: u64, at_ms: i64, told: 
         } for result in messages[i].results]
         if messages[i].role == .User && results.is_empty() {
             if is_sight(messages[i]) { continue }
+            if is_hint(messages[i].text) { entries.push(Entry { speaker: .User, at_ms, text: messages[i].text.clone(), told: true, hint: true }); continue }
             let said = if heard < told.len() { told[heard].clone() } else { Waiting { text: messages[i].text.clone() } }
             entries.push(Entry { speaker: .User, at_ms, text: said.text.clone(), files: said.files.clone(), folder: said.folder.clone(), told: true })
             heard += 1

@@ -3,10 +3,13 @@
 // What it does depends on the message:
 //   run: COMMAND            calls run_command
 //   write: PATH             writes a small file
-//   edit: PATH OLD => NEW   changes one piece of a file
+//   edit: PATH OLD => NEW   changes a piece of a file, or several with " | " between them
 //   delete: PATH & PATH     deletes files, and move: OLD => NEW & OLD => NEW moves them
 //   name my receipts        names the pictures in receipts/ of tools/seed.mjs, and leaves two alone
 //   ask: BOT TASK           gives work to another bot, several with " & " between them
+//   again in 20: WHY        comes back to its session, also "again at 2027-01-14 14:30: WHY" and "again when PATH: WHY", which looks
+//                           without a model. Back there it tries to write a file if WHY says "write", and is quiet if it says "nothing"
+//   news in PATH            for a job: tells if the file has the word NEW, or ends quietly
 //   every day TASK          makes a job, also with "every weekday" and "every hour"
 //   cron 0 9 1 * *: TASK    makes a job for other times
 //   remember TEXT           saves a note
@@ -28,6 +31,7 @@
 //   Look ...                says which pictures came along, and how large they are
 //   where: FILE & FILE      asks for the time and the place of photos
 //   code: PROJECT TITLE => TASK  starts a coding job, whose task is one of these lines, too
+//   want: ASK? A/B | ASK? C/D   wants to know something and waits, and with "=> WORDS" at the end it goes on with that for 4 seconds
 //   endless                 looks around until it has no steps left
 //   stuck                   tries to read a file that is not there until somebody says something
 //   clumsy                  asks for a file in the wrong way until somebody says something
@@ -39,7 +43,10 @@
 //   hard diagrams           the same with groups, colours, long rows and long words
 //   Which ...               answers with a question back
 //   break: PATH OLD => NEW  changes a file, then the connection ends
-//   fail                    ends in the middle of the answer
+//   fail                    ends in the middle of the answer, each time
+//   work in steps           keeps a list, writes three files, loses the connection once in the middle, and says that it is done while
+//                           one step is open and nothing ran. It puts that right once Bloody names it
+//   cut off: words          an answer that is too long at first, and cut off: call the same for a file that it writes
 // It also speaks the two ways that Codex and Claude Code know, /responses and /messages, for trying the real programs with
 // an empty home of their own.
 // Anything else gets a short answer. The model "thinking" refuses a conversation whose thoughts are missing,
@@ -224,6 +231,20 @@ const together = [
   { say: "", calls: [call("ask_bots", { errands: [{ bot: "Patch", task: "make the app build" }] })] },
   { say: "The app builds with Blood 0.0.23, and all tests pass.\n\n- Scout found three changes, two of them in code we own\n- Patch changed 4 files\n\nNothing else needed a change." },
 ];
+// "work in steps". What the model says in `lost` never arrives the first time.
+const listing = (done) => call("plan_steps", { steps: ["Write the numbers", "Write the sum", "Run it"].map((text, i) => ({ text, state: i < done ? "done" : i === done ? "doing" : "open" })) });
+const stepping = [
+  { say: "Three steps, one after the other.", calls: [listing(0)], rest: 1500 },
+  { say: "", calls: [call("write_file", { path: "numbers.js", content: "module.exports = [1, 2, 3];\n", why: "The sum needs them." })] },
+  { say: "", calls: [listing(1)], rest: 1500, lost: true },
+  { say: "", calls: [call("write_file", { path: "sum.js", content: "console.log(require('./numbers.js').reduce((a, b) => a + b));\n", why: "It adds them up." })] },
+  { say: "", calls: [listing(2)], rest: 1500 },
+  { say: "Both files are there." },
+  { say: "", calls: [call("run_command", { command: "node sum.js", why: "To see that it runs." })] },
+  { say: "", calls: [listing(3)] },
+  { say: "Both files are there, and the sum is **6**." },
+];
+const lost = new Set();
 const notes = [{ say: "Three things break. Two are in code we own.\n\n- A borrow now needs an owner that can lend it\n- A reply can't leave a match without a copy\n- Every package names what it may use" }];
 const building = [
   { say: "", calls: [call("search_files", { text: "borrow", path: "core" })] },
@@ -258,8 +279,11 @@ const onGitHub = (messages, text) => {
 // The tools of the request, since a program may put something in front of their names.
 let offered = [];
 const plan = (messages) => {
-  const at = messages.findLastIndex((m) => m.role === "user");
-  const content = messages[at]?.content;
+  // What Bloody says itself is no new message of the person, and stands behind one of theirs at times.
+  const hint = (m) => m.role === "user" && typeof m.content === "string" && m.content.startsWith("(From Bloody, not from the person: ");
+  const at = messages.findLastIndex((m) => m.role === "user" && !hint(m)), hints = messages.slice(at + 1).filter(hint).length;
+  const whole = messages[at]?.content, bare = (words) => words.split("\n\n(From Bloody, not from the person: ")[0];
+  const content = typeof whole === "string" ? bare(whole) : whole?.map((part) => (part.text ? { ...part, text: bare(part.text) } : part));
   const text = (typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join(" ")).trim().replace(/^# This coding job\n[\s\S]*?(?=\((?:‹)?(?:Asked|Answer|Your task))/, "").replace(/^\((?:‹)?(?:Asked|Answer|Your task)[^\n]*\)\n\n‹([\s\S]*)›$/, "$1").replace(/^\[The older part[\s\S]*?\]\n\n/, "").replace(/^It is \d\d:\d\d, and [\s\S]*?\n\n/, "").replace(/^\(This happened: [^\n]*\)\n\n/, "");
   // What a coding job sends back is long, and an answer to it is short.
   if (/^\(‹Coding job/.test(text)) return { say: /had to change/.test(text) ? "There was nothing to do." : /‹(Question|Asks)|asks:/.test(text) ? "It has a question for you." : "I looked at it. It does what you asked for, and the checks went well. Look at the new file once before you bring it in." };
@@ -271,6 +295,15 @@ const plan = (messages) => {
     return { say: asked.replace(/^(\w+): /, "$1 ").split(/\s+/).slice(0, 5).join(" ").slice(0, 40).replace(/[.,:]$/, "") };
   }
   // The morning brief looks at what it may, and says what Bloody told it.
+  const back = /Look again: (.+)/s.exec(text)?.[1];
+  if (back) return /write/.test(back) && !results.length ? { calls: [call("write_file", { path: "from-again.txt", content: "x\n", why: "I came back." })] }
+    : { say: /write/.test(back) ? `I could not write it: ${results[0]}` : /nothing/.test(back) ? "Nothing to report" : `It is time. ${/This changed/.test(back) ? `There is news: ${back.split("\n").at(-1)}` : "The build went through, and all 48 tests pass."}` };
+  const again = /^again (?:in (\d+)|at (\S+) (\S+)|when (\S+)): (.+)/s.exec(text);
+  if (again) return results.length ? { say: /"ok":true/.test(results[0]) ? "It is not ready yet. I look again by myself." : results[0] } : { calls: [call("look_again", { why: again[5], ...(again[1] ? { minutes: Number(again[1]) } : again[2] ? { day: again[2], at: again[3] } : { minutes: 120, watch: again[4] }) })] };
+  // A job "news in PATH" tells what is new there, or ends quietly. It says so in words if Bloody does not let it.
+  const news = /^news in (\S+)/m.exec(text)?.[1];
+  if (news) return !results.length ? { calls: [call("read_file", { path: news })] } : results.length > 1 ? { say: /"ok":true/.test(results[1]) ? "All as before." : `Something is wrong: ${results[1]}` }
+    : /NEW/.test(results[0]) ? { say: `There is news in ${news}.` } : { calls: [call("end_quietly", { why: `Nothing new in ${news}` })] };
   if (/^Morning brief\n/.test(text)) {
     if (!done) { const looks = [["google-calendar__list_events", {}], ["gmail__search_threads", { query: "is:unread newer_than:1d" }]].filter(([name]) => new RegExp(`${name.startsWith("g") && name.includes("calendar") ? "Look up the dates" : "Look for unread mail"}`).test(text)); if (looks.length) return { calls: looks.map(([name, input]) => call(name, input)) }; }
     const waits = [...text.matchAll(/^- (.+)$/gm)].map(([, one]) => one.replace(/[‹›]/g, "")), titles = results.flatMap((one) => [...one.matchAll(/\\"(?:summary|subject)\\":\\"([^"\\]+)/g)].map(([, title]) => title));
@@ -278,11 +311,19 @@ const plan = (messages) => {
   }
   const script = /^fix /i.test(text) ? fixing : /^free up/i.test(text) ? freeing : /^name my receipts/i.test(text) ? naming : /^put the December receipts/i.test(text) ? tabling : /^compare the prices/i.test(text) ? (/Bloody looked by itself/.test(text) ? [{ say: `One price changed since last week.\n\n${/- (.+)/.exec(text)?.[1]}\n\nThe others are the same.` }] : comparing) : /^@Scout find out/.test(text) ? together : /read the release notes/.test(text) ? notes : /make the app build$/.test(text) ? building : null;
   if (/\(This happened: /.test(JSON.stringify(content)) && /^(Review it|Look into it|Help with what)/.test(text)) { const steps = onGitHub(messages, text); return steps[Math.min(done, steps.length - 1)]; }
+  if (/^work in steps/i.test(text)) {
+    const next = stepping[Math.min(done, stepping.length - 1)], mark = `${messages.length} ${messages.find((m) => m.role === "tool")?.tool_call_id}`;
+    if (!next.lost || lost.has(mark)) return next;
+    lost.add(mark);
+    return { say: "Now the", fail: true };
+  }
+  if (text === "cut off: words") return hints ? { say: "Here is the short one." } : { say: "This goes on and on", cut: true };
+  if (text === "cut off: call") return done > 1 ? { say: "It is written." } : hints ? { calls: [call("write_file", { path: "long.txt", content: "Short.\n", why: "You asked for it." })] } : { calls: [call("write_file", { path: "long.txt", content: "It was a dark" })], cut: true };
   if (script) return script[Math.min(done, script.length - 1)];
   if (/by when\b/i.test(text)) return papers(results)[Math.min(done, 2)];
   if (text === "stuck" && !results.some((one) => /The person (says|wants)/.test(one))) return { say: done ? "" : "I look up the price in the list of the supplier.", calls: [call("read_file", { path: "prices/supplier.csv" })] };
   if (text === "stuck") return { say: "The price is in the older list too, so I took it from there: **12.40 EUR** a piece." };
-  const tour = messages.findLastIndex((m) => m.role === "user" && m.content === "tour");
+  const tour = messages.findLastIndex((m) => m.role === "user" && String(m.content).split("\n\n(From Bloody")[0] === "tour");
   if (tour >= 0 && !messages.slice(tour + 1, -1).some((m) => m.role === "assistant" && !m.tool_calls)) {
     if (at > tour) return { say: `All right, "${text}". I read the rest with that in mind.\n\nThe session list and the file it reads from are fine as they are.` };
     const files = ["README.md", "core/session.blood", "core/home.blood", "core/session_tests.blood", "README.md", "core/home.blood"], step = messages.slice(tour + 1).filter((m) => m.role === "assistant").length;
@@ -295,7 +336,7 @@ const plan = (messages) => {
     if ((found = /^run: (.+)/s.exec(text))) return { calls: [call("run_command", { command: found[1], why: "You asked for this command." })] };
     if ((found = /^where: (.+)/.exec(text))) return { calls: [call("photo_details", { paths: found[1].split(" & "), place: true })] };
     if ((found = /^write: (\S+)/.exec(text))) return { calls: [call("write_file", { path: found[1], content: "one\ntwo\nthree\n", why: "You asked for this file." })] };
-    if ((found = /^edit: (\S+) (.+?) => (.*)/s.exec(text))) return { calls: [call("edit_file", { path: found[1], old: found[2], new: found[3], why: "You asked for this change." })] };
+    if ((found = /^edit: (\S+) (.+? => .*)/s.exec(text))) return { calls: [call("edit_file", { path: found[1], edits: found[2].split(" | ").map((one) => { const [old, ...rest] = one.split(" => "); return { old, new: rest.join(" => ") }; }), why: "You asked for this change." })] };
     if ((found = /^break: (\S+) (.+?) => (.*)/s.exec(text))) return { calls: [call("edit_file", { path: found[1], old: found[2], new: found[3], why: "You asked for this change." })] };
     if ((found = /^delete: (.+)/s.exec(text))) return { calls: [call("delete_files", { paths: found[1].split(" & "), why: "You asked for this." })] };
     if ((found = /^move: (.+)/s.exec(text))) return { calls: [call("move_files", { moves: found[1].split(" & ").map((one) => ({ from: one.split(" => ")[0], to: one.split(" => ")[1] })), why: "You asked for this." })] };
@@ -316,10 +357,16 @@ const plan = (messages) => {
     if ((found = /^dates: (\S+)/.exec(text))) return { calls: [call("write_calendar", { path: found[1], events: [{ title: "Handover of the flat", day: "2027-01-14", at: "10:00", place: "Lindengasse 4" }, { title: "Swimming", day: "2027-01-12", at: "17:30", minutes: 90, every: "week", until: "2027-03-30" }, { title: "School holidays", day: "2027-02-01", days: 7 }], why: "Three dates from the letter." })] };
     if (/^what waits on github/i.test(text)) return { calls: [call("github_mine", {})] };
     if ((found = /^pages: (.+)/s.exec(text))) return { calls: [call("read_pages", { addresses: found[1].split(" & "), why: "These say it at first hand." })] };
+    if ((found = /^want: (.+?)(?: => (.+))?$/s.exec(text))) return { calls: [call("ask_person", { questions: found[1].split(" | ").map((one) => { const [, ask, picks] = /^(.+?\?) (.+)$/.exec(one); return { ask, answers: picks.split("/") }; }), ...(found[2] ? { assume: found[2] } : {}) })] };
     if ((found = /^offer (\S+)/.exec(text))) return { calls: [call("offer_skill", { name: found[1], description: "When a release is due.", body: "1. Read `CHANGELOG.md` and the commits since the last tag.\n2. Group them: **New**, **Better**, **Fixed**.\n3. Write one line for each, in plain words.\n4. Leave out what nobody can see.\n5. Show the text before you publish anything.\n6. Wait for a yes.\n7. Publish it." })] };
     if ((found = /^remember (.+)/s.exec(text))) return { calls: [call("remember", { book: "user", text: found[1] })] };
   }
   if (/^book: /.test(text) && results.length) return { say: "The workbook is ready. December in short:\n\n| Shop | Visits | Amount | Remark |\n| --- | --- | --- | --- |\n| Penny | 4 | 1,241.90 | Mostly food |\n| Lidl | 2 | 84.10 | |\n| Größe & Co | 1 | -12.50 | =refund, 007 |\n" };
+  if (/^want: /.test(text) && results.length) {
+    const { answer, waits, next, error } = JSON.parse(results[0]);
+    if (waits && / => /.test(text) && done === 1) return { calls: [call("list_files", { path: "." })], rest: 4000 };
+    return { say: error ?? (answer ? `Then it is this:\n\n${answer}` : waits ? (/Nobody/.test(next) ? "Everything else is done. One question waits for you." : `I went on with ${/ => (.+)$/s.exec(text)?.[1]}.`) : "You gave no answer, so I chose myself.") };
+  }
   const bill = /^bill: (\S+)/.exec(text);
   if (bill) {
     if (done === 0) return { calls: [call("read_skill", { name: "bill-hours" })] };
@@ -346,6 +393,7 @@ const plan = (messages) => {
   return { say: `You said: ${text}` };
 };
 
+const seen = [];
 // The way that Codex speaks. A tool without a schema gets its words as they are.
 const responses = async ({ input, tools = [], model }, response) => {
   const words = (content) => (typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join(" "));
@@ -419,6 +467,10 @@ createServer(async (request, response) => {
     return;
   }
   const { messages, model, tools = [] } = JSON.parse(body);
+  // Like a provider that keeps the beginning of a prompt: what an earlier request began with counts as kept.
+  const now = JSON.stringify([tools, messages]), kept = Math.max(0, ...seen.map((one) => { let same = 0; while (same < one.length && one[same] === now[same]) same += 1; return same; }));
+  seen.push(now);
+  if (seen.length > 40) seen.shift();
   if (model === "thinking" && messages.some((m) => m.tool_calls && !m.reasoning_content)) {
     response.writeHead(400, { "content-type": "application/json" }).end('{"error":{"message":"reasoning_content is missing"}}');
     return;
@@ -443,8 +495,8 @@ createServer(async (request, response) => {
   }
   if (next.fail) { response.destroy(); return; }
   if (next.rest) await pause(next.rest);
-  (next.calls ?? []).forEach((one, index) => send({ tool_calls: [{ index, id: `call_${Date.now()}_${index}`, type: "function", function: { name: one.name, arguments: JSON.stringify(one.input) } }] }));
-  send({}, next.calls ? "tool_calls" : "stop");
-  response.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: Math.round(body.length / 4), completion_tokens: 40 } })}\n\n`);
+  (next.calls ?? []).forEach((one, index) => send({ tool_calls: [{ index, id: `call_${Date.now()}_${index}`, type: "function", function: { name: one.name, arguments: JSON.stringify(one.input).slice(0, next.cut ? -2 : undefined) } }] }));
+  send({}, next.cut ? "length" : next.calls ? "tool_calls" : "stop");
+  response.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: Math.round(body.length / 4), completion_tokens: 40, prompt_tokens_details: { cached_tokens: Math.round(kept / 4) } } })}\n\n`);
   response.end("data: [DONE]\n\n");
 }).listen(port, "127.0.0.1", () => console.log(`http://127.0.0.1:${port}/v1`));

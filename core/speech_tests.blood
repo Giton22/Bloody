@@ -28,7 +28,9 @@ priv fn play_claude(mut s: Played, kind: str, line: str) -> Vec<str> {
     }
     if line.contains("\"type\":\"user\"") {
         let uuid = text_of(std.json.Value.parse(line) ?? .Null, "uuid")
-        let tools = if kind == "extra" { r#""mcp__app__read_file","Bash""# } else if kind == "fewer" { "" } else { r#""mcp__app__read_file""# }
+        // Something in the middle of the turn. It says that it heard that, and goes on.
+        if line.contains("Most of what this coding job") { return ["{\"type\":\"user\",\"uuid\":\"$uuid\",\"isReplay\":true}"] }
+        let tools = if kind == "extra" { r#""mcp__app__read_file","Bash""# } else if kind == "fewer" { "" } else if kind == "more" { r#""mcp__app__read_file","mcp__app__run_command""# } else { r#""mcp__app__read_file""# }
         let begin: Vec<str> = [
             "{\"type\":\"system\",\"subtype\":\"init\",\"apiKeySource\":\"${if kind == "pays" { "ANTHROPIC_API_KEY" } else { "none" }}\",\"tools\":[$tools]}"
             "{\"type\":\"user\",\"uuid\":\"$uuid\",\"isReplay\":true}"
@@ -50,6 +52,9 @@ priv fn play_claude(mut s: Played, kind: str, line: str) -> Vec<str> {
         s.step += 1
         // It asks twice for the same call, as after an answer that got lost.
         if s.step == 1 { return [claude_call("r2")] }
+        if kind == "breaks" { s.over = "It stopped"; return [] }
+        if kind == "busy" { return [r#"{"type":"assistant","error":"server_error"}"#, r#"{"type":"result","subtype":"success","is_error":true,"result":"API Error: 529 Overloaded"}"#] }
+        if kind == "cut" { return [r#"{"type":"assistant","error":"max_output_tokens"}"#, r#"{"type":"result","subtype":"success","is_error":true,"result":"Too long"}"#] }
         return [
             r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"usage":{"input_tokens":20}}}}"#
             r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"It is short."}}}"#
@@ -89,6 +94,8 @@ priv fn play_codex(mut s: Played, kind: str, line: str) -> Vec<str> {
             if !line.contains("contentItems") { return [] }
             s.step += 1
             if s.step == 1 { return [r#"{"id":2,"method":"item/tool/call","params":{"threadId":"t","turnId":"u","callId":"call_1","tool":"read_file","arguments":{"path":"a.txt"}}}"#] }
+            if kind == "breaks" { s.over = "It stopped"; return [] }
+            if kind == "busy" { return [r#"{"method":"turn/completed","params":{"turn":{"id":"u","status":"failed","error":{"message":"Busy","codexErrorInfo":{"responseStreamDisconnected":{}}}}}}"#] }
             [r#"{"method":"item/agentMessage/delta","params":{"delta":"It is short."}}"#, r#"{"method":"turn/completed","params":{"turn":{"id":"u","status":"completed"}}}"#]
         },
     }
@@ -110,7 +117,7 @@ priv fn plan_ask(maker: str, history: Vec<genai.Message> = [], as_it_is: bool = 
 /// One turn with a program that has just started: what became of it, how often the tool ran, and all that the program heard.
 priv fn play(maker: str, kind: str, history: Vec<genai.Message> = [], as_it_is: bool = false) -> (str, u64, str) fails { std.NotFound } {
     let ask = plan_ask(maker, history, as_it_is)?
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, NoOthers, TestFront(true), Program(kind), Counting } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, NoOthers, TestFront(true), Program(kind), Counting, KeepsNothing } {
         let desk = Desk { home: test_home(), base: test_home(), workspace: "/work", session: "s", turn: 1 }
         let speech = Speech { maker: ask.maker.clone(), model: "m", system: ask.system.clone(), tools: ask.tools.clone(), as_it_is, before: said_before(history) }
         let end = try {
@@ -234,5 +241,96 @@ test "one login serves one after another" {
         assert !Board.hold_login("chatgpt", "b", true)
         let _ = Board.hold_login("chatgpt", "a", false)
         assert Board.hold_login("chatgpt", "b", true)
+    }
+}
+
+/// Starts one program after another, each with its own trouble. The last kind counts for all that come after it.
+priv layer Stage(kinds: Vec<str>): Others, Listened {
+    let all: std.sync.Mutex<Vec<Played>> = std.sync.Mutex.new([])
+    fn help(_desk: Desk, _call: str, _errands: Vec<Errand>) -> Vec<str> { [] }
+    fn talk_open(_start: TalkStart) { all.with { mut s => s.push(Played {}) } }
+    fn talk_say(_id: str, line: str) {
+        all.with { mut s =>
+            let at = s.len() - 1
+            let kind = kinds[std.num.min(at, kinds.len() - 1)]
+            s[at].heard.push(line.clone())
+            let codex = line.contains("\"method\":") && !line.contains("\"control_re")
+            for answer in if codex || line.contains("\"contentItems\"") { play_codex(mut s[at], kind, line) } else { play_claude(mut s[at], kind, line) } { s[at].out.push(answer.clone()) }
+        }
+    }
+    fn talk_hear(_id: str) -> Option<str> { all.with { mut s => { let at = s.len() - 1; if s[at].out.is_empty() { .None } else { let line = s[at].out[0].clone(); s[at].out = s[at].out.slice(1, s[at].out.len()); .Some(line) } } } }
+    fn talk_over(_id: str) -> str { all.with { s => if s[s.len() - 1].out.is_empty() { s[s.len() - 1].over.clone() } else { "" } } }
+    fn heard() -> str { all.with { s => std.text.join([std.text.join(one.heard, "\n") for one in s], "\n====\n") } }
+}
+
+/// A turn through all its programs: how it ended, what each of them heard, and what stands in the session.
+priv fn play_on(maker: str, kinds: Vec<str>) -> (str, Vec<str>, Vec<Entry>) fails { std.NotFound, std.sys.IoError } {
+    let ask = plan_ask(maker)?
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true), Stage(kinds), Counting } {
+        let home = test_home()
+        home.prepare()?
+        let end = try { answer_from(talk_on(Desk { home: home.clone(), base: home.clone(), workspace: "/work", session: "s-1", turn: 1 }, mut ask, "s-1")?.messages) } catch { CallFailed { why, kind, .. } => "$kind: $why", std.sys.IoError { path, .. } => path.clone(), e => explain_error(e) }
+        (end, Listened.heard().split("\n====\n"), load_entries(home, "s-1")?)
+    }
+}
+
+test "a turn with a program of a maker goes on in a new talk that knows what was done" {
+    for maker in ["claude", "chatgpt"] {
+        for kind in ["breaks", "busy"] {
+            let (end, heard, entries) = play_on(maker, [kind.clone(), ""])?
+            assert end == "It is short." && heard.len() == 2
+            // The second one hears what the tool gave, and that it counts. What it would ask for once more is up to it.
+            assert heard[1].contains("[Your tool read_file") && heard[1].contains("do nothing again that is done already") && !heard[0].contains("do nothing again")
+            assert entries[0].calls[0].name == "read_file" && entries[1].results.len() == 1 && entries[entries.len() - 1].text == "It is short."
+            assert !entries.any({ one => one.text.contains("Bloody") })
+        }
+        // It tries three times, and what was done stays.
+        let (end, heard, entries) = play_on(maker, ["breaks"])?
+        assert end.starts_with("passing: ") && end.contains("3 more tries did not help") && heard.len() == 4 && all_results(entries).len() == 4
+        for kind in ["limit", "key", "out", "extra"] { let (_, heard, _) = play_on(maker, [kind.clone(), ""])?; assert heard.len() == 1 }
+    }
+    let (end, heard, _) = play_on("claude", ["cut", ""])?
+    assert end == "It is short." && heard.len() == 2 && heard[1].contains("was cut off")
+    assert play_on("claude", ["cut"])?.0.starts_with("cut: ")
+}
+
+test "a coding job with a program hears once that its limits come near, and ends there" {
+    for maker in ["claude", "chatgpt"] {
+        for (used, words) in [(110u64, "It is short."), (120, "Stopped."), (60, "It is short.")] {
+            let ask = plan_ask(maker)?
+            provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, CountingFront(Verdict { allow: true }, 0), Stage([""]), Counting } {
+                let home = test_home()
+                home.prepare()?
+                let reins = code_reins(CodeJob { id: "", project: "", used_calls: used })
+                let end = try { answer_from(talk_on(Desk { home: home.clone(), base: home.clone(), workspace: "/work", session: "s-1", turn: 1, reins }, mut ask, "s-1")?.messages) } catch { CallFailed { why, .. } => why, std.sys.IoError { path, .. } => path.clone(), e => explain_error(e) }
+                assert end == words && Counts.seen().asked.is_empty() && Listened.heard().split("Most of what this coding job may use is gone").len() == (if used == 110 { 2 } else { 1 })
+            }
+        }
+    }
+}
+
+/// A front that shows the same steps all the time.
+priv layer Shows(steps: Vec<Step>): Front {
+    fn approve(_question: Question) -> Verdict { Verdict { allow: true } }
+    fn steps() -> Vec<Step> { steps.clone() }
+}
+
+test "a program that says it is done hears once what is still open" {
+    for maker in ["claude", "chatgpt"] {
+        for times in [2u64, 1] {
+            let steps: Vec<Step> = [wrote("/work/a.ts")]
+            if times == 1 { steps.push(ran("npm test", false)) }
+            let ask = plan_ask(maker)?
+            ask.tools.push(genai.Tool { name: "run_command", description: "Runs", schema: "{\"type\":\"object\"}" })
+            provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, Shows(steps), Stage(["more"]), Counting } {
+                let home = test_home()
+                home.prepare()?
+                let made = talk_on(Desk { home: home.clone(), base: home.clone(), workspace: "/work", session: "s-1", turn: 1 }, mut ask, "s-1")?
+                assert answer_from(made.messages) == "It is short."
+                let heard = Listened.heard().split("\n====\n")
+                assert heard.len() == times && [1u64 for one in heard if one.contains("Nothing ran the code")].len() == times - 1
+                assert [1u64 for entry in load_entries(home, "s-1")? if entry.hint].len() == times - 1
+            }
+        }
     }
 }

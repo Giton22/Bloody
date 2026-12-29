@@ -1,10 +1,10 @@
 // The page with everything that waits for the person, from every bot.
 import { ends, slide } from "/slide.js";
 import { CTRL, ago, button, count, face, folderName, h, icon, iconButton, small } from "/kit.js";
-import { showSide, docked, S, answerMatter, bots, dropHeld, goSession, goSettings, mate, matters, modelName, ownReply, phone, render, replyTo, retry, runMissed, seeAll, seeMatter, sendHeld, skipMissed } from "/app.js";
+import { showSide, docked, S, answerMatter, answerPoints, bots, dropHeld, goSession, goSettings, mate, matters, modelName, ownReply, phone, render, replyTo, retry, runMissed, seeAll, seeMatter, sendHeld, skipMissed } from "/app.js";
 import { answerFar, asker, byKeys, farNote } from "/far.js";
 import { asked, eventMatter } from "/events.js";
-import { answers, diffView, haltActs, itemList } from "/talk.js";
+import { answers, diffView, haltActs, itemList, pointList } from "/talk.js";
 
 const word = (text, act, title) => button({ class: "word", onclick: act, title }, text);
 const files = (path) => path.replaceAll("\\", "/").split("/").pop();
@@ -13,6 +13,7 @@ const files = (path) => path.replaceAll("\\", "/").split("/").pop();
 function wants({ question: q }) {
   if (q.kind === "draft") return q.title;
   if (q.kind === "run") return "wants to run a command";
+  if (q.kind === "ask") return "wants to know";
   if (q.kind === "reply") return `wants to ${q.title.replace("Send", "send").replace("?", "")}`;
   if (q.items.length && !q.title.startsWith("Do ")) return `wants to ${q.title[0].toLowerCase()}${q.title.slice(1, -1)}`;
   if (q.path && q.title.startsWith("Create ")) return `wants to create ${files(q.path)}`;
@@ -34,12 +35,18 @@ const open = (one) => button({ class: "word open", onclick: () => goSession(one.
 const about = (one, q, said, diff) => q.kind === "event" ? [asked(q.because), h("p", {}, q.why)] : q.kind === "draft" ? [asked(q.because), h("div.wanted", {}, q.sum && h("small", {}, q.sum), h("p", {}, q.detail), q.why && h("small.why", {}, q.why))] : [said === "asks" && h("p", {}, q.title), q.why && h("p", {}, q.why), diff ? h("div.change", {}, diffView(q.diff)) : q.items.length ? itemList(q) : q.detail && h("pre", {}, q.detail),
   h("div.facts", {}, diff && h("span.add", {}, `+${q.diff.added}`), diff && q.diff.removed > 0 && h("span.del", {}, `−${q.diff.removed}`), q.sum && h("span.sum", {}, q.sum), q.folder && h("span", {}, icon("folder", 14), one.far ? q.folder : folderName(q.folder)), q.note && h("span", {}, icon("undo", 14), q.note), q.because && !(q.note && q.because.startsWith("This bot asks")) && h("span", {}, icon("shield", 14), q.because))];
 
+/** What a bot wants to know, with its answers. */
+function points(one) {
+  const q = one.ask.question, key = one.far?.mark ?? `${one.ask.id}`;
+  return [q.points.length === 1 && h("p.said-so", {}, q.title), q.why && h("p", {}, q.why), pointList(key, q, { own: S.replies[key] ?? "", change: (text) => { S.replies[key] = text; }, send: (said) => answerPoints(one, said), skip: () => answerPoints(one, "") })];
+}
+
 /** The question waits on another computer. There is no session to open here, so everything stands on the card. */
 function farApproval(one, first) {
   const { ask, far } = one, q = ask.question, note = farNote(one), text = S.replies[far.mark] ?? "", own = ownReply(q, text), tellIt = () => { if (text.trim()) answerFar(one, "no", text.trim()); };
   return h("article.matter.approval.far", { key: far.mark, class: ["draft", "event"].includes(q.kind) ? "event" : "" }, h("div.sign-of", {}, face(far.shape, 30, !far.awake ? "sleep" : q.kind === "draft" ? "done" : "asks")), h("div.inside", {},
-    h("header", {}, h("h3.cut", {}, matterTitle(one)), h("small.cut", {}, [`On ${far.name}`, one.title, ago(one.at_ms)].filter(Boolean).join(" · "))), about(one, q, wants(ask), q.diff.lines.length > 0),
-    note ? h("p.far-note", { role: "status" }, note) : [
+    h("header", {}, h("h3.cut", {}, matterTitle(one)), h("small.cut", {}, [`On ${far.name}`, one.title, ago(one.at_ms)].filter(Boolean).join(" · "))), q.kind !== "ask" && about(one, q, wants(ask), q.diff.lines.length > 0),
+    note ? h("p.far-note", { role: "status" }, note) : q.kind === "ask" ? points(one) : [
       h("div.acts", {}, ends(q) ? slide({ id: far.mark, question: q, act: () => answerMatter(one, "once") }) : button({ class: "small yes", onclick: own ? tellIt : () => answerMatter(one, "once") }, own ? "Send my answer" : answers(ask), first && !phone() && !own && h("kbd", {}, `${CTRL} Enter`)), small(q.no || "Don’t", () => answerMatter(one, "no")), q.ways.map((way) => word(way.label, () => answerMatter(one, way.choice)))),
       !["key", "limit", "plan", "draft", "event"].includes(q.kind) && h("form.reply", { onsubmit: (event) => { event.preventDefault(); tellIt(); } }, h("input", { value: text, placeholder: q.other || "Or say what to do instead", "aria-label": q.other || "Say what to do instead", autocomplete: "off", enterkeyhint: "send", oninput: (event) => { S.replies[far.mark] = event.target.value; render(); } }), text.trim() && !own && button({ class: "small main", type: "submit" }, "Tell it"))]));
 }
@@ -47,6 +54,7 @@ function farApproval(one, first) {
 function approval(one, first) {
   if (one.far) return farApproval(one, first);
   const { bot } = mate(one.bot), { ask } = one, q = ask.question, diff = q.diff.lines.length > 0, said = wants(ask);
+  if (q.kind === "ask") return row(one, face(bot.shape, 30, "asks"), matterTitle(one), one.title, points(one), h("div.acts", {}, h("span.grow"), open(one)));
   return row(one, face(bot.shape, 30, "asks"), matterTitle(one), one.title, about(one, q, said, diff),
     h("div.acts", {}, ends(q) ? slide({ id: ask.id, question: q, act: () => answerMatter(one, "once") }) : button({ class: "small yes", onclick: () => answerMatter(one, "once") }, answers(ask), first && !phone() && h("kbd", {}, `${CTRL} Enter`)), small(q.no || "Don’t", () => answerMatter(one, "no")), one.like && word(`Always allow “${one.like}” here`, () => answerMatter(one, "like")), q.ways.filter((way) => ["site", "another", "time"].includes(way.choice)).map((way) => word(way.label, () => answerMatter(one, way.choice))), h("span.grow"), open(one)));
 }

@@ -1,0 +1,97 @@
+namespace bloody
+
+/// A call that brings a list: the first `done` of the steps are done, and the next one is at work.
+priv fn list_line(done: u64, all: u64 = 3) -> str {
+    let steps = ["{\"text\":\"Step ${i + 1}\",\"state\":\"${if i < done { "done" } else if i == done { "doing" } else { "open" }}\"}" for i in 0..all]
+    "call plan_steps {\"steps\":[${std.text.join(steps, ",")}]}"
+}
+
+test "the line about a list says where the bot is" {
+    let list: Vec<Todo> = [Todo { text: "Read", state: "done" }, Todo { text: "Write the test", state: "doing" }, Todo { text: "Run it" }]
+    assert todo_view(list, true).line == "2 of 3: Write the test" && todo_view(list, true).left == 2
+    // Nobody works on it once the turn is over.
+    let over = todo_view(list, false)
+    assert over.line == "1 of 3 done" && over.items[1].state == "open"
+    assert todo_view([], true) == TodoView {} && todo_view([Todo { text: "Read", state: "done" }], false).left == 0
+    assert todos_in_call(r#"{"steps":[{"text":" a\nb ","state":"odd"},{"text":" ","state":"open"}]}"#) == [Todo { text: "a b" }]
+}
+
+test "a list moves through a turn, breaks off in the middle and goes on" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        // One break is passed by itself, and nobody sees a step more for the list.
+        assert whole_turn(home, [list_line(0), write_line(1), list_line(1), "gone", write_line(2), list_line(2), "http 400"]).contains("400")
+        let entries = load_entries(home, "s-1")?
+        let turn = turn_views(entries, LiveView {})[0]
+        assert turn.state == "failed" && turn.todos.line == "2 of 3 done" && turn.todos.left == 1 && turn.took.ends_with("2 steps")
+        assert !turn.work.any({ piece => if piece is .Do(did) { did.tool == PLAN_STEPS } else { false } })
+        // "Go on" takes the list along, and so does the window while that turn is open.
+        assert whole_turn(home, ["", "", "", "", "", "", "", write_line(3), list_line(3), "say All three."], GO_ON) == "All three."
+        assert got(8).contains("Step 3")
+        let all = load_entries(home, "s-1")?
+        let last = turn_views(all, LiveView {})[1]
+        assert last.todos.line == "3 of 3 done" && last.todos.left == 0
+        // A finished one stays where it was.
+        assert whole_turn(home, ["", "", "", "", "", "", "", "", "", "", "say Four."], "what is 2 and 2?") == "Four."
+        let after = turn_views(load_entries(home, "s-1")?, LiveView {})
+        assert after[2].todos == TodoView {} && !got(11).contains("On your own list")
+    }
+}
+
+test "a list that broke off belongs to the turn that goes on, and to no other" {
+    let call = SavedCall { id: "c", name: PLAN_STEPS.clone(), arguments: list_line(1)["call plan_steps ".len()..list_line(1).len()].clone() }
+    let first: Vec<Entry> = [Entry { speaker: .User, text: "work", at_ms: 1 }, Entry { speaker: .Agent, calls: [call], at_ms: 2 }]
+    let going = first.clone()
+    going.push(Entry { speaker: .User, text: GO_ON, at_ms: 3 })
+    let other = first.clone()
+    other.push(Entry { speaker: .User, text: "What time is it?", at_ms: 3 })
+    let live = LiveView { busy: true }
+    assert turn_views(going, live)[1].todos.line == "2 of 3: Step 2" && Tail.of("s-1", (0, 0), going).todos.len() == 3
+    assert turn_views(other, live)[1].todos == TodoView {} && turn_views(other, live)[0].todos.line == "1 of 3 done"
+    // A refused list counts for nothing.
+    going[1].calls[0].arguments = "{}"
+    assert todos_before(going, 2).is_empty()
+}
+
+test "open steps are named once before a bot is done, as its own words" {
+    let all: Vec<(Vec<str>, u64, str)> = [
+        // It may leave one and say why.
+        ([list_line(2), "say Done.", "say Two of three. The last one needs you."], 3u64, "Two of three. The last one needs you.")
+        ([list_line(2), "say Done.", list_line(3), "say All done."], 4, "All done.")
+        ([list_line(2), list_line(3), "say Done."], 3, "Done.")
+        // It took the list away.
+        ([list_line(2), r#"call plan_steps {"steps":[]}"#, "say Done."], 3, "Done.")
+    ]
+    for (script, times, said) in all {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+            let home = test_home()
+            home.prepare()?
+            assert whole_turn(home, script) == said && asked_times() == times
+            if said != "Done." { assert got(3).contains("On your own list of steps this is not done: “Step 3”") }
+            let turn = turn_views(load_entries(home, "s-1")?, LiveView {})[0]
+            assert turn.proofs.is_empty() && turn.state == "done"
+        }
+    }
+}
+
+test "a list outlives a restart and goes into the summary, and the beginning of the prompt knows nothing of it" {
+    let call = SavedCall { id: "c", name: PLAN_STEPS.clone(), arguments: list_line(1)["call plan_steps ".len()..list_line(1).len()].clone() }
+    let entries: Vec<Entry> = [Entry { speaker: .User, text: "work", at_ms: 1 }, Entry { speaker: .Agent, calls: [call], at_ms: 2 }, Entry { speaker: .Agent, text: "More later.", at_ms: 3 }, Entry { speaker: .Note, fold: .Some(Fold { turns: 1, messages: 2, text: "Some work." }) }, Entry { speaker: .User, text: "and?", at_ms: 4 }]
+    let text = unfolded(entries, ROOM)[0].text
+    assert text.contains("Some work.") && text.contains("- done: Step 1\n- doing: Step 2\n- open: Step 3")
+    entries[1].calls[0].arguments = list_line(3)["call plan_steps ".len()..list_line(3).len()].clone()
+    assert !unfolded(entries, ROOM)[0].text.contains("Step 1")
+    let cut = TurnEnd { state: "cut", steps: [Step { id: "c", name: PLAN_STEPS.clone(), over: true, todos: [Todo { text: "Read", state: "done" }] }] }
+    assert cut.report().contains("- done: Read") && std.json.decode<TurnEnd>(std.json.encode(cut))? == cut
+}
+
+test "coding jobs and errands keep a list, helpers and GitHub events do not" {
+    assert own_tools(true).any({ tool => tool.name == PLAN_STEPS }) && !own_tools(false).any({ tool => tool.name == PLAN_STEPS })
+    assert one_of(CODE_TOOLS[..], PLAN_STEPS) && one_of(ERRAND_TOOLS[..], PLAN_STEPS)
+}
+
+test "the tool says how a list costs no call of its own, and nothing once all is done" {
+    let going = std.json.encode(todos_kept([Todo { text: "Read", state: "done" }, Todo { text: "Write", state: "doing" }]))
+    assert going.contains("same message") && std.json.encode(todos_kept([Todo { text: "Read", state: "done" }])) == "{\"ok\":true}" && std.json.encode(todos_kept([])) == "{\"ok\":true}"
+}

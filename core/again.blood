@@ -1,0 +1,176 @@
+namespace bloody
+
+// A bot that comes back to its own session by itself: at a time, or as soon as something changed.
+
+const AGAIN_TOOL: str = "look_again"
+/// `Job.kind` of what it leaves behind.
+const AGAIN_KIND: str = "again"
+/// How the message of such a turn begins.
+pub const AGAIN_TEXT: str = "Look again: "
+/// How many can be open in a session, and how often in a row a bot can come back without a word from the person.
+priv const AGAINS: u64 = 2
+priv const AGAIN_ROW: u64 = 5
+/// After so many looks in a row that did not work, the bot looks itself.
+priv const BLIND: u64 = 3
+
+/// What a bot may use when it comes back and nobody is there: what reads, and what keeps its place in the work. The tools
+/// of the parts have rules of their own for that.
+priv const AGAIN_TOOLS: [str; 16] = [PLAN_STEPS, ASK_PERSON, AGAIN_TOOL, END_QUIETLY, "list_files", "search_files", "search_notes", "search_sessions", "read_file", "read_document", "look_at_pictures", "photo_details", "read_output", "read_skill", "check_work", "note_progress"]
+
+@derive(std.Json)
+priv struct AgainInput { why: str, minutes: u64 = 0, day: str = "", at: str = "", watch: str = "" }
+
+priv fn again_tool() -> genai.Tool {
+    genai.Tool {
+        name: AGAIN_TOOL.clone(), description: "Come back to this session by yourself once, when something is not ready yet: in some minutes, or on a day. Two can be open. The person sees it and can remove it. If they are not here then, you only read and draft."
+        schema: r#"{"type":"object","properties":{"why":{"type":"string","minLength":3,"maxLength":300,"description":"What you want to look at then, as a message to yourself"},"minutes":{"type":"integer","minimum":5,"maximum":1440},"day":{"type":"string","description":"Instead of minutes, such as 2027-01-14"},"at":{"type":"string","description":"With day, the local time, such as 14:30"},"watch":{"type":"string","description":"A web address, a file or a folder. Bloody looks there without you and wakes you when it changed, or at that time at the latest"}},"required":["why"],"additionalProperties":false}"#
+    }
+}
+
+/// The day and the minute that a bot means.
+fn again_time(minutes: u64, day: str, at: str, now: std.time.DateTime) -> (str, u64) fails { Refused } {
+    if minutes > 0 {
+        // A minute that has begun counts as over.
+        let wall = wall_seconds(now) + std.num.clamp(minutes, 5, 1440).to_i64() * 60 + 59
+        return (std.time.format_date(std.time.civil_from_days(std.i64.div_floor(wall, 86400))), (std.i64.rem_floor(wall, 86400) / 60).to_u64())
+    }
+    if day.trim().is_empty() && at.trim().is_empty() { fail Refused { why: "Say when: in how many minutes, or on which day." } }
+    let when = if day.trim().is_empty() { std.time.format_date(now.date) } else { day.trim() }
+    let .Some(date) = day_of(when) else { fail Refused { why: "Write the day like 2027-01-14." } }
+    let .Some(minute) = parse_clock(if at.trim().is_empty() { clock_text(REMIND_AT) } else { at.clone() }) else { fail Refused { why: "Write the time like 14:30." } }
+    if once_is_over(Job { days: "once", day: when.clone(), at: minute }, now) { fail Refused { why: "That time is over. It is ${std.time.format_date(now.date)}, ${std.time.format_time(now.time)[0..5]}." } }
+    if std.time.days_from_civil(date) - std.time.days_from_civil(now.date) > 366 { fail Refused { why: "That is more than a year away. Offer a reminder instead." } }
+    (when, minute)
+}
+
+/// What Bloody can look at itself. A folder counts by its files, and anything else by its words.
+priv fn watch_of(desk: Desk, place: str) -> Lookout needs { std.sys.Fs } {
+    let folder = !is_web(place) && (if (try std.sys.Fs.stat(desk.full(place))) is .Ok(stat) { stat.kind == .Dir } else { false })
+    Lookout { kind: if folder { "files" } else { "text" }, spots: [Spot { place: place.clone() }] }
+}
+
+/// How often a bot came back since the person wrote here last.
+priv fn times_back(entries: Vec<Entry>) -> u64 {
+    let times: u64 = 0
+    for entry in entries { if entry.is_prompt() { times = if entry.by_itself { times + 1 } else { 0 } } }
+    times
+}
+
+/// The word of the person for this session: "free", or the ID of what they were told that pays.
+priv fn again_word(payer: Payer) -> str { if payer.id.is_empty() { "free" } else { payer.id.clone() } }
+
+priv fn come_again(desk: Desk, input: AgainInput) -> std.json.Value needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front } fails { Refused } {
+    if desk.session.is_empty() || !desk.branch.is_empty() || !desk.terms.errand.is_empty() || !desk.terms.code.is_empty() || desk.terms.event.on() || desk.morning { fail Refused { why: "You cannot come back here by yourself. Say in your last message what is still open." } }
+    let why = one_line(plain(input.why), 300)
+    if why.is_empty() { fail Refused { why: "Say what you want to look at then." } }
+    let now = local_now()
+    let (day, at) = again_time(input.minutes, input.day, input.at, now)?
+    let open = agains_in(desk.home, desk.session, now)
+    if open.len() >= AGAINS { fail Refused { why: "$AGAINS are open here already: ${std.text.join([one_line("${one.when}, ${one.why}", 200) for one in open], "; ")}. Only the person can remove one." } }
+    let entries = load_entries(desk.base, desk.session) ?? []
+    if times_back(entries) >= AGAIN_ROW { fail Refused { why: "You came back $AGAIN_ROW times without a word from the person. Leave it now, and say in your answer how it stands." } }
+    let payer = payer_of(desk.home)
+    if !payer.id.is_empty() && !payer.alone { fail Refused { why: "${payer.words} only works when the person asks. Tell them when it is worth another look." } }
+    let job = Job { id: "again-${std.sys.Clock.wall().ns / 1000000}-${open.len()}", kind: AGAIN_KIND.clone(), text: "$AGAIN_TEXT$why", days: "once", day, at, folder: desk.workspace.clone(), into: desk.session.clone() }
+    let seen: Option<Vec<Vec<str>>> = .None
+    if !input.watch.trim().is_empty() {
+        let (look, first) = try_look(desk, watch_of(desk, input.watch.trim()))?
+        job.days = "other"
+        // Every look at a page is a visit there.
+        job.every = if is_web(look.spots[0].place) { "*/30 * * * *" } else { "*/5 * * * *" }
+        job.cheaper = .Some(Cheaper { look: look.clone(), state: "taken", sees: [spot_words(look.kind, lines) for lines in first] })
+        seen = .Some(first)
+    }
+    let terms = terms_of(entries)
+    let when = again_when(job, now)
+    if terms.again != again_word(payer) {
+        let detail = "$when: $why"
+        if job.looks() is .Some(look) { detail.push("\nBloody looks at ${std.text.join(look.places(), ", ")} without a model, ${std.text.ascii_lower_str(cadence(job))}.") }
+        if !payer.id.is_empty() { detail.push("\nIt uses ${payer.words} by itself.") }
+        detail.push("\n${job_hours(desk.base, (Config.load(desk.base) ?? Config {}).tray)}")
+        permit(desk, Question { tool: AGAIN_TOOL.clone(), title: "Come back here by itself?", detail, why: "It only reads and drafts then. A yes counts for this session, for $AGAINS at a time, and you can remove each one." })?
+        // Without a question nobody was told who pays, and then the turn asks before it begins.
+        if payer.id.is_empty() || desk.mode != "auto" {
+            terms.again = again_word(payer)
+            let _ = try append_entries(desk.base, desk.session, [Entry { speaker: .Note, terms: .Some(terms.clone()) }])
+        }
+    }
+    if !payer.id.is_empty() && terms.again == payer.id { job = job.allowed(payer.id) }
+    if seen is .Some(first) { let _ = try save_seen(desk.home, job.id, first) }
+    save_job(desk.home, job, now, job.id) catch { std.sys.IoError { path, .. } => fail Refused { why: "Could not write $path." } }
+    let out = std.json.object()
+    out.push("ok", .Bool(true))
+    out.push("when", text_value(when))
+    out.push("next", text_value("End your turn once the rest is done, and say when you look again."))
+    out.finish()
+}
+
+priv fn cadence(job: Job) -> str { if schedule_of(job) is .Some(plan) { plan.describe() } else { "" } }
+
+/// When a bot comes back, for its line in the session.
+fn again_when(job: Job, now: std.time.DateTime) -> str {
+    let words = day_words(job.day, now)
+    let time = "${if words == "today" || words == "tomorrow" { words.clone() } else { "on $words" }} at ${clock_text(job.at)}"
+    if job.looks() is .Some(look) { "Looks again when ${if look.kind == "files" { "a file in " } else { "" }}${spot_place(look.spots[0].place)} changes, at the latest $time" } else { "Looks again $time" }
+}
+
+/// One of them as the person sees it. The job goes along, so that it can be put back.
+@derive(std.Json, Eq)
+pub struct AgainView { pub job: Job, pub when: str, pub why: str }
+
+/// What a bot still wants to come back for in a session. One that runs now is not in it.
+pub fn agains_in(home: Home, session: str, now: std.time.DateTime) -> Vec<AgainView> needs { std.sys.Fs } {
+    [AgainView { job: job.clone(), when: again_when(job, now), why: if job.text.starts_with(AGAIN_TEXT) { one_line(job.text[AGAIN_TEXT.len()..job.text.len()], 300) } else { one_line(job.text, 300) } } for job in load_jobs(home) ?? [] if job.kind == AGAIN_KIND && job.into == session && job.on && !(job.days == "once" && !job.last.is_empty())]
+}
+
+/// Lets it come at the next look at the clock, with what happened.
+priv fn come_back(home: Home, id: str, words: str, now: std.time.DateTime) needs { std.sys.Fs } {
+    let at = now.time.hour.to_u64() * 60 + now.time.minute.to_u64()
+    let _ = try change_jobs(home) { mut jobs => for i in 0..jobs.len() { if jobs[i].id == id { jobs[i] = Job { days: "once", day: std.time.format_date(now.date), at, every: "", last: "", cheaper: .None, text: "${jobs[i].text}\n\n$words", ..jobs[i].clone() } } } }
+}
+
+/// What to do for one that is due: go on in its session, or look first in a place of its own, so that nobody has to wait
+/// for that. `.None` if there is nothing to send now.
+priv fn again_turn(own: Home, bot: Bot, job: Job, workspace: str) -> Option<Turn> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Board } {
+    if !has_session(own, job.into) { let _ = try delete_job(own, job.id); return .None }
+    let folder = if job.folder.is_empty() { workspace.clone() } else { job.folder.clone() }
+    let turn = Turn { bot: bot.id.clone(), session: job.into.clone(), text: job.text.clone(), workspace: folder, by_itself: true, job: job.id.clone() }
+    if job.looks() is .Some(_) {
+        if once_is_over(Job { days: "once", day: job.day.clone(), at: job.at }, local_now()) { come_back(own, job.id, "Nothing changed there until now.", local_now()); return .None }
+        turn.session = new_session_id()
+        return .Some(turn)
+    }
+    // Somebody talks there right now.
+    if Board.view(job.into).busy { let _ = try hand_back_job(own, job); return .None }
+    .Some(turn)
+}
+
+/// Whether this turn is only a look, without a model.
+priv fn just_a_look(home: Home, turn: Turn) -> Option<Job> needs { std.sys.Fs } {
+    if !turn.by_itself || turn.job.is_empty() { return .None }
+    for job in load_jobs(home) ?? [] { if job.id == turn.job && job.kind == AGAIN_KIND && job.looks() is .Some(_) { return .Some(job.clone()) } }
+    .None
+}
+
+/// Looks, and wakes the bot if something changed. A page that is down for a moment does not wake it.
+priv fn look_for_it(home: Home, job: Job, workspace: str) needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front } {
+    let .Some(look) = job.looks() else { return }
+    let desk = Desk { home: home.clone(), base: home.clone(), workspace: workspace.clone(), session: job.into.clone(), alone: true, no_web: (Config.load(home) ?? Config {}).fitted(load_bot(home) ?? Bot {}).no_web }
+    let now = local_now()
+    match look_for(desk, job, look) {
+        .Same => blind_looks(home, job.id, 0),
+        .News(text) => come_back(home, job.id, "Bloody looked by itself. This changed:\n$text", now),
+        .Trouble(why) => if job.runs + 1 >= BLIND { come_back(home, job.id, "$LOOK_TROUBLE$why Do it yourself this time.", now) } else { blind_looks(home, job.id, job.runs + 1) },
+    }
+}
+
+/// `Job.runs` counts the looks in a row that did not work.
+priv fn blind_looks(home: Home, id: str, times: u64) needs { std.sys.Fs } {
+    if (load_jobs(home) ?? []).any({ job => job.id == id && job.runs != times }) { let _ = try change_jobs(home) { mut jobs => for i in 0..jobs.len() { if jobs[i].id == id { jobs[i].runs = times } } } }
+}
+
+/// Takes what happens once away after it ran. With `ID` "" all that a closed Bloody left behind.
+priv fn drop_once(home: Home, id: str) needs { std.sys.Fs } {
+    if !(load_jobs(home) ?? []).any({ job => job.days == "once" && !job.last.is_empty() && (id.is_empty() || job.id == id) }) { return }
+    let _ = try change_jobs(home) { mut jobs => jobs = [job.clone() for job in jobs if !(job.days == "once" && !job.last.is_empty() && (id.is_empty() || job.id == id))] }
+}

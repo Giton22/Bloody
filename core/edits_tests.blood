@@ -1,0 +1,106 @@
+namespace bloody
+
+priv fn at_search(files: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/work")?
+    for (path, text) in files {
+        let up = std.path.parent(path) ?? ""
+        if !up.is_empty() { std.sys.Fs.make_dir_all("/work/$up")? }
+        std.sys.write_text("/work/$path", text)?
+    }
+}
+
+test "names fit patterns the way that Git reads them" {
+    for (pattern, path, fits) in [
+        ("*.md", "a.md", true), ("*.md", "a.mdx", false), ("*.md", "in/a.md", false), ("**/*.md", "in/deep/a.md", true), ("**/*.md", "a.md", true)
+        ("src/**/a?.ts", "src/a1.ts", true), ("src/**/a?.ts", "src/x/y/a1.ts", true), ("src/**/a?.ts", "lib/a1.ts", false), ("logs/**", "logs/a/b", true), ("logs/**", "logs", false)
+        ("a[0-9].txt", "a7.txt", true), ("a[!0-9].txt", "a7.txt", false), ("a[b", "a[b", true), ("\\*.md", "*.md", true), ("\\*.md", "a.md", false), ("a*b*c", "a-b-b-c", true), ("a*b*c", "a-b-b", false)
+        ("a/**/**/b", "a/b", true), ("*a*a*a*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false)
+    ] { assert path_fits(pattern, path) == fits }
+    assert patterns_of("*.{js,ts}, ./docs/**") == ["*.ts", "*.js", "docs/**"]
+    assert is_wanted(patterns_of("*.JS"), "in/a.js") && !is_wanted(patterns_of("src/*.js"), "in/a.js") && is_wanted([], "x")
+}
+
+test "what .gitignore says counts from its folder on, and the last line that fits wins" {
+    let rules = ignores_in("/w", "# notes\n*.log\n!keep.log\n/top.txt\nout/\ndocs/*.tmp\n\\#odd\n")
+    for (path, folder, gone) in [
+        ("/w/a.log", false, true), ("/w/in/a.log", false, true), ("/w/keep.log", false, false), ("/w/top.txt", false, true), ("/w/in/top.txt", false, false)
+        ("/w/out", true, true), ("/w/out", false, false), ("/w/in/out", true, true), ("/w/docs/a.tmp", false, true), ("/w/in/docs/a.tmp", false, false), ("/w/#odd", false, true), ("/else/a.log", false, false)
+    ] { assert is_ignored(rules, path, folder) == gone }
+}
+
+test "a search takes patterns and files, shows lines around, and says what it left out" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(false) } {
+        let long = ""
+        for _ in 0..60000 { long.push("price is long\n") }
+        for _ in 0..30000 { long.push("price is long\n") }
+        at_search([("src/a.ts", "one\nfn price() {\n  net\n}\nfour\nfive\nfn Prices() {\nend\n"), ("src/b.md", "fn price of eggs"), ("big.ts", long), (".gitignore", "made/\n*.gen.ts\n"), ("made/c.ts", "fn price"), ("src/d.gen.ts", "fn price")])?
+        std.sys.Fs.write("/work/odd.ts", [0, 1, 2, 0, 200])?
+        let found = use_tool("search_files", r#"{"text":"^fn price(s)?\\(","pattern":true,"files":"*.ts","around":1}"#)
+        assert found.contains(r#""matches":2"#) && found.contains(r#"src/a.ts-1- one\nsrc/a.ts:2: fn price() {\nsrc/a.ts-3- net\n--\nsrc/a.ts-6- five\nsrc/a.ts:7: fn Prices() {\nsrc/a.ts-8- end"#)
+        assert found.contains("1 file over 1 MB (big.ts)") && found.contains("2 files or folders that .gitignore names") && found.contains("1 file without readable text")
+        // Lines that two of them share come once.
+        assert use_tool("search_files", r#"{"text":"f","path":"src/a.ts","around":2}"#).contains(r#""text":"a.ts-1- one\na.ts:2: fn price() {\na.ts-3- net\na.ts-4- }\na.ts:5: four\na.ts:6: five\na.ts:7: fn Prices() {\na.ts-8- end""#)
+        // Whoever looks into such a folder wants to see it.
+        std.sys.Fs.make_dir_all("/work/.git")?
+        assert use_tool("search_files", r#"{"text":"price","path":"made"}"#).contains("c.ts:1: fn price")
+        assert use_tool("search_files", r#"{"text":"fn (","pattern":true}"#).contains("no pattern that Bloody can use")
+        assert Tally.asked() == 0
+    }
+}
+
+test "a file comes with the numbers of its lines, from any line on" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(false) } {
+        at_search([("a.txt", "one\r\ntwo\r\n\r\nfour\r\n"), ("empty.txt", "")])?
+        assert use_tool("read_file", r#"{"path":"a.txt"}"#) == r#"{"text":"1\tone\n2\ttwo\n3\t\n4\tfour"}"#
+        assert use_tool("read_file", r#"{"path":"a.txt","line":2,"lines":2}"#) == r#"{"text":"2\ttwo\n3\t","lines_in_all":4}"#
+        assert use_tool("read_file", r#"{"path":"a.txt","line":9}"#) == r#"{"text":"","lines_in_all":4}"# && use_tool("read_file", r#"{"path":"empty.txt"}"#) == r#"{"text":""}"#
+        let long = ""
+        for i in 0..9000 { long.push("line $i\n") }
+        std.sys.write_text("/work/long.txt", long)?
+        let read = use_tool("read_file", r#"{"path":"long.txt"}"#)
+        assert read.contains("\"lines_in_all\":9000") && !read.contains("next_offset") && read.contains("\\n5000\\tline 4999") && !read.contains("line 8999")
+    }
+}
+
+test "several edits happen together or not at all" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        test_home().prepare()?
+        at_search([("a.txt", "one\r\ntwo\r\nthree\r\n")])?
+        assert use_tool("edit_file", r#"{"path":"a.txt","edits":[{"old":"three\n","new":"3\n"},{"old":"one\n","new":"1\n"}]}"#).contains("\"lines_added\":2")
+        assert std.sys.Fs.read_text("/work/a.txt")? == "1\r\ntwo\r\n3\r\n" && Tally.asked() == 1 && Tally.last().diff.added == 2
+        let miss = use_tool("edit_file", r#"{"path":"a.txt","edits":[{"old":"two","new":"2"},{"old":"four","new":"4"}]}"#)
+        assert miss.contains("Edit 2 of 2: the old text is not in") && miss.contains("Nothing was changed") && Tally.asked() == 1
+        assert use_tool("edit_file", r#"{"path":"a.txt","edits":[{"old":"two","new":"2"},{"old":"wo\n3","new":"x"}]}"#).contains("about the same words")
+        assert std.sys.Fs.read_text("/work/a.txt")? == "1\r\ntwo\r\n3\r\n"
+        // One undo brings back all of it.
+        assert undo_changes(test_home(), "s-1", "")?.is_empty() && std.sys.Fs.read_text("/work/a.txt")? == "one\r\ntwo\r\nthree\r\n"
+    }
+}
+
+test "an edit that does not fit shows the closest lines and changes nothing" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        test_home().prepare()?
+        let text = "import a\n\nfn total(items) {\n    let sum = 0\n    return sum\n}\n\nfn price_of_all(item) {\n    return item.price\n}\n"
+        at_search([("a.ts", text.clone())])?
+        let near = use_tool("edit_file", r#"{"path":"a.ts","edits":[{"old":"fn total(item) {\n  let sum = 0","new":"x"}]}"#)
+        assert near.contains(r#"The closest lines are:\n3\tfn total(items) {\n4\t    let sum = 0"#) && !near.contains("price")
+        assert use_tool("edit_file", r#"{"path":"a.ts","edits":[{"old":"fn total(items) {\n  let sum = 0","new":"x"}]}"#).contains("differ only in their spaces")
+        assert use_tool("edit_file", r#"{"path":"a.ts","edits":[{"old":"fn price(item) {","new":"fn price_of_all(item) {"}]}"#).contains("The new text is already there, in line 8.")
+        assert use_tool("edit_file", r#"{"path":"a.ts","edits":[{"old":"5\t    return sum","new":"x"}]}"#).contains("Leave out the line numbers")
+        assert use_tool("edit_file", r#"{"path":"a.ts","edits":[{"old":"return","new":"x"}]}"#).contains("more than once in /work/a.ts: in line 5, 9.")
+        assert use_tool("edit_file", r#"{"path":"a.ts","edits":[{"old":"zebra crossing","new":"x"}]}"#).contains("No lines there are close to it")
+        assert Tally.asked() == 0 && std.sys.Fs.read_text("/work/a.ts")? == text
+    }
+}
+
+test "the closest lines never show a key" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(false) } {
+        let key = "ghp_${"a1B2c3D4e5".replace("5", "5F6g7H8i9J0k1L2m3N4o5P6q7R8")}"
+        at_search([("a.ts", "let name = 1\nlet token = \"$key\"\n")])?
+        let desk = Desk { home: test_home(), workspace: "/work", base: test_home(), session: "s-1", to: "Somewhere" }
+        for (tool, input, there) in [("edit_file", r#"{"path":"a.ts","edits":[{"old":"let token = \"\"","new":"x"}]}"#, "2\\tlet token"), ("read_file", r#"{"path":"a.ts"}"#, "2\\tlet token"), ("search_files", r#"{"text":"name","around":2}"#, "a.ts-2- let token")] {
+            let text = try { provide { NoOthers } { run_tool(desk, genai.ToolCall { id: "c", name: tool.clone(), arguments: input.clone() })? }.encode() } catch { Refused { why } => text_value(why).encode() }
+            assert text.contains(there) && !text.contains(key)
+        }
+    }
+}

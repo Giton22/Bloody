@@ -1,0 +1,164 @@
+namespace bloody
+
+// Several changes to one file at once, and what a bot hears if one of them does not fit.
+
+/// One piece of a file and what comes in its place.
+@derive(std.Json, Eq)
+priv struct Swap { old: str, new: str }
+
+/// Why a change does not fit. The words say something about the file, so they go only to somebody who may read it.
+priv struct Unfit { at: u64, count: u64 = 0 }
+
+/// The swaps with the line ends of the file. Models write \n even for a file from Windows.
+priv fn with_ends(swaps: Vec<Swap>, text: str) -> Vec<Swap> {
+    if !text.contains("\r\n") { return swaps.clone() }
+    [if one.old.contains("\r\n") { one.clone() } else { Swap { old: one.old.replace("\n", "\r\n"), new: one.new.replace("\n", "\r\n") } } for one in swaps]
+}
+
+/// The text with every piece replaced, or nothing at all. All of them are looked for in the text as it is now, so the
+/// order does not matter.
+priv fn swapped(text: str, asked: Vec<Swap>) -> str fails { Refused, Unfit } {
+    let swaps = with_ends(asked, text)
+    let spots: Vec<(u64, u64)> = []
+    for i in 0..swaps.len() {
+        if swaps[i].old.is_empty() { fail Refused { why: "Say which text to replace.${none_done(swaps.len())}" } }
+        let at = text.find(swaps[i].old) catch { NotFound { .. } => fail Unfit { at: i } }
+        let next = text.find_from(swaps[i].old, at + 1) ?? text.len()
+        if next < text.len() { fail Unfit { at: i, count: 2 } }
+        spots.push((at, i))
+    }
+    spots.sort()
+    let out = ""
+    let done: u64 = 0
+    for (at, i) in spots {
+        if at < done { fail Refused { why: "Two of the edits are about the same words. Make one edit of them. Nothing was changed." } }
+        out.push(text[done..at])
+        out.push(swaps[i].new)
+        done = at + swaps[i].old.len()
+    }
+    out.push(text[done..text.len()])
+    out
+}
+
+priv fn none_done(count: u64) -> str { if count > 1 { " Nothing was changed." } else { "" } }
+
+/// The line that a place in a text is in, from 1 on.
+priv fn line_at(text: str, at: u64) -> u64 { [b for b in std.bytes.of_str(text[0..at]) if b == '\n'].len() + 1 }
+
+/// How much two lines have in common, up to 100. Spaces do not count.
+priv fn likeness(a: Vec<str>, b: Vec<str>) -> u64 {
+    if a.is_empty() || b.is_empty() { return if a.is_empty() && b.is_empty() { 100 } else { 0 } }
+    if a == b { return 100 }
+    let left = b.clone()
+    let same: u64 = 0
+    for word in a {
+        for i in 0..left.len() { if left[i] == word { let _ = try left.remove(i); same += 1; break } }
+    }
+    // Two lines with the same words in another order are not the same line.
+    std.num.min(same * 200 / (a.len() + b.len()), 95)
+}
+
+/// The words and signs of a line.
+priv fn bits_of(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in line.chars() {
+        let letter = c >= 128 || c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if letter { std.text.push_char(mut word, c); continue }
+        if !word.is_empty() { out.push(word); word = "" }
+        if c != ' ' && c != '\t' && c != '\r' { let sign = ""; std.text.push_char(mut sign, c); out.push(sign) }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+/// Where the lines that are most like these begin, counted from 0, and how much they are alike.
+priv fn closest_lines(lines: Vec<str>, wanted: Vec<str>) -> Option<(u64, u64)> {
+    // The first lines are enough to find the place.
+    let old = [bits_of(wanted[i]) for i in 0..std.num.min(wanted.len(), 8)]
+    let all = [bits_of(lines[i]) for i in 0..std.num.min(lines.len(), 20000)]
+    let best: Option<(u64, u64)> = .None
+    for i in 0..all.len() {
+        let sum: u64 = 0
+        for j in 0..old.len() { if i + j < all.len() { sum += likeness(old[j], all[i + j]) } }
+        let alike = sum / old.len()
+        if alike >= 40 && (best is .None || (best ?? (0, 0)).1 < alike) { best = .Some((i, alike)) }
+    }
+    best
+}
+
+/// Whether every line begins with a number and a tab, as `read_file` shows them.
+priv fn has_numbers(old: str) -> bool {
+    let lines = old.lines()
+    !lines.is_empty() && !lines.any({ line => {
+        let tab = line.find("\t") ?? 0
+        tab == 0 || std.bytes.of_str(line[0..tab]).any({ c => c < '0' || c > '9' })
+    } })
+}
+
+/// What a bot hears when a piece is not there, or there more than once, so that it need not read the file again. The lines
+/// are only shown: nothing is ever changed because it looks alike.
+priv fn unfit_words(desk: Desk, text: str, path: str, asked: Vec<Swap>, unfit: Unfit) -> str needs { Front } {
+    let swap = with_ends(asked, text)[unfit.at].clone()
+    let which = if asked.len() > 1 { "Edit ${unfit.at + 1} of ${asked.len()}: the" } else { "The" }
+    if unfit.count > 1 {
+        let spots: Vec<str> = []
+        let from: u64 = 0
+        while spots.len() < 10 {
+            let at = text.find_from(swap.old, from) catch { NotFound { .. } => break }
+            spots.push("${line_at(text, at)}")
+            from = at + swap.old.len()
+        }
+        return "$which old text appears more than once in $path: in line ${std.text.join(spots, ", ")}. Include more of the lines around it.${none_done(asked.len())}"
+    }
+    let out = "$which old text is not in $path.${none_done(asked.len())}"
+    if has_numbers(swap.old) { out.push(" Leave out the line numbers that read_file puts in front."); return out }
+    // A short word can stand anywhere, and that would say nothing.
+    let new = swap.new.trim()
+    if new.len() >= 12 || new.contains("\n") {
+        if text.contains(new) { out.push(" The new text is already there, in line ${line_at(text, text.find(new) ?? 0)}.") }
+    }
+    let lines = text.lines()
+    let wanted = swap.old.lines()
+    while wanted.len() > 1 && wanted[0].trim().is_empty() { let _ = try wanted.remove(0) }
+    let .Some(near) = closest_lines(lines, wanted) else { out.push(" No lines there are close to it, so read the file again."); return out }
+    let start = near.0
+    let end = std.num.min(std.num.min(start + std.num.max(wanted.len(), 1), start + 20), lines.len())
+    out.push(if near.1 == 100 { " These lines differ only in their spaces or further down:" } else { " The closest lines are:" })
+    let starts = line_starts(text)
+    let shown = Shown { start: starts[start], end: if end < starts.len() { starts[end] } else { text.len() }, line: start + 1 }
+    for line in numbered(desk, text, name_of(path), shown) { out.push("\n${if line.len() > 400 { "${line[0..line.floor_char_boundary(400)]} [cut]" } else { line.clone() }}") }
+    out
+}
+
+/// Which part of a text to show: where it begins and ends, the number of its first line, and whether that line is only shown in part.
+priv struct Shown { start: u64, end: u64, line: u64 = 1, cut: bool = false }
+
+/// What `read_file` shows: from a line or a place on, and as much as fits.
+priv fn lines_to_show(text: str, input: ReadInput) -> Shown {
+    let starts = line_starts(text)
+    let line = std.num.max(input.line, 1)
+    let start = if input.offset > 0 { text.floor_char_boundary(std.num.min(input.offset, text.len())) } else if line > starts.len() { text.len() } else { starts[line - 1] }
+    if input.offset > 0 { line = line_at(text, start) }
+    let end = if input.lines > 0 && line - 1 + input.lines < starts.len() { starts[line - 1 + input.lines] } else { text.len() }
+    if end - start <= READ_LIMIT { return Shown { start, end, line } }
+    // It ends with a whole line, if one fits.
+    let most = text.floor_char_boundary(start + READ_LIMIT)
+    let last = [at for at in starts if at > start && at <= most]
+    if last.is_empty() { Shown { start, end: most, line, cut: true } } else { Shown { start, end: last[last.len() - 1], line } }
+}
+
+/// These lines, each with its number and a tab, and without keys.
+priv fn numbered(desk: Desk, text: str, from: str, shown: Shown) -> Vec<str> needs { Front } {
+    let leaks = find_keys(text, desk.secrets)
+    let out: Vec<str> = []
+    let at = shown.start
+    let line = shown.line
+    while at < shown.end {
+        let end = std.num.min(text.find_from("\n", at) ?? text.len(), shown.end)
+        out.push("$line\t${sift_known(desk, text, leaks, from, at, if end > at && text.byte(end - 1) == '\r' { end - 1 } else { end }, true)}")
+        at = end + 1
+        line += 1
+    }
+    out
+}

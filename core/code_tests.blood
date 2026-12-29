@@ -291,6 +291,38 @@ test "two jobs with one title get a place each, and only words of a person wait 
     } }
 }
 
+test "a job counts what all its turns use, ends when that is gone, and only the person gives it more" {
+    provide { std.sys.Host } { provide { Board.Memory, Vault.File } {
+        let root = forward(std.test.TempDir.new()?.keep())
+        let home = Home { root: "$root/.bloody" }
+        home.prepare()?
+        let top = provide { NoFront } { small_repo(root)? }
+        let id = add_project(home, top)?
+        let queue = std.sync.Channel.new<Turn>(8)
+        defer std.sync.Channel.release(move queue)
+        append_entries(home, "s-1", [Entry { speaker: .User, at_ms: 5, text: "Go", folder: top.clone() }])?
+        assert put_code(home, CodeJob { id: "j1", project: id, session: "s-1", turn: 5, title: "Fix", text: "Fix it" }, "") == ""
+        let step = CodeStep { home: home.clone() }
+        for _ in 0..2 { step.once(queue) }
+        let job = find_code(home, "j1") ?? CodeJob { id: "", project: "" }
+        change_code(home, "j1") { mut one => one.state = "works"; one.sent_ms = 10 }
+        // The answer was cut off, so it goes on, and what it used counts.
+        append_entries(home, job.child, [Entry { speaker: .User, at_ms: 11, text: "Fix it" }, Entry { speaker: .Note, at_ms: 12, end: .Some(TurnEnd { unfinished: true, ms: 5000, input_tokens: 90, output_tokens: 10, counts: TurnCounts { calls: 70 } }) }])?
+        let _ = Board.finish(job.child, "", false, 0)
+        step.once(queue)
+        job = find_code(home, "j1") ?? job
+        assert job.state == "ready" && job.used_calls == 70 && job.used_ms == 5000 && job.used_tokens == 100 && !job.all_used()
+        change_code(home, "j1") { mut one => one.state = "works"; one.sent_ms = 13 }
+        append_entries(home, job.child, [Entry { speaker: .User, at_ms: 13, text: "Go on" }, Entry { speaker: .Note, at_ms: 14, end: .Some(TurnEnd { state: "stopped", error: "$ALL_USED: 120 of 120 model calls", counts: TurnCounts { calls: 50 } }) }])?
+        step.once(queue)
+        job = find_code(home, "j1") ?? job
+        assert job.state == "failed" && job.used_calls == 120 && job.all_used() && job.trouble.contains("120 of 120") && job.trouble.contains(job.folder) && !job.told
+        // The bot cannot give it more.
+        assert steer_code(home, "j1", "Go on", false).contains("Only the person") && (find_code(home, "j1") ?? job).state == "failed"
+        assert send_code_back(home, "j1", "Go on") == "" && (find_code(home, "j1") ?? job).used_calls == 0 && (find_code(home, "j1") ?? job).state == "ready"
+    } }
+}
+
 /// One look of the worker at the jobs.
 struct CodeStep { home: Home }
 fn CodeStep.once(step: CodeStep, queue: std.sync.Channel<Turn>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, Board, Vault } {
