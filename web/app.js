@@ -6,7 +6,6 @@ import { loadEvents } from "/events.js";
 import { askFolder, menuShut } from "/menus.js";
 import { step as showNext } from "/shown.js";
 import { openCopies } from "/copies.js";
-import { openSkill, tendTrial } from "/trials.js";
 import { later, offers } from "/adding.js";
 import { saveAction } from "/making.js";
 import { lookAround } from "/servers.js";
@@ -558,8 +557,6 @@ function offerBack() {
 /** The open session was deleted on another device. What was being written stays. */
 function gone(bot, id, { text, files, folder } = S.redo && !S.redo.waited ? S.redo : S) {
   if (S.route.id !== id) return;
-  // Another trial of the same skill took its place.
-  if (S.talk?.trial) { go(`/settings/skills/${S.talk.trial}`, true); return; }
   S.redo = undefined;
   Object.assign(S, { text: "", files: [] });
   const there = draftOf(`${bot}/`) ?? nothing;
@@ -589,7 +586,7 @@ async function pulse() {
   S.began = next.began; S.touches = next.touches;
   const first = !since;
   since = Date.now();
-  // The trial of a skill is in no list, so once is enough.
+  // One that is in no list yet is asked for once.
   let stale = next.running.length !== S.running.length || next.running.some((turn) => !info(turn.session) && !strange.has(turn.session) && strange.add(turn.session));
   // A question that came or went changes the list of what waits.
   if (next.running.map((turn) => turn.session + turn.asks).join() !== S.running.map((turn) => turn.session + turn.asks).join()) stale = true;
@@ -614,7 +611,7 @@ async function pulse() {
 async function sync() {
   await loadHome();
   if (S.route.page === "bot") await loadBot();
-  if (S.route.page === "settings") { await loadSettings(true); if (S.route.tab === "skills" && S.route.part) await tendTrial(); }
+  if (S.route.page === "settings") { await loadSettings(true); if (S.route.tab === "skills" && S.route.part) await openSkill(S.route.part); }
   // The first screen has the plans too.
   else if (S.settings && !hasModel()) await loadSettings(true);
   if (S.route.id) await loadTalk(S.talk?.from);
@@ -1229,15 +1226,21 @@ export async function forget(book, note, bot = S.route.bot) {
   await reloadNotes();
   tell("Forgotten", async () => { await act("save-note", { bot, choice: book, text: note.text, day: note.day }); reloadNotes(); });
 }
+/** Reads the skill whose page is open. */
+export async function openSkill(name) {
+  if (S.shelf?.skill !== name) S.shelf = { skill: name };
+  try { const { skill } = await call("/api/do/skill", { text: name }); if (S.shelf.skill === name) S.shelf = { ...skill, read: true }; } catch (problem) { complain(problem.message); }
+  render();
+}
 /** Saves the skill that a bot offered, as it is or as the person changed it. */
 export async function takeOffer(offer, { name, description, body } = offer) {
   try {
     const done = await call("/api/do/take-offer", { bot: S.route.bot, old: offer.name, skill: { ...offer, name, description, body } });
     const { saved } = S.skill ?? {};
     S.skill = undefined;
-    if (saved) { tell("Skill saved"); render(); tendTrial(); return; }
+    if (saved) { tell("Skill saved"); openSkill(done.id); return; }
     const bot = S.route.bot;
-    tell(`Saved the skill ${done.id}${done.now ? ", with a sample to try it again" : ""}`, done.text ? undefined : async () => { await act("delete-skill", { text: done.id }); await act("put-offer", { bot, skill: { ...offer, name: offer.name, description, body } }); loadTalk(S.talk?.from); });
+    tell(`Saved the skill ${done.id}`, done.text ? undefined : async () => { await act("delete-skill", { text: done.id }); await act("put-offer", { bot, skill: { ...offer, name: offer.name, description, body } }); loadTalk(S.talk?.from); });
     loadTalk(S.talk?.from);
   } catch (problem) { if (S.skill) { S.skill.problem = problem.message; render(); } else complain(problem.message); }
 }

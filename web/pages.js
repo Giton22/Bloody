@@ -1,6 +1,6 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ALT, CTRL, ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { yours, shadesOf, skinFor, capOf, mayUse, checkPlans, tendPlan, pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, settleCheaper, disconnect, farTime, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, loadSettings, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, shutToast, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock, thatPlace } from "/app.js";
+import { yours, shadesOf, skinFor, capOf, mayUse, checkPlans, tendPlan, pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, deleteSkill, settleCheaper, disconnect, farTime, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, loadSettings, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, shutToast, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock, thatPlace } from "/app.js";
 import { chatCard } from "/discord.js";
 import { hubCard } from "/hub.js";
 import { eventsPage, lookCard, openRule, ruleLines } from "/events.js";
@@ -8,8 +8,7 @@ import { inbox, inboxRow } from "/inbox.js";
 import { DAYS, HUB, hubNote, TABS, tabs, askFolder, browserOf, chosen, countModels, dayAfter, folderDialog, callsOf, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { goTools, serverCards, sourceCard, toolsLine } from "/servers.js";
 import { copiesPage, moverLine } from "/copies.js";
-import { skillPage } from "/trials.js";
-import { actionCards, actionDialog, shareDialog } from "/making.js";
+import { actionCards, actionDialog, openShare, shareDialog } from "/making.js";
 import { OFF, asleep, isOff, offRow, plugins } from "/plugins.js";
 import { alertRows } from "/alerts.js";
 import { askCard, serverPage } from "/far.js";
@@ -305,8 +304,15 @@ function memory() {
   const user = notes("user", S.settings.user_notes, "Nothing yet. For example: Prefers short answers"), work = notes("work", S.settings.work_notes, "Nothing yet. For example: The app uses PostgreSQL 18");
   return [title("Shared memory", "What every bot knows about you. Each bot also has its own memory, on its page."), label("About you", word("Add", "plus", () => user.open())), user.card, label("About your work", word("Add", "plus", () => work.open())), work.card, moverLine(word, () => goSettings("copies")), h("p.hint", {}, `Plain text in ${S.settings.home}/memory`)];
 }
-const skills = () => S.route.part ? skillPage(title, label, word, !phone()) : [title("Skills", "Ways to do something that worked before. A bot reads one when a task fits, and saves new ones itself."),
-  h("div.card", {}, S.settings.skills.length ? S.settings.skills.map((skill) => button({ class: "setting open", key: skill.name, onclick: () => go(`/settings/skills/${skill.name}`) }, h("span.about", {}, h("b", {}, skill.name), h("span", {}, skill.description), phone() && skill.tried && h("span", { class: "tried-line" }, skill.tried)), !phone() && skill.tried && h("small", {}, skill.tried), icon("right", 15))) : h("p.none", {}, "None yet. Ask a bot to save how it did something")), h("p.hint", {}, `A folder with a SKILL.md in ${S.settings.home}/skills is a skill`), moverLine(word, () => goSettings("copies")), actionCards(label, word)];
+function skillPage() {
+  const v = S.shelf, back = !phone() && h("div.back-line", {}, word("All skills", "left", () => go("/settings/skills")));
+  if (!v?.read) return [back, title(S.route.part)];
+  if (!v.text) return [back, title(v.skill || S.route.part), h("div.card", {}, h("p.none", {}, "This skill is gone"))];
+  const edit = () => { S.skill = { offer: { name: v.skill, session: "", turn: 0 }, saved: true, name: v.skill, description: v.description, body: v.text }; render(); };
+  return [back, title(v.skill, v.description), label("What it says", word("Share a copy", undefined, () => openShare(`skills/${v.skill}`)), word("Delete", undefined, () => deleteSkill(v.skill)), word("Edit", "pen", edit)), h("div.card.told.work", {}, h("div.said", {}, passages(v.body)))];
+}
+const skills = () => S.route.part ? skillPage() : [title("Skills", "Ways to do something that worked before. A bot reads one when a task fits, and saves new ones itself."),
+  h("div.card", {}, S.settings.skills.length ? S.settings.skills.map((skill) => button({ class: "setting open", key: skill.name, onclick: () => go(`/settings/skills/${skill.name}`) }, h("span.about", {}, h("b", {}, skill.name), h("span", {}, skill.description)), icon("right", 15))) : h("p.none", {}, "None yet. Ask a bot to save how it did something")), h("p.hint", {}, `A folder with a SKILL.md in ${S.settings.home}/skills is a skill`), moverLine(word, () => goSettings("copies")), actionCards(label, word)];
 
 /** Puts a look on, with what it sets besides the colours. While Bloody follows the system it is the one for its half of the day. */
 export function wear(one) {

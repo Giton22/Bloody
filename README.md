@@ -46,7 +46,6 @@ Bloody is young, and its window has been run on Windows 11 only. [Get it here](#
 - **Undo.** Every file that a session changed, moved or deleted is listed, with a way back for one or for all. Go back to any earlier message and take the files along, or fork the session there and try it another way. Click a line of a change to say something about it. Deleted bots and sessions wait under Settings, Recently deleted, until you bring them back or delete them for good.
 - **Nothing gets lost.** What you were writing is still there after a restart, with its files. A message that waited for its turn waits on until you send it.
 - **Backups.** Settings, Backups puts a copy of everything into one file, now or every week, without passwords and keys. Look inside a copy and pick what comes back: it adds what is missing, jobs and rules arrive switched off, and one Undo takes it out again. Before an update changes how Bloody keeps its files, it makes a copy by itself.
-- **Does this still work?** Every skill has a page in Settings. Keep a piece of work as its sample, and you can try the skill again whenever you change it or the model. The bot works on copies of the files, what it would send or save elsewhere is only noted, and Bloody compares what came out with the first time.
 - **Move in.** On the same page Bloody shows what Claude Code, Codex or Hermes on this computer know: notes, skills and rules. You pick what comes along, nothing changes over there, and rules wait switched off.
 - **Together.** Write `@Scout` in a message, and Scout helps with it in the same session. You can stop one helper while the others go on, and continue with Scout alone where it left off.
 - **Scheduled jobs.** Give a bot a job for every hour, every day, some weekdays or any other times, in the folder it is for. Its page says what the job did last, and the start page shows what happened while you were away. A job that came due while Bloody was closed runs later that day. If more time has passed, the list asks whether to run or skip it. On Windows, Bloody can stay next to the clock when you close the window, so that jobs go on.
@@ -156,8 +155,6 @@ Everything is in `~/.bloody`, or in the folder that `BLOODY_HOME` names. Bots, n
 | `SOUL.md`, `memory/`, `sessions/`, `jobs.json` | The first bot |
 | `bots/NAME/` | The same for every other bot |
 | `skills/NAME/SKILL.md` | Ways to do something, for all bots |
-| `skills/NAME/trial.json`, `sample/` | The sample of a skill, with copies of the files that it was about |
-| `trials/` | Where samples are tried |
 | `files/`, `papers/` | Files that you sent along, and the text of documents and web pages that were read |
 | `made/` | Excel files that a bot wrote and you took back with Undo |
 | `actions.json` | Your own quick actions |
