@@ -37,7 +37,8 @@ final class Wire {
     private static Main owner;
     private static BloodView view;
     private static SharedPreferences kept;
-    private static boolean dark, shown;
+    private static boolean dark, shown, chat;
+    private static Context app;
     private static String shared = "";
     private static ScheduledFuture<?> look;
 
@@ -47,27 +48,53 @@ final class Wire {
         owner = main;
         view = to;
         dark = isDark;
+        chat = false;
         Clips.open(main);
         kept(main);
     }
 
     /** Also without the page: the service that stays connected starts by itself after the phone did. */
     static synchronized SharedPreferences kept(Context at) {
-        if (kept == null) kept = at.getApplicationContext().getSharedPreferences("server", Context.MODE_PRIVATE);
+        if (kept == null) { app = at.getApplicationContext(); kept = app.getSharedPreferences("server", Context.MODE_PRIVATE); }
         return kept;
     }
-    static String key(Context at) { kept(at); return key(); }
     static synchronized boolean onScreen() { return shown; }
+    /** The chat itself is in front of the person, and not another page of the app. Blood says so. */
+    static synchronized boolean chatShown() { return shown && chat; }
+
+    /** One time of being connected. `sealed` is another one each time, so an answer from before never counts for what came after. */
+    static final class Pass {
+        final String address, sealed, key;
+        Pass(String address, String sealed, String key) { this.address = address; this.sealed = sealed; this.key = key; }
+    }
+    static synchronized Pass pass(Context at) {
+        kept(at);
+        String address = kept.getString("address", ""), sealed = kept.getString("key", ""), key = key();
+        return address.isEmpty() || key.isEmpty() ? null : new Pass(address, sealed, key);
+    }
+    static boolean paired(Context at) { return !kept(at).getString("key", "").isEmpty(); }
+    static synchronized boolean current(Context at, Pass with) { return with.sealed.equals(kept(at).getString("key", "")); }
 
     /** A line that the server keeps open. */
-    static HttpURLConnection watch(Context at, int patience) throws IOException {
-        String key = key(at), address = kept.getString("address", "");
-        if (address.isEmpty() || key.isEmpty()) throw new IOException("not connected");
-        return post(address, "/api/link/watch", key, "{}", patience);
+    static HttpURLConnection watch(Pass with, int patience) throws IOException { return post(with.address, "/api/link/watch", with.key, "{}", patience); }
+
+    /** The server does not know this key any more. If there is another one by now, that one stays. */
+    static void forgotten(Context at, Pass with) {
+        synchronized (Wire.class) {
+            if (!current(at, with)) return;
+            kept.edit().remove("key").commit();
+            tell(PAIRED, "");
+        }
+        Calls.cast(at);
     }
 
-    /** The server does not know the key any more. */
-    static void forgotten(Context at) { kept(at).edit().remove("key").commit(); tell(PAIRED, ""); }
+    /** What is on the screen changed. Nobody listens behind a page that has no button to stop it. */
+    private static synchronized void sight(boolean on) {
+        chat = on;
+        if (view == null) return;
+        if (!on) view.post(Ear::leave);
+        else if (shown) Calls.seen(owner);
+    }
 
     /** What Android allows and what the person switched on. */
     private static JSONObject phone(JSONObject say) throws org.json.JSONException {
@@ -104,7 +131,7 @@ final class Wire {
         look = null;
         if (!now) { Ear.leave(); return; }
         view.post(Wire::hello);
-        Calls.seen(owner);
+        if (chat) Calls.seen(owner);
         Calls.start(owner);
     }
 
@@ -146,6 +173,7 @@ final class Wire {
             if (ask.optString("what").equals("took")) { Clips.took(ask.optString("body")); return; }
             // At once, because Blood says which files it still needs, and a later one is not in that list.
             if (ask.optString("what").equals("keep")) { Clips.keep(new org.json.JSONArray(ask.optString("body"))); return; }
+            if (ask.optString("what").equals("sight")) { sight(ask.optString("body").equals("on")); return; }
             // These need the page, and Android wants them on its thread.
             if (ask.optString("what").equals("calls") || ask.optString("what").equals("ear")) { Main at = owner; if (at != null) at.runOnUiThread(() -> at.press(ask.optString("what"), ask.optString("body"))); return; }
             long wait = ask.optLong("wait_ms");
@@ -188,7 +216,7 @@ final class Wire {
         Main at;
         synchronized (Wire.class) { at = owner; }
         if (at != null) Calls.want(at, false);
-        kept.edit().clear().commit();
+        synchronized (Wire.class) { kept.edit().clear().commit(); }
         phone();
     }
 
@@ -201,7 +229,8 @@ final class Wire {
             List<String> cookies = to.getHeaderFields().get("Set-Cookie");
             if (cookies != null) for (String one : cookies) if (one.startsWith(COOKIE + "=")) found = one.substring(COOKIE.length() + 1).split(";")[0];
             if (found.isEmpty()) { tell(TROUBLE, "This is not a Bloody server"); return; }
-            kept.edit().putString("address", address).putString("key", seal(found)).commit();
+            String sealed = seal(found);
+            synchronized (Wire.class) { kept.edit().putString("address", address).putString("key", sealed).commit(); }
             tell(PAIRED, address);
             Main at;
             synchronized (Wire.class) { at = owner; }
@@ -210,9 +239,9 @@ final class Wire {
     }
 
     private static void order(BloodView from, String path, String body, int good, int bad) throws Exception {
-        String address = kept.getString("address", ""), key = key();
-        if (address.isEmpty() || key.isEmpty()) { answer(from, bad, "This phone is not connected to a server"); return; }
-        HttpURLConnection to = post(address, path, key, body);
+        Pass with = pass(app);
+        if (with == null) { answer(from, bad, "This phone is not connected to a server"); return; }
+        HttpURLConnection to = post(with.address, path, with.key, body);
         int status = to.getResponseCode();
         if (status == 200) {
             String said = new String(read(to.getInputStream()), StandardCharsets.UTF_8);
@@ -221,7 +250,7 @@ final class Wire {
             return;
         }
         // A server that does not know this phone any more is one to connect with again.
-        if (status == 401) { kept.edit().remove("key").commit(); tell(PAIRED, ""); }
+        if (status == 401) forgotten(app, with);
         answer(from, bad, problem(to));
     }
 

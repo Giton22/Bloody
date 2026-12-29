@@ -43,6 +43,8 @@ bloody.example.com {
 }
 ```
 
+The line for notifications in the Android app stays open and says something every two minutes. Caddy and Tailscale pass that on at once. Another proxy must not collect answers first, and has to leave a quiet connection open for at least three minutes.
+
 Keep that name inside your home network or your VPN. If the proxy runs in a container, put both into one Docker network and send it to `bloody:7717`. Then the file needs no `ports` at all.
 
 ## TrueNAS

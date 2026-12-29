@@ -16,6 +16,11 @@ fn Line.says(mut line: Line, ring: bloody.Ring, now_ms: i64) -> str {
     if new { "data: ${std.json.encode(ring)}\n\n" } else { ":\n\n" }
 }
 
+/// A proxy in between must not collect what is said here, because it is only a few bytes in an hour.
+fn line_head() -> http.ResponseHead {
+    try { http.ResponseHead.sse().with_header("Cache-Control", "no-store")?.with_header("X-Accel-Buffering", "no")? } catch { _ => http.ResponseHead.sse() }
+}
+
 /// Everything else is answered at once, as before.
 priv layer Held(home: bloody.Home): http.Exchange needs { http.App, std.sys.Fs, std.sys.Clock, bloody.Board } {
     let lines: std.sync.Mutex<Map<u64, Line>> = std.sync.Mutex.new(Map.new())
@@ -26,8 +31,14 @@ priv layer Held(home: bloody.Home): http.Exchange needs { http.App, std.sys.Fs, 
         let answer = http.App.handle(mut req)
         if meta.route_id != WATCH || answer.status != 200 { return .Reply(move answer) }
         let device = std.text.from_utf8_lossy(answer.body.as_bytes())
-        lines.with { mut all => all.insert(meta.request_id, Line { device: move device }) }
-        .Pull { head: http.ResponseHead.sse(), flight: http.FlightId.new(meta.request_id) }
+        // One for each device. The line from before is dead, or nobody needs it.
+        lines.with { mut all =>
+            let old: Vec<u64> = []
+            all.for_each { id, line => if line.device == device { old.push(id) } }
+            for id in old { let _ = all.remove(id) }
+            all.insert(meta.request_id, Line { device: move device })
+        }
+        .Pull { head: line_head(), flight: http.FlightId.new(meta.request_id) }
     }
 
     /// Asked with every turn of the server, so it has to be cheap.
@@ -36,13 +47,17 @@ priv layer Held(home: bloody.Home): http.Exchange needs { http.App, std.sys.Fs, 
         let ring = bloody.Board.ringing()
         let id = flight.raw()
         let device = ""
+        let there = true
         let words = lines.with { mut all =>
-            let .Some(line) = all.remove(id) else { return "" }
-            if now_ms - line.checked_ms >= CHECK_MS { line.checked_ms = now_ms; device = line.device.clone() }
+            let .Some(line) = all.remove(id) else { there = false; return "" }
             let words = line.says(ring, now_ms)
+            // Nothing new goes to a phone that was taken off the list a moment ago.
+            if words.starts_with("data") || now_ms - line.checked_ms >= CHECK_MS { line.checked_ms = now_ms; device = line.device.clone() }
             all.insert(id, move line)
             words
         }
+        // Another line of the same device took its place.
+        if !there { return .Done }
         // Whoever takes the key from a phone ends its line, too.
         if !device.is_empty() && !bloody.list_devices(home).any({ one => one.id == device }) { lines.with { mut all => { let _ = all.remove(id) } }; return .Done }
         out.push_str(words)

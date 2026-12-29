@@ -44,6 +44,8 @@ final class Ear implements RecognitionListener {
     /** The person allowed the microphone and pressed the button. */
     static void listen(Context at) {
         if (now != null) return;
+        // Android asked the person first, and they may be somewhere else by now.
+        if (!Wire.chatShown()) { Wire.heard(false, "", ""); return; }
         if (!there(at)) { Wire.heard(false, "", "This phone cannot write down speech by itself"); return; }
         try {
             Ear one = new Ear(at);
@@ -115,7 +117,7 @@ final class Ear implements RecognitionListener {
             case SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED: why = "This phone cannot write down your language by itself"; break;
             case SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE:
                 why = "This phone does not have your language for speech yet. Android can fetch it in its settings for languages";
-                if (Build.VERSION.SDK_INT >= 33) { from.triggerModelDownload(how); why = "Android fetches your language for speech. Try it again in a while"; }
+                if (Build.VERSION.SDK_INT >= 33) { from.triggerModelDownload(how); why = "Bloody asked Android to fetch your language for speech. Try it again later"; }
                 break;
             case SpeechRecognizer.ERROR_RECOGNIZER_BUSY: case SpeechRecognizer.ERROR_TOO_MANY_REQUESTS: why = "Something else listens right now"; break;
             default: why = "That did not work. Try it again";

@@ -47,11 +47,10 @@ public final class Calls extends Service {
         @Override public void onAvailable(Network now) {
             synchronized (lock) {
                 if (now.equals(on)) return;
-                // What was open went over the network from before.
-                boolean first = on == null;
                 on = now;
                 stayAwake();
-                if (first) { hurry = true; lock.notifyAll(); } else renew();
+                // What is open went over the network from before, also if that one is gone for a while already.
+                if (open == null) { hurry = true; lock.notifyAll(); } else renew();
             }
         }
         @Override public void onLost(Network gone) { synchronized (lock) { if (gone.equals(on)) on = null; } }
@@ -62,22 +61,30 @@ public final class Calls extends Service {
     static boolean wanted(Context at) { return Wire.kept(at).getBoolean(ON, false); }
 
     static void want(Context at, boolean on) {
-        Wire.kept(at).edit().putBoolean(ON, on).commit();
-        if (on) { start(at); return; }
-        at.stopService(new Intent(at, Calls.class));
-        seen(at);
+        // Together with `tell`, so that nothing rings after this.
+        synchronized (Calls.class) {
+            Wire.kept(at).edit().putBoolean(ON, on).commit();
+            if (on) { start(at); return; }
+            at.stopService(new Intent(at, Calls.class));
+            seen(at);
+        }
     }
 
     /** Android refuses some of these while the app is closed. Then it goes on the next time that the person opens it. */
     static void start(Context at) {
-        if (!wanted(at) || Wire.key(at).isEmpty()) return;
+        if (!wanted(at) || !Wire.paired(at)) return;
         try { at.startForegroundService(new Intent(at, Calls.class)); } catch (RuntimeException e) { /* Not now. */ }
     }
 
     /** The person looks at the chat. */
     static void seen(Context at) { at.getSystemService(NotificationManager.class).cancel(RING); }
 
-    static boolean allowed(Context at) { return at.getSystemService(NotificationManager.class).areNotificationsEnabled(); }
+    /** Android can hide all of the app, or only what rings. */
+    static boolean allowed(Context at) {
+        NotificationManager to = at.getSystemService(NotificationManager.class);
+        NotificationChannel rings = to.getNotificationChannel(RINGS);
+        return to.areNotificationsEnabled() && (rings == null || rings.getImportance() != NotificationManager.IMPORTANCE_NONE);
+    }
     static boolean held(Context at) { return !at.getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(at.getPackageName()); }
 
     /** The alarm: a phone that slept does not notice by itself that a line is dead. */
@@ -115,7 +122,7 @@ public final class Calls extends Service {
             Notification stand = standing("Connects to your server");
             if (Build.VERSION.SDK_INT >= 34) startForeground(STANDING, stand, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE); else startForeground(STANDING, stand);
         } catch (RuntimeException e) { stopSelf(); return START_NOT_STICKY; }
-        if (!wanted(this) || Wire.key(this).isEmpty()) { stopSelf(); return START_NOT_STICKY; }
+        if (!wanted(this) || !Wire.paired(this)) { stopSelf(); return START_NOT_STICKY; }
         synchronized (Calls.class) {
             if (running == this) { show(stands); return START_STICKY; }
             running = this;
@@ -142,6 +149,8 @@ public final class Calls extends Service {
     private void stay() {
         long rest = SHORT;
         for (;;) {
+            // Without a server there is nothing to try again.
+            if (!Wire.paired(this)) { stopSelf(); return; }
             long began = SystemClock.elapsedRealtime();
             String why;
             try { why = listen(); } catch (Exception e) { why = "No connection to your server"; }
@@ -160,48 +169,60 @@ public final class Calls extends Service {
 
     /** One line, from its beginning to its end. Returns why it ended. */
     private String listen() throws Exception {
-        HttpURLConnection to = Wire.watch(this, QUIET);
+        Wire.Pass with = Wire.pass(this);
+        if (with == null) throw new java.io.IOException("not connected");
+        HttpURLConnection to = Wire.watch(with, QUIET);
         synchronized (lock) { if (over) { to.disconnect(); return ""; } open = to; heard = SystemClock.elapsedRealtime(); }
         try {
             int status = to.getResponseCode();
-            if (status == 401) { cast(); return "This phone is not connected any more"; }
+            if (status == 401) { Wire.forgotten(this, with); return "No connection to your server"; }
             if (status == 404) return "Your server needs a newer Bloody for this";
             if (status != 200) return "No connection to your server";
             show("Connected to your server");
             BufferedReader from = new BufferedReader(new InputStreamReader(to.getInputStream(), StandardCharsets.UTF_8), 4096);
             for (String line; (line = from.readLine()) != null;) {
                 synchronized (lock) { heard = SystemClock.elapsedRealtime(); if (over) return ""; }
-                if (line.startsWith("data: ")) { stayAwake(); tell(new JSONObject(line.substring(6))); }
+                if (line.startsWith("data: ")) { stayAwake(); tell(new JSONObject(line.substring(6)), with); }
             }
             return "No connection to your server";
         } finally { to.disconnect(); }
     }
 
-    private void tell(JSONObject one) {
+    /** A mark counts as told only if the person saw the chat or Android showed the notification. */
+    private void tell(JSONObject one, Wire.Pass with) {
         String mark = one.optString("mark"), text = one.optString("text");
-        SharedPreferences kept = Wire.kept(this);
-        if (mark.isEmpty()) { seen(this); return; }
-        if (mark.equals(kept.getString(TOLD, ""))) return;
-        kept.edit().putString(TOLD, mark).commit();
-        if (!Wire.onScreen() && !text.isEmpty()) ring(text.length() > 120 ? text.substring(0, 120) : text);
+        synchronized (Calls.class) {
+            synchronized (lock) { if (over) return; }
+            if (!wanted(this) || !Wire.current(this, with)) return;
+            SharedPreferences kept = Wire.kept(this);
+            if (mark.isEmpty()) { kept.edit().remove(TOLD).commit(); seen(this); return; }
+            if (mark.equals(kept.getString(TOLD, ""))) return;
+            if (!Wire.chatShown()) {
+                if (text.isEmpty() || !allowed(this)) return;
+                ring(this, text.length() > 120 ? text.substring(0, 120) : text);
+            }
+            kept.edit().putString(TOLD, mark).commit();
+        }
     }
 
-    /** The server does not know this phone any more. Whoever counts on being told has to hear of that. */
-    private void cast() {
-        Wire.forgotten(this);
-        ring("This phone is not connected to your server any more");
-        stopSelf();
+    /** The server does not know this phone any more. Whoever counts on being told has to hear of that, unless the app says it. */
+    static void cast(Context at) {
+        synchronized (Calls.class) {
+            if (!wanted(at)) return;
+            at.stopService(new Intent(at, Calls.class));
+            if (Wire.onScreen()) seen(at); else ring(at, "This phone is not connected to your server any more");
+        }
     }
 
-    private void ring(String text) {
-        Notification.Builder quiet = new Notification.Builder(this, RINGS).setSmallIcon(R.drawable.note).setContentTitle("Bloody");
-        Notification one = new Notification.Builder(this, RINGS).setSmallIcon(R.drawable.note).setContentTitle(text).setContentIntent(page()).setAutoCancel(true)
+    private static void ring(Context at, String text) {
+        Notification.Builder quiet = new Notification.Builder(at, RINGS).setSmallIcon(R.drawable.note).setContentTitle("Bloody");
+        Notification one = new Notification.Builder(at, RINGS).setSmallIcon(R.drawable.note).setContentTitle(text).setContentIntent(page(at)).setAutoCancel(true)
             .setCategory(Notification.CATEGORY_MESSAGE).setVisibility(Notification.VISIBILITY_PRIVATE).setPublicVersion(quiet.build()).build();
-        getSystemService(NotificationManager.class).notify(RING, one);
+        at.getSystemService(NotificationManager.class).notify(RING, one);
     }
 
     private Notification standing(String text) {
-        return new Notification.Builder(this, LINE).setSmallIcon(R.drawable.note).setContentTitle(text).setContentIntent(page()).setOngoing(true).setShowWhen(false)
+        return new Notification.Builder(this, LINE).setSmallIcon(R.drawable.note).setContentTitle(text).setContentIntent(page(this)).setOngoing(true).setShowWhen(false)
             .setCategory(Notification.CATEGORY_SERVICE).setVisibility(Notification.VISIBILITY_SECRET).build();
     }
 
@@ -213,9 +234,9 @@ public final class Calls extends Service {
         }
     }
 
-    private PendingIntent page() {
-        Intent to = new Intent(this, Main.class).setAction(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        return PendingIntent.getActivity(this, 0, to, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    private static PendingIntent page(Context at) {
+        Intent to = new Intent(at, Main.class).setAction(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        return PendingIntent.getActivity(at, 0, to, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
     }
 
     private PendingIntent alarm() { return PendingIntent.getBroadcast(this, 0, new Intent(this, Woke.class).setAction(Woke.CHECK), PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT); }

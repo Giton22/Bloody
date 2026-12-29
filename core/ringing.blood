@@ -31,18 +31,24 @@ priv fn rung_waits(home: Home, item: News) -> bool needs { std.sys.Fs, Board } {
     !live.busy && end.any({ one => one.session == item.session })
 }
 
-/// The numbers of the news begin again with every start, so the name of an end comes from what is kept of it. A phone that
-/// told of it already knows it again then.
-priv fn end_mark(one: Ended) -> str { "end-${one.session}-${one.at_ms}" }
+/// The numbers of the news begin again with every start, so a mark comes from what is kept. A phone that told of it already
+/// knows it again then. A question has the same one while its turn goes on, after that and after a new start.
+priv fn ask_mark_of(home: Home, bot: str, session: str) -> str needs { std.sys.Fs, Board } {
+    let live = Board.view(session).asks
+    let asked: Option<Question> = if live.is_empty() { if late_ask(load_entries(home.of(bot), session) ?? []) is .Some((_, q)) { .Some(q.clone()) } else { .None } } else { .Some(live[live.len() - 1].question.clone()) }
+    let .Some(q) = asked else { return "" }
+    "asks-${hash_key("${q.step}\n${q.title}")[0..16]}"
+}
+priv fn end_mark(home: Home, one: Ended) -> str needs { std.sys.Fs, Board } { if one.asks { ask_mark_of(home, one.bot, one.session) } else { "end-${one.at_ms}" } }
 
 /// What a server that starts still has to tell. Otherwise it would say that nothing waits, and the phones would take their
 /// notice away. What a bot did by itself is left out, since nobody kept whether it was allowed to ring.
-fn bell_after_start(home: Home, now_ms: i64) -> Bell needs { std.sys.Fs } {
+fn bell_after_start(home: Home, now_ms: i64) -> Bell needs { std.sys.Fs, Board } {
     let chat = load_chat(home)
     for one in list_ended(home) {
         if one.bot != chat.bot || !chat.sessions.contains(one.session) || one.by_itself || now_ms - one.at_ms > OLD_RING_MS { continue }
         let kind = if one.asks { "asks" } else if one.kind == "failed" || one.kind == "cut" { "failed" } else { "done" }
-        return Bell { last: .Some(Rung { news: News { id: 0, bot: one.bot.clone(), session: one.session.clone(), kind: kind.clone(), text: "", rings: "later" }, since_ms: 0, mark: end_mark(one) }) }
+        return Bell { last: .Some(Rung { news: News { id: 0, bot: one.bot.clone(), session: one.session.clone(), kind: kind.clone(), text: "", rings: "later" }, since_ms: 0, mark: end_mark(home, one) }) }
     }
     Bell {}
 }
@@ -54,13 +60,25 @@ fn Bell.step(mut bell: Bell, home: Home, news: Vec<News>, now_ms: i64, hushed: b
     for item in news {
         bell.seen = std.num.max(bell.seen, item.id)
         if item.rings == "no" || item.bot != chat.bot || !chat.sessions.contains(item.session) { continue }
-        let mark = "$now_ms-${item.id}"
-        if item.kind != "asks" { for one in list_ended(home) { if one.session == item.session { mark = end_mark(one) } } }
-        bell.last = .Some(Rung { news: item.clone(), since_ms: now_ms, mark: move mark })
+        let next = item.clone()
+        let mark = if item.kind == "asks" { ask_mark_of(home, item.bot, item.session) } else { "" }
+        // A turn can end while its question is still open. Then the question is what waits, and not the answer.
+        if item.kind != "asks" { for one in list_ended(home) { if one.session == item.session { mark = end_mark(home, one); if one.asks { next.kind = "asks" } } } }
+        if mark.is_empty() { mark = "$now_ms-${item.id}" }
+        // What rings already goes on, and does not begin again.
+        if bell.last is .Some(had) { if had.mark == mark { continue } }
+        bell.last = .Some(Rung { news: move next, since_ms: now_ms, mark: move mark })
     }
     let .Some(one) = bell.last else { return Ring {} }
     let (item, since_ms, mark) = (one.news.clone(), one.since_ms, one.mark.clone())
-    if item.bot != chat.bot || !rung_waits(home, item) { bell.last = .None; return Ring {} }
+    if item.bot != chat.bot { bell.last = .None; return Ring {} }
+    if !rung_waits(home, item) {
+        // A long chat may have gone on in a new session, and what nobody saw went along.
+        let heir = [end.session.clone() for end in list_ended(home) if end.session != item.session && chat.sessions.contains(end.session) && end_mark(home, end) == mark]
+        if heir.is_empty() { bell.last = .None; return Ring {} }
+        item.session = heir[0].clone()
+        bell.last = .Some(Rung { news: item.clone(), since_ms, mark: mark.clone() })
+    }
     if now_ms - since_ms < (if item.kind == "asks" { ASKS_PATIENCE_MS } else { TELLS_PATIENCE_MS }) || (hushed && item.rings != "now") { return Ring {} }
     Ring { mark, text: ring_words(item.kind, (load_bot(home.of(item.bot)) ?? Bot {}).name) }
 }

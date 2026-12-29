@@ -18,7 +18,7 @@ test "a phone hears of the chat once nobody else looked, and it says no word of 
         keep_ended(home, ended)
         assert bell.step(home, [said.clone()], 1000, false) == Ring {} && bell.step(home, [], 1000 + TELLS_PATIENCE_MS - 1, false) == Ring {}
         let ring = bell.step(home, [], 1000 + TELLS_PATIENCE_MS, false)
-        assert ring == Ring { mark: "end-chat-1-5", text: "Bloody has answered" } && bell.step(home, [], 90000, false) == ring
+        assert ring == Ring { mark: "end-5", text: "Bloody has answered" } && bell.step(home, [], 90000, false) == ring
         // A server that starts again says the same, so the phone neither rings again nor takes its notice away.
         let again = bell_after_start(home, 90000)
         assert again.step(home, [], 90000, false) == ring && bell_after_start(home, OLD_RING_MS + 6).last is .None
@@ -27,17 +27,55 @@ test "a phone hears of the chat once nobody else looked, and it says no word of 
         // In the quiet hours it waits, unless the person is awake and asked for it.
         keep_ended(home, ended)
         let late = News { id: 2, rings: "later", ..said.clone() }
-        assert bell.step(home, [late.clone()], 0, true) == Ring {} && bell.step(home, [], 60000, true) == Ring {} && bell.step(home, [], 60000, false).mark == "end-chat-1-5"
-        assert bell.step(home, [News { id: 3, ..said.clone() }], 0, true) == Ring {} && bell.step(home, [], 60000, true).mark == "end-chat-1-5"
+        assert bell.step(home, [late.clone()], 0, true) == Ring {} && bell.step(home, [], 60000, true) == Ring {} && bell.step(home, [], 60000, false).mark == "end-5"
+        keep_ended(home, Ended { at_ms: 6, ..ended.clone() })
+        assert bell.step(home, [News { id: 3, ..said.clone() }], 0, true) == Ring {} && bell.step(home, [], 60000, true).mark == "end-6"
         // A question rings as long as it is open, and the next message of the person ends the rest.
         assert Board.begin(FIRST_BOT, "chat-1", 0) && bell.step(home, [], 60000, false) == Ring {}
         let id = Board.ask("chat-1", Question { tool: "run_command", title: "Run git push?" })
         let asks = News { id: 4, kind: "asks", ..said.clone() }
         assert bell.step(home, [asks.clone()], 0, false) == Ring {} && bell.step(home, [], TELLS_PATIENCE_MS, false) == Ring {}
-        assert bell.step(home, [], ASKS_PATIENCE_MS, false) == Ring { mark: "0-4", text: "Bloody asks you something" }
+        assert bell.step(home, [], ASKS_PATIENCE_MS, false) == Ring { mark: ask_mark_of(home, FIRST_BOT, "chat-1"), text: "Bloody asks you something" }
         assert Board.answer("chat-1", id, Verdict { allow: true })
         assert bell.step(home, [], ASKS_PATIENCE_MS, false) == Ring {}
         assert ring_words("failed", "Patch\nx") == "Patch x could not finish"
+    }
+}
+
+test "a question rings once, also when its turn is over or the server starts again, and an end moves on with the chat" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        choose_assistant(home, FIRST_BOT)?
+        save_json(chat_path(home), Chat { bot: FIRST_BOT, sessions: ["chat-1", "chat-2"] })?
+        append_entries(home, "chat-2", [Entry { speaker: .Note, title: CHAT_NAME.clone() }])?
+        let q = Question { tool: ASK_PERSON.clone(), kind: "ask", title: "Which day?", later: true, step: "c1" }
+        append_entries(home, "chat-1", [Entry { speaker: .User, at_ms: 5, text: "Book it" }])?
+        let bell = Bell {}
+        assert Board.begin(FIRST_BOT, "chat-1", 0)
+        let _ = Board.ask("chat-1", q)
+        let asks = News { id: 1, bot: FIRST_BOT, session: "chat-1", kind: "asks", text: "Which day?", rings: "now" }
+        assert bell.step(home, [asks.clone()], 0, false) == Ring {}
+        let ring = bell.step(home, [], ASKS_PATIENCE_MS, false)
+        assert ring.mark.starts_with("asks-") && !ring.mark.contains("day") && ring.text == "Bloody asks you something"
+        // The turn ends, and the question stays open.
+        append_entries(home, "chat-1", [Entry { speaker: .Agent, at_ms: 6, text: "I take Friday.", end: .Some(TurnEnd { state: "done", ask: .Some(q.clone()) }) }])?
+        keep_ended(home, Ended { bot: FIRST_BOT, session: "chat-1", at_ms: 6, kind: "asks", asks: true })
+        let _ = Board.finish("chat-1", "", true, 0)
+        assert bell.step(home, [News { id: 2, kind: "done", ..asks.clone() }], ASKS_PATIENCE_MS + 1, false) == ring
+        let again = bell_after_start(home, 90000)
+        assert again.step(home, [], 90000, false) == ring
+        // Without the ring before it, the end of such a turn is still a question.
+        let late = Bell {}
+        assert late.step(home, [News { id: 2, kind: "done", ..asks.clone() }], 0, false) == Ring {} && late.step(home, [], ASKS_PATIENCE_MS, false) == ring
+        // An answer that nobody saw goes along into the next part of the chat, and looking there is enough.
+        keep_ended(home, Ended { bot: FIRST_BOT, session: "chat-1", at_ms: 9, kind: "done" })
+        assert bell.step(home, [News { id: 3, kind: "done", ..asks.clone() }], 0, false) == Ring {}
+        let told = bell.step(home, [], TELLS_PATIENCE_MS, false)
+        assert told.mark == "end-9"
+        move_ended(home, "chat-1", "chat-2")
+        assert list_ended(home).len() == 1 && bell.step(home, [], TELLS_PATIENCE_MS, false) == told
+        assert look_at_end(home, "chat-2") && bell.step(home, [], TELLS_PATIENCE_MS, false) == Ring {} && bell.last is .None
     }
 }
 
