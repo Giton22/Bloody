@@ -56,6 +56,7 @@ export function copiesPage(title, label, row, word) {
   return [title("Backups", "A copy of everything in one file, to keep somewhere safe or to take to another computer."),
     h("div.card", {},
       row("Save a copy", "Bots, memory, skills, jobs, settings and sessions. Never passwords or keys", act(p.busy.startsWith("save") ? "Saving" : "Save one now", "save", "", true)),
+      state.left && h("p.hint.left-out", {}, state.left),
       row("Every week", state.late ? "The last one is more than a week old. Is the folder still there?" : state.weekly ? "Bloody keeps the last four" : "Off, so you save them yourself", toggle("A copy every week", state.weekly, () => tendCopies("weekly", state.weekly ? "off" : "on"))),
       row("Folder", h("span.path", { title: state.folder }, state.folder, state.cloud && h("em", {}, ` · also goes to ${state.cloud}`)), small("Change", () => askFolder(state.folder, (folder) => tendCopies("folder", folder), "Keep the copies in this folder")), "whole")),
     label("Your backups"),

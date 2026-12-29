@@ -6,6 +6,8 @@ pub struct ModelInfo {
     pub name: str,
     /// How much the model can read at once, such as "1M", or "".
     pub context: str = "",
+    /// The same in tokens, or 0 if the provider does not say.
+    pub reads: u64 = 0,
     /// What a million tokens cost, in millionths of a dollar, or 0 if the provider does not say.
     pub price_in: u64 = 0,
     pub price_out: u64 = 0,
@@ -61,6 +63,13 @@ priv fn short_count(tokens: u64) -> str {
     if tokens == 0 { "" } else if tokens >= 1000000 { "${tokens / 1000000}M" } else { "${tokens / 1000}K" }
 }
 
+/// How many tokens a model reads at once. `paths` are the places where a list may say so, with commas between them.
+priv fn reads_in(row: std.json.Value, paths: str) -> u64 {
+    if paths.is_empty() { return 0 }
+    for path in paths.split(",") { let tokens = deep(row, path).as_u64() ?? 0; if tokens > 0 { return tokens } }
+    0
+}
+
 /// Whether a list of what a model takes is there and has no pictures in it.
 priv fn takes_no_pictures(value: std.json.Value, key: str) -> bool { !rows_of(value, key).is_empty() && !takes_pictures(value, key) }
 priv fn takes_pictures(value: std.json.Value, key: str) -> bool { rows_of(value, key).any({ one => (one.as_str() ?? "").starts_with("image") }) }
@@ -73,10 +82,10 @@ priv fn go_models(root: std.json.Value) -> Vec<ModelInfo> {
     for row in rows_of(root, "data") {
         let plan = row.get("go") ?? .Null
         if text_of(row, "type") != "chat" || (plan.get("monthly_usage") ?? .Null).is_null() { continue }
-        let limit = row.get("limit") ?? .Null
+        let reads = reads_in(row, "limit.context")
         let id = text_of(row, "id")
         let name = text_of(row, "name")
-        let info = ModelInfo { blind: takes_no_pictures(row.get("modalities") ?? .Null, "input"), sees: takes_pictures(row.get("modalities") ?? .Null, "input"), name: if name.is_empty() { id.clone() } else { move name }, id, context: short_count((limit.get("context") ?? .Null).as_u64() ?? 0) }
+        let info = ModelInfo { blind: takes_no_pictures(row.get("modalities") ?? .Null, "input"), sees: takes_pictures(row.get("modalities") ?? .Null, "input"), name: if name.is_empty() { id.clone() } else { move name }, id, context: short_count(reads), reads }
         if (plan.get("featured") ?? .Null).as_bool() ?? false { first.push(move info) } else { rest.push(move info) }
     }
     for info in rest { first.push(info.clone()) }
@@ -95,10 +104,11 @@ priv fn list_models(how: ModelList, root: std.json.Value) -> Vec<ModelInfo> {
         let name = text_of(row, how.name)
         let takes = if how.takes.is_empty() { std.json.Value.Null } else { deep(row, how.takes) }
         let kinds = [(takes.at(i) ?? .Null).as_str() ?? "" for i in 0..takes.len()]
+        let reads = reads_in(row, how.context)
         let sees = how.sees || kinds.any({ kind => kind.starts_with("image") })
         found.push(ModelInfo {
             blind: !kinds.is_empty() && !sees, sees, name: if name.is_empty() { id.clone() } else { move name }, id
-            context: if how.context.is_empty() { "" } else { short_count(deep(row, how.context).as_u64() ?? 0) }, price_in: price_of(row, how.price_in), price_out: price_of(row, how.price_out)
+            context: short_count(reads), reads, price_in: price_of(row, how.price_in), price_out: price_of(row, how.price_out)
         })
     }
     if !how.in_order { found.sort_by { a, b => a.id.cmp(b.id) } }
@@ -270,3 +280,13 @@ pub fn look_up(looks: std.sync.Channel<Look>, home: Home)
 /// Whether the list of a provider says that this model takes no pictures.
 pub fn is_blind(catalogs: Vec<Catalog>, choice: Choice, model: str) -> bool { catalogs.any({ all => all.choice == choice && all.models.any({ one => one.id == model && one.blind }) }) }
 pub fn does_see(catalogs: Vec<Catalog>, choice: Choice, model: str) -> bool { catalogs.any({ all => all.choice == choice && all.models.any({ one => one.id == model && one.sees }) }) }
+
+/// How many tokens a model reads at once: 0 if its list does not say it, and `.None` if there is no list yet.
+pub fn reads_at_once(catalogs: Vec<Catalog>, choice: Choice, model: str) -> Option<u64> {
+    for all in catalogs {
+        if all.choice != choice || all.models.is_empty() { continue }
+        for one in all.models { if one.id == model { return .Some(one.reads) } }
+        return .Some(0)
+    }
+    .None
+}

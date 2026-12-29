@@ -8,7 +8,7 @@ import { toolItems, whoseItems } from "/servers.js";
 import { approvalsName, approvalsNote, name, request } from "/talk.js";
 
 /** The pages of the settings, and the heading that each one stands under, like `tabs` and `tab_group` in the window. */
-export const TABS = [["models", "cpu", "Models", "Bots"], ["permissions", "shield", "Permissions", "Bots"], ["memory", "note", "Shared memory", "Bots"], ["skills", "skill", "Skills", "Bots"], ["connections", "link", "Connections", "Tools"], ["plugins", "plug", "Plugins", "Tools"], ["general", "gear", "General", "App"], ["look", "sun", "Look", "App"], ["web", "globe", "Web access", "Devices"], ["server", "home", "Home server", "Devices"], ["copies", "copy", "Backups", "Data"], ["deleted", "bin", "Recently deleted", "Data"]];
+export const TABS = [["models", "cpu", "Models", "Bots"], ["permissions", "shield", "Permissions", "Bots"], ["memory", "note", "Shared memory", "Bots"], ["skills", "skill", "Skills", "Bots"], ["connections", "link", "Connections", "Bots"], ["general", "gear", "General", "App"], ["look", "sun", "Look", "App"], ["web", "globe", "Web access", "Devices"], ["server", "home", "Home server", "Devices"], ["copies", "copy", "Backups", "Data"], ["deleted", "bin", "Recently deleted", "Data"]];
 /** A home server has no other home server. */
 export const tabs = () => TABS.filter(([id]) => id !== "server" || !S.home?.server);
 /** What a bot may do on GitHub, like `hub_choices` in the core. */
@@ -160,6 +160,8 @@ const capItems = () => [...S.bot.caps.map((n) => ({ title: `Up to ${n} times a d
 const callItems = () => S.home.calls.map((one) => ({ title: one.title, note: one.note, on: one.name === (openBot().calls || "brief"), act: () => saveBot(openBot().id, { calls: one.name }) }));
 
 const setFolder = (whose, path) => { if (agentOf() && path && whose !== "job") { if (whose === "bot") act("agent-folder", { bot: S.route.bot, text: path }).then((done) => done && saveBot(openBot().id, { folder: path })); else setAgentFolder(path); } else if (whose === "job") { S.edit.job.folder = path; render(); } else if (whose === "bot") saveBot(openBot().id, { folder: path }); else { S.folder = path; render(); } };
+/** Asks where the next session works. */
+export const pickHere = () => askFolder(S.folder, (path) => setFolder("", path));
 function folderItems({ whose }) {
   const now = (whose === "job" ? S.edit?.job?.folder ?? "" : whose === "bot" ? openBot().folder : S.folder).replaceAll("\\", "/"), list = [];
   if (whose === "job") list.push({ title: "Its usual folder", note: `Now: ${openBot().folder || "the last one that you used"}`, on: !now, act: () => setFolder(whose, "") });
@@ -298,7 +300,7 @@ function paletteItems() {
     { icon: "gear", title: `Manage ${bot.name}`, act: () => goPage(bot.id) },
     !agentOf() && mode !== "auto" && { icon: "shield", title: `Never ask in ${bot.name}’s sessions`, act: () => setMode("bot", "auto") }, !agentOf() && mode !== "ask" && { icon: "shield", title: `Ask first in ${bot.name}’s sessions`, act: () => setMode("bot", "ask") },
     { icon: "sun", title: dark ? "Use the light look" : "Use the dark look", act: () => setting("theme", dark ? "light" : "dark") },
-    { icon: "link", title: "What your bots can reach", act: () => goSettings("connections") },
+    { icon: "link", title: "What your bots can use", act: () => goSettings("connections") },
     ...tabs().map(([tab, sign, title]) => ({ icon: sign, title: `Settings, ${title.toLowerCase()}`, act: () => goSettings(tab) })),
   ];
   const does = todo.filter(Boolean).map((item) => ({ found: item.title, group: "Do", ...item }));

@@ -12,19 +12,81 @@ priv fn long_talk(size: u64) -> Vec<Entry> {
     entries
 }
 
-test "a session is folded only once it is too long, and half of the room stays free" {
+test "a session is folded only once it is too long, and the last answer stays whole" {
     let talk = long_talk(100)
     assert next_fold(talk, 1000) is .None
     let .Some(fold) = next_fold(talk, 300) else { assert false; return }
-    // The last message fits in half of the room, and the two before it go.
-    assert fold.turns == 2 && fold.messages == 4 && fold.covers == 0 && fold.text.is_empty()
-    // The message that is asked now stays, however long it is.
+    // The message that is asked now stays, and so does the one before it with its answer, also over half of the room.
+    assert fold.turns == 1 && fold.messages == 2 && fold.covers == 0 && fold.text.is_empty()
+    // What is asked now stays, however long it is. What was before has to fit.
     let .Some(tight) = next_fold(talk, 20) else { assert false; return }
     assert tight.turns == 2
     // There is nothing before the first message.
     assert next_fold([talk[0].clone()], 20) is .None
     let request = fold_request(talk, fold)
-    assert request.contains("Person: ask 1") && request.contains("Bot: answer 2") && !request.contains("ask 3")
+    assert request.contains("Person: ask 1") && request.contains("Bot: answer 1") && !request.contains("ask 2") && request.contains("400 words")
+    assert fold_request(long_talk(50000), Fold { turns: 3, messages: 6 }, 2000).len() < 4000
+}
+
+/// A message whose answer needed a tool that gave `size` letters.
+priv fn heavy_turn(n: u64, size: u64) -> Vec<Entry> {
+    [
+        Entry { speaker: .User, at_ms: n.to_i64(), text: "ask $n" }
+        Entry { speaker: .Agent, at_ms: n.to_i64(), calls: [SavedCall { id: "c$n", name: "read_file", arguments: "{}" }] }
+        Entry { speaker: .User, at_ms: n.to_i64(), results: [SavedResult { id: "c$n", name: "read_file", json: "\"start $n ${std.text.join(["é" for _ in 0..size / 2], "")}\"" }] }
+        Entry { speaker: .Agent, at_ms: n.to_i64(), text: "answer $n" }
+        Entry { speaker: .Note, at_ms: n.to_i64(), end: .Some(TurnEnd {}) }
+    ]
+}
+
+test "a long last turn loses the ends of what its tools gave, and none of its words" {
+    let talk = heavy_turn(1, 100)
+    for entry in heavy_turn(2, 50000) { talk.push(entry.clone()) }
+    talk.push(Entry { speaker: .User, at_ms: 3, text: "ask 3" })
+    let .Some(fold) = next_fold(talk, 10000) else { assert false; return }
+    assert fold.turns == 1
+    talk.push(Entry { speaker: .Note, fold: .Some(Fold { covers: 1, text: "It began.", ..fold }) })
+    assert next_fold(talk, 10000) is .None
+    let given = shortened(unfolded(talk, 10000), 10000)
+    let size: u64 = 0
+    for entry in given { size += entry.size() }
+    assert size < 10000 && given[0].text.contains("ask 2") && given[3].text == "answer 2" && given[5].text == "ask 3"
+    let left = std.json.Value.parse(given[2].results[0].json)?
+    assert text_of(left, "beginning").contains("start 2") && text_of(left, "note").contains("Use the tool again")
+    // As much stays as fits, and what fits whole stays as it is.
+    assert shortened(unfolded(talk, 40000), 40000)[2].results[0].json.len() > 19000
+    let small = heavy_turn(1, 100)
+    assert shortened(small, 1000) == small
+    // What is asked now is never cut.
+    assert shortened(heavy_turn(1, 50000), 10000)[2].results[0].json.len() > 50000
+    // Without a fold it is the same.
+    let two = heavy_turn(1, 50000)
+    two.push(Entry { speaker: .User, at_ms: 2, text: "ask 2" })
+    assert next_fold(two, 10000) is .None && unfolded(two, 10000).len() == two.len()
+}
+
+test "the model gets a session from a message on, never from inside of one" {
+    let talk = long_talk(100)
+    assert unfolded(talk, 1000).len() == 9
+    let kept = unfolded(talk, 250)
+    assert kept.len() == 6 && kept[0].text.starts_with("ask 2")
+    // A message that is too long by itself is still sent.
+    assert unfolded([talk[0].clone()], 3).len() == 1 && unfolded([], 3).is_empty()
+}
+
+test "the room for a session follows from what the model reads" {
+    assert room_for(ROOM, 0) == ROOM && room_for(5000, 1000000) == 5000
+    assert room_for(ROOM, 32000) == 48000 && room_for(ROOM, 200000) == 300000 && room_for(ROOM, 1000000) == MOST_ROOM && room_for(ROOM, 2000) == LEAST_ROOM
+    let choice = Choice { provider: "compatible", base_url: "http://localhost:1/v1" }
+    let all: Vec<Catalog> = [Catalog { choice: choice.clone(), models: [ModelInfo { id: "a", name: "A", reads: 32000 }, ModelInfo { id: "b", name: "B" }] }]
+    assert reads_at_once(all, choice, "a") == .Some(32000) && reads_at_once(all, choice, "b") == .Some(0) && reads_at_once(all, Choice { provider: "gemini" }, "a") is .None
+    assert reads_at_once([Catalog { choice: choice.clone(), loading: true }], choice, "a") is .None
+    // Servers say it under several names.
+    for name in ["context_length", "context_window", "max_model_len"] {
+        let row = std.json.Value.parse("{\"data\":[{\"id\":\"a\",\"context_length\":0,\"$name\":32000}]}")?
+        if name != "context_length" { assert list_models(Config {}.service(choice).about.models, row)[0].reads == 32000 }
+    }
+    assert Config {}.service(Choice { provider: "claude-plan" }).about.models.reads == 200000
 }
 
 test "the model gets the summary instead of what is folded" {

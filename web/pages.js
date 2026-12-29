@@ -8,7 +8,8 @@ import { DAYS, HUB, hubNote, TABS, tabs, askFolder, browserOf, chosen, countMode
 import { goTools, serverCards, sourceCard, toolsLine } from "/servers.js";
 import { copiesPage, moverLine } from "/copies.js";
 import { actionCards, actionDialog } from "/making.js";
-import { OFF, asleep, isOff, offRow, plugins } from "/plugins.js";
+import { OFF, isOff, offRow, partCards, searches } from "/plugins.js";
+import { addedCards } from "/adding.js";
 import { alertRows } from "/alerts.js";
 import { askCard, serverPage } from "/far.js";
 import { shownDialog } from "/shown.js";
@@ -82,7 +83,7 @@ function notes(book, list, empty) {
 const clockOf = (at) => `${String(Math.floor(at / 60)).padStart(2, "0")}:${String(at % 60).padStart(2, "0")}`;
 /** What stands in the form of a job that can be done without a model. */
 const cheapWords = (cheap, other) => (other ? "Another task needs a model again" : `Bloody ${cheap.state === "taken" ? "looks" : "can look"} by itself and wake${cheap.state === "taken" ? "s" : ""}${cheap.wakes.slice(4)}`);
-function jobForm(cheap) {
+function jobForm(cheap, there) {
   const e = S.edit, { payer } = S.bot, pays = payer.id && payer.alone, cap = pays ? capOf(e) : 0, allows = pays && cap > 0 && !mayUse(e.job), hourly = e.job.days === "hourly", other = e.job.id && e.job.text.trim() !== JSON.parse(e.was).text.trim(), put = () => {
     if (!e.job.text.trim()) { e.problem = "Say what it should do."; render(); return; }
     const job = jobOf(e), plan = S.bot.payer.id;
@@ -91,11 +92,12 @@ function jobForm(cheap) {
   };
   return h("div.job-form", { key: "edit" }, area({ class: "field", value: e.job.text, placeholder: `What should it do? For example: ${S.home.server ? "Read what is new in this folder and tell me what needs an answer" : "Run the tests and tell me only if one fails"}`, "aria-label": "What should it do", ref: focused, oninput: (event) => { e.job.text = event.target.value; render(); } }),
     h("div.acts", {}, picker(e.job.days === "once" ? "Once" : e.job.days === "other" ? e.when : DAYS.find(([id]) => id === e.job.days)?.[1] ?? "Every day", (event) => openMenu(event, { kind: "days" })), e.job.days === "once" && [h("span", {}, "on"), field({ class: "clock", type: "date", value: e.job.day, min: dayAfter(0), "aria-label": "Day", oninput: (event) => { e.job.day = event.target.value; } })], e.job.days !== "other" && h("span", {}, hourly ? "at minute" : "at"), e.job.days !== "other" && (hourly ? field({ class: "clock", type: "number", min: 0, max: 59, value: e.minute, "aria-label": "Minute", oninput: (event) => { e.minute = event.target.value; } }) : field({ class: "clock", type: "time", value: e.clock, "aria-label": "Time", oninput: (event) => { e.clock = event.target.value; } })), h("span", {}, "in"), picker(e.job.folder ? folderName(e.job.folder) : "Its usual folder", (event) => openMenu(event, { kind: "folder", whose: "job" }))),
+    there && h("p.cheap-line", {}, icon("clock", 14), h("span", {}, "Your home server is always on, but does not see the files on this computer"), h("a.word", { href: there, target: "_blank", rel: "noopener noreferrer", onclick: () => tell("Save it there, then switch it off here") }, "Set it up there")),
     cheap && !(other && cheap.state !== "taken") && h("p.cheap-line", {}, icon(cheap.state === "taken" ? "check" : "clock", 14), h("span", {}, cheapWords(cheap, other)), !other && button({ class: "word", onclick: () => settleCheaper(S.route.bot, e.job.id, cheap.state === "taken" ? "no" : "taken", cheap.state) }, cheap.state === "taken" ? "Use a model again" : "Use the cheaper way")),
     pays && h("div.acts.pays", { key: "pays" }, h("span", {}, cap ? `It uses ${payer.words} by itself` : `It uses ${payer.words}`), picker(cap ? `Up to ${cap} times a day` : "After it asked me", (event) => openMenu(event, { kind: "cap" }))),
     h("div.acts", {}, e.job.id && button({ class: "word", onclick: () => deleteJob(e.job) }, "Delete"), picker(e.job.limits ? `Limits: ${limitsOf(e.job.limits).title}` : "Usual limits", (event) => openMenu(event, { kind: "limits", whose: "job" })), h("span.grow"), small("Cancel", () => { S.edit = undefined; render(); }), small(allows ? "Allow and save" : "Save", put, true)), e.problem && h("p.bad", {}, e.problem));
 }
-const editJob = (job, when) => { S.edit = { kind: "job", job: { days: "weekdays", at: 480, on: true, text: "", folder: "", ...job }, when, clock: clockOf(!job || job.days === "hourly" ? 480 : job.at), minute: job?.days === "hourly" ? String(job.at) : "0" }; S.edit.was = JSON.stringify(jobOf(S.edit)); render(); };
+export const editJob = (job, when) => { S.edit = { kind: "job", job: { days: "weekdays", at: 480, on: true, text: "", folder: "", ...job }, when, clock: clockOf(!job || job.days === "hourly" ? 480 : job.at), minute: job?.days === "hourly" ? String(job.at) : "0" }; S.edit.was = JSON.stringify(jobOf(S.edit)); render(); };
 async function runJob(job) { const { bot } = S.route, done = await act("send", { bot, text: job.text, folder: job.folder || openBot().folder || S.folder, job }); if (done) { await loadHome().catch(() => {}); goSession(bot, done.id); } }
 /** Where the bot may look besides the folder of a session. */
 const addPlace = () => askFolder(S.folder, (path) => setPlace(path, "look"), `Where may ${openBot().name} look?`);
@@ -105,7 +107,7 @@ const places = (none = "Only the folder of its session. It asks before it looks 
 function jobs() {
   const list = S.bot.jobs, edit = S.edit?.kind === "job" ? S.edit.job.id ?? "" : undefined;
   return [h("div.card", {}, !list.length && edit === undefined && h("p.none", {}, "Nothing. Give it something to do every day"),
-    list.map(({ job, when, ran, cheap }) => edit === job.id ? jobForm(cheap) : h("div.entry.job", { key: job.id, class: [!job.on && "off", ran && "has-run"].filter(Boolean).join(" ") }, button({ class: "open", onclick: () => editJob(job, when) }, h("span", {}, job.text), h("small", {}, `${when}${cheap?.state === "taken" ? ", without a model" : job.folder ? ` in ${folderName(job.folder)}` : ""}`)),
+    list.map(({ job, when, ran, cheap, there }) => edit === job.id ? jobForm(cheap, there) : h("div.entry.job", { key: job.id, class: [!job.on && "off", ran && "has-run"].filter(Boolean).join(" ") }, button({ class: "open", onclick: () => editJob(job, when) }, h("span", {}, job.text), h("small", {}, `${when}${cheap?.state === "taken" ? ", without a model" : job.folder ? ` in ${folderName(job.folder)}` : ""}`)),
       ran && button({ class: `ran ${ran.stuck ? "stuck" : ""}`, disabled: !ran.session, onclick: () => goSession(S.route.bot, ran.session) }, h("span.cut", {}, ran.text), h("small", {}, agoWords(ran.at_ms)), ran.session && icon("right", 12)), h("div.on-hover", {}, small("Run now", () => runJob(job))), toggle(job.on ? "On" : "Off", job.on, () => saveJob({ ...job, on: !job.on })))), edit === "" && jobForm()),
     S.bot.stalls && h("p.hint.stalls", {}, icon("shield", 14), S.bot.stalls),
     list.some(({ job }) => job.on) && h("p.hint", {}, S.home.server ? "Your server is always on, so they go on without you. They read, search and write down what they would change" : S.home.config.tray ? "Bloody stays next to the clock when its window is closed, so jobs go on" : "Only while Bloody is open"),
@@ -122,7 +124,7 @@ function soul() {
 
 function name(bot) {
   const save = () => { const text = S.edit?.text.trim(); S.edit = undefined; if (text && text !== bot.name) saveBot(bot.id, { name: text }); render(); };
-  if (S.edit?.kind === "name") return field({ class: "bot-name", value: S.edit.text, "aria-label": "Its name", maxlength: 40, ref: focused, oninput: (event) => { S.edit.text = event.target.value; }, onkeydown: enter(save), onblur: save });
+  if (S.edit?.kind === "name") return field({ class: "bot-name", value: S.edit.text, "aria-label": "Its name", maxlength: 24, ref: focused, oninput: (event) => { S.edit.text = event.target.value; }, onkeydown: enter(save), onblur: save });
   return h("h1", {}, button({ class: `bot-name ${bot.name.length > 9 ? "long" : ""}`, title: "Change its name", onclick: () => { S.edit = { kind: "name", text: bot.name }; render(); } }, h("span.cut", {}, bot.name), icon("pen", 15)));
 }
 
@@ -351,15 +353,16 @@ const web = () => S.settings.paired ? devices() : [title("Web access", "You use 
   h("div.card", {}, reachable() ? row("Use another device too", "The address holds the key, so treat it like a password", small("Copy the address", () => copyText(`${reachable()}/#${S.token}`), true)) : row("Use another device too", "Only this computer can open Bloody now. Turn on “Phones and other computers” in the window, under Web access"), row("Forget this browser", "It then needs the address with the key again", small(S.sure === "leave" ? "Really?" : "Forget it", () => { if (S.sure !== "leave") { S.sure = "leave"; render(); return; } localStorage.removeItem("bloody.token"); location.reload(); }))), h("p.hint", {}, "You turn web access off in the window on your computer")];
 
 const deleted = () => [title("Recently deleted", "Bots, sessions and skills stay here until you delete them for good."),
-  h("div.card", {}, S.settings.gone.length ? S.settings.gone.map((one) => { const sure = S.sure === `gone-${one.id}`; return h("div.setting.gone", { key: one.id }, one.shape ? face(one.shape, 26, "idle") : icon(one.kind === "skill" ? "skill" : "note", 18), h("div.about", {}, h("b.cut", {}, one.title), h("span.cut", {}, [one.about, `deleted ${agoWords(one.at_ms)}`].filter(Boolean).join(" · "))), button({ class: "word", onclick: () => (sure ? dropGone(one) : (S.sure = `gone-${one.id}`, render())) }, sure ? "Really?" : "Delete for good"), small("Bring back", () => bringGone(one))); }) : h("p.none", {}, "Nothing here"))];
+  h("div.card", {}, S.gone?.length ? S.gone.map((one) => { const sure = S.sure === `gone-${one.id}`; return h("div.setting.gone", { key: one.id }, one.shape ? face(one.shape, 26, "idle") : icon(one.kind === "skill" ? "skill" : "note", 18), h("div.about", {}, h("b.cut", {}, one.title), h("span.cut", {}, [one.about, `deleted ${agoWords(one.at_ms)}`].filter(Boolean).join(" · "))), button({ class: "word", onclick: () => (sure ? dropGone(one) : (S.sure = `gone-${one.id}`, render())) }, sure ? "Really?" : "Delete for good"), small("Bring back", () => bringGone(one))); }) : h("p.none", {}, "Nothing here"))];
 
-/** What the bots can reach outside of that computer, and when they last could. */
+/** What the bots can use besides their model, and when it last worked. */
 function connections() {
-  return [title("Connections", "What your bots can reach, and when they last could."), asleep(row), sourceCard(), hubCard(label, row, picker, word, [lookCard()]), serverCards(), h("div.known-links", { key: "known-links" }, word(S.known ? "Close" : "What each one can do", undefined, () => { S.known = !S.known; render(); }),
-    S.known && h("div.card", {}, S.settings.known.map((one) => h("div.setting.known-link", { key: one.name }, h("b", {}, one.name), h("dl", {}, [["Reads", one.reads], ["Changes", one.changes], ["Events", one.events], ["Sign-in", one.signs]].map(([what, text]) => [h("dt", {}, what), h("dd", {}, text)]))))))];
+  return [title("Connections", "What your bots can use besides their model, and when it last worked."), addedCards(label), S.settings.added.rows.length > 0 && label("Comes with Bloody"), partCards(row), S.sources?.length > 0 && label("When it last worked"), sourceCard(), !S.sources?.length && h("div.apart"), hubCard(label, row, picker, word, [lookCard()]), serverCards(), h("div.known-links", { key: "known-links" }, word(S.known ? "Close" : "What each one can do", undefined, () => { S.known = !S.known; render(); }),
+    S.known && h("div.card", {}, S.settings.known.map((one) => h("div.setting.known-link", { key: one.name }, h("b", {}, one.name), h("dl", {}, [["Reads", one.reads], ["Changes", one.changes], ["Events", one.events], ["Sign-in", one.signs]].map(([what, text]) => [h("dt", {}, what), h("dd", {}, text)])))))),
+    searches(label, row, picker), h("p.hint.ask", {}, "Ask a bot for something new, such as “Add Kagi as a search” or “Make me a look in dark green”")];
 }
 
-const PAGES = { models, permissions, connections, plugins: () => plugins(title, label, row, picker), memory, skills, general, look, web, server: () => serverPage(title, label, row, toggle), copies: () => copiesPage(title, label, row, word), deleted };
+const PAGES = { models, permissions, connections, memory, skills, general, look, web, server: () => serverPage(title, label, row, toggle), copies: () => copiesPage(title, label, row, word), deleted };
 /** The pages under their headings: [heading, its pages]. */
 const tabGroups = () => [...new Set(tabs().map(([, , , group]) => group))].map((name) => [name, tabs().filter(([, , , group]) => group === name)]);
 function settings() {
@@ -401,7 +404,7 @@ function draft() {
   if (!d) return undefined;
   const text = d.name.trim(), shut = closeDraft, config = configOf(d);
   return h("div.over-all.top", { key: "draft" }, h("div.veil.dim", { onclick: shut }), h("div.dialog.new-bot", { role: "dialog", "aria-label": "New bot" },
-    h("div.top-line", {}, face(d.shape, phone() ? 80 : 104, "idle"), h("label", {}, h("span", {}, "New bot"), h("input", { value: d.name, placeholder: "Its name", maxlength: 40, autocomplete: "off", ref: focused, oninput: (event) => { d.name = event.target.value; render(); }, onkeydown: enter(makeBot) })), iconButton("x", "Close", shut, 16)),
+    h("div.top-line", {}, face(d.shape, phone() ? 80 : 104, "idle"), h("label", {}, h("span", {}, "New bot"), h("input", { value: d.name, placeholder: "Its name", maxlength: 24, autocomplete: "off", ref: focused, oninput: (event) => { d.name = event.target.value; render(); }, onkeydown: enter(makeBot) })), iconButton("x", "Close", shut, 16)),
     shapes(d.shape, (shape) => { d.shape = shape; render(); }, "eight"), h("h2", {}, "What is it for?"),
     area({ class: "field", value: d.soul, placeholder: "Tell it what to do and how, the way you would tell a person", "aria-label": "What is it for", oninput: (event) => { d.soul = event.target.value; render(); } }),
     h("div.from", {}, h("span", {}, "Or start with"), (S.settings?.templates ?? []).map((one) => button({ class: "pill", onclick: () => { const { soul, job, shape, name } = d; if (soul.trim() && !S.settings.templates.some((other) => other.soul === soul)) tell("Replaced what you wrote", () => { Object.assign(d, { soul, job, shape, name }); render(); }); Object.assign(d, { name: d.name.trim() && !S.settings.templates.some((other) => other.name === d.name) ? d.name : one.name, shape: one.shape, job: one.job, soul: one.soul }); render(); } }, one.title))),
