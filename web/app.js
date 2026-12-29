@@ -139,7 +139,7 @@ export const sameChoice = (a, b) => a.provider === b.provider && (a.provider !==
 /** The name and the place of a service, which the page has from the start. */
 export const serviceName = (choice) => S.home?.services.find((one) => sameChoice(one.choice, choice)) ?? { name: choice.provider, title: choice.provider, here: false };
 export function modelName(choice, id) {
-  const agent = choice.provider === "google-plan" && bots().find((row) => row.bot.provider === choice.provider)?.agent;
+  const agent = bots().find((row) => row.bot.provider === choice.provider)?.agent;
   if (agent && (id === "own" || agent.models.find((one) => one.on)?.id === id)) return id === "own" ? agent.models[0].name : agent.model;
   for (const catalog of S.home?.catalogs ?? []) if (sameChoice(catalog.choice, choice)) for (const model of catalog.models) if (model.id === id) return model.name;
   return (id ?? "").split("/").pop();

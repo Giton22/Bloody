@@ -3,11 +3,14 @@
 /// looks after a way back for what it changes.
 namespace bloody
 
-/// The program that a bot is, or `.None` for a bot that Bloody runs.
-pub fn Bot.itself(bot: Bot) -> Option<Maker> {
-    for one in makers() { if one.itself && one.provider == bot.provider { return .Some(one.clone()) } }
+/// The program that a provider with this ID is, if nothing but its own bot can use that.
+pub fn whole_maker(provider: str) -> Option<Maker> {
+    for one in makers() { if one.itself && one.provider == provider { return .Some(one.clone()) } }
     .None
 }
+
+/// The program that a bot is, or `.None` for a bot that Bloody runs.
+pub fn Bot.itself(bot: Bot) -> Option<Maker> { whole_maker(bot.provider) }
 
 /// Whether a service is such a program, so that nothing else asks its models.
 pub fn Service.itself(service: Service) -> bool { if service.maker() is .Some(maker) { maker.itself } else { false } }
@@ -42,7 +45,7 @@ fn agent_switch_problem(now: Bot, next: Bot) -> str {
     let (was, will) = (now.itself(), next.itself())
     if was is .Some(maker) && (if will is .Some(other) { other.id != maker.id } else { true }) { return "${now.name} is ${maker.runs} and stays it. Make another bot for other models." }
     if will is .Some(maker) && was is .None { return "${maker.runs} is a bot of its own. Begin a chat with it under Settings, Models." }
-    if !next.agent_mode.is_empty() && !agent_modes().any({ mode => mode.id == next.agent_mode }) { return "There is no such mode." }
+    if will is .Some(maker) && !next.agent_mode.is_empty() && !agent_modes(maker).any({ mode => mode.id == next.agent_mode }) { return "There is no such mode." }
     ""
 }
 
@@ -68,27 +71,10 @@ ${one_line(plain(task), 600)}", yes: "Allow for this task", branch: branch.clone
     ""
 }
 
-/// What the person should know once about such a bot.
 /// What stands on its page as long as it has no other places.
 pub const AGENT_PLACES: str = "Only its folder. Add others that it may read in, such as your notes"
 /// What no list of folders can hold back there.
 pub const AGENT_REACH: str = "Commands that it runs can reach anything your account can reach"
-pub const AGENT_NOTE: str = "Uses its own tools and Antigravity settings. Undo covers verified edits only"
-
-/// How such a program can work.
-@derive(std.Json, Eq)
-pub struct AgentMode { pub id: str, pub name: str, pub note: str }
-
-pub fn agent_modes() -> Vec<AgentMode> {
-    [
-        AgentMode { id: "default", name: "Asks before commands", note: "Changes files in its folder without asking" }
-        AgentMode { id: "accept-edits", name: "Accepts all edits", note: "Changes files in its folder without asking, and asks before most commands" }
-        AgentMode { id: "auto", name: "Decides by itself", note: "Changes files and runs safe commands without asking. Not every computer has this" }
-        AgentMode { id: "plan", name: "Only plans", note: "Reads and writes a plan, and changes nothing" }
-    ]
-}
-
-pub fn agent_mode_name(id: str) -> str { for one in agent_modes() { if one.id == id { return one.name.clone() } }; agent_modes()[0].name.clone() }
 
 /// Why such a program must not work in this folder, or "". It changes files there without asking, and nothing of Bloody may
 /// be among them.
@@ -127,16 +113,14 @@ pub struct AgentView {
 pub fn agent_view(home: Home, bot: Bot, sessions: Vec<SessionInfo>, models: Vec<ModelInfo>, bars: Vec<UsageBar> = []) -> Option<AgentView> needs { std.sys.Fs } {
     let .Some(maker) = bot.itself() else { return .None }
     let folder = agent_folder(bot, sessions)
-    let modes = agent_modes()
-    let mode = modes[0].clone()
-    for one in modes { if one.id == bot.agent_mode { mode = one.clone() } }
+    let (modes, mode) = (agent_modes(maker), agent_mode(maker, bot.agent_mode))
     let own = bot.model == OWN_MODEL || bot.model.is_empty()
-    let (base, effort) = split_effort(bot.model)
-    let list: Vec<AgentChoice> = [AgentChoice { id: OWN_MODEL.clone(), name: agent_model_name([], OWN_MODEL), on: own }]
-    for one in agent_models(models, bot.model) { list.push(AgentChoice { id: one.id.clone(), name: one.name.clone(), on: !own && split_effort(one.id).0 == base }) }
-    let efforts: Vec<AgentChoice> = if own { [] } else { [AgentChoice { id: "$base-$one", name: effort_title(one), on: one == effort } for one in agent_efforts(models, bot.model)] }
+    let (base, effort) = split_effort(maker, bot.model)
+    let list: Vec<AgentChoice> = [AgentChoice { id: OWN_MODEL.clone(), name: agent_model_name(maker, [], OWN_MODEL), on: own }]
+    for one in agent_models(maker, models, bot.model) { list.push(AgentChoice { id: one.id.clone(), name: one.name.clone(), on: !own && split_effort(maker, one.id).0 == base }) }
+    let efforts: Vec<AgentChoice> = if own { [] } else { [AgentChoice { id: with_effort(maker, base, one), name: effort_title(one), on: one == effort } for one in agent_efforts(maker, models, bot.model)] }
     .Some(AgentView {
-        runs: maker.runs.clone(), note: AGENT_NOTE.clone(), no_places: AGENT_PLACES.clone(), reach: AGENT_REACH.clone(), problem: agent_folder_problem(home, folder, maker.runs), folder: folder.replace("\\", "/"), mode, modes, model: agent_model_words(models, bot.model), models: list, efforts, usage: agent_bars(bars, bot.model)
+        runs: maker.runs.clone(), note: agent_note(maker), no_places: AGENT_PLACES.clone(), reach: AGENT_REACH.clone(), problem: agent_folder_problem(home, folder, maker.runs), folder: folder.replace("\\", "/"), mode, modes, model: agent_model_words(maker, models, bot.model), models: list, efforts, usage: agent_bars(maker, bars, bot.model)
     })
 }
 
@@ -186,6 +170,8 @@ priv fn itself_through(desk: Desk, ask: Asking, move id: str, fresh: bool) -> Ta
     let speech = try {
         let wrong = agent_folder_problem(desk.base, desk.workspace, maker.runs)
         if !wrong.is_empty() { fail CallFailed { why: "$wrong." } }
+        let unknown = whole_problem(maker, ask.as_it_is)
+        if !unknown.is_empty() { fail CallFailed { why: unknown, kind: "payer" } }
         // Somebody may have signed in there in another way since.
         if fresh && !ask.as_it_is {
             match look_at_maker(desk.base, maker, false).state {
@@ -222,7 +208,7 @@ priv fn itself_through(desk: Desk, ask: Asking, move id: str, fresh: bool) -> Ta
             let CallFailed { why, kind, back_ms } = failure.clone()
             if kind == "limit" {
                 let bars = agent_room(desk.base, maker, ask.as_it_is)
-                if !bars.is_empty() { Others.plan_used(ask.choice, bars); back_ms = agent_back(bars, ask.model) }
+                if !bars.is_empty() { Others.plan_used(ask.choice, bars); back_ms = agent_back(maker, bars, ask.model) }
             }
             fail CallFailed { why, kind, back_ms }
         },

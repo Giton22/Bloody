@@ -1,0 +1,186 @@
+/// What sets the programs that stay themselves apart from one another: how they work, how they say who pays, and how a call
+/// to a tool of Bloody looks there. acp.blood and agents.blood ask here and name none of them. A program that does not
+/// stand here is never started, because nobody would know what its silence means.
+namespace bloody
+
+/// How such a program can work.
+@derive(std.Json, Eq)
+pub struct AgentMode { pub id: str, pub name: str, pub note: str }
+
+priv struct Whole {
+    /// The first one is the usual one.
+    modes: Vec<AgentMode>,
+    /// Where a session says that a plan pays for it, or "" for a program that never says it. Such a one runs only as it is
+    /// set up, and the person says yes to that first.
+    pays_at: str = "",
+    /// Where it says what a turn used until now.
+    used_at: str = "",
+    /// What stands between a model and how hard it thinks.
+    joint: str = ":",
+}
+
+priv const ASKS_FIRST: str = "Changes files in its folder without asking"
+
+priv fn about_whole(id: str) -> Option<Whole> {
+    match id {
+        "google" => .Some(Whole {
+            modes: [
+                AgentMode { id: "default", name: "Asks before commands", note: ASKS_FIRST.clone() }
+                AgentMode { id: "accept-edits", name: "Accepts all edits", note: "Changes files in its folder without asking, and asks before most commands" }
+                AgentMode { id: "auto", name: "Decides by itself", note: "Changes files and runs safe commands without asking. Not every computer has this" }
+                AgentMode { id: "plan", name: "Only plans", note: "Reads and writes a plan, and changes nothing" }
+            ], pays_at: "_meta.antigravity.tier.id", used_at: "_meta.antigravity.turnUsage", joint: "-"
+        }),
+        _ => .None,
+    }
+}
+
+pub fn agent_modes(maker: Maker) -> Vec<AgentMode> { if about_whole(maker.id) is .Some(one) { one.modes.clone() } else { [] } }
+
+/// The mode with this ID, or the usual one.
+pub fn agent_mode(maker: Maker, id: str) -> AgentMode {
+    let modes = agent_modes(maker)
+    for one in modes { if one.id == id { return one.clone() } }
+    if modes.is_empty() { AgentMode { id: "", name: "", note: "" } } else { modes[0].clone() }
+}
+
+/// What the person should know once about such a bot.
+pub fn agent_note(maker: Maker) -> str { "Uses its own tools and ${maker.runs} settings. Undo covers verified edits only" }
+
+/// Why such a program must not begin, or "". It is asked for every turn, before the program hears a word.
+priv fn whole_problem(maker: Maker, as_it_is: bool) -> str {
+    let .Some(one) = about_whole(maker.id) else { return "Bloody does not know how ${maker.runs} works, so nothing was sent." }
+    if one.pays_at.is_empty() && maker.engine is .Acp && !as_it_is { "${maker.runs} does not say who pays, so nothing was sent. Use it as it is set up under Settings, Models." } else { "" }
+}
+
+/// Why the plan would not pay for a session, or "". Every session has to say it, also one that goes on.
+priv fn payer_problem(maker: Maker, session: std.json.Value) -> str {
+    let at = if about_whole(maker.id) is .Some(one) { one.pays_at.clone() } else { "" }
+    let plan = if at.is_empty() { "" } else { deep(session, at).as_str() ?? "" }
+    if plan.is_empty() { "${maker.runs} does not say that a plan pays for this, so nothing was sent. Sign in there with your ${maker.name} account, or use it as it is set up." } else { "" }
+}
+
+/// What the turn used until now, without what was read from a cache.
+priv fn turn_tokens(maker: Maker, update: std.json.Value) -> (u64, u64) {
+    let at = if about_whole(maker.id) is .Some(one) { one.used_at.clone() } else { "" }
+    if at.is_empty() { return (0, 0) }
+    let used = deep(update, at)
+    (count_at(used, "inputTokens"), count_at(used, "outputTokens"))
+}
+
+/// The server and the tool that a step calls, and what the tool gets, or two empty texts for a tool of its own.
+priv fn server_call(maker: Maker, line: std.json.Value, input: std.json.Value) -> (str, str, std.json.Value) {
+    let name = text_of(line, "name")
+    if maker.id == "google" && name == "call_mcp_tool" { return (one_line(plain(text_of(input, "ServerName")), 60), one_line(plain(text_of(input, "ToolName")), 80), input.get("Arguments") ?? input.clone()) }
+    ("", "", .Null)
+}
+
+// ---------- What it has
+
+/// How somebody is signed in there, from what it answers to `Maker.check`.
+priv fn whole_says(maker: Maker, text: str) -> (str, str) { if maker.id == "google" { antigravity_says(text) } else { ("wrong", "") } }
+
+/// What such a program answers to one order, without a session. "" if it does not work.
+priv fn ask_maker(home: Home, maker: Maker, as_it_is: bool, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let cmd = started(maker.file, args) catch { Refused { .. } => return "" }
+    cmd.cwd = home.root.clone()
+    cmd.env = maker.surroundings(as_it_is)
+    cmd.timeout_ns = 30000000000
+    let done = std.sys.run_bytes(cmd, 1000000) catch { std.sys.IoError { .. } => return "" }
+    std.text.from_utf8_lossy(done.stdout)
+}
+
+/// How much of the plan is used up right now, or nothing if it does not say.
+fn agent_room(home: Home, maker: Maker, as_it_is: bool) -> Vec<UsageBar> needs { std.sys.Fs, std.sys.Env, std.sys.Process } { if maker.id == "google" { antigravity_room(ask_maker(home, maker, as_it_is, ["usage", "--json"])) } else { [] } }
+
+priv fn agent_catalog(home: Home, service: Service, maker: Maker) -> Catalog needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let catalog = Catalog { choice: service.choice.clone(), models: match maker.id { "google" => antigravity_models(ask_maker(home, maker, service.as_it_is, ["models"])), _ => [] } }
+    if catalog.models.is_empty() { catalog.problem = "${maker.runs} does not say which models it has"; return catalog }
+    catalog.usage = agent_room(home, maker, service.as_it_is)
+    catalog
+}
+
+/// When a model has something again, or 0. Only the limits of its own group count.
+fn agent_back(maker: Maker, bars: Vec<UsageBar>, model: str) -> i64 { if maker.id != "google" { back_at(bars) } else { back_at([bar.clone() for bar in bars if bar.label.starts_with("Claude") == model.starts_with("claude")]) } }
+
+/// The limits that count for the model of a bot, without whose they are. Those of Antigravity are in two groups. As long as it picks the model, those that are used most.
+pub fn agent_bars(maker: Maker, bars: Vec<UsageBar>, model: str) -> Vec<UsageBar> {
+    if maker.id != "google" { return bars.clone() }
+    let claude = [bar.clone() for bar in bars if bar.label.starts_with("Claude")]
+    let others = [bar.clone() for bar in bars if !bar.label.starts_with("Claude")]
+    let (a, b): (u64, u64) = (0, 0)
+    for bar in claude { a = std.num.max(a, bar.percent) }
+    for bar in others { b = std.num.max(b, bar.percent) }
+    let theirs = if model == OWN_MODEL || model.is_empty() { a > b } else { model.starts_with("claude") }
+    let found: Vec<UsageBar> = []
+    for bar in if theirs { claude } else { others } { let words = bar.label.split(", "); found.push(UsageBar { label: capital(words[words.len() - 1]), ..bar.clone() }) }
+    found
+}
+
+// ---------- A model and how hard it thinks
+
+/// How hard a model can think, as the ends of the IDs and as words, from little to much.
+priv const EFFORTS: [(str, str); 7] = [("none", "Not at all"), ("minimal", "Hardly"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra"), ("max", "Most")]
+
+/// The model that the person chose in the program itself.
+pub const OWN_MODEL: str = "own"
+
+priv fn joint_of(maker: Maker) -> str { if about_whole(maker.id) is .Some(one) { one.joint.clone() } else { ":" } }
+
+pub fn with_effort(maker: Maker, model: str, effort: str) -> str { "$model${joint_of(maker)}$effort" }
+
+/// The model and the effort in an ID such as "gemini-4-neon-high".
+pub fn split_effort(maker: Maker, id: str) -> (str, str) {
+    let joint = joint_of(maker)
+    for (end, _) in EFFORTS { if id.ends_with("$joint$end") && id.len() > end.len() + 1 { return (id[0..id.len() - end.len() - 1].clone(), end.clone()) } }
+    (id.clone(), "")
+}
+
+pub fn effort_title(effort: str) -> str {
+    for (end, words) in EFFORTS { if end == effort { return words.clone() } }
+    effort.clone()
+}
+
+/// Its models without how hard they think. The ID of each one is what choosing it means, with the effort of `now` if it has that.
+pub fn agent_models(maker: Maker, models: Vec<ModelInfo>, now: str) -> Vec<ModelInfo> {
+    let (_, want) = split_effort(maker, now)
+    let found: Vec<ModelInfo> = []
+    let bases: Vec<str> = []
+    for one in models {
+        let (base, _) = split_effort(maker, one.id)
+        if bases.contains(base) { continue }
+        let efforts = agent_efforts(maker, models, one.id)
+        let pick = one.id.clone()
+        for effort in [want.clone(), "high", "medium"] { if efforts.contains(effort) { pick = "$base${joint_of(maker)}$effort"; break } }
+        found.push(ModelInfo { id: pick, name: bare_name(one.name), ..one.clone() })
+        bases.push(base)
+    }
+    found
+}
+
+/// "Gemini Neon" of "Gemini Neon (High)", if what stands behind it is how hard it thinks.
+priv fn bare_name(name: str) -> str {
+    let Option.Some(at) = (try name.rfind(" (")).ok() else { return name.clone() }
+    let inner = std.text.ascii_lower_str(name[at + 2..name.len()].clone().replace(")", ""))
+    if EFFORTS.any({ one => one.0 == inner }) { name[0..at].clone() } else { name.clone() }
+}
+
+/// How hard the model behind this ID can think, from little to much.
+pub fn agent_efforts(maker: Maker, models: Vec<ModelInfo>, id: str) -> Vec<str> {
+    let (base, _) = split_effort(maker, id)
+    let joint = joint_of(maker)
+    [end.clone() for (end, _) in EFFORTS if models.any({ one => one.id == "$base$joint$end" })]
+}
+
+/// The model of such a bot and how hard it thinks, as "Gemini Neon, high".
+pub fn agent_model_words(maker: Maker, models: Vec<ModelInfo>, id: str) -> str {
+    let effort = if id == OWN_MODEL { "" } else { split_effort(maker, id).1 }
+    "${agent_model_name(maker, models, id)}${if effort.is_empty() { "" } else { ", ${std.text.ascii_lower_str(effort_title(effort))}" }}"
+}
+
+/// The name of the model that a bot of this kind has.
+pub fn agent_model_name(maker: Maker, models: Vec<ModelInfo>, id: str) -> str {
+    if id == OWN_MODEL || id.is_empty() { return "As set in ${maker.runs}" }
+    for one in models { if one.id == id { return bare_name(one.name) } }
+    split_effort(maker, id).0
+}

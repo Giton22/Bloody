@@ -21,8 +21,8 @@ priv fn act(mut s: Acting, kind: str, line: str) -> Vec<str> {
     let id = (ask.get("id") ?? .Null).encode()
     let reply = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":"
     match text_of(ask, "method") {
-        "initialize" => ["$reply{\"protocolVersion\":${if kind == "newer" { "2" } else { "1" }},\"agentCapabilities\":{\"sessionCapabilities\":{\"resume\":{}}${if kind == "instructed" { ",\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":true}}}" } else { "" }}}}}"],
-        "session/resume" => ["{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32002,\"message\":\"Session not found\"}}"],
+        "initialize" => ["$reply{\"protocolVersion\":${if kind == "newer" { "2" } else { "1" }},\"agentCapabilities\":{\"sessionCapabilities\":{\"resume\":{}}}}}"],
+        "session/resume" => [if kind == "again" || kind == "silent" { "$reply{\"modes\":{\"currentModeId\":\"default\"}${if kind == "again" { ",\"_meta\":{\"antigravity\":{\"tier\":{\"id\":\"pro\"}}}" } else { "" }}}}" } else { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32002,\"message\":\"Session not found\"}}" }],
         "session/new" => [if kind == "out" { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}" } else { "$reply{\"sessionId\":\"s-1\",\"models\":{\"currentModelId\":\"m-high\"},\"modes\":{\"currentModeId\":\"auto\",\"availableModes\":[{\"id\":\"default\",\"name\":\"Default\"}]},\"_meta\":{\"antigravity\":{\"tier\":${if kind == "payer" { "null" } else { "{\"id\":\"pro\"}" }}}}}}" }],
         "session/set_model" | "session/set_mode" => [if kind == "model" { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32602,\"message\":\"no\"}}" } else { "$reply{}}" }],
         "session/prompt" => {
@@ -109,15 +109,27 @@ test "a conversation that it forgot begins again with what was said" {
     assert end == "<I begin.Done." && heard.contains("session/resume") && heard.contains("session/new") && heard.contains("Earlier words")
 }
 
-test "the instructions of the bot go to the place that the program has for them, and only once" {
+test "a conversation goes on only if it says who pays, and a new one hears what was said" {
+    let (_, heard, _) = act_out("again", true, "s-0", "", "Be kind")?
+    assert heard.contains("session/resume") && !heard.contains("session/new") && !heard.contains("Earlier words") && !heard.contains("Be kind")
+    let (end, silent, _) = act_out("silent", true, "s-0", "", "Be kind")?
+    assert end == "<I begin.Done." && silent.contains("session/new") && silent.contains("Earlier words") && silent.contains("Be kind")
+}
+
+test "the instructions of the bot wait until the program said who pays, and go there once" {
     for thread in ["", "s-0"] {
-        let (_, heard, _) = act_out("instructed", true, thread, "", "Be \"kind\"")?
-        assert heard.contains(r#""_meta":{"antigravity":{"systemPrompt":{"append":"Be \"kind\""}}}"#) && heard.split("kind").len() == 2
-        // An older one hears them in front of the first message.
-        let (_, older, _) = act_out("", true, thread, "", "Be kind")?
-        assert !older.contains("systemPrompt") && older.split("Be kind").len() == 2 && (older.find("Be kind") ?? 0) > (older.find("session/prompt") ?? 0)
+        let (_, heard, _) = act_out("", true, thread, "", "Be kind")?
+        assert heard.split("Be kind").len() == 2 && (heard.find("Be kind") ?? 0) > (heard.find("session/prompt") ?? 0)
+        let (_, unpaid, _) = act_out("payer", true, thread, "", "Be kind")?
+        assert !unpaid.contains("Be kind") && !unpaid.contains("Earlier words")
     }
-    assert !act_out("instructed")?.1.contains("systemPrompt")
+}
+
+test "a program that Bloody does not know is never asked" {
+    let maker = find_maker("google") ?? (fail std.NotFound {})
+    assert whole_problem(maker, false).is_empty()
+    for as_it_is in [true, false] { assert whole_problem(Maker { id: "other", runs: "Other", ..maker.clone() }, as_it_is).contains("does not know") }
+    for one in makers() { if one.itself { assert whole_problem(one, true).is_empty() && !agent_modes(one).is_empty() } }
 }
 
 test "such a program never works where Bloody keeps its things" {
@@ -183,13 +195,14 @@ test "another bot asks before it sends Antigravity into a folder" {
 }
 
 test "what Antigravity says about itself" {
+    let maker = find_maker("google") ?? (fail std.NotFound {})
     assert antigravity_says("Signed in as anna@example.com (Google OAuth).").0 == "ready" && antigravity_says("Signed in as anna@example.com (Gemini API key).").0 == "other" && antigravity_says("Not signed in.").0 == "out" && antigravity_says("?").0 == "wrong"
     let models = antigravity_models("Fetching available models...\ngemini-neon-low\tGemini Neon (Low)\ngemini-neon-high\tGemini Neon (High)\ngpt-oss\tGPT OSS\n")
-    assert [one.id.clone() for one in agent_models(models, "gemini-neon-low")] == ["gemini-neon-low", "gpt-oss"] && agent_models(models, OWN_MODEL)[0].id == "gemini-neon-high" && agent_models(models, "")[0].name == "Gemini Neon"
-    assert agent_efforts(models, "gemini-neon-low") == ["low", "high"] && agent_efforts(models, "gpt-oss").is_empty()
+    assert [one.id.clone() for one in agent_models(maker, models, "gemini-neon-low")] == ["gemini-neon-low", "gpt-oss"] && agent_models(maker, models, OWN_MODEL)[0].id == "gemini-neon-high" && agent_models(maker, models, "")[0].name == "Gemini Neon"
+    assert agent_efforts(maker, models, "gemini-neon-low") == ["low", "high"] && agent_efforts(maker, models, "gpt-oss").is_empty()
     let two: Vec<UsageBar> = [UsageBar { label: "Gemini, this week", percent: 31 }, UsageBar { label: "Claude, this week", percent: 40 }]
-    assert agent_bars(two, "gemini-neon-low")[0] == UsageBar { label: "This week", percent: 31 } && agent_bars(two, OWN_MODEL)[0].percent == 40 && agent_bars(two, "claude-opus-high").len() == 1
+    assert agent_bars(maker, two, "gemini-neon-low")[0] == UsageBar { label: "This week", percent: 31 } && agent_bars(maker, two, OWN_MODEL)[0].percent == 40 && agent_bars(maker, two, "claude-opus-high").len() == 1
     let bars = antigravity_room(r#"{"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0,"reset_time":"1970-01-01T00:00:02Z"}]},{"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":0.75,"reset_time":"1970-01-01T00:00:09Z"}]}]}}}"#)
     assert ["${bar.label} ${bar.percent}" for bar in bars] == ["Gemini, last 5 hours 100", "Claude, this week 25"]
-    assert agent_back(bars, "gemini-neon-low") == 2000 && agent_back(bars, "claude-opus-high") == 0
+    assert agent_back(maker, bars, "gemini-neon-low") == 2000 && agent_back(maker, bars, "claude-opus-high") == 0
 }
