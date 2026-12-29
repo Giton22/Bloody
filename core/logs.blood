@@ -1,0 +1,61 @@
+/// What long commands wrote. The model gets the start and the end of it, and reads the rest here if it needs that.
+namespace bloody
+
+/// The longest that a command may run, in seconds, and how much of each side of its output is kept.
+priv const LONGEST_RUN: u64 = 3600
+priv const RUN_BYTES: u64 = 8000000
+priv const LOG_DAYS: i64 = 14
+priv const LOG_LINES: u64 = 400
+
+@derive(std.Json)
+priv struct LogInput { log: str, find: str = "", line: u64 = 1 }
+
+pub fn Home.logs_dir(home: Home) -> str { "${home.own()}/logs" }
+
+/// Keeps it without the keys in it. Returns the name of the log, or "" if nothing is kept of this session.
+priv fn keep_log(desk: Desk, command: str, out: str, warned: str) -> str needs { std.sys.Fs } {
+    if desk.session.is_empty() || desk.terms.brief { return "" }
+    let id = hash_key("${desk.branch} ${desk.step} ${desk.turn}")[0..12].clone()
+    let folder = "${desk.base.logs_dir()}/${desk.session}"
+    let text = "$command\n\n$out${if warned.is_empty() { "" } else { "\n\n[What it wrote as errors]\n$warned" }}"
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text("$folder/$id.txt", cover(without_marks(text), desk.secrets))?
+        id
+    } catch { _ => "" }
+}
+
+priv fn read_output(desk: Desk, input: LogInput) -> std.json.Value needs { std.sys.Fs, Front } fails { Refused } {
+    let gone = "There is no such log in this session, or it is older than $LOG_DAYS days. Run the command again."
+    if input.log.len() != 12 || !valid_session_id(input.log) || !valid_session_id(desk.session) { fail Refused { why: gone } }
+    let text = std.sys.Fs.read_text("${desk.base.logs_dir()}/${desk.session}/${input.log}.txt") catch { _ => fail Refused { why: gone } }
+    let lines = text.lines()
+    let shown: Vec<str> = []
+    let wanted = fold(input.find)
+    let at = if input.line == 0 { 0 } else { input.line - 1 }
+    let size: u64 = 0
+    while at < lines.len() && shown.len() < LOG_LINES && size < OUTPUT_LIMIT {
+        if wanted.trim().is_empty() || fold(lines[at]).contains(wanted) { let line = "${at + 1}: ${one_line(lines[at], 1000)}"; size += line.len(); shown.push(line) }
+        at += 1
+    }
+    let out = std.json.object()
+    out.push("text", text_value(sift_all(desk, std.text.join(shown, "\n"), "the log of a command", true)))
+    out.push("lines", count_value(lines.len()))
+    if at < lines.len() { out.push("next_line", count_value(at + 1)) }
+    out.finish()
+}
+
+/// Logs are for the work of these days.
+priv fn drop_old_logs(home: Home, now_ms: i64) needs { std.sys.Fs } {
+    for folder in std.sys.Fs.list(home.logs_dir()) ?? [] {
+        if folder.kind != .Dir { continue }
+        let path = "${home.logs_dir()}/${folder.name}"
+        let all = std.sys.Fs.list(path) ?? []
+        let left = all.len()
+        for file in all {
+            let stat = std.sys.Fs.stat("$path/${file.name}") catch { std.sys.IoError { .. } => continue }
+            if stat.kind == .File && now_ms - stat.modified.ns / 1000000 > LOG_DAYS * 86400000 && (try std.sys.Fs.remove("$path/${file.name}")) is .Ok(_) { left -= 1 }
+        }
+        if left == 0 { let _ = try std.sys.Fs.remove(path) }
+    }
+}

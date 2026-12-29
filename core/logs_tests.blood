@@ -1,0 +1,63 @@
+namespace bloody
+
+test "a long output keeps its start and its end, and the rest is in a log of its session" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, TestFront(true) } {
+        let home = test_home()
+        home.prepare()?
+        let desk = Desk { home: home.clone(), base: home.clone(), workspace: "/work", session: "s-1", turn: 1, step: "t-1/1" }
+        let out = std.text.join(["line $i${if i == 700 { " Broken here" } else { "" }}" for i in 1..1001], "\n")
+        let id = keep_log(desk, "build", out, "careful")
+        assert id.len() == 12
+        let found = read_output(desk, LogInput { log: id.clone(), find: "broken" })?.encode()
+        assert found.contains("702: line 700 Broken here") && !found.contains("701:") && !found.contains("next_line")
+        let first = read_output(desk, LogInput { log: id.clone() })?.encode()
+        assert first.contains("1: build") && first.contains("\"next_line\":401") && !first.contains("careful")
+        assert read_output(desk, LogInput { log: id.clone(), line: 1001 })?.encode().contains("careful")
+        // Another session has no way to it, and no name leads out of the folder.
+        for (session, log) in [("s-2", id.clone()), ("s-1", "../../../aaa"), ("s-1", "")] {
+            let other = desk.clone()
+            other.session = session.clone()
+            assert (try read_output(other, LogInput { log: log.clone() })) is .Err(_)
+        }
+        // A session that keeps nothing leaves no log.
+        let quiet = desk.clone()
+        quiet.terms.brief = true
+        assert keep_log(quiet, "build", out, "").is_empty()
+        drop_old_logs(home, std.sys.Clock.wall().ns / 1000000)
+        assert (try read_output(desk, LogInput { log: id.clone() })) is .Ok(_)
+        drop_old_logs(home, std.sys.Clock.wall().ns / 1000000 + 15 * 86400000)
+        assert (try read_output(desk, LogInput { log: id })) is .Err(_) && !std.sys.Fs.exists("${home.logs_dir()}/s-1")?
+    }
+}
+
+test "the middle of an output that is too long goes, however often it grows" {
+    let bytes = std.bytes.Bytes.from_vec(std.bytes.of_str("start---"))
+    let less: u64 = 0
+    for part in ["aaaaaaaaaaaa", "bbbbbbbbbbbb", "ccccccccend"] {
+        bytes.push_str(part)
+        less += drop_middle(mut bytes, 16)
+    }
+    let text = side_text(bytes, less, 16)
+    assert text.starts_with("star\n[") && text.ends_with("cend") && less > 0
+    let small = std.bytes.Bytes.from_vec(std.bytes.of_str("all of it"))
+    assert drop_middle(mut small, 16) == 0 && side_text(small, 0, 16) == "all of it"
+}
+
+test "a command may write a lot, and one that takes too long says so" {
+    provide { std.sys.Host } {
+        // The runner removes it.
+        let folder = std.test.TempDir.new()?.keep()
+        let home = Home { root: std.path.join(folder, "home") }
+        provide { TestFront(true), std.sys.Dns.Memory } {
+            home.prepare()?
+            let desk = Desk { home: home.clone(), base: home.clone(), workspace: folder, session: "s-1", turn: 1, step: "t-1/1", mode: "auto" }
+            let windows = std.os.target() is .Windows
+            let loud = if windows { "[Console]::Out.Write([string]::new('a', 9000000)); 'the end'; exit 3" } else { "head -c 9000000 /dev/zero | tr '\\0' a; echo the end; exit 3" }
+            let done = run_command(desk, CommandInput { command: loud })?
+            let said = done.get("stdout") ?? .Null
+            assert (said.as_str() ?? "").contains("the end") && done.encode().contains("\"exit_code\":3") && done.encode().contains("\"log\":")
+            let late = run_command(desk, CommandInput { command: if windows { "'here'; Start-Sleep 30" } else { "echo here; sleep 30" }, timeout_seconds: 4 })?.encode()
+            assert late.contains("here") && late.contains("longer than 4 seconds") && late.contains("up to 3600")
+        }
+    }
+}

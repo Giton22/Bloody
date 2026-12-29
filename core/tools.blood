@@ -346,7 +346,11 @@ priv fn own_tools(others: bool) -> Vec<genai.Tool> {
         },
         genai.Tool {
             name: "run_command", description: "Run a shell command in the workspace and return its output. PowerShell on Windows, sh elsewhere. The person usually has to read each command and say yes, so never use one to list, find, read, write, move or delete files: other tools do that.",
-            schema: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"minLength\":1},\"timeout_seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":600},$WHY},\"required\":[\"command\"],\"additionalProperties\":false}",
+            schema: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"minLength\":1},\"timeout_seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600,\"description\":\"120 if you leave it out. Give a build or a test run enough\"},$WHY},\"required\":[\"command\"],\"additionalProperties\":false}",
+        },
+        genai.Tool {
+            name: "read_output", description: "Read more of what a long command wrote, by the log that run_command gave you. Search in it first, that is shorter than reading all of it.",
+            schema: r#"{"type":"object","properties":{"log":{"type":"string"},"find":{"type":"string","description":"Only lines with this text, with their numbers"},"line":{"type":"integer","minimum":1,"description":"The first line to read, 1 if you leave it out"}},"required":["log"],"additionalProperties":false}"#,
         },
         genai.Tool {
             name: "remember", description: "Save one short, lasting fact. Use the user book for facts about the person, the work book for facts about their work that every bot should know, and your own book for what only you need.",
@@ -605,11 +609,35 @@ priv fn text_value(text: str) -> std.json.Value { .Str(text.clone()) }
 priv fn count_value(n: u64) -> std.json.Value { .Number(std.json.Number { text: "$n" }) }
 
 /// What came of a command.
-priv struct Ran { code: Option<u8> = .None, stdout: std.bytes.Bytes, stderr: std.bytes.Bytes, timed_out: bool = false, truncated: bool = false, stopped: bool = false }
+priv struct Ran {
+    code: Option<u8> = .None, stdout: std.bytes.Bytes, stderr: std.bytes.Bytes, timed_out: bool = false, truncated: bool = false, stopped: bool = false,
+    /// How much was left out of the middle of each, behind the first quarter of the limit.
+    less_out: u64 = 0, less_err: u64 = 0,
+}
+
+/// Drops the middle of what a program wrote. The start stays, and so does the end, which says how it went.
+priv fn drop_middle(mut bytes: std.bytes.Bytes, limit: u64) -> u64 {
+    if bytes.len() <= limit { return 0 }
+    let part = limit / 4
+    let kept = std.bytes.Bytes.with_capacity(limit)
+    kept.push_bytes(bytes.view_of()[0..part])
+    kept.push_bytes(bytes.view_of()[bytes.len() - part..bytes.len()])
+    let gone = bytes.len() - part * 2
+    bytes = move kept
+    gone
+}
+
+/// The text of one side, and what is missing in it.
+priv fn side_text(bytes: std.bytes.Bytes, less: u64, limit: u64) -> str {
+    if less == 0 { return std.text.from_utf8_lossy(bytes) }
+    let part = limit / 4
+    "${std.text.from_utf8_lossy(bytes.view_of()[0..part])}\n[$less bytes left out]\n${std.text.from_utf8_lossy(bytes.view_of()[part..bytes.len()])}"
+}
 
 /// Runs a command, and ends it with everything that it started as soon as the person stops the turn. With a `step`, the
-/// person sees what it writes while it runs. With `stays`, a program that it starts lives on.
-priv fn run_watched(branch: str, command: std.sys.Command, seconds: u64, limit: u64, input: str = "", step: str = "", secrets: Vec<str> = [], stays: bool = false) -> Ran needs { std.sys.Process, std.sys.Clock, Front } fails { std.sys.IoError } {
+/// person sees what it writes while it runs. With `stays`, a program that it starts lives on. With `keeps`, one that writes
+/// more than the limit goes on, and the middle of that is left out.
+priv fn run_watched(branch: str, command: std.sys.Command, seconds: u64, limit: u64, input: str = "", step: str = "", secrets: Vec<str> = [], stays: bool = false, keeps: bool = false) -> Ran needs { std.sys.Process, std.sys.Clock, Front } fails { std.sys.IoError } {
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: if input.is_empty() { .Null } else { .Pipe }, detached: stays, ..std.sys.SpawnOptions.piped() })?
     // One that ends without reading says itself why.
     if !input.is_empty() { let _ = try child.write_all(std.bytes.of_str(input)); child.close_stdin() }
@@ -640,12 +668,21 @@ priv fn run_watched(branch: str, command: std.sys.Command, seconds: u64, limit: 
             let now = std.sys.Clock.wall().ns
             if tail.fresh && now - tail.told_ns > 250000000 { tail.fresh = false; tail.told_ns = now; Front.on_output(branch, step, cover(output_end(tail), secrets)) }
         }
-        if ran.stdout.len() > limit || ran.stderr.len() > limit { ran.truncated = true }
+        if keeps { ran.less_out += drop_middle(mut ran.stdout, limit); ran.less_err += drop_middle(mut ran.stderr, limit) }
+        else if ran.stdout.len() > limit || ran.stderr.len() > limit { ran.truncated = true }
         if Front.cancelled(branch) { ran.stopped = true }
         if std.sys.Clock.wall().ns - start > seconds.to_i64() * 1000000000 { ran.timed_out = true }
         if ran.truncated || ran.stopped || ran.timed_out { open = false }
     }
-    while ran.stderr.len() < limit { if (child.read_stderr_within(mut ran.stderr, 20000000) ?? 0) == 0 { break } }
+    while ran.stderr.len() <= limit {
+        if (child.read_stderr_within(mut ran.stderr, 20000000) ?? 0) == 0 { break }
+        if keeps {
+            ran.less_err += drop_middle(mut ran.stderr, limit)
+            if Front.cancelled(branch) { ran.stopped = true }
+            if std.sys.Clock.wall().ns - start > seconds.to_i64() * 1000000000 { ran.timed_out = true }
+            if ran.stopped || ran.timed_out { break }
+        }
+    }
     // It can close its output and still work on.
     while !(ran.truncated || ran.stopped || ran.timed_out) {
         let end = child.wait_within(80000000) catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
@@ -660,19 +697,23 @@ priv fn run_watched(branch: str, command: std.sys.Command, seconds: u64, limit: 
 priv fn run_command(desk: Desk, input: CommandInput) -> std.json.Value
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front } fails { Refused }
 {
-    let timeout = std.num.clamp(input.timeout_seconds, 1, 600)
+    let timeout = std.num.clamp(input.timeout_seconds, 1, LONGEST_RUN)
     permit(desk, Question { tool: "run_command", kind: "run", title: "Run this command?", why: input.why.clone(), detail: input.command.clone(), shell: SHELL.clone(), timeout_s: timeout })?
-    let done = run_watched(desk.branch, shell(input.command, desk.workspace), timeout, 4000000, "", desk.step, desk.secrets) catch {
+    let done = run_watched(desk.branch, shell(input.command, desk.workspace), timeout, RUN_BYTES, "", desk.step, desk.secrets, false, true) catch {
         std.sys.IoError { .. } => fail Refused { why: "The shell did not start. Check that ${desk.workspace} still exists." },
     }
     if done.stopped { fail Refused { why: STOPPED } }
     let from = "the output of ${one_line(input.command, 60)}"
     let out = std.json.object()
     if done.code is .Some(code) { out.push("exit_code", count_value(code.to_u64())) }
-    out.push("stdout", text_value(sift_clip(desk, std.text.from_utf8_lossy(done.stdout), OUTPUT_LIMIT, from)))
-    if !done.stderr.is_empty() { out.push("stderr", text_value(sift_clip(desk, std.text.from_utf8_lossy(done.stderr), OUTPUT_LIMIT, from))) }
-    if done.timed_out { out.push("timed_out", .Bool(true)) }
-    if done.truncated { out.push("truncated", .Bool(true)) }
+    let (said, warned) = (side_text(done.stdout, done.less_out, RUN_BYTES), side_text(done.stderr, done.less_err, RUN_BYTES))
+    out.push("stdout", text_value(sift_clip(desk, said, OUTPUT_LIMIT, from)))
+    if !warned.is_empty() { out.push("stderr", text_value(sift_clip(desk, warned, OUTPUT_LIMIT, from))) }
+    if done.timed_out { out.push("timed_out", .Bool(true)); out.push("ended", text_value("It ran longer than $timeout seconds, so Bloody ended it.${if timeout < LONGEST_RUN { " If it only needs more time, run it again with a larger timeout_seconds, up to $LONGEST_RUN." } else { "" }}")) }
+    if said.len() > OUTPUT_LIMIT || warned.len() > OUTPUT_LIMIT {
+        let id = keep_log(desk, input.command, said, warned)
+        if !id.is_empty() { out.push("log", text_value(id)); out.push("log_note", text_value("This is only its start and its end. read_output finds the rest with this log.")) }
+    }
     out.finish()
 }
 
@@ -1005,6 +1046,7 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
         "delete_files" => delete_files(desk, read_input<DeleteInput>(call)?)?,
         "move_files" => move_files(desk, read_input<MoveInput>(call)?)?,
         "run_command" => run_command(desk, read_input<CommandInput>(call)?)?,
+        "read_output" => read_output(desk, read_input<LogInput>(call)?)?,
         "add_job" => add_job(desk, read_input<JobInput>(call)?)?,
         "ask_bots" => ask_bots(desk, call)?,
         "ask_far" => ask_far(desk, call)?,
