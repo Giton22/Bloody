@@ -5,7 +5,7 @@ The agent and the window are written in [Blood](https://github.com/anomalyco/blo
 
 ![The window with a start page](docs/window.png)
 
-Bloody is young, and its window has been run on Windows 11 only. [Get it here](#install).
+Bloody is young. Its window is made for Windows 11, the one for the Mac was hardly tried, and the app for Android is a trial. [Get it here](#install).
 
 ## What it does
 
@@ -70,13 +70,24 @@ Bloody is young, and its window has been run on Windows 11 only. [Get it here](#
 
 ## Install
 
-On Windows 11, get `Bloody-Setup.exe` from [the latest release](https://github.com/Giton22/Bloody/releases/latest) and double-click it. It needs no administrator, and Bloody opens a few seconds later. `Bloody.zip` has the same without an installer: unpack it anywhere and start `Bloody.exe`. Nobody has tried it on Windows 10 yet.
+Everything is in [the latest release](https://github.com/Giton22/Bloody/releases/latest). Version 0.1.0 has only the files for Windows. The others come with the release after it.
 
-- The files are not signed. Windows may say that it protected your PC. "More info", then "Run anyway" starts it.
-- The processor has to know AVX2, which most since 2015 do.
-- To update, run the new installer. Your bots, sessions and settings are in the folder `.bloody` of your user, and they stay, also when you take Bloody out again.
+| For | Take | How far it was tried |
+| --- | --- | --- |
+| Windows 11 | `Bloody-Setup.exe`, or `Bloody.zip` without an installer | It is made and tried there. Nobody has tried it on Windows 10 |
+| A Mac with an Apple chip, macOS 15 or newer | `Bloody.dmg` | Opened and pressed through by a script, and used only a little by a person |
+| A server with Docker, x86-64 or arm64 | [The image](docs/homelab.md) | Runs on a TrueNAS with x86-64. Nobody has tried a real arm64 board |
+| An Android phone, Android 11 or newer | `Bloody.apk` | A trial: the chat with the assistant on [your home server](docs/homelab.md), and nothing without one |
 
-There is no download for macOS yet, and it has never been tried there. For Linux, see [Bloody on a server at home](docs/homelab.md).
+There is no window for Linux, no version for a Mac with an Intel chip and no app for the iPhone. There the browser does it, with a Bloody that runs elsewhere.
+
+**Windows.** Double-click `Bloody-Setup.exe`. It needs no administrator, and Bloody opens a few seconds later. Or unpack `Bloody.zip` anywhere and start `Bloody.exe`. The files are not signed, so Windows may say that it protected your PC. "More info", then "Run anyway" starts it. The processor has to know AVX2, which most since 2015 do.
+
+**Mac.** Open `Bloody.dmg` and drag Bloody into Applications. Apple did not check it, so the first start is refused. Then open System Settings, Privacy & Security, scroll down and press "Open Anyway" next to Bloody. You do this once for each version.
+
+**Android.** Open `Bloody.apk` on the phone and allow the browser or the file manager to install it. It is not in a store, so Android may warn. If you have a trial that was built on a PC, take it off the phone first: it has another key, and Android refuses to put one over the other. What you had not sent yet and the connection to the server go with it, so note your drafts and connect the phone again. The chat itself is on the server.
+
+To update, get the new file and do the same. Your bots, sessions and settings are in the folder `.bloody` of your user, and they stay, also when you take Bloody out again. `checksums.txt` has the SHA-256 of each file.
 
 ## Build
 
@@ -91,7 +102,8 @@ blood build bloody.cli.main -o dist/bloody.exe
 
 The window and the gateway need the `web` folder, which has the typefaces and the web client. They look for it next to the program (a packed Bloody has it as `client`), one folder above it, and in `BLOODY_WEB`. The client is read once at the start: after a change in `web`, start the gateway again.
 On Windows, `pwsh tools/pack.ps1` then makes `dist/Bloody`, a folder with `Bloody.exe` that you can put anywhere and start with a click.
-With [Inno Setup](https://jrsoftware.org/isinfo.php), `node tools/setup.mjs "C:/Program Files (x86)/Inno Setup 6/ISCC.exe"` makes `dist/Bloody-Setup.exe` from that folder: one double click installs Bloody for you alone, without an administrator, and starts it. Your bots stay when you take it out again.
+With [Inno Setup](https://jrsoftware.org/isinfo.php) 6.7 or newer, `node tools/setup.mjs "C:/Program Files (x86)/Inno Setup 6/ISCC.exe"` makes `dist/Bloody-Setup.exe` from that folder: one double click installs Bloody for you alone, without an administrator, and starts it. Your bots stay when you take it out again.
+How GitHub makes a release from all this is in [docs/release.md](docs/release.md).
 Leave out `.exe` on macOS and Linux. The requests to a model go through `curl`, which has to be on your `PATH`.
 
 ## Bring a model

@@ -8,7 +8,7 @@ Your bots run on a computer that is always on, and you reach them from your phon
 - The bots read and write only in the folders that you name. They run no commands and start no programs, so MCP servers work only if they are on the web. A model comes over a key, from a server of your own such as Ollama, or with [your plan at Claude or ChatGPT](#claude-code-and-codex).
 - What a bot reads goes to the provider of its model. Name only folders for which that is fine.
 - Bloody never opens a port in your router, and you should not open one for it. Your devices come in through [Tailscale](https://tailscale.com), or through a proxy with https that you run already.
-- It needs little: about 5 MB of memory when it rests, and 150 MB on the disk. Claude Code and Codex need more, if you add them: about 330 MB on the disk each, and 100 MB of memory for each session that is going on. The first build takes 10 to 30 minutes and 2 GB of memory.
+- It needs little: about 5 MB of memory when it rests, and 150 MB on the disk. Claude Code and Codex need more, if you add them: about 330 MB on the disk each, and 100 MB of memory for each session that is going on. Only if you build it yourself, that takes 10 to 30 minutes and 2 GB of memory.
 
 There are two files to begin with:
 
@@ -17,7 +17,7 @@ There are two files to begin with:
 | It has Docker, and Tailscale or a proxy runs on it already | [`server/compose.yml`](../server/compose.yml) |
 | TrueNAS, or Docker without Tailscale | [`server/compose.tailscale.yml`](../server/compose.tailscale.yml), which brings a Tailscale of its own |
 
-Both build Bloody from its source, because there is no finished image to download. The processor can be an old one, x86-64 or arm64.
+Both take the finished image `ghcr.io/giton22/bloody`, which GitHub builds from this repository for each release. The processor can be an old one, x86-64 or arm64. The first release with an image is the one after 0.1.0. Where there is none, Docker Compose builds Bloody from its source by itself. To always do that, see [Your own build](#your-own-build).
 
 ## Tailscale, once
 
@@ -31,7 +31,7 @@ Names of machines with https stand in a public list of certificates, so do not p
 
 1. Copy `server/compose.yml` into an empty folder and go through the lines that begin with "Change". `BLOODY_HOSTS` is the name of the server in your tailnet, such as `server.tail1234.ts.net`.
 2. Make the folders and give them to the user from the file: `mkdir data work agents && sudo chown 1000:1000 data work agents`
-3. Build and start it: `docker compose up -d`
+3. Start it: `docker compose up -d`
 4. Let Tailscale hand it out over https: `sudo tailscale serve --bg 7717`. This stays after a restart of the server.
 5. Go on with [the first device](#the-first-device).
 
@@ -52,16 +52,10 @@ Keep that name inside your home network or your VPN. If the proxy runs in a cont
 This is for the versions that run apps with Docker. The names of the buttons are those of 25.10.
 
 1. **Datasets.** Under Datasets, Add Dataset, make `bloody` with the preset Apps, and in it `data`, `work`, `agents` and `tailscale`, also with that preset. The preset lets the group 568 change things, and 568 is the user of apps in the file. For a dataset that you have already and that the bots shall read, choose Edit at Permissions, Add Item, User `apps`, Read. The user also needs Traverse on the datasets above it.
-2. **Build.** Open System, Shell and run this. TrueNAS ends the installation of an app after 20 minutes, which a small processor can need for the build alone:
-
-   ```sh
-   sudo docker build -t bloody:local -f server/Dockerfile "https://github.com/Giton22/Bloody.git#main"
-   ```
-
-3. **The file.** Copy `server/compose.tailscale.yml` and change what is before the colon in the volumes to your datasets, for example `/mnt/tank/bloody/data:/data`. Change `TZ` and `BLOODY_HOSTS` too.
-4. **Install.** Under Apps, Discover Apps, the menu with the three dots, Install via YAML: the name `bloody`, then the file, then Save.
-5. **Let it into your tailnet.** Open the logs of `bloody-tailscale` in the Workloads part of the app. There is an address after "To authenticate, visit". Open it and sign in. Then, in the admin console, open the menu of the new machine and choose Disable key expiry, or you do this again after some months.
-6. Go on with [the first device](#the-first-device). The shell of the app is the button next to its logs.
+2. **The file.** Copy `server/compose.tailscale.yml` and change what is before the colon in the volumes to your datasets, for example `/mnt/tank/bloody/data:/data`. Change `TZ` and `BLOODY_HOSTS` too. If you want a build of your own, or there is no release with an image yet, first do what stands under [Your own build](#your-own-build): TrueNAS ends the installation of an app after 20 minutes, which a small processor can need for the build alone.
+3. **Install.** Under Apps, Discover Apps, the menu with the three dots, Install via YAML: the name `bloody`, then the file, then Save.
+4. **Let it into your tailnet.** Open the logs of `bloody-tailscale` in the Workloads part of the app. There is an address after "To authenticate, visit". Open it and sign in. Then, in the admin console, open the menu of the new machine and choose Disable key expiry, or you do this again after some months.
+5. Go on with [the first device](#the-first-device). The shell of the app is the button next to its logs.
 
 More folders for the bots: one line for each under `volumes`, such as `/mnt/tank/papers:/papers:ro`, and its name in `BLOODY_FOLDERS`, such as `/work:/papers`. With `:ro` nobody can change anything there, whatever a bot tries.
 
@@ -173,7 +167,23 @@ GitHub keeps for three days what happened. Bloody reads that after a restart, th
 
 ## Later
 
-**Update.** Read what changed, then build the version that you want and start it. In a Docker folder, change what follows `#` in the file and run `docker compose up -d --build`. On TrueNAS, run the `docker build` line again with the new version after `#`, then stop and start the app. If the new version keeps its files in another way, it first puts a copy of yours into `data/copies`.
+**Update.** Nothing updates by itself. Read [what changed](https://github.com/Giton22/Bloody/releases), then get the newest release: `docker compose pull`, then `docker compose up -d`. On TrueNAS, run `sudo docker pull ghcr.io/giton22/bloody:latest` in System, Shell, then stop and start the app. If the new version keeps its files in another way, it first puts a copy of yours into `data/copies`.
+
+**Stay with a version, or go back to one.** Write its number instead of `latest` in the file, such as `ghcr.io/giton22/bloody:1.2.3`, and start it again. An older version may not read what a newer one wrote, so take a snapshot of `data` before you update.
+
+### Your own build
+
+You can build the image from the source instead, for a version that is not released or if you want no finished one:
+
+```sh
+sudo docker build -t bloody:local -f server/Dockerfile "https://github.com/Giton22/Bloody.git#main"
+```
+
+What follows `#` is a tag, a branch or a commit. Then write `image: &bloody bloody:local` in the file and take out the part with `build`. The other container takes the same image by itself. In a Docker folder, `docker compose up -d` starts it. On TrueNAS, change the file under Edit of the app. If TrueNAS shows the name of the image twice there, change both.
+
+**From your own build to the finished image** it is the same line the other way: `image: &bloody ghcr.io/giton22/bloody:latest`, or the whole file from this repository with your changes in it. Then update as above. Your bots, sessions, keys and devices are in the folders and not in the image, so they stay in both directions. The image must not be older than your build, so with a build of `main` wait for the next release.
+
+### The rest
 
 **Back up.** Everything but the sign-ins of Claude Code and Codex is in the `data` folder, also the keys, so treat the copy like a password. A snapshot of the dataset is enough. Settings, Backups makes a copy without keys.
 
@@ -195,4 +205,4 @@ GitHub keeps for three days what happened. Bloody reads that after a restart, th
 | "does not run on this server" after adding one | Its maker builds it for newer processors than yours. A key works all the same. |
 | Jobs run at the wrong hour | Set `TZ`, such as `Europe/Budapest`. The page of a bot says so when the clock of the server differs from yours. |
 
-Tried so far: both files with Docker Compose on x86-64 in front of Podman, the containers as another user with a read-only disk, and the build for old and for arm64 processors in an emulator. Claude Code and Codex were downloaded, updated and started that way, and everything after a sign-in was tried with stand-ins for them. A real TrueNAS (25.10, x86-64) runs it with `compose.tailscale.yml`, and the way in through Tailscale works there, also after a stop and a start. Not tried yet: a real arm64 board, and a real sign-in at Claude or ChatGPT on a server.
+Tried so far, always with images built from the source: both files with Docker Compose on x86-64 in front of Podman, the containers as another user with a read-only disk, and the build for old and for arm64 processors in an emulator. GitHub starts each image with `compose.yml` before a release, also on an arm64 processor. Claude Code and Codex were downloaded, updated and started that way, and everything after a sign-in was tried with stand-ins for them. A real TrueNAS (25.10, x86-64) runs it with `compose.tailscale.yml`, and the way in through Tailscale works there, also after a stop and a start. Not tried yet: the finished image on a real server, a real arm64 board, and a real sign-in at Claude or ChatGPT on a server.

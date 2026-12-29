@@ -20,10 +20,12 @@ ENV PATH="/opt/blood:$PATH" BLOOD_TOOLCHAIN=local BLOOD_CC=clang BLOOD_CPU=gener
 RUN blood pkg fetch && blood build bloody.gateway.main -o /out/bloody-gateway-generic
 
 FROM debian:trixie-slim
+LABEL org.opencontainers.image.source=https://github.com/Giton22/Bloody
 # A newer curl than the one of trixie, from its backports.
 RUN echo "deb http://deb.debian.org/debian trixie-backports main" > /etc/apt/sources.list.d/backports.list && apt-get update && apt-get install -y --no-install-recommends ca-certificates openssl tzdata && apt-get install -y --no-install-recommends -t trixie-backports curl && rm -rf /var/lib/apt/lists/* && mkdir -p /data /work /meet && chmod 777 /data /meet
 COPY --from=build /out/ /app/
 COPY web /app/web
+COPY LICENSE docs/licences.txt /app/
 COPY server/start.sh /app/bloody-gateway-start
 RUN chmod 755 /app/bloody-gateway-start && ln -s /app/bloody-gateway-start /usr/local/bin/bloody-gateway
 ENV BLOODY_HOME=/data BLOODY_KEYS=file BLOODY_WEB=/app/web BLOODY_FOLDERS=/work HOME=/tmp
