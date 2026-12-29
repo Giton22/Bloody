@@ -49,11 +49,11 @@ pub struct EventsPage {
     /// Where it can happen, what still has to be done before anything can, and a word about what was chosen.
     pub spots: Vec<SpotRow> = [], pub step: StepRow = StepRow {}, pub hint: str = "", pub kinds: Vec<ChoiceRow> = [], pub whos: Vec<ChoiceRow> = [], pub models: Vec<RunRow> = []
     /// What the rule in the form waits for can come right now, or it is not even connected.
-    pub live: bool = false, pub off: bool = false, pub door: DoorState = DoorState {}, pub made: Funnel = Funnel {}
+    pub live: bool = false, pub off: bool = false, pub look: HubLook = HubLook {}
 }
 
 /// What a page asks for. `act` is "look", "draft", "save", "on", "off", "delete", "try", "run", "leave", "undo", "post",
-/// "reword" or "sum", or "door-" and what `tend_door` knows.
+/// "reword" or "sum", or "seen" for what stood on the page of the connections.
 @derive(std.Json, Eq)
 pub struct EventAsk {
     pub act: str = "look", pub bot: str = "", pub rule: EventRule = EventRule {}
@@ -133,11 +133,10 @@ priv fn event_matters(home: Home, bots: Vec<Bot>) -> Vec<Matter> needs { std.sys
     let all = load_arrivals(home)
     let list: Vec<Matter> = []
     let crowds: Vec<str> = []
-    let open = load_events(home).door.on
     for i in 0..all.len() {
         let one = all[all.len() - 1 - i].clone()
-        // What came over the limit waits as well. While events are off nothing is shown, because the person knows.
-        if one.trial || !(one_of(["asks", "draft"][..], one.state) || (one.state == "held" && open)) { continue }
+        // What came over the limit waits as well.
+        if one.trial || !one_of(["asks", "draft", "held"][..], one.state) { continue }
         let name = "Your bot"
         for bot in bots { if bot.id == one.rule.bot { name = bot.name.clone() } }
         let row = row_of(one, name)
@@ -162,22 +161,14 @@ priv fn event_mark(id: str) -> str { "event:$id" }
 /// Whether that still waits, for the push to the phone.
 priv fn event_waits(home: Home, session: str) -> bool needs { std.sys.Fs } { load_arrivals(home).any({ one => !one.trial && ((one.state == "asks" && event_mark(one.id) == session) || (one.state == "draft" && one.session == session)) }) }
 
-/// Why nothing comes of a rule right now. `off` is true while GitHub does not know where to tell about events.
-priv fn row_problem(home: Home, rule: EventRule, off: bool) -> str needs { std.sys.Fs } {
-    let why = rule_problem(home, rule)
-    if why.is_empty() && off && rule.on && !rule.chat.on() { "Waits, because events are off. Turn them on under Settings, Connections" } else { why }
-}
-
 pub fn rule_rows(home: Home, bot: str) -> Vec<RuleRow> needs { std.sys.Fs, std.sys.Clock } {
     let rules = [rule.clone() for rule in load_events(home).rules if rule.bot == bot]
     if rules.is_empty() { return [] }
     let all = load_arrivals(home)
     let day = today()
-    let door = load_events(home).door
-    let off = !door.on || door.address.is_empty()
     [RuleRow {
         rule: rule.clone(), title: rule.when(), note: "${words_for(event_whos(), rule.who)} · ${if rule.posts { "posts by itself" } else { "asks before posting" }}"
-        today: all.count({ one => one.rule.id == rule.id && one.day == day }), waits: all.count({ one => one.rule.id == rule.id && one_of(["new", "waits", "asks", "held"][..], one.state) }), problem: row_problem(home, rule, off)
+        today: all.count({ one => one.rule.id == rule.id && one.day == day }), waits: all.count({ one => one.rule.id == rule.id && one_of(["new", "waits", "asks", "held"][..], one.state) }), problem: rule_problem(home, rule)
     } for rule in rules]
 }
 
@@ -204,14 +195,14 @@ priv fn find_people(home: Home, names: str, known: Vec<HubPerson>) -> Vec<HubPer
 /// Does what the person wants and returns the page as it is after that.
 pub fn tend_events(home: Home, ask: EventAsk, id: str) -> EventsPage needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, Vault, Board } {
     let rule = EventRule { bot: ask.bot.clone(), ..ask.rule.clone() }
+    let now_ms = std.sys.Clock.wall().ns / 1000000
     let trial = ""
-    let made = Funnel {}
     let problem = provide { LineFront } { provide { Runner.Real("") } { try {
         if one_of(["save", "try"][..], ask.act) && rule.who == "chosen" { rule.chosen = if rule.chat.on() { find_chatters(home, load_connections(home).discord.spot(rule.chat.channel).server, ask.people, rule.chosen)? } else { find_people(home, ask.people, rule.chosen)? } }
         match ask.act {
-            "save" => save_event_rule(home, rule, id)?,
-            "on" => { switch_event_rule(home, ask.id, true)?; "" },
-            "off" => { switch_event_rule(home, ask.id, false)?; "" },
+            "save" => save_event_rule(home, rule, id, now_ms)?,
+            "on" => { switch_event_rule(home, ask.id, true, now_ms)?; "" },
+            "off" => { switch_event_rule(home, ask.id, false, now_ms)?; "" },
             "delete" => { delete_event_rule(home, ask.id)?; "" },
             "try" => { trial = id.clone(); try_with(home, rule, id) },
             "run" => { run_event(home, ask.id)?; "" },
@@ -221,13 +212,13 @@ pub fn tend_events(home: Home, ask: EventAsk, id: str) -> EventsPage needs { std
             "undo" => { undo_leave(home, ask.id)?; "" },
             "post" => { reword_event(home, ask.id, ask.at_ms, ask.text)?; post_waiting(home, ask.id) },
             "reword" => { reword_event(home, ask.id, ask.at_ms, ask.text)?; "" },
+            "seen" => { change_events(home) { mut book => book.watch.lost = "" }?; "" },
             "sum" => { sum_up_events(home, ask.id, id, std.sys.Clock.wall().ns / 1000000)?; "" },
             _ => "",
         }
     } catch { Refused { why } => why, std.sys.IoError { path, .. } => "Could not write $path" } } }
-    if ask.act.starts_with("door-") { let (funnel, why) = tend_door(home, ask.act[5..ask.act.len()], ask.text); made = funnel; problem = why }
     if !one_of(["look", "draft"][..], ask.act) { Board.touch() }
-    EventsPage { problem, made, ..events_page(home, rule, if trial.is_empty() { ask.id.clone() } else { trial }) }
+    EventsPage { problem, ..events_page(home, rule, if trial.is_empty() { ask.id.clone() } else { trial }) }
 }
 
 /// `trial` is the arrival of a try that the page shows.
@@ -253,17 +244,16 @@ pub fn events_page(home: Home, rule: EventRule, trial: str = "") -> EventsPage n
         }
         if last.len() < ARRIVALS_SHOWN { last.push(row_of(one, bot.name)) }
     }
-    let config = Config.load(home) ?? Config {}
-    let door = door_state(home, door_port(config))
+    let look = hub_look(home)
     let wire = load_wire(home)
     let rules = rule_rows(home, rule.bot)
     let run = "The model of ${bot.name}"
     let models = run_rows(home, bot)
     for one in models { if one.once == draft.model { run = one.title.clone() } }
     EventsPage {
-        off: !rule_off(draft, places).is_empty(), step: next_step(places, draft, rules, door, wire), hint: event_hint(places, draft), live: if draft.chat.on() { wire.up } else { door.state == "connected" }, rules, last, terms: rule_terms(draft, rule_payer(home, draft)), runs: run, chosen: std.text.join([one.name.clone() for one in draft.chosen], ", "), trial: shown, spots: spots_for(places, draft), models
+        off: !rule_off(draft, places).is_empty(), step: next_step(places, draft, rules, look, wire), hint: event_hint(places, draft), live: if draft.chat.on() { wire.up } else { look.state == "asks" }, rules, last, terms: rule_terms(draft, rule_payer(home, draft)), runs: run, chosen: std.text.join([one.name.clone() for one in draft.chosen], ", "), trial: shown, spots: spots_for(places, draft), models
         kinds: [ChoiceRow { id: id.clone(), title: title.clone() } for (id, title) in event_kinds() if (on_hub_kind(id) && !places.github.bot.repos().is_empty()) || (on_chat_kind(id) && places.discord.on()) || (id == draft.kind && !draft.id.is_empty())]
-        whos: [ChoiceRow { id: id.clone(), title: title.clone() } for (id, title) in event_whos() if !draft.chat.on() || (id != "write" && !(id == "me" && places.discord.on() && places.discord.owner.is_empty()))], door, draft
+        whos: [ChoiceRow { id: id.clone(), title: title.clone() } for (id, title) in event_whos() if !draft.chat.on() || (id != "write" && !(id == "me" && places.discord.on() && places.discord.owner.is_empty()))], look, draft
     }
 }
 
@@ -305,7 +295,7 @@ priv fn event_hint(places: Connections, rule: EventRule) -> str {
 }
 
 /// What is missing before something can come, for the rule in the form and for those that are there.
-priv fn next_step(places: Connections, rule: EventRule, rules: Vec<RuleRow>, door: DoorState, wire: ChatWire) -> StepRow {
+priv fn next_step(places: Connections, rule: EventRule, rules: Vec<RuleRow>, look: HubLook, wire: ChatWire) -> StepRow {
     let hub = places.github.way == "bot"
     let chat = places.discord
     if !rule.id.is_empty() && !rule_off(rule, places).is_empty() { return StepRow { text: "${if rule.chat.on() { "Discord is" } else { "Your GitHub bot is" }} not connected, so this rule waits", name: "Connect it" } }
@@ -319,7 +309,5 @@ priv fn next_step(places: Connections, rule: EventRule, rules: Vec<RuleRow>, doo
         if !why.is_empty() { return StepRow { text: why, name: "Look at it" } }
     }
     if !repos || (rule.chat.on() && !rules.any({ row => row.rule.on && !row.rule.chat.on() })) { return StepRow {} }
-    if door.state == "off" || door.state == "address" { return StepRow { text: "GitHub does not know yet where to tell you about events", name: "Set it up" } }
-    if door.state == "tries" || !door.door.shut.is_empty() { return StepRow { text: if !door.door.shut.is_empty() { door.door.shut.clone() } else if !door.door.problem.is_empty() { door.door.problem.clone() } else { "GitHub cannot reach this computer yet" }, name: "Look at it" } }
-    StepRow {}
+    if look.state == "trouble" { StepRow { text: look.problem.clone(), name: "Look at it" } } else { StepRow {} }
 }

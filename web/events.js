@@ -1,7 +1,7 @@
-// Events: when this happens on GitHub or Discord, a bot does that. The page of a bot for it, its cards, and the way that GitHub takes
-// to this computer. See events.blood and eventpage.blood in the core.
+// Events: when this happens on GitHub or Discord, a bot does that. The page of a bot for it, its cards, and the row that
+// says how it goes. See events.blood and eventpage.blood in the core.
 import { ago, agoWords, area, button, count, face, focused, h, icon, iconButton, seen, small, toggle } from "/kit.js";
-import { S, bots, call, complain, copyText, goPage, goSession, goSettings, loadBot, loadHome, loadSettings, mate, phone, render, tell, thatPlace } from "/app.js";
+import { S, bots, call, complain, goPage, goSession, goSettings, loadBot, loadHome, loadSettings, mate, phone, render, tell } from "/app.js";
 import { openMenu } from "/menus.js";
 
 const word = (text, act) => button({ class: "word", onclick: act }, text);
@@ -54,7 +54,7 @@ async function save() {
   const { rule } = page(), fresh = !rule.id, { bot } = mate(S.route.bot);
   if (!(await order("save"))) return;
   shut();
-  tell(!fresh ? "Saved" : page().data.live ? `${bot.name} waits for it now` : rule.chat?.channel ? "Saved. Discord is not on the line yet" : "Saved. GitHub still has to find this computer");
+  tell(!fresh ? "Saved" : page().data.live ? `${bot.name} waits for it now` : rule.chat?.channel ? "Saved. Discord is not on the line yet" : "Saved. GitHub does not answer yet");
   loadBot();
 }
 async function tryIt() {
@@ -205,53 +205,15 @@ export function eventsPage(parts) {
   return h("div.sub.events", { key: `events-${bot.id}` }, h("header.head", {}, iconButton("left", "Back", () => goPage(bot.id), phone() ? 20 : 18), h("b.cut", {}, bot.name), h("span.title.cut.apart", {}, "Events")), h("div.scroll", {}, h("div.events-room", {}, inner)));
 }
 
-// ---------- The way to this computer, on the page of the connections
+// ---------- How it goes, on the page of the connections
 
-const door = () => (S.door ??= { open: false, address: "", busy: "", problem: "", page: "", own: false });
-async function tendDoor(what, text = "") {
-  const now = door();
-  if (now.busy) return;
-  Object.assign(now, { busy: what, problem: "", page: "" }); render();
-  const next = await askEvents(`door-${what}`, { text }, bots()[0]?.bot.id);
-  now.busy = "";
-  if (next) {
-    S.settings = { ...S.settings, door: next.door };
-    Object.assign(now, { problem: next.problem, page: next.made.page });
-    // A new address of Tailscale needs its time. The card says so, and there is nothing to type.
-    if (what === "funnel" && next.door.state === "tries") Object.assign(now, { open: false, problem: "" });
-    if (!next.problem && ["tell", "funnel"].includes(what)) { Object.assign(now, { open: false, address: "" }); tell("GitHub knows the way now"); }
-    if (what === "close" && !next.problem) tell("Events are off. Your rules stay");
-  }
-  await loadSettings(true).catch(() => {});
-  render();
-}
+const lookNote = ({ state, problem, heard_ms }) => state === "trouble" ? `${problem}. Bloody tries again by itself` : state === "asks" ? `Bloody asks GitHub once a minute · ${heard_ms ? `last heard ${agoWords(heard_ms)}` : "nothing happened yet"}` : "Add a rule on the page of a bot, and it starts when something happens";
 
-function doorNote({ state, door: one, rules }) {
-  if (one.shut) return one.shut;
-  if (state === "tries") return `${one.problem || "Looks whether GitHub can get here"}. Bloody tries again by itself`;
-  if (state === "waits") return `Waiting for the first word from GitHub · ${one.address.replace("https://", "")}`;
-  if (state === "connected") return `Connected · last heard ${agoWords(one.heard_ms)}`;
-  return rules ? "Off, so your rules wait" : "GitHub tells your bots when something happens";
-}
-
-function doorForm(one) {
-  const now = door(), busy = Boolean(now.busy), server = S.home.server, act = (text, run, main) => button({ class: `small ${main ? "main" : ""}`, disabled: busy, onclick: run }, text);
-  return h("div.key-form.door-form", { key: "door-form", ref: seen }, h("p.rights", {}, "GitHub needs an address where it finds this computer. Behind it is only a small door that takes messages signed by GitHub. Bloody itself stays private."),
-    h("div.setting.way", {}, h("div.about", {}, h("b", {}, "With Tailscale"), server ? h("span", {}, "Type this on your server, then paste the address that it shows below") : h("span", {}, "Makes an address on the internet for this computer. Nobody on the way can read along")), !server && act(now.busy === "funnel" ? "Asking" : "Open an address", () => tendDoor("funnel"), !now.page)),
-    server && h("div.to-type", {}, h("b.command.grow", {}, one.funnel), button({ class: "word-button", onclick: () => copyText(one.funnel) }, icon("copy", 14), "Copy")),
-    now.page && h("div.setting.way", { key: "allow" }, h("div.about", {}, h("p", {}, "Say yes there once, then come back and press “Open an address” again")), h("a.small.main", { href: now.page, target: "_blank", rel: "noopener noreferrer" }, "Go to Tailscale")),
-    h("form.setting.way", { key: "own", onsubmit: (event) => { event.preventDefault(); if (now.address.trim() && !busy) tendDoor("tell", now.address); } }, h("div.about", {}, h("b", {}, "An address of your own"), h("span", {}, `It has to lead to port ${one.port} of ${S.home.server ? "your server" : thatPlace()}`)), field({ value: now.address, placeholder: "https://events.example.com", inputmode: "url", "aria-label": "Address", oninput: (event) => { now.address = event.target.value; now.problem = ""; render(); } }), h("button.small", { type: "submit", class: now.address.trim() ? "main" : "", disabled: busy || !now.address.trim() }, now.busy === "tell" ? "Trying" : "Use it")),
-    h("p.hint-line", {}, "A Cloudflare Tunnel works too. Then Cloudflare can read what GitHub sends."),
-    now.problem && !now.page && h("p.bad", { role: "alert" }, now.problem), h("div.hub-acts", {}, small("Cancel", () => { Object.assign(now, { open: false, problem: "", page: "" }); render(); })));
-}
-
-/** Only with a GitHub bot of the person's own, because only that one can be told of events. */
-export function doorCard() {
-  const one = S.settings?.door, now = door();
+/** Only with a GitHub bot of the person's own, because GitHub keeps a list of events only for that one. */
+export function lookCard() {
+  const one = S.settings?.look;
   if (!one || S.home.github.way !== "bot") return undefined;
-  const on = !["off", "address"].includes(one.state), act = (text, run, main) => button({ class: `small ${main ? "main" : ""}`, disabled: Boolean(now.busy), onclick: run }, text), bad = one.state === "tries" || one.door.shut;
-  return h("div.card.reach.door", { key: "door" }, h("div.setting.place", {}, icon("clock", 18), h("div.about", {}, h("b", {}, "Events"), h("span", { class: bad ? "plain" : "" }, doorNote(one))),
-      !now.open && (on ? [bad && act(now.busy === "check" ? "Trying" : "Try now", () => tendDoor("check"), true), act("Change address", () => { now.open = true; render(); }), act(now.busy === "close" ? "Turning off" : "Turn off", () => tendDoor("close"))] : act("Set it up", () => { now.open = true; render(); }, S.home.github.bot.installs.length > 0))),
-    now.open && doorForm(one), !now.open && now.problem && one.state !== "tries" && h("p.bad", { role: "alert" }, now.problem),
-    one.door.lost && h("div.setting.way", { key: "lost" }, h("div.about", {}, h("p", {}, one.door.lost)), small("Got it", () => tendDoor("seen"))));
+  const read = async () => { S.settings = { ...S.settings, look: { ...one, lost: "" } }; render(); await askEvents("seen", {}, bots()[0]?.bot.id); };
+  return h("div.card.reach.watch", { key: "watch" }, h("div.setting.place", {}, icon("clock", 18), h("div.about", {}, h("b", {}, "Events"), h("span", { class: one.state === "trouble" ? "plain" : "" }, lookNote(one)))),
+    one.lost && h("div.setting.way", { key: "lost" }, h("div.about", {}, h("p", {}, one.lost)), small("Got it", read)));
 }

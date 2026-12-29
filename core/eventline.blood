@@ -1,14 +1,9 @@
-/// Moves events along: takes in what GitHub sent, asks GitHub who it was, starts one run after another, and fetches once
-/// what came while Bloody was away. It never asks GitHub over and over whether something happened. What comes from Discord
-/// is taken in by `chatline.blood` and goes the same way from there.
+/// Moves events along: makes arrivals of what `hublog.blood` reads at GitHub, asks who it was, and starts one run after
+/// another. What comes from Discord is taken in by `chatline.blood` and goes the same way from there.
 namespace bloody
 
-/// GitHub keeps for three days what it sent.
-priv const KEPT_BY_HUB: i64 = 259200000
 /// What GitHub said about somebody counts for this long.
 priv const RIGHTS_LAST: i64 = 600000
-/// Every few hours Bloody looks once whether something got lost on the way.
-priv const LOOK_AGAIN: i64 = 21600000
 
 /// Keeps passes while the line runs. There is nobody to ask here.
 priv layer LineFront: Front needs { Vault } {
@@ -21,10 +16,6 @@ priv layer LineFront: Front needs { Vault } {
 
 // ---------- Taking it in
 
-/// What the door wrote down for one delivery. The body is as GitHub sent it.
-@derive(std.Json, Eq)
-pub struct Posted { pub event: str = "", pub delivery: str = "", pub at_ms: i64 = 0, pub body: str = "" }
-
 /// Makes arrivals of one event, one for each rule that waits for it. The same delivery counts once.
 priv fn note_news(root: Home, event: str, delivery: str, said: std.json.Value, at_ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Some(news) = read_news(event, said) else { return }
@@ -35,7 +26,7 @@ priv fn note_news(root: Home, event: str, delivery: str, said: std.json.Value, a
         change_arrivals(root) { mut all => for i in 0..all.len() { if all[i].repo == news.repo && all[i].number == news.number && one_of(["new", "waits", "asks", "held"][..], all[i].state) && all[i].rule.kind != "call" { all[i].state = "closed"; all[i].why = "It was closed before its turn" } } }?
         if news.kinds.is_empty() { return }
     }
-    let rules = [rule.clone() for rule in load_events(root).rules if rule.waits_for(news)]
+    let rules = [rule.clone() for rule in load_events(root).rules if rule.waits_for(news) && at_ms >= rule.since_ms]
     if rules.is_empty() { return }
     let words = ""
     let named = ""
@@ -64,28 +55,6 @@ priv fn note_news(root: Home, event: str, delivery: str, said: std.json.Value, a
             all.push(next)
         }
     }?
-}
-
-/// Takes in what the door put into its folder.
-priv fn take_posted(root: Home) -> bool needs { std.sys.Fs, std.sys.Clock, Runner, Vault, Front } {
-    let folder = root.mailroom()
-    let files = [file.name.clone() for file in std.sys.Fs.list(folder) ?? [] if file.name.ends_with(".json")]
-    if files.is_empty() { return false }
-    files.sort()
-    for name in files {
-        let text = read_or_empty("$folder/$name") ?? ""
-        if (try std.json.decode<Posted>(text)) is .Ok(one) {
-            // Bloody only tried its own address. GitHub still has to find it.
-            if one.event == DOOR_CHECK { let _ = try std.sys.Fs.remove("$folder/$name"); continue }
-            let said = std.json.Value.parse(one.body) ?? .Null
-            if one.event.starts_with("installation") { refresh_installs(root, one.at_ms) }
-            // What cannot be written down stays in the folder.
-            if (try note_news(root, one.event, one.delivery, said, one.at_ms)) is .Err(_) { return true }
-            let _ = try change_events(root) { mut book => book.door.heard_ms = std.num.max(book.door.heard_ms, one.at_ms); book.door.problem = "" }
-        }
-        let _ = try std.sys.Fs.remove("$folder/$name")
-    }
-    true
 }
 
 /// The person chose other repositories on GitHub.
@@ -354,68 +323,6 @@ priv fn try_with(root: Home, rule: EventRule, id: str) -> str needs { std.sys.Fs
     if pulls { "There is no pull request in $repo yet" } else { "There is no issue in $repo yet" }
 }
 
-pub fn try_event_rule(root: Home, rule: EventRule, id: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Vault } { provide { LineFront } { provide { Runner.Real("") } { try_with(root, rule, id) } } }
-
-// ---------- After a while away
-
-/// Fetches once what GitHub could not deliver since the last time.
-priv fn catch_up(root: Home) needs { std.sys.Fs, std.sys.Clock, Front, Runner, Vault } {
-    let door = load_events(root).door
-    let now_ms = std.sys.Clock.wall().ns / 1000000
-    let hub = event_hub(root, "")
-    if !door.on || hub.way != "bot" { return }
-    let since = door.caught_ms
-    if since > 0 {
-        let known = [one.delivery.clone() for one in load_arrivals(root)]
-        let arrived: Vec<str> = []
-        let lost: Vec<(u64, str, str, i64)> = []
-        let cursor = ""
-        for _ in 0..5 {
-            let reply = send_as(root, hub, HubCall { path: "/app/hook/deliveries?per_page=100${if cursor.is_empty() { "" } else { "&cursor=${escaped(cursor)}" }}" }) catch { HubTrouble { .. } => return }
-            if reply.status != 200 { return }
-            let page = all_of(std.json.Value.parse(reply.body) ?? .Null, 100)
-            let older = false
-            for one in page {
-                let at = (std.time.parse_rfc3339(word_at(one, "delivered_at")) ?? std.time.Timestamp { ns: 0 }).ns / 1000000
-                if at < since - 60000 { older = true; continue }
-                let code = count_at(one, "status_code")
-                let guid = word_at(one, "guid")
-                if code >= 200 && code < 400 { arrived.push(guid) } else { lost.push((count_at(one, "id"), guid, word_at(one, "event"), at)) }
-            }
-            cursor = reply.next.clone()
-            if older || cursor.is_empty() { break }
-        }
-        lost.sort_by { a, b => a.3.cmp(b.3) }
-        let done: Vec<str> = []
-        for (id, guid, event, at) in lost {
-            if arrived.contains(guid) || known.contains(guid) || done.contains(guid) || id == 0 { continue }
-            done.push(guid.clone())
-            let reply = send_as(root, hub, HubCall { path: "/app/hook/deliveries/$id" }) catch { HubTrouble { .. } => return }
-            if reply.status != 200 { continue }
-            let _ = try note_news(root, event, guid, deep(std.json.Value.parse(reply.body) ?? .Null, "request.payload"), at)
-        }
-        if now_ms - since > KEPT_BY_HUB { look_back(root, hub, since, now_ms) }
-    }
-    let _ = try change_events(root) { mut book => book.door.caught_ms = now_ms }
-}
-
-/// GitHub has forgotten what it sent by now, so what is still open there tells of it. The person decides about each.
-priv fn look_back(root: Home, hub: Hub, since: i64, now_ms: i64) needs { std.sys.Fs, std.sys.Clock, Front, Runner } {
-    for rule in load_events(root).rules {
-        if !rule.on || rule.chat.on() || !one_of(["opened", "updated", "issue"][..], rule.kind) { continue }
-        let pulls = rule.kind != "issue"
-        let reply = send_as(root, hub, HubCall { path: "/repos/${rule.repo}/${if pulls { "pulls" } else { "issues" }}?state=open&sort=created&direction=desc&per_page=30" }) catch { HubTrouble { .. } => continue }
-        if reply.status != 200 { continue }
-        for one in all_of(std.json.Value.parse(reply.body) ?? .Null, 30) {
-            let at = (std.time.parse_rfc3339(word_at(one, "created_at")) ?? std.time.Timestamp { ns: 0 }).ns / 1000000
-            if at < since || at > now_ms - KEPT_BY_HUB || (!pulls && !(deep(one, "pull_request") is .Null)) { continue }
-            let next = HubEvent { id: hash_key("${rule.id} back ${count_at(one, "number")}")[0..20].clone(), delivery: "back-${count_at(one, "number")}", rule: rule.clone(), repo: rule.repo.clone(), open: is_true(one, "base.repo.private") == false, number: count_at(one, "number"), pull: pulls, title: one_line(word_at(one, "title"), 200), sha: word_at(one, "head.sha"), who: person_at(one, "user"), at_ms: at, state: "held", why: "It came while Bloody was away" }
-            let _ = try change_arrivals(root) { mut all => if !all.any({ old => old.rule.id == rule.id && old.number == next.number }) { all.push(next.clone()) } }
-        }
-    }
-    let _ = try change_events(root) { mut book => book.door.lost = "Bloody was away for longer than GitHub keeps events. What is still open from then is in the list, and calls from then are lost" }
-}
-
 /// Looks on GitHub for what went out when Bloody closed.
 priv fn settle_posts(root: Home) needs { std.sys.Fs, std.sys.Clock, Front, Runner, Vault } {
     for one in load_arrivals(root) { for post in one.posts { if post.state == "sends" { keep_post(root, one.id, find_post(root, one, post, hub_of(root, one))) } } }
@@ -424,17 +331,20 @@ priv fn settle_posts(root: Home) needs { std.sys.Fs, std.sys.Clock, Front, Runne
 /// Looks after the events until the board closes. Start one, and `keep_chat` beside it.
 pub fn keep_events(queue: std.sync.Channel<Turn>, home: Home, workspace: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, Board, Vault } {
     provide { LineFront } { provide { Runner.Real("") } {
-        let last: i64 = 0
-        let looked: i64 = 0
-        let mended: i64 = 0
+        let look: i64 = 0
+        let fails: u64 = 0
+        let seen: Vec<str> = []
         settle_posts(home)
         while !Board.closing() {
             let now_ms = std.sys.Clock.wall().ns / 1000000
-            // After a start, after the computer slept, and now and then.
-            if now_ms - last > 180000 || now_ms - looked > LOOK_AGAIN { if last != 0 { std.sys.Clock.sleep(std.time.millis(3000)) }; catch_up(home); looked = now_ms }
-            last = now_ms
-            if now_ms - mended > 60000 { mended = now_ms; if mend_door(home) { Board.touch() } }
-            let changed = take_posted(home)
+            let changed = false
+            // A clock that was set back must not stop this.
+            if now_ms >= look || look - now_ms > 600000 {
+                changed = leave_door(home)
+                let (news, wait) = mind_log(home, mut seen, mut fails)
+                if news { changed = true }
+                look = now_ms + wait
+            }
             if weigh_new(home) { changed = true }
             if start_next(queue, home, workspace) { changed = true }
             if changed { Board.touch() }

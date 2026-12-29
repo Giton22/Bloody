@@ -296,7 +296,7 @@ function arrive() {
   }
   if (next.page !== "bot" || next.part !== "events") S.events = undefined;
   if (next.page === "bot") loadBot();
-  if (next.page === "settings") { loadSettings(); S.seek = undefined; if (S.account) S.account.chosen = false; if (next.tab === "copies") openCopies(); if (next.tab === "skills" && next.part) openSkill(next.part); if (next.tab === "connections") { S.hub = S.door = undefined; tendHub("check"); lookAround(); } }
+  if (next.page === "settings") { loadSettings(); S.seek = undefined; if (S.account) S.account.chosen = false; if (next.tab === "copies") openCopies(); if (next.tab === "skills" && next.part) openSkill(next.part); if (next.tab === "connections") { S.hub = undefined; tendHub("check"); lookAround(); } }
   if (S.home && !bots().some((row) => row.bot.id === next.bot)) { go("/bloody", true); return; }
   render();
   // Only after the drawing is there a field to type in.
