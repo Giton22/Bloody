@@ -167,9 +167,71 @@ test "a program hears who starts it, and a plan is never paid in another way" {
             assert [one.clone() for one in env if one.starts_with("CLAUDE_CODE_ENTRYPOINT=")] == ["CLAUDE_CODE_ENTRYPOINT=bloody"]
             assert env.contains("CLAUDE_CODE_DISABLE_ARTIFACT=1") && env.contains("CLAUDE_CONFIG_DIR=/mine") && env.contains("TERM=x")
             assert env.contains("ANTHROPIC_BASE_URL=https://other.example") == as_it_is
+            assert env.contains("CLAUDE_CODE_SAFE_MODE=1") == as_it_is
+            // A bot that is Claude Code itself keeps its hooks and the words of the project.
+            assert !((find_maker("claude-code") ?? (fail std.NotFound {})).surroundings(as_it_is) ?? []).any({ one => one.starts_with("CLAUDE_CODE_SAFE_MODE") })
         }
         let codex = find_maker("chatgpt") ?? (fail std.NotFound {})
         assert codex.surroundings(true) is .None && !(codex.surroundings(false) ?? []).any({ one => one.contains("=bloody") })
+    }
+}
+
+test "Claude Code reads user settings only when used as it is set up, with hooks off" {
+    let plan = claude_args("opus", "/w.md", "/t.json")
+    assert plan.contains("--setting-sources") && plan.contains("") && !plan.contains("user") && !plan.contains("--settings") && !plan.contains("--disable-slash-commands")
+    let own = claude_args("opus", "/w.md", "/t.json", .Some("/q.json"))
+    assert own.contains("user") && own.contains("--settings") && own.contains("/q.json") && own.contains("--disable-slash-commands")
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        let home = test_home()
+        home.prepare()?
+        let started = new_start(home, plan_ask("claude", [], true)?, "s/", "id")?
+        assert started.args.contains("user") && started.args.contains("--settings")
+        let quiet = read_or_empty("${talks_dir(home)}/claude-quiet.json") ?? ""
+        assert quiet.contains("\"disableAllHooks\":true") && quiet.contains("\"autoMemoryEnabled\":false")
+    }
+    assert claude_says(r#"{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}"#) == ("other", "")
+    assert claude_says(r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}"#) == ("ready", "Max")
+}
+
+test "Codex is found outside PATH and API key status counts as other" {
+    assert codex_says("Not logged in") == ("out", "")
+    assert codex_says("Logged in using ChatGPT") == ("ready", "")
+    assert codex_says("Logged in using an API key - abcd***42") == ("other", "")
+    assert codex_says("API key configured - abcd***1234\nAuthentication is checked when you send a request.") == ("other", "")
+    assert newer_version("openai.chatgpt-26.1218.102019-darwin-arm64", "openai.chatgpt-26.1218.51550-darwin-arm64")
+    assert !newer_version("openai.chatgpt-26.1218.51550-darwin-arm64", "openai.chatgpt-26.1218.102019-darwin-arm64")
+    assert newer_version("v22.22.2", "v22.9.0")
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let key = if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }
+        std.sys.Env.Test.set(key, "/me")
+        std.sys.Env.Test.set("PATH", "/empty")
+        let codex = find_maker("chatgpt") ?? (fail std.NotFound {})
+        assert codex.program().is_empty()
+        let (target, file) = match std.os.target() {
+            .MacOs => ("macos-aarch64", "codex"),
+            .Windows => ("windows-x86_64", "codex.exe"),
+            _ => ("linux-x86_64", "codex"),
+        }
+        let older = "/me/.vscode/extensions/openai.chatgpt-26.1218.51550/bin/$target/$file"
+        let newer = "/me/.vscode/extensions/openai.chatgpt-26.1218.102019/bin/$target/$file"
+        std.sys.Fs.make_dir_all("/me/.vscode/extensions/openai.chatgpt-26.1218.51550/bin/$target")?
+        std.sys.Fs.make_dir_all("/me/.vscode/extensions/openai.chatgpt-26.1218.102019/bin/$target")?
+        std.sys.write_text(older, "")?
+        std.sys.write_text(newer, "")?
+        assert codex.program() == newer
+        if std.os.target() is .MacOs {
+            let app = "/Applications/Codex.app/Contents/Resources/codex"
+            std.sys.Fs.make_dir_all("/Applications/Codex.app/Contents/Resources")?
+            std.sys.write_text(app, "")?
+            assert codex.program() == app
+        }
+        if !(std.os.target() is .Windows) {
+            std.sys.Fs.make_dir_all("/me/.nvm/versions/node/v22.9.0/bin")?
+            std.sys.Fs.make_dir_all("/me/.nvm/versions/node/v22.22.2/bin")?
+            std.sys.write_text("/me/.nvm/versions/node/v22.9.0/bin/codex", "")?
+            std.sys.write_text("/me/.nvm/versions/node/v22.22.2/bin/codex", "")?
+            assert codex.program() == "/me/.nvm/versions/node/v22.22.2/bin/codex"
+        }
     }
 }
 
