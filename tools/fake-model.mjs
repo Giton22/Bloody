@@ -7,6 +7,8 @@
 //   delete: PATH & PATH     deletes files, and move: OLD => NEW & OLD => NEW moves them
 //   name my receipts        names the pictures in receipts/ of tools/seed.mjs, and leaves two alone
 //   ask: BOT TASK           gives work to another bot, several with " & " between them
+//   again in 20: WHY        comes back to its session, also "again at 2027-01-14 14:30: WHY" and "again when PATH: WHY", which looks
+//                           without a model. Back there it tries to write a file if WHY says "write", and is quiet if it says "nothing"
 //   every day TASK          makes a job, also with "every weekday" and "every hour"
 //   cron 0 9 1 * *: TASK    makes a job for other times
 //   remember TEXT           saves a note
@@ -292,6 +294,11 @@ const plan = (messages) => {
     return { say: asked.replace(/^(\w+): /, "$1 ").split(/\s+/).slice(0, 5).join(" ").slice(0, 40).replace(/[.,:]$/, "") };
   }
   // The morning brief looks at what it may, and says what Bloody told it.
+  const back = /Look again: (.+)/s.exec(text)?.[1];
+  if (back) return /write/.test(back) && !results.length ? { calls: [call("write_file", { path: "from-again.txt", content: "x\n", why: "I came back." })] }
+    : { say: /write/.test(back) ? `I could not write it: ${results[0]}` : /nothing/.test(back) ? "Nothing to report" : `It is time. ${/This changed/.test(back) ? `There is news: ${back.split("\n").at(-1)}` : "The build went through, and all 48 tests pass."}` };
+  const again = /^again (?:in (\d+)|at (\S+) (\S+)|when (\S+)): (.+)/s.exec(text);
+  if (again) return results.length ? { say: /"ok":true/.test(results[0]) ? "It is not ready yet. I look again by myself." : results[0] } : { calls: [call("look_again", { why: again[5], ...(again[1] ? { minutes: Number(again[1]) } : again[2] ? { day: again[2], at: again[3] } : { minutes: 120, watch: again[4] }) })] };
   if (/^Morning brief\n/.test(text)) {
     if (!done) { const looks = [["google-calendar__list_events", {}], ["gmail__search_threads", { query: "is:unread newer_than:1d" }]].filter(([name]) => new RegExp(`${name.startsWith("g") && name.includes("calendar") ? "Look up the dates" : "Look for unread mail"}`).test(text)); if (looks.length) return { calls: looks.map(([name, input]) => call(name, input)) }; }
     const waits = [...text.matchAll(/^- (.+)$/gm)].map(([, one]) => one.replace(/[‹›]/g, "")), titles = results.flatMap((one) => [...one.matchAll(/\\"(?:summary|subject)\\":\\"([^"\\]+)/g)].map(([, title]) => title));

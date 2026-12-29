@@ -1318,6 +1318,12 @@ export async function settleCheaper(bot, job, to, was) {
   await again();
   tell(to === "taken" ? "Bloody looks by itself now" : was === "taken" ? "It uses a model again" : "It stays as it is", async () => { await act("settle-cheaper", { bot, job: { id: job }, text: was }); again(); });
 }
+/** The bot does not come back for this. */
+export async function dropAgain({ job }) {
+  const { bot, id } = S.route, put = async (what) => { await act(what, { bot, job }); if (S.route.id === id) await loadTalk(S.talk?.from); };
+  await put("delete-job");
+  tell("It does not come back for this", () => put("save-job"));
+}
 export async function deleteJob(job) { const { bot } = S.route; S.edit = undefined; await act("delete-job", { bot, job }); await loadBot(); tell("Job deleted", async () => { await act("save-job", { bot, job }); loadBot(); }); }
 
 /** What the page of the models shows about a service: one that is there, or one that a person could add. */

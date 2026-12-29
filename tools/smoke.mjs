@@ -35,8 +35,8 @@ function begin() {
 }
 begin();
 
-async function until(what, check) {
-  for (const end = Date.now() + 15000; Date.now() < end; await pause(50)) {
+async function until(what, check, ms = 15000) {
+  for (const end = Date.now() + ms; Date.now() < end; await pause(50)) {
     const value = await check();
     if (value) return value;
   }
@@ -132,6 +132,41 @@ try {
   const matter = () => get("home").then(({ matters }) => matters.find((one) => one.session === left));
   assert.equal((await matter()).ask.question.title, "Which paper?");
   console.log("ok  a bot asks and waits, or goes on with a guess, and an answer is no permission");
+
+  // A bot comes back to its session. The first time asks, and nobody is there when it is time, so it only reads.
+  const jobsFile = join(home, "jobs.json"), jobsNow = () => JSON.parse(readFileSync(jobsFile, "utf8"));
+  // Bloody looks at the clock every 20 seconds.
+  const TICK = 30000;
+  const due = (change) => writeFileSync(jobsFile, JSON.stringify(jobsNow().map((job) => (job.kind === "again" ? { ...job, last: "", ...change } : job))));
+  const later = await send("again in 20: write what came of it", { folder: work });
+  question = await asked(later);
+  assert.match(question.question.title, /Come back here/);
+  await order("decide", { session: later, number: question.id, choice: "once" });
+  const waiting = (await idle(later)).agains;
+  assert.equal(waiting.length, 1);
+  assert.match(waiting[0].when, /^Looks again/);
+  due({ day: "2026-01-01" });
+  await until("it comes back", async () => (await talk(later)).turns.length === 2, TICK);
+  assert.match(last(await idle(later)).answer_text, /could not write it.*only read/s);
+  assert(!existsSync(join(work, "from-again.txt")));
+  assert.deepEqual((await talk(later)).agains, []);
+  // It does not ask again here. Bloody looks at the file without a model, and only a change wakes the bot.
+  writeFileSync(join(work, "watched.txt"), "one\n");
+  await send("again when watched.txt: tell me what is new", { session: later });
+  assert.equal((await idle(later)).agains.length, 1);
+  due({});
+  await until("a look", () => jobsNow().some((job) => job.kind === "again" && job.last), TICK);
+  await pause(500);
+  assert.equal((await talk(later)).turns.length, 3);
+  writeFileSync(join(work, "watched.txt"), "one\ntwo is new\n");
+  due({});
+  await until("it wakes", async () => (await talk(later)).turns.length === 4, 2 * TICK);
+  assert.match(last(await idle(later)).answer_text, /There is news/);
+  await send("again in 30: this is not needed", { session: later });
+  const [spare] = (await idle(later)).agains;
+  await order("delete-job", { job: spare.job });
+  assert.deepEqual((await talk(later)).agains, []);
+  console.log("ok  a bot comes back to its session, only reads then, and a look without a model wakes it for a change");
 
   // A question waits as long as the person wants. That must not keep others from working, helpers included.
   const helper = (await order("make-bot", { made: { name: "Scribe" }, text: "Write." })).id;
