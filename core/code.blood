@@ -72,6 +72,8 @@ pub struct CodeJob {
     /// The checkout before and after it was brought in. Both are here before anything moves there.
     pub was: str = "",
     pub now: str = "",
+    /// It is on its way out of the checkout again.
+    pub leaves: bool = false,
     /// Where it runs, if that is a computer and this is the server: its ID, what it is called, and what it still has to hear.
     pub at: str = "",
     pub place: str = "",
@@ -393,7 +395,8 @@ priv fn steer_code(home: Home, id: str, say: str, person: bool, wish: u64 = 0) -
     let done = false
     let was = find_code(home, id)
     let there = if was is .Some(job) { std.sys.Fs.exists(std.path.join(job.folder, ".git")) ?? false } else { false }
-    change_code(home, id) { mut one =>
+    let now = std.sys.Clock.wall().ns / 1000000
+    let kept = kept_code(home, id) { mut one =>
         if !code_moves(one.state) && one.state != "in" {
             // An answer is no new round.
             if one.asks.is_empty() { one.round = if person { 1 } else { one.round + 1 } }
@@ -409,10 +412,15 @@ priv fn steer_code(home: Home, id: str, say: str, person: bool, wish: u64 = 0) -
             if one.at.is_empty() && one.fails_there() { one.pull.order = "fix" }
             // Its copy may be gone in the meantime, and comes back from the branch.
             one.state = if one.folder.is_empty() || (one.at.is_empty() && !there) { "new" } else { "ready" }
+            one.was = ""
+            one.now = ""
+            // What the computer has to hear is written down in the same step.
+            if !one.at.is_empty() { steer_there(mut one, say, person, now) }
             done = true
         }
     }
-    if done { Board.halt_code(id, false); if was is .Some(job) && !job.at.is_empty() { steer_there(home, job, say, person) }; "" } else { "It is not waiting for anything right now." }
+    if !kept { return "Could not write ${home.code_path()}." }
+    if done { Board.halt_code(id, false); "" } else { "It is not waiting for anything right now." }
 }
 
 priv fn note_question(home: Home, session: str, question: str) -> str needs { std.sys.Fs, std.sys.Clock, Board } {
@@ -442,6 +450,10 @@ priv fn code_began(home: Home, session: str) needs { std.sys.Fs, std.sys.Clock, 
         one.tell_ms = 0
         one.tells = 0
         one.sent_ms = now
+        // What was brought in was the work from before.
+        one.was = ""
+        one.now = ""
+        one.leaves = false
     }
 }
 
@@ -777,12 +789,13 @@ pub fn fix_code(home: Home, id: str) -> str needs { std.sys.Fs, std.sys.Clock, B
 }
 
 /// Bloody was closed while the work went into the checkout, or came out of it.
-fn CodeJob.half_in(job: CodeJob) -> bool { job.at.is_empty() && job.state == "done" && !job.now.is_empty() }
+fn CodeJob.half_in(job: CodeJob) -> bool { job.at.is_empty() && (job.state == "done" && !job.now.is_empty() || job.state == "in" && job.leaves) }
 
 /// Looks whether it got there, and says so on the card.
 priv fn settle_in(home: Home, job: CodeJob) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Board, Front } {
     let folder = if find_project(home, job.project) is .Some(project) { project.folder.clone() } else { "" }
     let there = if folder.is_empty() { false } else { (git_run(folder, ["merge-base", "--is-ancestor", job.now.clone(), "refs/heads/${job.onto}"]) catch { GitFailed { .. } => return }).code == .Some(0) }
+    if job.leaves { if there || folder.is_empty() { change_code(home, job.id) { mut one => one.leaves = false } } else { end_out(home, job) }; return }
     if there { end_in(home, folder, job, Brought { was: job.was.clone(), now: job.now.clone() }) } else { change_code(home, job.id) { mut one => one.was = ""; one.now = "" } }
 }
 
@@ -794,17 +807,33 @@ priv fn end_in(home: Home, folder: str, job: CodeJob, brought: Brought) needs { 
     change_code(home, job.id) { mut one => one.state = "in"; one.told = true; one.was = brought.was.clone(); one.now = brought.now.clone(); one.base = brought.now.clone() }
 }
 
+/// It is out of the checkout again.
+priv fn end_out(home: Home, job: CodeJob) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Board, Front } {
+    if git_line(job.folder, ["rev-parse", "HEAD"]) == job.now { let _ = try git(job.folder, ["reset", "--keep", job.tip.clone()]) }
+    change_code(home, job.id) { mut one => if one.state == "in" { one.state = "done"; one.base = job.was.clone(); one.was = ""; one.now = ""; one.leaves = false } }
+}
+
+/// Holds a job and the checkout of its project, so that nothing else moves there. Returns who holds them, or "". Two presses
+/// are two holders.
+priv fn hold_checkout(job: CodeJob) -> str needs { Board } {
+    let who = "bring/${Board.take_number()}"
+    if !Board.hold_login("code/${job.id}", who, true) { return "" }
+    if !Board.hold_login("checkout/${job.project}", who, true) { let _ = Board.hold_login("code/${job.id}", who, false); return "" }
+    who
+}
+priv fn free_checkout(job: CodeJob, who: str) needs { Board } { let _ = Board.hold_login("checkout/${job.project}", who, false); let _ = Board.hold_login("code/${job.id}", who, false) }
+
 /// Puts the work into the checkout of the person. Only a front end calls this, after a press. `seen` is the commit that they
 /// looked at, or "" if nobody said.
 pub fn bring_in(home: Home, id: str, seen: str = "") -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Board } {
-    let .Some(job) = find_code(home, id) else { return "This coding job is not there any more." }
+    let .Some(known) = find_code(home, id) else { return "This coding job is not there any more." }
+    let who = hold_checkout(known)
+    if who.is_empty() { return "It is just being looked after. Try again in a moment." }
+    defer { free_checkout(known, who) }
+    let job = find_code(home, id) ?? known.clone()
     if job.state != "done" || job.tip.is_empty() || job.files == 0 { return "There is nothing to bring in yet." }
     if !seen.is_empty() && seen != job.tip { return "The work changed since you looked at it. Look once more." }
     if one_of(["open", "merged"][..], job.pull.state) || !job.pull.order.is_empty() { return "It is on its way over GitHub. Merge it there and pull." }
-    let who = "bring/$id"
-    if !Board.hold_login("code/$id", who, true) { return "It is just being looked after. Try again in a moment." }
-    defer { let _ = Board.hold_login("code/$id", who, false) }
-    if (find_code(home, id) ?? CodeJob { id: "", project: "" }).tip != job.tip { return "The work changed since you looked at it. Look once more." }
     provide { NoFront } {
         try {
             let project = project_of(home, job)?
@@ -820,20 +849,25 @@ pub fn bring_in(home: Home, id: str, seen: str = "") -> str needs { std.sys.Fs, 
     }
 }
 
-/// Takes it out of the checkout again, if nothing came after it.
-pub fn bring_out(home: Home, id: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Board } {
-    let .Some(job) = find_code(home, id) else { return "This coding job is not there any more." }
+/// Takes it out of the checkout again, if nothing came after it. `seen` is like above.
+pub fn bring_out(home: Home, id: str, seen: str = "") -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Board } {
+    let .Some(known) = find_code(home, id) else { return "This coding job is not there any more." }
+    let who = hold_checkout(known)
+    if who.is_empty() { return "It is just being looked after. Try again in a moment." }
+    defer { free_checkout(known, who) }
+    let job = find_code(home, id) ?? known.clone()
     if job.state != "in" { return "It is not in your checkout." }
-    let who = "bring/$id"
-    if !Board.hold_login("code/$id", who, true) { return "It is just being looked after. Try again in a moment." }
-    defer { let _ = Board.hold_login("code/$id", who, false) }
+    if !seen.is_empty() && seen != job.tip { return "The work changed since you looked at it. Look once more." }
     provide { NoFront } {
         try {
             let project = project_of(home, job)?
             // It is out already if Bloody was closed before it could write that down.
-            if git_line(project.folder, ["rev-parse", "HEAD"]) != job.was { unbring_tree(project.folder, job.onto, job.was, job.now)? }
-            if git_line(job.folder, ["rev-parse", "HEAD"]) == job.now { let _ = try git(job.folder, ["reset", "--keep", job.tip.clone()]) }
-            change_code(home, id) { mut one => one.state = "done"; one.base = job.was.clone(); one.was = ""; one.now = "" }
+            if git_line(project.folder, ["rev-parse", "HEAD"]) != job.was {
+                let noted = kept_code(home, id) { mut one => one.leaves = true }
+                if !noted { fail GitFailed { why: "Could not write ${home.code_path()}. Nothing was changed." } }
+                unbring_tree(project.folder, job.onto, job.was, job.now) catch { GitFailed { why } => { change_code(home, id) { mut one => one.leaves = false }; fail GitFailed { why } } }
+            }
+            end_out(home, job)
             ""
         } catch { GitFailed { why } => why }
     }

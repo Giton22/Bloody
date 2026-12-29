@@ -66,10 +66,10 @@ export function pullDialog(d) {
 export function codeCard(one) {
   const p = page(), busy = p.busy.endsWith(` ${one.id}`), inside = one.child === S.route.id, name = `“${one.title}”`;
   const bring = async () => { if (await tendCode("in", { id: one.id, text: one.tip })) { if (one.place) tell(`${name} goes into your checkout now`); else tell(`${name} is in your checkout`, takeOut); }; };
-  const takeOut = async () => { if (await tendCode("out", { id: one.id })) tell(one.place ? `${name} comes out of your checkout now` : "Your checkout is as it was before"); };
+  const takeOut = async () => { if (await tendCode("out", { id: one.id, tip: one.tip })) tell(one.place ? `${name} comes out of your checkout now` : "Your checkout is as it was before"); };
   // What was said about its lines goes along.
   const lines = () => (S.farJob === one.id || inside ? S.remarks : []);
-  const back = async () => { keepRemark(false); const text = withRemarks(p.words.trim(), lines()), own = lines().length > 0, here = stillHere(); if (text && await tendCode("back", { id: one.id, text })) { if (p.back === one.id) p.back = p.words = ""; if (own && here()) S.remarks = []; render(); } };
+  const back = async () => { keepRemark(false); const text = withRemarks(p.words.trim(), lines()), own = lines().length > 0, here = stillHere(); if (text && await tendCode("back", { id: one.id, text, tip: one.tip })) { if (p.back === one.id) p.back = p.words = ""; if (own && here()) S.remarks = []; render(); } };
   const see = () => { if (one.place) showFar(one.id); else if (inside) showChanges(); else { goSession(one.bot, one.child); showChanges(); } };
   const act = (key, text, run, main) => button({ key, class: `small ${main ? "main" : ""}`, disabled: busy, onclick: run }, text);
   return h("section.offer.code-job", { key: `code-${one.id}`, "aria-label": one.title },

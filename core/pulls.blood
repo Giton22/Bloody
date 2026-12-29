@@ -46,6 +46,8 @@ pub struct CodePull {
     pub again: bool = false
     /// See `PullDraft`.
     pub mark: str = ""
+    /// GitHub was asked to open one, and Bloody does not know yet what came of it.
+    pub tried: bool = false
 }
 
 /// What the person sees before it goes out.
@@ -85,23 +87,35 @@ priv const PULL_HOUR: i64 = 3600000
 /// More commits than this are not looked through for keys.
 priv const PULL_COMMITS: u64 = 500
 
-/// The repository behind the address of a remote, or "" if that is not on GitHub.
+/// The repository behind the address of a remote, or "" if that is not on GitHub. It reads the address the way git does, and
+/// what could mean two hosts is none.
 priv fn repo_at(address: str) -> str {
-    let rest = address.trim()
-    for start in ["https://", "http://", "ssh://", "git://"] { if rest.starts_with(start) { rest = rest[start.len()..rest.len()].clone() } }
-    // Somebody may have a login in front.
-    let host = rest.split("/")[0].clone()
-    let at = host.split("@")
-    if at.len() > 1 { let skip = host.len() - at[at.len() - 1].len(); rest = rest[skip..rest.len()].clone() }
-    let low = std.text.ascii_lower_str(rest)
-    for start in ["github.com/", "github.com:22/", "ssh.github.com:443/", "github.com:", "www.github.com/"] {
-        if !low.starts_with(start) { continue }
-        let path = rest[start.len()..rest.len()].clone()
-        if path.ends_with("/") { path = path[0..path.len() - 1].clone() }
-        if path.ends_with(".git") { path = path[0..path.len() - 4].clone() }
-        return repo_of(path) ?? ""
+    let text = address.trim()
+    let (host, path) = ("", "")
+    if text.contains("://") {
+        let start = (text.find("://") ?? 0) + 3
+        let way = std.text.ascii_lower_str(text[0..start].clone())
+        if !one_of(["https://", "http://", "ssh://", "git://"][..], way) { return "" }
+        let rest = text[start..text.len()].clone()
+        let end = rest.find("/") ?? rest.len()
+        host = rest[0..end].clone()
+        path = rest[end..rest.len()].clone()
+    } else {
+        // "git@github.com:mona/pump.git". The first ":" ends the host, whatever comes behind it.
+        let end = text.find(":") ?? 0
+        if end == 0 || text[0..end].contains("/") { return "" }
+        host = text[0..end].clone()
+        path = "/${text[end + 1..text.len()]}"
     }
-    ""
+    // Somebody may have a login in front.
+    let parts = host.split("@")
+    if parts.len() > 2 { return "" }
+    if !one_of(["github.com", "github.com:22", "github.com:443", "ssh.github.com:443", "www.github.com"][..], std.text.ascii_lower_str(parts[parts.len() - 1])) || !path.starts_with("/") { return "" }
+    path = path[1..path.len()].clone()
+    if path.starts_with("/") { path = path[1..path.len()].clone() }
+    if path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    if path.ends_with(".git") { path = path[0..path.len() - 4].clone() }
+    repo_of(path) ?? ""
 }
 
 /// Where git would push this branch, and the repository there. Whoever talks to GitHub takes the address and never the name of
@@ -201,7 +215,36 @@ priv fn keys_going(folder: str, base: str, tip: str) -> str needs { std.sys.Proc
         let where_to = if line.starts_with(" ") && !line.starts_with(" +") || at.is_empty() { "the words of a commit" } else { at.clone() }
         if !holds.contains(where_to) { holds.push(where_to) }
     }
+    // What the project calls binary does not show above, and may be a text all the same.
+    let hidden = hidden_files(folder, range)?
+    if hidden.len() > PULL_COMMITS { return "More than $PULL_COMMITS files that do not show as text would go along, too many to look through for keys" }
+    for (commit, path) in hidden {
+        // One that went away in this commit is in the one before, or on GitHub already.
+        let blob = git_run(folder, ["cat-file", "blob", "$commit:$path"])?
+        if blob.code != .Some(0) && !blob.truncated { continue }
+        let bytes = blob.stdout.view_of().to_vec()
+        let wide = bytes.len() > 1 && (bytes[0] == 0xff && bytes[1] == 0xfe || bytes[0] == 0xfe && bytes[1] == 0xff)
+        if wide { bytes = [one for one in bytes if one != 0] }
+        else if bytes.slice(0, std.num.min(bytes.len(), 8000)).contains(0) { continue }
+        if blob.truncated { return "This is too long to look through for keys" }
+        if std.text.from_utf8_lossy(bytes).lines().any({ line => !find_keys(line, []).is_empty() }) && !holds.contains(path) { holds.push(path.clone()) }
+    }
     if holds.is_empty() { "" } else { "What looks like a key is in ${std.text.join(holds.slice(0, std.num.min(holds.len(), 3)), ", ")}${if holds.len() > 3 { " and ${holds.len() - 3} more" } else { "" }}. On GitHub others could read it" }
+}
+
+/// The files that a range of commits changes and that git shows no lines of, each with its commit.
+priv fn hidden_files(folder: str, range: Vec<str>) -> Vec<(str, str)> needs { std.sys.Process, std.sys.Clock, Front } fails { GitFailed } {
+    let ran = git_run(folder, joined_args(["log", "-z", "--format=%x01%H", "--numstat", "--diff-merges=dense-combined", "--no-ext-diff", "--no-textconv", "--no-renames"], range))?
+    if ran.truncated || ran.code != .Some(0) { fail GitFailed { why: "Git could not show what would go along." } }
+    let out: Vec<(str, str)> = []
+    let commit = ""
+    for one in std.text.from_utf8_lossy(ran.stdout).split("\0") {
+        let part = one.clone()
+        while part.starts_with("\n") { part = part[1..part.len()].clone() }
+        if part.starts_with("\u{1}") { commit = part[1..std.num.min(part.len(), 41)].trim().clone(); part = if part.contains("\n") { part[(part.find("\n") ?? 0) + 1..part.len()].clone() } else { "" } }
+        if part.starts_with("-\t-\t") { out.push((commit.clone(), part[4..part.len()].clone())) }
+    }
+    out
 }
 
 /// The part of it that needs no look at git.
@@ -274,15 +317,21 @@ priv fn send_pull(home: Home, job: CodeJob) needs { std.sys.Fs, std.sys.Process,
     change_code(home, job.id) { mut one => one.pull.sent = job.tip.clone(); one.pull.sent_ms = now; one.pull.moved = false; one.pull.runs = []; one.pull.looked_ms = 0; one.pull.clash = false; if one.pull.state != "open" { one.pull.link = page.clone(); one.pull.number = 0; one.pull.state = "" } }
     let link = load_connections(home).github
     if job.pull.state == "open" || link.way.is_empty() { return }
-    let open = try { open_pull(home, side, job)? } catch { GitFailed { why } => fail GitFailed { why: "The branch is on GitHub, but the PR did not open. $why" } }
-    change_code(home, job.id) { mut one => one.pull.number = count_at(open, "number"); one.pull.link = word_at(open, "html_url"); one.pull.state = "open" }
+    let open = try { open_pull(home, side, job)? } catch { GitFailed { why } => { change_code(home, job.id) { mut one => one.pull.tried = false }; fail GitFailed { why: "The branch is on GitHub, but the PR did not open. $why" } } }
+    change_code(home, job.id) { mut one => one.pull.number = count_at(open, "number"); one.pull.link = word_at(open, "html_url"); one.pull.state = if word_at(open, "state") == "closed" { "closed" } else { "open" }; one.pull.tried = false }
 }
 
 /// The open pull request of this branch: the one that is there, or a new one.
-priv fn open_pull(home: Home, side: HubSide, job: CodeJob) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, Front, Runner, Vault } fails { GitFailed } {
+priv fn open_pull(home: Home, side: HubSide, job: CodeJob) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, Board, Front, Runner, Vault } fails { GitFailed } {
     let owner = side.repo.split("/")[0].clone()
     let known = HubCall { path: "/repos/${side.repo}/pulls?state=open&per_page=5&head=${escaped("$owner:${job.branch}")}" }
     for one in all_of(ask_hub(home, known)?, 5) { if word_at(one, "head.ref") == job.branch { return one.clone() } }
+    // Bloody was closed right after it asked for one. Somebody may have closed that one in the meantime.
+    if job.pull.tried {
+        for one in all_of(ask_hub(home, HubCall { path: known.path.replace("state=open", "state=closed") })?, 5) { if word_at(one, "head.ref") == job.branch && word_at(one, "head.sha") == job.tip { return one.clone() } }
+    }
+    let noted = kept_code(home, job.id) { mut one => one.pull.tried = true }
+    if !noted { fail GitFailed { why: "Could not write ${home.code_path()}." } }
     let body = std.json.object()
     body.push("title", text_value(job.pull.title))
     body.push("head", text_value(job.branch))
