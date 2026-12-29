@@ -17,8 +17,13 @@ priv fn as_opencode(mut s: Acting, kind: str, line: str) -> Vec<str> {
     let reply = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":"
     match text_of(ask, "method") {
         "initialize" => ["$reply{\"protocolVersion\":1,\"agentCapabilities\":{\"sessionCapabilities\":{\"resume\":{}}},\"_meta\":{\"steering\":{\"supported\":true}}}}"],
-        "session/new" | "session/resume" => ["$reply{\"sessionId\":\"s-1\",$KNOBS}}"],
-        "session/set_config_option" => ["$reply{$KNOBS}}"],
+        "session/new" | "session/resume" => [if kind == "mixed" { "$reply{\"sessionId\":\"s-1\",${KNOBS.replace("\"category\":\"mode\"", "\"category\":\"other\"")},\"modes\":{\"currentModeId\":\"build\",\"availableModes\":[{\"id\":\"build\"},{\"id\":\"plan\"}]}}}" } else { "$reply{\"sessionId\":\"s-1\",$KNOBS}}" }],
+        "session/set_config_option" => {
+            // One that says yes and stays as it was.
+            let set = if kind == "stays" { KNOBS.clone() } else { match text_of(deep(ask, "params"), "configId") { "mode" => KNOBS.replace("\"currentValue\":\"build\"", "\"currentValue\":\"plan\""), _ => KNOBS.clone() } }
+            ["$reply{${if kind == "mixed" { set.replace("\"category\":\"mode\"", "\"category\":\"other\"") } else { set }}}}"]
+        },
+        "session/set_mode" => ["$reply{}}"],
         "session/prompt" => {
             s.open = reply.clone()
             if kind == "asks" { return [r#"{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"s-1","toolCall":{"toolCallId":"c2","kind":"execute","title":"bash","rawInput":{"command":"git push origin main"}},"options":[{"optionId":"once","name":"Allow once","kind":"allow_once"},{"optionId":"always","name":"Always allow","kind":"allow_always"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}}"#] }
@@ -80,8 +85,8 @@ priv fn as_codex(mut s: Acting, kind: str, line: str) -> Vec<str> {
         "thread/resume" => [if kind == "gone" { r#"{"id":"again","error":{"message":"no"}}"# } else { r#"{"id":"again","result":{"thread":{"id":"t1"}}}"# }],
         "turn/start" => {
             let begun: Vec<str> = [r#"{"id":"turn","result":{"turn":{"id":"u1"}}}"#]
-            if kind == "asks" || kind == "looks" {
-                let what = if kind == "asks" { command.clone() } else { command.replace("npm test", "Get-Content a.txt | Select-Object -First 5") }
+            if kind == "asks" || kind == "looks" || kind == "lines" {
+                let what = if kind == "asks" { command.clone() } else if kind == "lines" { command.replace("npm test", "Get-Content a.txt\\nls") } else { command.replace("npm test", "Get-Content a.txt | Select-Object -First 5") }
                 begun.push("{\"method\":\"item/started\",\"params\":{\"threadId\":\"t1\",\"item\":{$what,\"status\":\"inProgress\"}}}")
                 begun.push("{\"id\":7,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"t1\",\"itemId\":\"c2\",${what.replace("\"type\":\"commandExecution\",\"id\":\"c2\",", "")}}}")
                 return begun
@@ -158,6 +163,11 @@ test "OpenCode gets its model, how hard it thinks and its mode over what a sessi
     assert (heard.find("set_config_option") ?? 0) < (heard.find("Be kind") ?? 0)
     let (_, usual, _) = play_out("opencode", "")?
     assert !usual.contains(r#""configId":"mode""#)
+    // Only its mode is chosen in the older way, and nothing is sent to one that did not change.
+    let (_, mixed, _) = play_out("opencode", "mixed", true, "", "plan")?
+    assert mixed.contains(r#""configId":"model""#) && mixed.contains(r#""method":"session/set_mode""#) && mixed.contains(r#""modeId":"plan""#) && mixed.contains("Be kind")
+    let (stays, unheard, _) = play_out("opencode", "stays", true, "", "plan")?
+    assert stays.contains("did not change its mode") && !unheard.contains("Be kind")
 }
 
 test "a tool of Bloody has one step in OpenCode, not two" {
@@ -234,7 +244,10 @@ test "Codex works as a bot of its own, and its differences become changes that c
     let (_, yes, asked) = play_out("codex", "asks")?
     assert asked == "1 Run this command? npm test 0" && yes.contains(r#""id":7,"result":{"decision":"accept"}"#)
     assert play_out("codex", "asks", false)?.1.contains(r#""id":7,"result":{"decision":"decline"}"#)
-    // Looking at a file is a command there.
+    // Looking at a file is a command there. Two lines are not one, and a program of the project is no shell.
+    assert play_out("codex", "lines", false)?.1.contains(r#""id":7,"result":{"decision":"decline"}"#)
+    assert known_shell("Get-Content a.txt", "/work") && known_shell("\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -Command 'ls'", "/work") && known_shell("bash -lc 'ls'", "/work")
+    for bad in ["/work/bash -lc 'ls'", "./bash -lc 'ls'", "evil -c ls", "\"/work/x y\" -Command ls"] { assert !known_shell(bad, "/work") }
     assert play_out("codex", "looks", false)?.1.contains(r#""id":7,"result":{"decision":"accept"}"#)
     assert play_out("codex", "hook", false)?.1.contains(r#""id":8,"result":{"decision":"decline"}"#)
     assert play_out("codex", "", true, "", "plan")?.1.contains(r#""id":8,"result":{"decision":"decline"}"#)

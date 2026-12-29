@@ -304,22 +304,31 @@ priv fn put_question(desk: Desk, s: Speech, deed: Deed, offers: Vec<Offer>) -> (
     // Bloody asks by itself before its own tools do something.
     if deed.ours { return (allow.id.clone(), "", "") }
     let refuse = if no is .Some(one) { one.id.clone() } else { "" }
+    if deed.looks && deed.name == "run_command" {
+        let rules = load_rules(desk.home) catch { std.sys.IoError { path, .. } => return (refuse, "", "The person's rules in $path cannot be read, so nothing may run.") }
+        let folders = if desk.terms.code.is_empty() { [] } else { tree_folders(desk) }
+        folders.push(desk.workspace.clone())
+        if folders.all({ folder => { let said = weigh(rules, deed.detail, folder); said.ruling != .Never && said.ruling != .Ask } }) { return (allow.id.clone(), "", "") }
+    }
     // These two leave it to Bloody what may happen in the folder.
     if s.maker.engine is .Codex || s.maker.engine is .Claude {
         if s.mode == "plan" && one_of(["run_command", "edit_file"][..], deed.name) { return (refuse, "", "It only plans now") }
         if s.mode != "auto" && deed.name == "edit_file" && own_ground(desk.workspace, deed) { return (allow.id.clone(), "", "") }
     }
+    // Outside of its folder, also behind a link or in one file of many, and in folders whose files run later.
+    let ground = deed.name != "edit_file" || own_ground(desk.workspace, deed)
+    let away = !inside(real_path(desk.workspace), real_path(deed.path)) || deed.patches.any({ one => !inside(real_path(desk.workspace), real_path(one.path)) })
     let question = Question {
         tool: deed.name.clone(), title: "", detail: if deed.detail.is_empty() { deed.label.clone() } else { deed.detail.clone() }, because: "${s.maker.runs} asks before this"
         // For a coding job the person allowed commands and changes in its worktree. What leaves the computer is asked anyway.
-        strict: desk.terms.code.is_empty() || !one_of(["run_command", "edit_file"][..], deed.name)
+        strict: desk.terms.code.is_empty() || !ground || !one_of(["run_command", "edit_file"][..], deed.name)
         yes: allow.label.clone(), no: if no is .Some(one) { one.label.clone() } else { "" }, path: deed.path.clone()
         ways: [Way { label: one.label.clone(), choice: "offer-${one.id}" } for one in offers if one.kind.starts_with("allow") && one.id != allow.id]
     }
     match deed.name {
         "run_command" => { question.kind = "run"; question.title = "Run this command?"; question.folder = desk.workspace.clone() },
         "edit_file" => {
-            question.kind = if inside(desk.workspace, deed.path) { "change" } else { "outside" }
+            question.kind = if away { "outside" } else { "change" }
             question.title = if deed.path.is_empty() { "Change files?" } else { "Change ${name_of(deed.path)}?" }
             if !deed.path.is_empty() { question.detail = short_in(desk.workspace, deed.path) }
             let edits = deed.edits.clone()
@@ -327,7 +336,7 @@ priv fn put_question(desk: Desk, s: Speech, deed: Deed, offers: Vec<Offer>) -> (
             if edits.len() == 1 { question.diff = compare_file(deed.path, edits[0].old ?? "", edits[0].new) }
             if deed.patches.len() > 1 { question.title = "Change ${deed.patches.len()} files?"; question.detail = std.text.join([short_in(desk.workspace, one.path) for one in deed.patches], "\n") }
         },
-        "read_file" => { question.kind = if inside(desk.workspace, deed.path) { "other" } else { "outside" }; question.title = "Let ${s.maker.runs} read this?" },
+        "read_file" => { question.kind = if away { "outside" } else { "other" }; question.title = "Let ${s.maker.runs} read this?" },
         _ => question.title = "Let ${s.maker.runs} do this?",
     }
     let said = ask_first(Desk { step: deed_id(desk, deed), ..desk.clone() }, question) catch { Refused { why } => return (refuse, "", why) }

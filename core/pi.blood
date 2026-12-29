@@ -5,9 +5,21 @@ namespace bloody
 
 /// The extension. It says what it was given back to Bloody (`mark`), so that nothing else can pass for it.
 priv const PI_GATE: str = r##"// Written by Bloody for one conversation, and gone when that ends.
-import { readFileSync, statSync } from "node:fs";
-import { resolve, relative, isAbsolute } from "node:path";
+import { readFileSync, statSync, lstatSync, realpathSync } from "node:fs";
+import { resolve, relative, isAbsolute, dirname, basename, join } from "node:path";
 const SET = __SET__;
+// Where a path really leads, also behind links and for a file that is not there yet. "" if nobody can tell.
+const real = (path) => {
+  let at = path, rest = "";
+  for (;;) {
+    try { return join(realpathSync.native(at), rest); } catch { /* look one folder up */ }
+    try { if (lstatSync(at).isSymbolicLink()) return ""; } catch { /* it is not there */ }
+    const up = dirname(at);
+    if (up === at) return "";
+    rest = join(basename(at), rest);
+    at = up;
+  }
+};
 export default function (pi) {
   const old = new Map();
   if (SET.server) pi.registerMcpServer(SET.server, { command: SET.command, args: SET.args, exposure: "direct" });
@@ -20,13 +32,16 @@ export default function (pi) {
   pi.on("tool_call", async (event, ctx) => {
     const input = event.input ?? {}, name = event.toolName;
     const path = typeof input.path === "string" && input.path ? resolve(ctx.cwd, input.path.replace(/^@/, "").replace(/^~(?=[\\/]|$)/, process.env.USERPROFILE ?? process.env.HOME ?? "~")) : "";
-    const from = path ? relative(ctx.cwd, path) : "";
-    const away = from.startsWith("..") || isAbsolute(from);
+    const there = path ? real(path) : real(ctx.cwd);
+    const from = there ? relative(real(ctx.cwd), there) : "..";
     const looks = ["read", "grep", "find", "ls"].includes(name), writes = name === "edit" || name === "write";
+    // What lies in these folders runs later without a question.
+    const later = writes && from.split(/[\\/]/).some((part) => SET.later.includes(part.toLowerCase().replace(/[. ]+$/, "")));
+    const away = from.startsWith("..") || isAbsolute(from) || from.includes(":") || later;
     if (SET.server && name.startsWith(SET.ours)) return;
     if (SET.mode === "plan" && !looks) return { block: true, reason: "You only plan now. Look, and change nothing." };
     if (SET.mode !== "auto" && (away || !(looks || writes))) {
-      const said = await ctx.ui.select(JSON.stringify({ mark: SET.mark, id: event.toolCallId, name, input, path }), ["once", "reject"]);
+      const said = await ctx.ui.select(JSON.stringify({ mark: SET.mark, id: event.toolCallId, name, input, path: there || path }), ["once", "reject"]);
       if (said !== "once") return { block: true, reason: "The person did not allow that." };
     }
     if (writes && path) old.set(event.toolCallId, [path, text(path)]);
@@ -47,7 +62,7 @@ priv fn pi_ours(server: str) -> str { if server.is_empty() { "" } else { "mcp__$
 priv fn pi_mark(id: str) -> str { std.enc.hex_32(std.hash.blake3(std.bytes.of_str("gate $id")))[0..24].clone() }
 
 priv fn pi_gate(id: str, mode: str, bridge: Vec<str>) -> str {
-    let set = "\"mark\":${json_str(pi_mark(id))},\"mode\":${json_str(if mode.is_empty() { "default" } else { mode.clone() })}"
+    let set = "\"mark\":${json_str(pi_mark(id))},\"mode\":${json_str(if mode.is_empty() { "default" } else { mode.clone() })},\"later\":[${std.text.join([json_str(one) for one in RUNS_LATER], ",")}]"
     if bridge.len() > 1 {
         let server = name_of(bridge[bridge.len() - 1])
         set.push(",\"server\":${json_str(server)},\"ours\":${json_str(pi_ours(server))},\"command\":${json_str(bridge[0])},\"args\":[${std.text.join([json_str(bridge[i]) for i in 1..bridge.len()], ",")}]")
