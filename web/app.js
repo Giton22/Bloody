@@ -245,7 +245,8 @@ export function goMemory(hit) {
 export const goWaiting = () => { if (S.toast?.bot !== undefined) S.toast = undefined; waiting = []; go("/waiting"); };
 export const fresh = () => go(`/${S.route.bot || "bloody"}`);
 
-const draftKey = (r = S.route) => `${r.bot}/${r.id}`;
+/** On the first page of a phone the field belongs to the chat, whichever bot was open last. */
+const draftKey = (r = S.route) => (r.page === "home" && chat() ? "chat/" : `${r.bot}/${r.id}`);
 /** Drafts for sessions that keep nothing. They are gone with the tab. */
 const briefDrafts = () => { try { return JSON.parse(sessionStorage.getItem("bloody.drafts")) ?? {}; } catch { return {}; } };
 /** What was written and not sent, with its files and the folder that was chosen for it. */
