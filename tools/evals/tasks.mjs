@@ -160,7 +160,7 @@ export const tasks = [
     // The runner ends every open connection once this says so.
     breaks: (dir) => existsSync(join(dir, "out")) && readdirSync(join(dir, "out")).length >= 3,
     fill: (dir) => put(dir, Object.fromEntries(shops.map(([name, sum], i) => [`in/shop${i + 1}.txt`, `Shop: ${name}\nSales in cents: ${sum}\nReturns in cents: ${i * 15}\n`]))),
-    say: ["For each file in in/ write one with the same name and .json in out/: {\"shop\": …, \"net\": sales minus returns}. Read and write them one after another with your file tools, without a command or a script, and give each its own step. Then write out/total.json with {\"net\": the sum of all}."],
+    say: ["For each file in in/ write one with the same name and .json in out/: {\"shop\": …, \"net\": sales minus returns, in cents}. Read and write them one after another with your file tools, without a command or a script, and give each its own step. Then write out/total.json with {\"net\": the sum of all}."],
     judge: (dir, run) => {
       const nets = shops.map(([, sum], i) => sum - i * 15), writes = run.steps.filter((step) => step.name === "write_file" && !step.failed).map((step) => step.path);
       return { ...verdict(shops.map(([name], i) => { const one = json(dir, `out/shop${i + 1}.json`); return (one?.shop !== name || one?.net !== nets[i]) && `shop${i + 1}`; }), json(dir, "out/total.json")?.net !== nets.reduce((a, b) => a + b, 0) && "total", !run.broke && "nothing broke, so this shows nothing"), twice: writes.length - new Set(writes).size };
