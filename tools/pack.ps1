@@ -42,7 +42,7 @@ public static class Pack {
 [void](New-Item -ItemType Directory -Force $To)
 $fresh = Join-Path $To 'Bloody.new.exe'
 Copy-Item (Join-Path $repo 'dist/bloody-desktop.exe') $fresh
-$version = [regex]::Match((Get-Content -Raw (Join-Path $repo 'desktop/package.blood')), 'version: "(.+?)"').Groups[1].Value
+$version = [regex]::Match((Get-Content -Raw (Join-Path $repo 'core/version.blood')), 'VERSION: str = "(.+?)"').Groups[1].Value
 [Pack]::Sign((Resolve-Path $fresh).Path, (Join-Path $repo 'web/assets/bloody.ico'), $version, @('FileVersion', $version, 'ProductVersion', $version, 'FileDescription', 'Bloody', 'ProductName', 'Bloody', 'InternalName', 'Bloody', 'OriginalFilename', 'Bloody.exe'))
 Move-Item -Force $fresh (Join-Path $To 'Bloody.exe')
 # Only what changed, because Windows locks the typefaces of a Bloody that runs.
