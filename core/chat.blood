@@ -1,0 +1,102 @@
+/// The chat with the assistant of the person: one that never ends, on top of sessions that follow each other. When a part
+/// got long and its beginning is folded anyway, the rest of it moves on into a new session, and the old one stays below it.
+namespace bloody
+
+@derive(std.Json, Eq)
+pub struct Chat {
+    /// The bot that is the assistant, or "" without one.
+    pub bot: str = "",
+    /// The parts, the oldest first.
+    pub sessions: Vec<str> = [],
+}
+
+/// So many messages lie behind the fold before the chat moves on, and it is that quiet.
+priv const CHAT_LONG: u64 = 40
+priv const CHAT_QUIET: i64 = 1800000
+pub const CHAT_NAME: str = "Chat"
+
+priv fn chat_path(home: Home) -> str { "${home.root}/chat.json" }
+pub fn load_chat(home: Home) -> Chat needs { std.sys.Fs } { std.json.decode<Chat>(read_or_empty(chat_path(home)) ?? "") ?? Chat {} }
+
+/// Makes a bot the assistant, or nobody for "". What was said with it before is still there when it comes back.
+pub fn choose_assistant(home: Home, bot: str) needs { std.sys.Fs, Board } fails { std.sys.IoError } {
+    let chat = load_chat(home)
+    if chat.bot == bot { return }
+    if !bot.is_empty() && (load_bot(home.of(bot)) is .None || (load_bot(home.of(bot)) ?? Bot {}).itself() is .Some(_)) { return }
+    let own = [one.id.clone() for one in list_sessions(home.of(if bot.is_empty() { FIRST_BOT } else { bot })) ?? [] if one.title == CHAT_NAME]
+    own.sort()
+    save_json(chat_path(home), Chat { bot: bot.clone(), sessions: if bot.is_empty() { [] } else { own } })?
+    Board.touch()
+}
+
+/// The first bot of a new server is the assistant, because that is what a server is for.
+pub fn mind_chat(home: Home) needs { std.sys.Fs, Board } {
+    if home.server && !(std.sys.Fs.exists(chat_path(home)) ?? true) { let _ = try choose_assistant(home, FIRST_BOT) }
+}
+
+/// The session where the chat goes on, or "" without an assistant. It makes the first one, and the next one when it is time.
+pub fn chat_session(home: Home) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Board } {
+    let chat = load_chat(home)
+    let own = home.of(chat.bot)
+    if chat.bot.is_empty() || load_bot(own) is .None { return "" }
+    let there = [id.clone() for id in chat.sessions if has_session(own, id)]
+    let last = if there.is_empty() { "" } else { there[there.len() - 1].clone() }
+    let made = try {
+        if last.is_empty() {
+            let id = new_session_id()
+            append_entries(own, id, [Entry { speaker: .Note, title: CHAT_NAME.clone() }])?
+            id
+        } else {
+            if Board.view(last).busy { return last.clone() }
+            let entries = load_entries(own, last)?
+            let now = std.sys.Clock.wall().ns / 1000000
+            let .Some(fold) = fold_of(entries) else { return last.clone() }
+            let said = now - CHAT_QUIET
+            for entry in entries { if entry.is_prompt() || entry.speaker == .Agent { said = std.num.max(said, entry.at_ms) } }
+            // Without a good summary nothing moves, because the words behind it would be lost to the bot.
+            if fold.turns < CHAT_LONG || fold.covers < fold.turns || fold.text.is_empty() || now - said < CHAT_QUIET { return last.clone() }
+            let id = new_session_id()
+            let at = start_of(entries, fold.turns)
+            let next: Vec<Entry> = [Entry { speaker: .Note, title: CHAT_NAME.clone() }, Entry { speaker: .Note, fold: .Some(Fold { turns: 0, covers: 0, ..fold.clone() }) }]
+            // The fold stands behind the message that it was made for. It counts from the new beginning now.
+            for i in at..entries.len() { if entries[i].fold is .None { next.push(entries[i].clone()) } }
+            write_entries(own, id, next)?
+            // Only then the old part gives them away. If this stops in between, they are there twice and nothing is lost.
+            save_json(chat_path(home), Chat { bot: chat.bot.clone(), sessions: with_one(there, id) })?
+            write_entries(own, last, entries_from(entries, 0, at))?
+            return id
+        }
+    } catch { std.sys.IoError { .. } => return last.clone() }
+    there.push(made.clone())
+    let _ = try save_json(chat_path(home), Chat { bot: chat.bot.clone(), sessions: there })
+    made
+}
+
+/// The part before this one, or "".
+pub fn chat_before(home: Home, session: str) -> str needs { std.sys.Fs } {
+    let before = ""
+    for id in load_chat(home).sessions { if id == session { return before }; before = id.clone() }
+    ""
+}
+
+/// Where a session goes on: the newest part if it is one of the chat, else itself.
+priv fn chat_after(home: Home, bot: str, session: str) -> str needs { std.sys.Fs } {
+    let chat = load_chat(home)
+    if chat.bot == bot && chat.sessions.contains(session) { chat.sessions[chat.sessions.len() - 1].clone() } else { session.clone() }
+}
+
+/// What only the assistant knows, for its system prompt.
+priv fn assistant_words(home: Home, bot: Bot) -> str needs { std.sys.Fs } {
+    if load_chat(home).bot != bot.id { return "" }
+    let out = "\n\n# You are the assistant of this person\nThey talk to you in one chat that goes on for good, often from a phone. Answer in a few plain sentences, and say first what they need to know. If work takes long, start it and say so, and tell them how it went when you hear of it. What they told you once they should not have to say again, so remember it."
+    let sides = load_book(home).sides
+    for side in sides {
+        if !side.projects.is_empty() { out.push("\n\n# Projects on ${fenced(side_words(side.place, side.name), 60)}\nYou can start coding jobs in these with start_coding. They run there, also while the person is on the way: ${std.text.join([fenced(one.name, 60) for one in side.projects], ", ")}.") }
+        for (title, text) in [("About the person", side.notes.user.clone()), ("About their work", side.notes.work.clone())] { if !text.trim().is_empty() { out.push("\n\n# $title, from the notes on ${fenced(side_words(side.place, side.name), 60)}\n${text.trim()}") } }
+    }
+    let open = [job.clone() for job in load_code(home) if code_moves(job.state) || job.state == "asks"]
+    if !open.is_empty() { out.push("\n\n# Coding jobs that are open now\n${std.text.join(["- ${fenced(job.title, 80)}: ${job.line()}\n" for job in open], "")}") }
+    out
+}
+
+priv fn with_one(all: Vec<str>, more: str) -> Vec<str> { let next = all.clone(); next.push(more.clone()); next }

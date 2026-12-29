@@ -1,0 +1,126 @@
+namespace bloody
+
+/// The two talk once, over the same words that go over the wire.
+priv fn link_up(pc: Home, server: Home) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Board, Vault } fails { Refused } {
+    let device = Device { id: "c1", name: "Desktop PC", hash: "", kind: PC.clone(), since_ms: 0 }
+    let says = hear_pc(server, device, std.json.encode(pc_says(pc, load_link(pc), "run")), std.sys.Clock.wall().ns / 1000000)?
+    let _ = hear_server(pc, "run", std.json.encode(says), "")
+}
+
+priv fn job_at(home: Home, id: str) -> CodeJob needs { std.sys.Fs } { find_code(home, id) ?? CodeJob { id: "", project: "" } }
+
+test "a job from the server runs on the computer, wakes the assistant, and an allowed phone brings it in" {
+    provide { std.sys.Host } { provide { Board.Memory, Vault.File } {
+        let root = forward(std.test.TempDir.new()?.keep())
+        let pc = Home { root: "$root/pc/.bloody" }
+        let server = Home { root: "$root/srv/.bloody", server: true }
+        pc.prepare()?
+        server.prepare()?
+        let top = provide { NoFront } { small_repo(root)? }
+        let id = add_project(pc, top)?
+        save_json(pc.link_path(), Link { address: "https://home.example", phones: ["p1"], notes: true })?
+        remember(pc, .User, "Likes tea", "2026-12-29")?
+        link_up(pc, server)?
+        // Only what the person opened for that goes over.
+        assert load_projects(server).is_empty()
+        let project = find_project(pc, id) ?? Project { id: "", name: "", folder: "" }
+        assert tend_code(pc, CodeOrder { what: "save", id: id.clone(), project: .Some(Project { far: true, ..project.clone() }) }).problem == ""
+        link_up(pc, server)?
+        assert load_projects(server)[0].id == "c1/$id" && load_projects(server)[0].folder.is_empty() && !std.json.encode(load_book(server)).contains(top)
+        mind_chat(server)
+        let chat = chat_session(server)
+        let prompt = system_prompt(server, Bot { name: "Vesper", id: FIRST_BOT }, "/srv", std.time.utc(std.time.Timestamp { ns: 0 }), [])?
+        assert prompt.contains("# Projects on ‹Desktop PC›") && prompt.contains("Likes tea") && !system_prompt(server, Bot { name: "Other", id: "x" }, "/srv", std.time.utc(std.time.Timestamp { ns: 0 }), [])?.contains("Likes tea")
+        append_entries(server, chat, [Entry { speaker: .User, at_ms: 5, text: "Change b" }])?
+        let queue = std.sync.Channel.new<Turn>(8)
+        defer std.sync.Channel.release(move queue)
+        assert put_code(server, CodeJob { id: "j1", project: "c1/$id", bot: FIRST_BOT, session: chat.clone(), turn: 5, title: "Change b", text: "Change b" }, "") == ""
+        assert job_at(server, "j1").line() == "Waits for Desktop PC"
+        for _ in 0..3 { link_up(pc, server)? }
+        assert load_code(pc).len() == 1 && job_at(pc, "j1").lead == AT_SERVER && job_at(server, "j1").wishes.is_empty() && job_at(server, "j1").state == "new"
+        let here = CodeStep { home: pc.clone() }
+        for _ in 0..2 { here.once(queue) }
+        let turn = do_as_coder(pc, queue, { folder => { let _ = try std.sys.write_text("$folder/b.txt", "changed\n") } }, "I changed b in $top")?
+        assert turn.cause("") is .Order(_) && (turn.far is .Some(far) && far.label.contains("on your home server"))
+        for _ in 0..2 { here.once(queue) }
+        // It is only done over there once the change as text is ready.
+        assert job_at(pc, "j1").state == "done" && !job_at(pc, "j1").told
+        link_up(pc, server)?
+        assert job_at(server, "j1").state == "checks"
+        here.once(queue)
+        link_up(pc, server)?
+        let far = CodeStep { home: server.clone() }
+        far.once(queue)
+        let news = do_as_coder(server, queue, { _ => {} }, "It is done")?
+        assert news.session == chat && news.text.contains("+changed") && !news.text.contains(top) && news.text.contains("I changed b in ")
+        far.once(queue)
+        assert queue.try_recv() is .Err(_)
+        // The changes are looked at from the phone.
+        assert tend_code(server, CodeOrder { what: "changes", id: "j1" }).waits
+        // Both sides have a board of their own, and here there is only one.
+        let looks = looks_for(server, "c1")
+        assert looks.len() == 1 && looks_for(server, "c2").is_empty()
+        answer_looks(pc, looks)
+        let back = Board.code_sight().shown
+        Board.set_code_sight(CodeSight { looks: looks.clone() })
+        hear_shown(back)
+        let shown = tend_code(server, CodeOrder { what: "changes", id: "j1" })
+        assert !shown.waits && shown.changes.len() == 1 && shown.changes[0].diff.added > 0
+        // Another phone cannot bring it in, neither here nor there.
+        assert tend_code(server, CodeOrder { what: "in", id: "j1", phone: "p2" }).problem.contains("may not do that")
+        take_errands(pc, [], [CodeErrand { job: "j1", project: id.clone(), title: "x", wish: CodeWish { n: 2, what: "in", phone: "p2" } }])
+        assert job_at(pc, "j1").state == "done" && job_at(pc, "j1").wrong.contains("may not")
+        change_code(pc, "j1") { mut one => one.wish_n = 1 }
+        assert tend_code(server, CodeOrder { what: "in", id: "j1", phone: "p1" }).problem == ""
+        for _ in 0..2 { link_up(pc, server)? }
+        assert job_at(server, "j1").state == "in" && std.sys.Fs.read_text("$top/b.txt")? == "changed\n" && load_answers(pc)[0].what == "Bring in “Change b”"
+        // The same wish again does nothing, and words send it back only once it is out.
+        assert tend_code(server, CodeOrder { what: "out", id: "j1", phone: "p1" }).problem == ""
+        for _ in 0..2 { link_up(pc, server)? }
+        assert std.sys.Fs.read_text("$top/b.txt")? != "changed\n" && steer_code(server, "j1", "Also a", true) == ""
+        for _ in 0..2 { link_up(pc, server)? }
+        assert job_at(pc, "j1").state == "ready" && job_at(pc, "j1").say == "Also a"
+        stop_code(server, "j1")
+        for _ in 0..2 { link_up(pc, server)? }
+        here.once(queue)
+        link_up(pc, server)?
+        assert job_at(pc, "j1").state == "stopped" && job_at(server, "j1").state == "stopped"
+    } }
+}
+
+test "what is not open is refused there, and a computer that stays away is asked about after a day" {
+    provide { std.sys.Host } { provide { Board.Memory, Vault.File } {
+        let root = forward(std.test.TempDir.new()?.keep())
+        let pc = Home { root: "$root/pc/.bloody" }
+        let server = Home { root: "$root/srv/.bloody", server: true }
+        pc.prepare()?
+        server.prepare()?
+        let top = provide { NoFront } { small_repo(root)? }
+        let id = add_project(pc, top)?
+        take_errands(pc, [], [CodeErrand { job: "j1", project: id.clone(), title: "x", text: "Do it", wish: CodeWish { n: 1, what: "start" } }])
+        assert job_at(pc, "j1").state == "failed" && job_at(pc, "j1").trouble.contains("not open for the home server")
+        // One of the person's own is out of reach.
+        assert put_code(pc, CodeJob { id: "own", project: id.clone(), title: "Mine", text: "Mine" }, "") == ""
+        take_errands(pc, [], [CodeErrand { job: "own", project: id.clone(), title: "x", wish: CodeWish { n: 9, what: "stop" } }, CodeErrand { job: "../x", project: id.clone(), title: "x", wish: CodeWish { n: 1, what: "start" } }])
+        assert job_at(pc, "own").wish_n == 0 && load_code(pc).len() == 2
+        // A plan that the person did not agree to pays for nothing.
+        let project = find_project(pc, id) ?? Project { id: "", name: "", folder: "" }
+        save_project(pc, Project { far: true, off: false, ..project.clone() })?
+        Config { provider: "claude-plan", model: "opus" }.save(pc)?
+        take_errands(pc, [], [CodeErrand { job: "j3", project: id.clone(), title: "x", text: "Do it", wish: CodeWish { n: 1, what: "start" } }])
+        assert job_at(pc, "j3").trouble.contains("Something else would pay")
+        // The server waits a day, then the bot asks. Going on begins it anew.
+        change_book(server) { mut book => put_side(mut book, FarSide { place: "c1", name: "Desktop PC", projects: [FarProject { id: "app", name: "App" }] }) }
+        choose_assistant(server, FIRST_BOT)?
+        let chat = chat_session(server)
+        append_entries(server, chat, [Entry { speaker: .User, at_ms: 5, text: "Change b" }])?
+        assert put_code(server, CodeJob { id: "j2", project: "c1/app", bot: FIRST_BOT, session: chat.clone(), title: "Change b", text: "Change b", at_ms: 5 }, "") == ""
+        let queue = std.sync.Channel.new<Turn>(8)
+        defer std.sync.Channel.release(move queue)
+        for _ in 0..2 { CodeStep { home: server.clone() }.once(queue) }
+        assert job_at(server, "j2").trouble.contains("was not there for a day") && (queue.try_recv() is .Ok(turn) && turn.text.contains("never began"))
+        assert steer_code(server, "j2", "Still do it", true) == "" && job_at(server, "j2").state == "sent" && errands_for(server, "c1")[0].text.contains("Still do it")
+        stop_code(server, "j2")
+        assert job_at(server, "j2").state == "stopped" && errands_for(server, "c1").is_empty()
+    } }
+}

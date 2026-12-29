@@ -1,0 +1,296 @@
+/// Coding jobs that begin on the home server and run on the computer, in the projects that the person opened there for that.
+/// The computer does the work with the same steps as for its own jobs, and only it says how they stand. The server keeps
+/// what it wants as numbered wishes until the computer has heard them, so nothing is lost or done twice.
+namespace bloody
+
+/// A project on a computer that the server may begin coding jobs in.
+@derive(std.Json, Eq)
+pub struct FarProject { pub id: str, pub name: str }
+
+/// Something that the server wants of a coding job.
+@derive(std.Json, Eq)
+pub struct CodeWish {
+    /// Counts up for each job, so the computer knows which ones it did.
+    pub n: u64,
+    /// "start", "say", "stop", "in" or "out".
+    pub what: str,
+    pub say: str = "",
+    /// The person wrote it.
+    pub person: bool = false,
+    /// The device that pressed the button.
+    pub phone: str = "",
+}
+
+/// The same on its way, with what a computer needs to begin.
+@derive(std.Json, Eq)
+pub struct CodeErrand { pub job: str, pub project: str, pub title: str, pub text: str = "", pub model: str = "", pub from: str = "", pub wish: CodeWish }
+
+/// Somebody on the server looks at the changes of a job, or at one file of them.
+@derive(std.Json, Eq)
+pub struct CodeLook { pub job: str, pub path: str = "", pub n: i64 = 0 }
+
+@derive(std.Json, Eq)
+pub struct CodeShown { pub look: CodeLook, pub changes: Vec<FileChange> = [] }
+
+/// What is looked at right now, and what came back. Nothing of it is written to a file.
+@derive(Eq)
+pub struct CodeSight { pub looks: Vec<CodeLook> = [], pub shown: Vec<CodeShown> = [] }
+
+/// What the assistant on the server may know from here.
+@derive(std.Json, Eq)
+pub struct FarNotes { pub user: str = "", pub work: str = "" }
+
+priv const FAR_JOBS_DAY: u64 = 40
+/// A job that found no computer for this long asks once more.
+priv const FAR_PATIENCE: i64 = 86400000
+/// Lines of a file on a phone, and what all of them may weigh together.
+priv const FAR_LINES: u64 = 1500
+priv const FAR_WEIGHT: u64 = 700000
+priv const FAR_NOTES: u64 = 24000
+
+// ---------- On the server
+
+/// The projects of all computers, the way `load_projects` gives those of this one. Their folders stay unknown here.
+priv fn projects_there(home: Home) -> Vec<Project> needs { std.sys.Fs } {
+    let all: Vec<Project> = []
+    for side in load_book(home).sides {
+        for one in side.projects {
+            let name = if all.any({ known => fold(known.name) == fold(one.name) }) { "${one.name} on ${side.name}" } else { one.name.clone() }
+            all.push(Project { id: "${side.place}/${one.id}", name, folder: "" })
+        }
+    }
+    all
+}
+
+/// Keeps a new job until its computer has heard of it.
+priv fn send_code(home: Home, job: CodeJob, model: str) -> str needs { std.sys.Fs, std.sys.Clock, Board } {
+    let at = job.project.find("/") ?? 0
+    if at == 0 { return "This project is not open for coding any more." }
+    let place = job.project[0..at].clone()
+    let config = bot_config(home.of(job.bot)) catch { e => return e.explain() }
+    let payer = payer_with(config)
+    let next = CodeJob { at: place.clone(), place: side_words(place, side_of(load_book(home), place).name), model: model.clone(), state: "sent", wish_n: 1, wishes: [CodeWish { n: 1, what: "start" }], pays: if payer.is_empty() { [] } else { [payer] }, ..job.clone() }
+    let open = 0u64
+    for one in load_code(home) { if code_moves(one.state) { open += 1 } }
+    if open >= CODE_OPEN { return "$open coding jobs run already. Wait until one is done." }
+    change_codes(home) { mut all => all.push(next.clone()) }
+    ""
+}
+
+/// Adds a wish to a job on a computer.
+priv fn wish_code(home: Home, id: str, move wish: CodeWish) needs { std.sys.Fs, std.sys.Clock, Board } {
+    change_code(home, id) { mut one => one.wish_n += 1; one.wishes.push(CodeWish { n: one.wish_n, ..wish.clone() }); one.wrong = "" }
+}
+
+/// New words for a job there, after `steer_code` noted them here.
+priv fn steer_there(home: Home, job: CodeJob, say: str, person: bool) needs { std.sys.Fs, std.sys.Clock, Board } {
+    // One that never got there begins now, with all that was said.
+    if job.child.is_empty() { change_code(home, job.id) { mut one => one.text = "${one.text}\n\n$say"; one.state = "sent"; one.at_ms = std.sys.Clock.wall().ns / 1000000 }; wish_code(home, job.id, CodeWish { n: 0, what: "start" }); return }
+    wish_code(home, job.id, CodeWish { n: 0, what: "say", say: say.clone(), person })
+}
+
+/// Stops it there, or here if the computer never heard of it.
+priv fn halt_there(home: Home, job: CodeJob) needs { std.sys.Fs, std.sys.Clock, Board } {
+    let up = awake_pcs(std.sys.Clock.wall().ns / 1000000).contains(job.at)
+    if job.state == "sent" && !up { change_code(home, job.id) { mut one => one.wishes = []; one.state = "stopped"; one.told = true }; return }
+    if !job.wishes.any({ wish => wish.what == "stop" }) { wish_code(home, job.id, CodeWish { n: 0, what: "stop" }) }
+}
+
+/// "in" or "out", from a device that the person allowed on that computer. Returns why not, or "".
+priv fn press_there(home: Home, job: CodeJob, what: str, device: str) -> str needs { std.sys.Fs, std.sys.Clock, Board } {
+    let now_ms = std.sys.Clock.wall().ns / 1000000
+    for pc in Board.pcs() {
+        if pc.id != job.at { continue }
+        if !pc.awake(now_ms) { return "${capital(job.place)} is asleep. You can do that once it is back." }
+        if device.is_empty() || !pc.says.phones.contains(device) { return "This device may not do that on ${job.place}. Allow it there, in Settings, Home server." }
+        if job.wishes.is_empty() { wish_code(home, job.id, CodeWish { n: 0, what: what.clone(), phone: device.clone() }) }
+        return ""
+    }
+    "${capital(job.place)} is not connected right now."
+}
+
+/// What a computer has to hear.
+priv fn errands_for(home: Home, pc: str) -> Vec<CodeErrand> needs { std.sys.Fs } {
+    let all: Vec<CodeErrand> = []
+    for job in load_code(home) {
+        if job.at != pc { continue }
+        let from = (load_bot(home.of(job.bot)) ?? Bot { name: "A bot" }).name
+        for wish in job.wishes { all.push(CodeErrand { job: job.id.clone(), project: job.project[pc.len() + 1..job.project.len()].clone(), title: job.title.clone(), text: if wish.what == "start" { job.text.clone() } else { "" }, model: job.model.clone(), from: from.clone(), wish: wish.clone() }) }
+    }
+    all
+}
+
+/// Takes in what a computer says about its projects and the jobs from here.
+priv fn hear_code(home: Home, pc: str, projects: Vec<FarProject>, notes: FarNotes, jobs: Vec<CodeJob>) needs { std.sys.Fs, std.sys.Clock, Board } {
+    change_book(home) { mut book =>
+        let side = side_of(book, pc)
+        side.projects = [FarProject { id: one_line(plain(projects[i].id), 60), name: one_line(plain(projects[i].name), 60) } for i in 0..std.num.min(projects.len(), 40)]
+        side.notes = FarNotes { user: clip(plain(notes.user), FAR_NOTES), work: clip(plain(notes.work), FAR_NOTES) }
+        put_side(mut book, side)
+    }
+    change_codes(home) { mut all => for i in 0..all.len() {
+        if all[i].at != pc { continue }
+        for word in jobs {
+            if word.id != all[i].id { continue }
+            all[i].wishes = [wish.clone() for wish in all[i].wishes if wish.n > word.wish_n]
+            // It does not know yet what is wanted now, so what it says is about before.
+            if !all[i].wishes.is_empty() || !known_state(word.state) { continue }
+            let fresh = !code_moves(word.state) && word.ended_ms != all[i].ended_ms && !one_of(["stopped", "cut", "in"][..], word.state)
+            all[i] = CodeJob {
+                state: word.state.clone(), round: word.round, child: one_line(plain(word.child), 64), asks: clip_words(plain(word.asks), 4000), branch: one_line(plain(word.branch), 120), loose: word.loose
+                checks: [CheckRun { command: one_line(plain(one.command), 300), ok: one.ok, ms: one.ms, why: one_line(plain(one.why), 300), said: clip_words(plain(one.said), 3000) } for one in word.checks]
+                review: clip_words(plain(word.review), 6000), report: clip_words(plain(word.report), 6000), trouble: clip_words(plain(word.trouble), 4000), wrong: one_line(plain(word.wrong), 300), diff: clip_words(plain(word.diff), DIFF_NEWS + 100)
+                files: word.files, added: word.added, removed: word.removed, ended_ms: word.ended_ms, told: !fresh && all[i].told, ..all[i].clone()
+            }
+        }
+    } }
+}
+
+priv fn known_state(state: str) -> bool { code_moves(state) || one_of(["asks", "done", "failed", "stopped", "cut", "in"][..], state) }
+
+/// The next thing for a job that runs on a computer: its bot hears how it went, or that nobody was there for a day.
+priv fn step_there(home: Home, queue: std.sync.Channel<Turn>, job: CodeJob) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Board, Front } {
+    let now = std.sys.Clock.wall().ns / 1000000
+    if job.state == "sent" && now - job.at_ms > FAR_PATIENCE { change_code(home, job.id) { mut one => one.wishes = []; one.state = "failed"; one.trouble = "${capital(one.place)} was not there for a day, so it never began."; one.ended_ms = now; one.told = false }; return }
+    if !code_moves(job.state) { tell_lead(home, queue, job) }
+}
+
+/// The changes of a job on a computer. They come a moment later, and the page hears of it.
+priv fn look_there(job: CodeJob, path: str) -> (Vec<FileChange>, bool) needs { std.sys.Clock, Board } {
+    let now = std.sys.Clock.wall().ns / 1000000
+    let sight = Board.code_sight()
+    let old: Option<CodeShown> = .None
+    for one in sight.shown { if one.look.job == job.id && one.look.path == path { old = .Some(one.clone()) } }
+    let asked = sight.looks.any({ look => look.job == job.id && look.path == path && now - look.n < 20000 })
+    let stale = if old is .Some(one) { now - one.look.n > 10000 } else { true }
+    if stale && !asked {
+        sight.looks = [look.clone() for look in sight.looks if now - look.n < 20000 && !(look.job == job.id && look.path == path)]
+        sight.looks.push(CodeLook { job: job.id.clone(), path: path.clone(), n: now })
+        Board.set_code_sight(sight)
+    }
+    if old is .Some(one) { (one.changes.clone(), false) } else { ([], true) }
+}
+
+/// Which looks a computer has to answer.
+priv fn looks_for(home: Home, pc: str) -> Vec<CodeLook> needs { std.sys.Fs, Board } {
+    let looks = Board.code_sight().looks
+    if looks.is_empty() { return [] }
+    let jobs = [job.id.clone() for job in load_code(home) if job.at == pc]
+    [look.clone() for look in looks if jobs.contains(look.job)]
+}
+
+priv fn hear_shown(shown: Vec<CodeShown>) needs { Board } {
+    if shown.is_empty() { return }
+    let sight = Board.code_sight()
+    for one in shown {
+        if !sight.looks.contains(one.look) { continue }
+        sight.looks = [look.clone() for look in sight.looks if look != one.look]
+        sight.shown = [old.clone() for old in sight.shown if !(old.look.job == one.look.job && old.look.path == one.look.path)]
+        if sight.shown.len() > 20 { sight.shown = [sight.shown[i].clone() for i in 1..sight.shown.len()] }
+        sight.shown.push(one.clone())
+    }
+    Board.set_code_sight(sight)
+}
+
+// ---------- On the computer
+
+/// The projects that the person opened for the server, and what it may know of the notes here.
+priv fn open_there(home: Home) -> Vec<FarProject> needs { std.sys.Fs } { [FarProject { id: one.id.clone(), name: one.name.clone() } for one in load_projects(home) if one.far && !one.off] }
+
+priv fn notes_there(home: Home, link: Link) -> FarNotes needs { std.sys.Fs } {
+    if !link.notes { return FarNotes {} }
+    FarNotes { user: clip(cover(read_notebook(home, .User) ?? "", []), FAR_NOTES), work: clip(cover(read_notebook(home, .Work) ?? "", []), FAR_NOTES) }
+}
+
+/// How the jobs from the server stand, without where they are on this computer.
+priv fn jobs_there(home: Home, now_ms: i64) -> Vec<CodeJob> needs { std.sys.Fs } {
+    let out: Vec<CodeJob> = []
+    for job in load_code(home) {
+        if job.lead != AT_SERVER || (!code_moves(job.state) && now_ms - job.ended_ms > FAR_PATIENCE * 7) { continue }
+        let project = (find_project(home, job.project) ?? Project { id: "", name: "", folder: "" }).folder
+        let hide: Vec<(str, str)> = [(job.folder.clone(), "."), (project.clone(), name_of(project))]
+        out.push(CodeJob {
+            // Until the change is written down for the bot there, it is not done.
+            state: if !code_moves(job.state) && !job.told { "checks" } else { job.state.clone() }
+            folder: "", base: "", onto: "", tip: "", was: "", now: "", pays: [], say: "", text: "", session: "", report: without_folders(job.report, hide), trouble: without_folders(job.trouble, hide), review: without_folders(job.review, hide), diff: without_folders(job.diff, hide)
+            checks: [CheckRun { said: without_folders(clip_words(one.said, 1500), hide), log: "", ..one.clone() } for one in job.checks], ..job.clone()
+        })
+    }
+    out
+}
+
+priv fn without_folders(text: str, folders: Vec<(str, str)>) -> str {
+    let out = text.clone()
+    for (folder, name) in folders { if folder.len() >= 4 { for form in [forward(folder), folder.replace("/", "\\"), folder.replace("\\", "/").replace("/", "\\\\")] { out = out.replace(form, name) } } }
+    out
+}
+
+/// Does what the server wants, each wish once. The person decided before which projects are open to it, and which phone
+/// may bring something in.
+priv fn take_errands(home: Home, phones: Vec<LinkPhone>, errands: Vec<CodeErrand>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Board } {
+    for one in errands {
+        if !valid_session_id(one.job) { continue }
+        let known = find_code(home, one.job)
+        if known is .Some(job) { if job.lead != AT_SERVER || one.wish.n <= job.wish_n { continue } }
+        let wrong = ""
+        match one.wish.what {
+            "start" => if known is .None { begin_errand(home, one) } else { let _ = steer_code(home, one.job, one.text, true) },
+            _ if known is .None => continue,
+            "say" => wrong = steer_code(home, one.job, clip_words(plain(one.wish.say), 12000), one.wish.person),
+            "stop" => stop_code(home, one.job),
+            "in" | "out" => {
+                // The file has the last word, like for a tap.
+                if !load_link(home).phones.contains(one.wish.phone) { wrong = "This device may not do that here." }
+                else {
+                    wrong = if one.wish.what == "in" { bring_in(home, one.job) } else { bring_out(home, one.job) }
+                    let title = one_line(plain(one.title), 60)
+                    note_answer(home, PhoneAnswer { at_ms: std.sys.Clock.wall().ns / 1000000, phone: phone_name(phones, one.wish.phone), bot: one_line(plain(one.from), 40), what: if one.wish.what == "in" { "Bring in “$title”" } else { "Take out “$title”" }, said: if wrong.is_empty() { "Done" } else { "It did not work" } })
+                }
+            },
+            _ => {},
+        }
+        change_code(home, one.job) { mut job => job.wish_n = one.wish.n; job.wrong = wrong.clone() }
+    }
+}
+
+priv fn begin_errand(home: Home, one: CodeErrand) needs { std.sys.Fs, std.sys.Clock, Board } {
+    let now = std.sys.Clock.wall().ns / 1000000
+    let title = one_line(plain(one.title), 60)
+    let job = CodeJob { id: one.job.clone(), project: one_line(plain(one.project), 60), bot: FIRST_BOT.clone(), lead: AT_SERVER.clone(), from: one_line(plain(one.from), 40), title: if title.is_empty() { "Coding job" } else { title }, text: clip_words(plain(one.text), 12000), at_ms: now }
+    let day = 0u64
+    for old in load_code(home) { if old.lead == AT_SERVER && now - old.at_ms < FAR_PATIENCE { day += 1 } }
+    let wrong = if day >= FAR_JOBS_DAY { "$FAR_JOBS_DAY jobs came from the home server today, and more are not taken." } else if find_project(home, job.project) is .Some(project) && project.far && !project.off {
+        job.choice = project.choice.clone()
+        job.model = project.model.clone()
+        job.reader = project.reader.clone()
+        job.reader_model = project.reader_model.clone()
+        put_code(home, job, one_line(plain(one.model), 80))
+    } else { "This project is not open for the home server. The person can open it on the computer, in Settings, Projects." }
+    if !wrong.is_empty() { change_codes(home) { mut all => all.push(CodeJob { state: "failed", trouble: wrong.clone(), ended_ms: now, told: true, ..job.clone() }) } }
+}
+
+/// Looks at the changes that somebody on the server wants to see.
+priv fn answer_looks(home: Home, looks: Vec<CodeLook>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Board } {
+    let sight = Board.code_sight()
+    let next = CodeSight { shown: [one.clone() for one in sight.shown if looks.contains(one.look)] }
+    for look in looks {
+        if next.shown.len() >= 6 || next.shown.any({ one => one.look == look }) { continue }
+        let changes: Vec<FileChange> = []
+        if find_code(home, look.job) is .Some(job) && job.lead == AT_SERVER { changes = light(code_changes(home, job, look.path, if look.path.is_empty() { SHOWN } else { FAR_LINES })) }
+        next.shown.push(CodeShown { look: look.clone(), changes })
+    }
+    if next != sight { Board.set_code_sight(next) }
+}
+
+/// The changes without keys, and without the lines of those that no longer fit.
+priv fn light(changes: Vec<FileChange>) -> Vec<FileChange> {
+    let out: Vec<FileChange> = []
+    let weight: u64 = 0
+    for one in changes {
+        let next = one.clone()
+        for i in 0..next.diff.lines.len() { next.diff.lines[i].text = cover(plain(one.diff.lines[i].text), []); weight += next.diff.lines[i].text.len() + 40 }
+        if weight > FAR_WEIGHT { next.diff.lines = [] ; if next.about.is_empty() { next.about = "Too long for here. Look at it on the computer" } }
+        out.push(next)
+    }
+    out
+}
