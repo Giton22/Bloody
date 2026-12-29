@@ -22,8 +22,25 @@ pub fn drawing_in(path: str) -> Sight needs { std.sys.Fs } fails { Unread } {
     let stat = std.sys.Fs.stat(path) catch { _ => fail Unread { why: "${name_of(path)} is gone" } }
     if stat.len > DRAWING_LIMIT { fail Unread { why: "${name_of(path)} is too large to show" } }
     let data = std.sys.Fs.read(path) catch { _ => fail Unread { why: "${name_of(path)} cannot be opened" } }
-    if !std.text.from_utf8_lossy(data).contains("<svg") { fail Unread { why: "${name_of(path)} cannot be shown" } }
-    Sight { media_type: SVG.clone(), data }
+    svg_in(name_of(path), data)?
+}
+priv fn svg_in(name: str, data: Vec<u8>) -> Sight fails { Unread } {
+    if data.len() > DRAWING_LIMIT { fail Unread { why: "$name is too large to show" } }
+    if !is_drawing(std.text.from_utf8_lossy(data)) { fail Unread { why: "$name cannot be shown" } }
+    Sight { media_type: SVG.clone(), data: data.clone() }
+}
+/// Whether all of a text is a drawing, and not one that only talks about some.
+priv fn is_drawing(text: str) -> bool {
+    let left = (if text.starts_with("\u{FEFF}") { text[3..text.len()].clone() } else { text.clone() }).trim().clone()
+    loop {
+        let front = std.text.ascii_lower_str(left[0..left.floor_char_boundary(std.num.min(left.len(), 9))].clone())
+        let end = if left.starts_with("<?") { "?>" } else if left.starts_with("<!--") { "-->" } else if front == "<!doctype" { ">" } else { break }
+        let at = left.find(end) catch { NotFound { .. } => return false }
+        // A type can have a list in it, with more of these signs.
+        if end == ">" && left[0..at].contains("[") { at = (left.find("]>") catch { NotFound { .. } => return false }) + 1 }
+        left = left[at + end.len()..left.len()].trim().clone()
+    }
+    left.len() > 5 && left.starts_with("<svg") && (left.byte(4) <= 32 || left.byte(4) == '>' || left.byte(4) == '/') && (left.ends_with("</svg>") || left.ends_with("/>") || left.ends_with("-->"))
 }
 
 /// A picture for the screen, upright and no larger than needed. It is made once and kept.
@@ -35,11 +52,21 @@ pub fn picture_for(home: Home, path: str, longest: u32) -> Sight needs { std.sys
     let kept = "$folder/${std.enc.hex_32(std.hash.blake3(std.bytes.of_str("${fold_path(path)} ${stat.len} ${stat.modified.ns} $longest $WAY")))[0..32]}"
     if (try std.sys.Fs.read(kept)) is .Ok(data) { return Sight { media_type: kind_of(data), data } }
     let bytes = std.sys.Fs.read(path) catch { _ => fail Unread { why: "${name_of(path)} cannot be opened" } }
+    drawn_from(home, name_of(path), bytes, longest, kept)?
+}
+/// The same for a file that somebody read already, so that nobody changes it in between.
+priv fn picture_in(home: Home, name: str, bytes: Vec<u8>, longest: u32) -> Sight needs { std.sys.Fs } fails { Unread } {
+    let kept = "${home.own()}/looks/${std.enc.hex_32(std.hash.blake3(std.bytes.of_str("${mark_of(bytes)} $longest $WAY")))[0..32]}"
+    if (try std.sys.Fs.read(kept)) is .Ok(data) { return Sight { media_type: kind_of(data), data } }
+    drawn_from(home, name, bytes, longest, kept)?
+}
+priv fn drawn_from(home: Home, name: str, bytes: Vec<u8>, longest: u32, kept: str) -> Sight needs { std.sys.Fs } fails { Unread } {
+    let folder = "${home.own()}/looks"
     let data = try {
         let picture = fitted(turned(image.decode(bytes, image.Caps { max_pixels: image.MAX_RASTER_PIXELS })?, held(bytes)), longest)?
         // Drawings and screenshots stay sharp, and what can be seen through stays so.
         if begins(bytes, 0, b"\xFF\xD8") { image.jpeg_encode(picture, 88)? } else { image.png_encode(picture)? }
-    } catch { _ => fail Unread { why: "${name_of(path)} cannot be shown" } }
+    } catch { _ => fail Unread { why: "$name cannot be shown" } }
     try {
         std.sys.Fs.make_dir_all(folder)?
         std.sys.Fs.write(kept, data)?

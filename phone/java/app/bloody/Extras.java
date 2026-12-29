@@ -22,7 +22,6 @@ import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.webkit.MimeTypeMap;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -31,6 +30,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
@@ -124,8 +124,7 @@ public final class Extras extends ContentProvider {
             fetch(at, one, file);
             // Other apps know little about a drawing in SVG, but all of them know a picture. "Open" still gives the file itself.
             if (one.optBoolean("svg") && !way.equals("open")) {
-                byte[] all;
-                try (InputStream in = new FileInputStream(file)) { all = in.readAllBytes(); }
+                byte[] all = Files.readAllBytes(file.toPath());
                 Bitmap drawn = Drawing.draw(at, all, 1600, 1600);
                 if (drawn != null) {
                     try (OutputStream out = new FileOutputStream(file)) { drawn.compress(Bitmap.CompressFormat.PNG, 100, out); }
@@ -167,8 +166,8 @@ public final class Extras extends ContentProvider {
         about.put(MediaStore.MediaColumns.IS_PENDING, 1);
         Uri row = to.insert(photo ? MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) : MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), about);
         if (row == null) throw new Clips.Refused("This phone could not save it");
-        try (InputStream in = new FileInputStream(file); OutputStream out = to.openOutputStream(row)) {
-            in.transferTo(out);
+        try (OutputStream out = to.openOutputStream(row)) {
+            Files.copy(file.toPath(), out);
         } catch (IOException | RuntimeException e) { to.delete(row, null, null); throw new Clips.Refused("This phone could not save it"); }
         ContentValues done = new ContentValues();
         done.put(MediaStore.MediaColumns.IS_PENDING, 0);

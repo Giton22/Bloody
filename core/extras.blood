@@ -16,6 +16,8 @@ pub struct Extra {
     /// Such as "PDF".
     pub kind: str = "",
     pub size: u64 = 0,
+    /// Another one whenever the file was written anew, so that nobody goes on showing the old picture.
+    pub stamp: str = "",
     /// Why it cannot be had, or "".
     pub trouble: str = "",
 }
@@ -55,10 +57,10 @@ priv fn may_leave_here(home: Home, path: str) -> str needs { std.sys.Fs } fails 
 
 priv fn extra_of(home: Home, session: str, one: Offered) -> Extra needs { std.sys.Fs } {
     let name = name_of(one.path)
-    let size: u64 = 0
+    let (size, stamp) = (0u64, "")
     let trouble = one.trouble.clone()
-    if trouble.is_empty() { trouble = try { let real = may_leave_here(home, one.path)?; size = (std.sys.Fs.stat(real) catch { _ => fail Refused { why: "Not there any more" } }).len; "" } catch { Refused { why } => why } }
-    Extra { id: extra_id(session, one.path), session: session.clone(), words: if one.words == name { "" } else { one.words.clone() }, picture: !shown_type(one.path).is_empty(), kind: kind_words(name), name, size, trouble }
+    if trouble.is_empty() { trouble = try { let real = may_leave_here(home, one.path)?; let stat = std.sys.Fs.stat(real) catch { _ => fail Refused { why: "Not there any more" } }; size = stat.len; stamp = hash_key("${stat.len} ${stat.modified.ns}")[0..12].clone(); "" } catch { Refused { why } => why } }
+    Extra { id: extra_id(session, one.path), session: session.clone(), words: if one.words == name { "" } else { one.words.clone() }, picture: !shown_type(one.path).is_empty(), kind: kind_words(name), name, size, stamp, trouble }
 }
 
 /// Something that stands below an answer. `made` says that the session wrote it itself. `trouble` is why it cannot be had, if that is known before anybody looks.
@@ -67,12 +69,19 @@ priv struct Offered { path: str, words: str = "", made: bool = false, trouble: s
 /// Whether this put a new Excel file at its place, which is written down as a move out of the folder that keeps it.
 priv fn Change.is_book(change: Change) -> bool { !change.moved.is_empty() && !change.binned && !change.after.is_empty() }
 
+/// So many changes of a turn are followed at most, the newest first.
+priv const FOLLOWED: u64 = 300
+
 /// The files of a turn that are worth a line below its answer: the ones that it made, and an older one that it changed and
 /// the answer names. Each stands with the name that it has now.
 priv fn made_in(home: Home, turn: TurnView, changes: Vec<Change>) -> Vec<str> {
     let found: Vec<str> = []
-    for i in 0..changes.len() {
+    let left = FOLLOWED
+    let i = changes.len()
+    while i > 0 && left > 0 && found.len() < EXTRAS {
+        i -= 1
         if changes[i].turn != turn.at_ms { continue }
+        left -= 1
         let one = changes[i]
         if one.gone || (!one.moved.is_empty() && !one.is_book()) { continue }
         if one.moved.is_empty() && one.existed && !turn.answer_text.contains(name_of(one.path)) { continue }
@@ -85,9 +94,8 @@ priv fn made_in(home: Home, turn: TurnView, changes: Vec<Change>) -> Vec<str> {
         // The older one of a file that was written again lies where Bloody keeps things.
         if path.is_empty() || inside(made_dir(home), path) || found.any({ other => fold_path(other) == fold_path(path) }) { continue }
         found.push(path)
-        if found.len() == EXTRAS { break }
     }
-    found
+    [found[found.len() - 1 - n].clone() for n in 0..found.len()]
 }
 
 /// What stands below the answer of a turn that is over. Pictures come first.
@@ -111,7 +119,7 @@ pub fn extras_in(home: Home, session: str, turn: TurnView, changes: Vec<Change>)
 
 /// Whether a file is still what this session wrote last. Another session, a program or the person may have put something else
 /// into its place, and that is not what the line below the answer promised.
-priv fn as_we_left(path: str, data: Vec<u8>, changes: Vec<Change>) -> bool needs { std.sys.Fs } {
+priv fn as_we_left(path: str, data: Vec<u8>, changes: Vec<Change>) -> bool {
     let at = path.clone()
     let i = changes.len()
     while i > 0 {
@@ -126,7 +134,7 @@ priv fn as_we_left(path: str, data: Vec<u8>, changes: Vec<Change>) -> bool needs
         if one.loose || one.gone { return false }
         if one.charset == RAW { return mark_of(data) == one.after }
         if one.charset.is_empty() { return (try std.text.from_utf8(data.clone())) is .Ok(text) && text == one.after }
-        return (try { exact_words(path, one.charset)? } catch { _ => return false }) == one.after
+        return (exact_in(data, one.charset) catch { _ => return false }) == one.after
     }
     false
 }
@@ -161,8 +169,8 @@ pub fn extra_for(home: Home, now: ChatNow, ask: ExtraAsk) -> Sight needs { std.s
     if one.made && !as_we_left(one.path, data, changes) { fail Refused { why: "${name_of(one.path)} was changed outside of this session" } }
     if !kind.is_empty() {
         // What only calls itself a picture does not go out as a whole either.
-        let real = may_leave_here(own, one.path)?
-        let seen = try { if kind == SVG { drawing_in(real)? } else { picture_for(own, real, if ask.size == "large" { LARGE } else { TILE })? } } catch { Unread { why } => fail Refused { why } }
+        let name = name_of(one.path)
+        let seen = try { if kind == SVG { svg_in(name, data)? } else { picture_in(own, name, data, if ask.size == "large" { LARGE } else { TILE })? } } catch { Unread { why } => fail Refused { why } }
         if ask.size != "whole" { return seen }
     }
     Sight { media_type: "application/octet-stream", data }
