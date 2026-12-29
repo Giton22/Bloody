@@ -29,7 +29,7 @@ import org.json.JSONObject;
 /** The line to the server, and the key for it. What to ask and what the answers mean is up to Blood. */
 final class Wire {
     // The codes that phone/state.blood knows.
-    private static final int HELLO = 1, SAID = 2, PAIRED = 3, TROUBLE = 4, TENDED = 5, UNTENDED = 6, SHARED = 7, UNSEEN = 8, HEARD = 9, MISSED = 10, SEEN = 11, NOTICE = 12, FILED = 13, PHONE = 14, EAR = 15;
+    private static final int HELLO = 1, SAID = 2, PAIRED = 3, TROUBLE = 4, TENDED = 5, UNTENDED = 6, SHARED = 7, UNSEEN = 8, HEARD = 9, MISSED = 10, SEEN = 11, NOTICE = 12, FILED = 13, PHONE = 14, EAR = 15, SETTINGS = 16, HOME = 17, CHOSEN = 18, RETRIED = 19, UNCHOSEN = 20;
     private static final String COOKIE = "__Host-bloody";
     private static final int MOST = 8 << 20;
 
@@ -196,11 +196,13 @@ final class Wire {
         } catch (Exception e) { tell(TROUBLE, "Something went wrong in the app"); }
     }
 
+    private static final List<String> MODELS = java.util.Arrays.asList("settings", "home", "list", "choose", "retry");
+
     /** `from` is the view that asks. One that took its place knows nothing of the order, and would take the answer for its own. */
     private static void carry(JSONObject ask, BloodView from) {
         // Each order has an answer of its own, so that a look in between does not count as one.
         String what = ask.optString("what");
-        int bad = what.equals("code") ? UNTENDED : what.equals("changes") ? UNSEEN : what.equals("chat") ? MISSED : what.equals("web") ? NOTICE : TROUBLE;
+        int bad = what.equals("code") ? UNTENDED : what.equals("changes") ? UNSEEN : what.equals("chat") ? MISSED : what.equals("web") ? NOTICE : MODELS.contains(what) ? UNCHOSEN : TROUBLE;
         try {
             switch (what) {
                 case "pair": pair(ask.optString("address"), ask.optString("code")); break;
@@ -208,6 +210,12 @@ final class Wire {
                 case "chat": order(from, "/api/link/chat", with_files(ask.optString("body")), HEARD, bad); break;
                 case "changes": order(from, "/api/do/code", ask.optString("body"), SEEN, bad); break;
                 case "code": order(from, "/api/do/code", ask.optString("body"), TENDED, bad); break;
+                case "settings": order(from, "/api/settings", null, SETTINGS, bad); break;
+                case "home": order(from, "/api/home", null, HOME, bad); break;
+                // Its list shows up on the page, also why there is none.
+                case "list": order(from, "/api/do/look", ask.optString("body"), 0, 0); break;
+                case "choose": order(from, "/api/do/choose-model", ask.optString("body"), CHOSEN, bad); break;
+                case "retry": order(from, "/api/do/retry", ask.optString("body"), RETRIED, bad); break;
                 case "web": browse(ask.optString("body")); break;
                 case "leave": leave(); break;
             }
@@ -247,7 +255,9 @@ final class Wire {
         Pass with = pass(app);
         if (with == null) { answer(from, bad, "This phone is not connected to a server"); return; }
         long since = android.os.SystemClock.elapsedRealtime();
-        HttpURLConnection to = post(with.address, path, with.key, body);
+        // Without a body it only reads a page.
+        HttpURLConnection to = body == null ? open(with.address, path, with.key, "application/json", 20000) : post(with.address, path, with.key, body);
+        if (body == null) { to.setDoOutput(false); to.setRequestMethod("GET"); }
         int status = to.getResponseCode();
         if (status == 200) {
             String said = new String(read(to.getInputStream()), StandardCharsets.UTF_8);

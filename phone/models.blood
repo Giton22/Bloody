@@ -1,0 +1,148 @@
+/// The way on from a bot without a model: the models that the server knows, and the message that goes out again.
+namespace bloody.phone
+
+/// The pages of the server for a browser, as far as this page needs them. Whatever else they say is skipped.
+@derive(std.Json)
+pub struct Asked { pub id: str, pub base_url: str = "", pub asks: bool = false }
+@derive(std.Json)
+pub struct ServerSettings { pub providers: Vec<Asked> = [] }
+@derive(std.Json)
+pub struct Named { pub choice: bloody.Choice = bloody.Choice {}, pub title: str = "", pub itself: bool = false }
+@derive(std.Json)
+pub struct ServerHome { pub services: Vec<Named> = [], pub catalogs: Vec<bloody.Catalog> = [], pub chat: bloody.ChatNow = bloody.ChatNow {} }
+
+/// What goes to the server. `choice` is what the model is for.
+@derive(std.Json)
+pub struct ModelOrder { pub choice: str = "", pub bot: str = "", pub session: str = "", pub provider: str = "", pub base_url: str = "", pub model: str = "" }
+
+pub struct Models {
+    pub open: bool = false,
+    /// The server said what it has.
+    pub known: bool = false,
+    pub home: ServerHome = ServerHome {},
+    /// Services that still have to be asked for their list, and whether an answer to the page is on its way.
+    pub waits: bool = false,
+    /// The model that was pressed, until the server has it.
+    pub chosen: str = "",
+    pub wrong: str = "",
+}
+
+pub const SETTINGS: i32 = 16
+pub const HOME: i32 = 17
+pub const CHOSEN: i32 = 18
+pub const RETRIED: i32 = 19
+pub const UNCHOSEN: i32 = 20
+
+/// The last message had no answer because nobody chose a model yet.
+pub fn needs_model(turn: bloody.TurnView) -> bool { turn.error == bloody.ConfigError.NoModel.explain() }
+/// Only the end of the chat can go out again.
+pub fn App.stands(app: App) -> bool {
+    let turns = app.view.turns()
+    !turns.is_empty() && needs_model(turns[turns.len() - 1]) && !app.view.live().busy
+}
+
+pub fn App.open_models(mut app: App) {
+    app.models = Models { open: true, waits: true }
+    app.out.push(Ask { what: "settings" })
+}
+
+pub fn App.close_models(mut app: App) { app.models = Models {} }
+
+/// Each service that may be asked by itself is asked for its list once, as the page in a browser does it.
+pub fn App.take_settings(mut app: App, data: str) -> bool {
+    if !app.models.open { return false }
+    let page = std.json.decode<ServerSettings>(data) catch { _ => { app.models.wrong = OTHER_SERVER; return true } }
+    for one in page.providers { if one.asks { app.out.push(Ask { what: "list", body: std.json.encode(ModelOrder { provider: one.id.clone(), base_url: one.base_url.clone() }) }) } }
+    app.out.push(Ask { what: "home" })
+    false
+}
+pub const OTHER_SERVER: str = "Your server has another version of Bloody"
+
+pub fn App.take_home(mut app: App, data: str) -> bool {
+    if !app.models.open { return false }
+    app.models.waits = false
+    app.models.home = std.json.decode<ServerHome>(data) catch { _ => { app.models.wrong = OTHER_SERVER; return true } }
+    app.models.known = true
+    true
+}
+
+/// The lists come from outside and take a while. The chat is asked again and again anyway, and this goes along.
+pub fn App.mind_models(mut app: App) {
+    if !app.models.open || app.models.waits || !app.models.known || !app.models.home.catalogs.any({ one => one.loading }) { return }
+    app.models.waits = true
+    app.out.push(Ask { what: "home" })
+}
+
+/// The services with models to choose from. A program that is a bot of its own has its models for itself.
+pub fn Models.lists(models: Models) -> Vec<(str, bloody.Catalog)> {
+    let all: Vec<(str, bloody.Catalog)> = []
+    for from in models.home.catalogs {
+        if from.models.is_empty() { continue }
+        for one in models.home.services { if one.choice == from.choice && !one.itself { all.push((one.title.clone(), from.clone())); break } }
+    }
+    all
+}
+
+pub fn App.choose_model(mut app: App, choice: bloody.Choice, model: str) {
+    if !app.models.open || !app.models.chosen.is_empty() { return }
+    app.models.chosen = model.clone()
+    app.models.wrong = ""
+    app.out.push(Ask { what: "choose", body: std.json.encode(ModelOrder { choice: "bot", provider: choice.provider.clone(), base_url: choice.base_url.clone(), model: model.clone() }) })
+}
+
+/// The server has the model, so the message that is still without an answer goes out again. Nothing ran for it before.
+pub fn App.took_model(mut app: App) -> bool {
+    if app.models.chosen.is_empty() { return false }
+    let chat = app.models.home.chat.clone()
+    if app.stands() && !chat.session.is_empty() && chat.bot == app.view.says.bot { app.out.push(Ask { what: "retry", body: std.json.encode(ModelOrder { bot: chat.bot.clone(), session: chat.session.clone() }) }); app.follow = true }
+    app.close_models()
+    true
+}
+
+pub fn App.untook_model(mut app: App, why: str) -> bool {
+    // The message can go out again from the chat, where the button still stands.
+    if !app.models.open { app.trouble = why.clone(); return true }
+    app.models.chosen = ""
+    app.models.waits = false
+    app.models.wrong = why.clone()
+    true
+}
+
+pub fn draw_no_model(mut v: ui.View<Msg>, app: App, t: Ink, wide: f32) {
+    v.col("no-model", ui.Box { w: .Fixed(wide), gap: 10.0, style: v.style(ui.Style { bg: .Some(paint(t.card)), radius: 20.0, border_w: 1.0, border: .Some(paint(t.line)), pad: ui.Insets.all(18.0) }) }) { mut v =>
+        say(mut v, "title", "${if app.view.says.name.is_empty() { "Your assistant" } else { app.view.says.name }} needs a model first", 19.0, HEAD, t.ink)
+        say(mut v, "why", "That is what it thinks with. Choose one, and your message goes out again", 15.5, REGULAR, t.second)
+        strong(mut v, "choose", "Choose a model", .Fill, t, true, .Models)
+    }
+}
+
+pub fn draw_models(mut v: ui.View<Msg>, app: App, t: Ink, wide: f32) {
+    let inner = std.num.min(wide - 2.0 * EDGE, 520.0)
+    let now = app.models
+    v.col("models", ui.Box { h: .Fill }) { mut v =>
+        head(mut v, "Choose a model", "For all bots without one of their own", t, wide)
+        v.scroll("sheet", ui.Box { h: .Fill }) { mut v => v.col("rows", ui.Box { w: .Fixed(inner + 2.0 * EDGE), pad: around(EDGE, 6.0, EDGE, 28.0) }) { mut v =>
+            if !now.wrong.is_empty() { say(mut v, "wrong", now.wrong, 15.5, MEDIUM, t.ink); v.spacer("w", .Fill, .Fixed(12.0)) }
+            let lists = now.lists()
+            for i in 0..lists.len() {
+                let (title, from) = lists[i].clone()
+                v.col_ix(i, ui.Box { pad: around(0.0, 0.0, 0.0, 18.0), gap: 8.0 }) { mut v =>
+                    line(mut v, "title", title, words(14.0, MEDIUM, t.second), inner)
+                    v.col("card", ui.Box { style: v.style(ui.Style { bg: .Some(paint(t.card)), radius: 20.0, border_w: 1.0, border: .Some(paint(t.line)), pad: sides(0.0, 6.0) }) }) { mut v => for at in 0..from.models.len() {
+                        let one = from.models[at]
+                        v.row_ix(at, ui.Box { min_h: 52.0, gap: 10.0, align: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), pressed_bg: .Some(paint(t.raise)), radius: 14.0, pad: sides(16.0, 6.0) }) }) { mut v =>
+                            v.on_click(.Choose { choice: from.choice.clone(), model: one.id.clone() })
+                            line(mut v, "name", one.name, words(16.0, REGULAR, t.ink), inner - 120.0)
+                            v.space()
+                            if now.chosen == one.id { sign(mut v, "on", .Check, 20.0, t.ink) } else if !one.context.is_empty() { v.text("reads", one.context, v.style(words(13.5, REGULAR, t.muted))) }
+                        }
+                    } }
+                }
+            }
+            let loads = !now.known || now.home.catalogs.any({ one => one.loading })
+            if loads && now.wrong.is_empty() { say(mut v, "loads", "Asks your server for its models", 15.5, REGULAR, t.second) }
+            else if lists.is_empty() && now.known { say(mut v, "none", "Your server has no models yet. Open it in a browser and connect a service or a plan there, under Settings, “Models”", 16.5, PROSE, t.second) }
+            else if !lists.is_empty() { say(mut v, "more", "Other services and keys are on your server, under Settings, “Models”", 14.0, REGULAR, t.muted) }
+        } }
+    }
+}

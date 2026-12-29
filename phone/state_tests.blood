@@ -142,3 +142,67 @@ test "the page about this phone opens over the chat, and leaving the server take
     app.act(.Leave)
     assert !app.paired() && !app.setup && app.sight == .Some(false) && app.out.any({ ask => ask.what == "leave" })
 }
+
+test "a bot without a model shows the way to one, and the message goes out again after that" {
+    let app = App.new()
+    let _ = app.hear(HELLO, "{\"address\":\"home.example.ts.net\",\"now_ms\":5000}", 1000)
+    let bare = bloody.TurnView { id: "1", state: "failed", error: bloody.ConfigError.NoModel.explain() }
+    let says = bloody.ChatSays { mark: "a", bot: "bloody", name: "Bloody", turns: [bare.clone()] }
+    let _ = app.hear(SAID, std.json.encode(says), 0)
+    assert app.stands() && !app.deep()
+    app.out = []
+    app.act(.Models)
+    assert app.deep() && app.out.any({ ask => ask.what == "settings" })
+    app.out = []
+    // Only services that may be asked by themselves are asked.
+    let _ = app.hear(SETTINGS, "{\"providers\":[{\"id\":\"glm\",\"base_url\":\"\",\"asks\":true,\"note\":\"x\"},{\"id\":\"far\",\"asks\":false}],\"plans\":[]}", 0)
+    assert app.out.len() == 2 && app.out[0].what == "list" && app.out[0].body.contains("\"provider\":\"glm\"") && app.out[1].what == "home"
+    let home = ServerHome {
+        services: [Named { choice: bloody.Choice { provider: "glm" }, title: "GLM" }, Named { choice: bloody.Choice { provider: "whole" }, title: "Whole", itself: true }]
+        catalogs: [bloody.Catalog { choice: bloody.Choice { provider: "glm" }, loading: true }]
+        chat: bloody.ChatNow { bot: "bloody", session: "s1" }
+    }
+    app.out = []
+    assert app.hear(HOME, std.json.encode(home), 0) && app.models.lists().is_empty()
+    // The list is on its way, so the page is asked for once more, and only once at a time.
+    let same = std.json.encode(bloody.ChatSays { mark: "a", same: true })
+    let _ = app.hear(SAID, same, 0)
+    let _ = app.hear(SAID, same, 0)
+    assert [ask.what.clone() for ask in app.out if ask.what == "home"].len() == 1
+    home.catalogs = [bloody.Catalog { choice: bloody.Choice { provider: "glm" }, models: [bloody.ModelInfo { id: "glm-5", name: "GLM 5" }] }, bloody.Catalog { choice: bloody.Choice { provider: "whole" }, models: [bloody.ModelInfo { id: "w", name: "W" }] }]
+    assert app.hear(HOME, std.json.encode(home), 0)
+    let lists = app.models.lists()
+    assert lists.len() == 1 && lists[0].0 == "GLM"
+    app.out = []
+    app.act(.Choose { choice: bloody.Choice { provider: "glm" }, model: "glm-5" })
+    app.act(.Choose { choice: bloody.Choice { provider: "glm" }, model: "glm-5" })
+    assert [ask.what.clone() for ask in app.out if ask.what == "choose"].len() == 1
+    // A refusal stays on the page, and another try is possible.
+    assert app.hear(UNCHOSEN, "That model cannot be used.", 0) && app.models.open && app.models.wrong == "That model cannot be used." && !app.lost
+    app.act(.Choose { choice: bloody.Choice { provider: "glm" }, model: "glm-5" })
+    app.out = []
+    assert app.hear(CHOSEN, "{}", 0) && !app.models.open && !app.deep()
+    assert app.out.any({ ask => ask.what == "retry" && ask.body.contains("\"session\":\"s1\"") })
+    // Back leaves the page, and an answer that comes late opens nothing.
+    app.act(.Models)
+    app.act(.Back)
+    assert !app.models.open && !app.hear(HOME, std.json.encode(home), 0) && !app.hear(CHOSEN, "{}", 0)
+}
+
+test "only the last message goes out again, and never while the bot works" {
+    let bare = bloody.TurnView { id: "1", error: bloody.ConfigError.NoModel.explain() }
+    let app = App.new()
+    let _ = app.hear(HELLO, "{\"address\":\"home.example.ts.net\",\"now_ms\":5000}", 1000)
+    let _ = app.hear(SAID, std.json.encode(bloody.ChatSays { mark: "a", bot: "b", turns: [bare.clone(), bloody.TurnView { id: "2" }] }), 0)
+    assert !app.stands()
+    let _ = app.hear(SAID, std.json.encode(bloody.ChatSays { mark: "b", bot: "b", turns: [bare.clone()], live: bloody.LiveView { busy: true } }), 0)
+    assert !app.stands()
+    // The chat belongs to another bot by now.
+    let _ = app.hear(SAID, std.json.encode(bloody.ChatSays { mark: "c", bot: "b", turns: [bare.clone()] }), 0)
+    app.act(.Models)
+    let _ = app.hear(HOME, std.json.encode(ServerHome { chat: bloody.ChatNow { bot: "other", session: "s2" } }), 0)
+    app.act(.Choose { choice: bloody.Choice { provider: "glm" }, model: "glm-5" })
+    app.out = []
+    let _ = app.hear(CHOSEN, "{}", 0)
+    assert !app.out.any({ ask => ask.what == "retry" })
+}
