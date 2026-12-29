@@ -12,6 +12,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.view.WindowInsetsController;
+import android.widget.EditText;
 import java.util.ArrayList;
 import org.bloodlang.ui.BloodView;
 
@@ -38,6 +39,7 @@ public final class Main extends Activity {
         view.setId(R.id.blood);
         view.setDarkStatusBarIcons(!isDark());
         setContentView(view);
+        for (int i = 0; i < view.getChildCount(); i++) if (view.getChildAt(i) instanceof EditText field) field.addTextChangedListener(new Lists.Watch());
         Wire.open(this, view, isDark());
         // After a turn of the phone the same intent comes again.
         // So it does when somebody opens the app from the list of recent ones.

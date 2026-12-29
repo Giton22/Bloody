@@ -55,6 +55,9 @@ run(tool("aapt2"), ["compile", "--dir", join(root, "phone", "res"), "-o", join(o
 run(tool("aapt2"), ["link", "-o", join(out, "bare.apk"), "-I", platform, "--manifest", join(root, "phone", "AndroidManifest.xml"), "--java", join(out, "gen"), "-A", join(out, "fonts"), "-0", "ttf", "-0", "so", join(out, "res.zip")])
 const walk = (folder, end) => readdirSync(folder, { recursive: true }).filter((name) => name.endsWith(end)).map((name) => join(folder, name))
 run(java("javac"), ["-nowarn", "-source", "17", "-target", "17", "-classpath", platform, "-d", join(out, "classes"), ...walk(join(ui, "android", "java"), ".java"), ...walk(join(root, "phone", "java"), ".java"), ...walk(join(out, "gen"), ".java")])
+mkdirSync(join(out, "checks"))
+run(java("javac"), ["-classpath", join(out, "classes"), "-d", join(out, "checks"), ...walk(join(root, "tools", "java"), ".java")])
+run(java("java"), ["-classpath", `${join(out, "classes")}${delimiter}${join(out, "checks")}`, "app.bloody.ListsCheck"])
 jar("d8", ["--release", "--min-api", "30", "--lib", platform, "--output", join(out, "apk"), ...walk(join(out, "classes"), ".class")])
 run(java("jar"), ["--update", "--no-compress", "--file", join(out, "bare.apk"), "-C", join(out, "apk"), "."])
 // 16 KB pages, which newer phones have.
