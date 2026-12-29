@@ -11,9 +11,9 @@ priv layer Replies(allow: bool, way: str): Front, Questions {
     fn questions() -> Vec<Question> { heard.with { all => all.clone() } }
 }
 
-priv fn passes(home: Home, cause: Cause, maker: str, helper: str = "") -> str needs { std.sys.Fs, Front } fails { std.NotFound } {
+priv fn passes(home: Home, cause: Cause, maker: str, helper: str = "", as_it_is: bool = false) -> str needs { std.sys.Fs, Front } fails { std.NotFound } {
     let one = find_maker(maker) ?? (fail std.NotFound {})
-    try { let pass = pass_for(home, cause, one, false, helper)?; "passes ${pass.maker}" } catch { CallFailed { why, .. } => why, genai.Error.Cancelled => "stopped", _ => "" }
+    try { let pass = pass_for(home, cause, one, as_it_is, helper)?; "passes ${pass.maker}" } catch { CallFailed { why, .. } => why, genai.Error.Cancelled => "stopped", _ => "" }
 }
 
 priv fn job_home(job: Job) -> Home needs { std.sys.Fs } fails { std.sys.IoError, BotError, Malformed } {
@@ -59,6 +59,40 @@ test "a yes counts for one run, or for the job from then on" {
     }
 }
 
+test "a yes to a plan is none to a program that pays in another way" {
+    provide { std.sys.MemFs } {
+        let home = job_home((Job { text: "Sort the mail" }).allowed("claude"))?
+        let job = Cause.Job { bot: home.bot_id(), id: "j" }
+        provide { Replies(false, "") } {
+            assert passes(home, job, "claude")? == "passes claude" && Questions.questions().is_empty()
+            assert passes(home, job, "claude", "", true)? == "stopped"
+            let asked = Questions.questions()
+            assert asked.len() == 1 && asked[0].title == "Use Claude Code for this job?" && asked[0].because == "Claude Code pays in another way than you allowed. Nothing was sent yet"
+            assert passes(home, .Errand("claude"), "claude", "", true)? == "stopped"
+        }
+        // "Only this time" counts for the way that was asked about.
+        provide { Replies(true, "time") } { assert passes(home, job, "claude", "", true)? == "passes claude" && passes(home, job, "claude", "", true)? == "passes claude" && Questions.questions().len() == 1 }
+        provide { Replies(true, "") } { assert passes(home, job, "claude", "", true)? == "passes claude" }
+        // Both are allowed now, each by its own yes, and a yes to the other way alone is none to the plan.
+        provide { Replies(false, "") } {
+            assert passes(home, job, "claude", "", true)? == "passes claude" && passes(home, job, "claude")? == "passes claude" && Questions.questions().is_empty()
+            let other = job_home((Job { text: "x" }).allowed((find_maker("claude") ?? (fail std.NotFound {})).payer(true).id))?
+            assert passes(other, job, "claude")? == "stopped"
+        }
+    }
+}
+
+test "a job that was allowed for the plan waits again once the person switches how it pays" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let home = job_home((Job { text: "Sort the mail" }).allowed("claude"))?
+        Config { provider: "claude-plan", model: "opus", plans: ["claude"] }.save(home)?
+        let jobs = load_jobs(home)?
+        assert jobs[0].may_use(payer_of(home).id) && stall_words(jobs, "auto", payer_of(home)) == ""
+        assert use_plan(home, "claude", true, true)? == "" && !jobs[0].may_use(payer_of(home).id) && stall_words(jobs, "auto", payer_of(home)).contains("waits until you allow Claude Code")
+        assert use_plan(home, "claude", true)? == "" && jobs[0].may_use(payer_of(home).id)
+    }
+}
+
 test "a job runs on a plan only as often as the person allowed" {
     provide { std.sys.MemFs } {
         let home = job_home((Job { text: "x", days: "other", every: "*/20 * * * *", a_day: 2 }).allowed("claude"))?
@@ -77,24 +111,31 @@ test "what other people start needs a rule, and strangers always need the owner"
     let rule = GuestRule { plans: ["claude", "chatgpt"], a_day: 5, each: 2 }
     let friend = Guest { who: "anna", what: "#12", writes: true, open: false }
     let (claude, codex) = (find_maker("claude"), find_maker("chatgpt"))
+    let me = Guest { mine: true, ..friend.clone() }
     let asks = Entrance.Asks { title: "A stranger opened #12. Review it?" }
-    assert entrance(rule, friend, claude, true, 0, 0) is .Goes && entrance(rule, friend, codex, true, 0, 0) is .Goes
+    assert entrance(rule, me, claude, true, 0, 0) is .Goes && entrance(rule, me, codex, true, 0, 0) is .Goes
+    // Somebody else who can write never starts a plan of the person, but may start a key.
+    for maker in [claude.clone(), codex.clone()] { assert entrance(rule, friend, maker, true, 0, 0) == .Asks { title: "anna opened #12. Review it?" } }
+    assert entrance(rule, friend, .None, true, 0, 0) is .Goes
+    // A yes to the plan is none to the program as it is set up.
+    assert entrance(rule, me, claude, true, 0, 0, true) is .Asks(_)
     // Without write access, or from a fork.
     assert entrance(rule, Guest { writes: false, ..friend.clone() }, claude, true, 0, 0) == asks && entrance(rule, Guest { fork: true, ..friend.clone() }, codex, true, 0, 0) == asks
     // With a key, or on a plan for coding work that comes with one, it may.
     assert entrance(rule, Guest { writes: false, ..friend.clone() }, .None, true, 0, 0) is .Goes
     // A public repository.
-    let public = Guest { open: true, ..friend.clone() }
+    let public = Guest { open: true, ..me.clone() }
     assert entrance(rule, public, claude, true, 0, 0) is .Goes && entrance(rule, public, codex, true, 0, 0) is .Asks(_)
     // Without the word of the owner for that plan, too often, or from a program.
-    assert entrance(GuestRule { plans: ["chatgpt"], ..rule.clone() }, friend, claude, true, 0, 0) is .Asks(_)
+    assert entrance(GuestRule { plans: ["chatgpt"], ..rule.clone() }, me, claude, true, 0, 0) is .Asks(_)
     assert entrance(rule, friend, claude, true, 5, 0) is .Stays(_) && entrance(rule, friend, claude, true, 2, 2) is .Stays(_) && entrance(rule, Guest { program: true, ..friend.clone() }, .None, false, 0, 0) is .Stays(_)
     // Nobody gets a plan of the person in a chat.
     let chat = Guest { place: "chat", ..friend.clone() }
     assert entrance(rule, chat, claude, true, 0, 0) is .Asks(_) && entrance(rule, chat, .None, true, 0, 0) is .Asks(_) && entrance(rule, chat, .None, false, 0, 0) is .Goes
     provide { std.sys.MemFs, Replies(true, "") } {
         let home = test_home()
-        assert passes(home, .Guest { guest: friend.clone(), rule: rule.clone(), today: 0, theirs: 0 }, "claude")? == "passes claude"
+        assert passes(home, .Guest { guest: me.clone(), rule: rule.clone(), today: 0, theirs: 0 }, "claude")? == "passes claude"
+        assert !passes(home, .Guest { guest: friend.clone(), rule: rule.clone(), today: 0, theirs: 0 }, "claude")?.starts_with("passes")
         assert !passes(home, .Guest { guest: Guest { writes: false, ..friend.clone() }, rule: rule.clone(), today: 0, theirs: 0 }, "claude")?.starts_with("passes")
     }
 }

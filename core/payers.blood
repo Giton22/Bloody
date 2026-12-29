@@ -32,6 +32,8 @@ pub struct Guest {
     pub what: str = "",
     /// They may write to that repository.
     pub writes: bool = false,
+    /// It is the person whose Bloody this is.
+    pub mine: bool = false,
     pub program: bool = false,
     pub fork: bool = false,
     pub open: bool = true,
@@ -42,7 +44,7 @@ pub struct Guest {
 pub struct GuestRule {
     pub id: str = "",
     pub task: str = "",
-    /// The plans that may pay for it, by the ID of their maker.
+    /// What may pay for it, see `Payer.id`.
     pub plans: Vec<str> = [],
     /// How often in a day, together and for each person.
     pub a_day: u64 = 10,
@@ -62,8 +64,8 @@ pub enum Entrance {
 
 /// Whether a rule lets something run. `today` and `theirs` count what ran today already, for everybody and for this person.
 /// `maker` is the program that would pay for it, or `.None` with a key or for a model of the owner's own. `plan` is a plan
-/// that comes with a key.
-pub fn entrance(rule: GuestRule, guest: Guest, maker: Option<Maker>, plan: bool, today: u64, theirs: u64) -> Entrance {
+/// that comes with a key, and `as_it_is` that the program pays however it is set up.
+pub fn entrance(rule: GuestRule, guest: Guest, maker: Option<Maker>, plan: bool, today: u64, theirs: u64, as_it_is: bool = false) -> Entrance {
     if guest.program { return .Stays { why: "Programs start nothing here" } }
     if today >= rule.a_day { return .Stays { why: "This ran $today times today, the most that you allowed" } }
     if theirs >= rule.each { return .Stays { why: "${guest.who} started this $theirs times today, the most that you allowed" } }
@@ -72,17 +74,19 @@ pub fn entrance(rule: GuestRule, guest: Guest, maker: Option<Maker>, plan: bool,
     // A chat is no coding work, and nobody else gets a plan of the person there.
     if guest.place == "chat" { return if maker is .Some(_) || plan { asks } else { .Goes } }
     let .Some(program) = maker else { return .Goes }
-    if stranger || !program.alone || !rule.plans.contains(program.id) { return asks }
+    // A plan is for the one who has it, so what others do never starts it, whatever the rule allows.
+    if stranger || !guest.mine || !program.alone || !rule.plans.contains(program.payer(as_it_is).id) { return asks }
     // The maker leaves public repositories out of its guide for runs without a person, so this is the careful choice.
     if guest.open && program.engine is .Codex { return asks }
     .Goes
 }
 
-/// What pays for a bot by itself, and its words in the middle of a sentence, such as "your Claude plan".
+/// What pays for a bot by itself, and its words in the middle of a sentence, such as "your Claude plan". `id` is what a yes
+/// of the person is kept under. It also says how the program pays, so a yes to a plan is none to a key.
 @derive(std.Json, Eq)
 pub struct Payer { pub id: str = "", pub words: str = "", pub alone: bool = true }
 
-fn Maker.payer(maker: Maker, as_it_is: bool) -> Payer { Payer { id: maker.id.clone(), words: if as_it_is { maker.runs.clone() } else { "your ${maker.name} plan" }, alone: maker.alone } }
+fn Maker.payer(maker: Maker, as_it_is: bool) -> Payer { Payer { id: if as_it_is { "${maker.id} $AS_IT_IS" } else { maker.id.clone() }, words: if as_it_is { maker.runs.clone() } else { "your ${maker.name} plan" }, alone: maker.alone } }
 
 /// What a bot runs on, or an empty one if that is no plan with a program.
 pub fn payer_of(own: Home) -> Payer needs { std.sys.Fs } {
@@ -141,35 +145,35 @@ fn Job.is_spent(job: Job, day: str) -> bool { job.a_day > 0 && !job.plans.is_emp
 /// `branch` its step.
 fn pass_for(home: Home, cause: Cause, maker: Maker, as_it_is: bool, helper: str = "", branch: str = "") -> Pass needs { std.sys.Fs, Front } fails { CallFailed, genai.Error } {
     let pass = Pass { maker: maker.id.clone() }
-    let words = maker.payer(as_it_is).words
+    let Payer { id: payer, words, .. } = maker.payer(as_it_is)
     match cause {
         .Person => return pass,
         .Nobody => {},
         .Errand { pays } => {
             if !maker.alone { fail CallFailed { why: "${maker.runs} only works when you ask it yourself, so nothing was sent." } }
-            if pays == maker.id || Front.may_pay(maker.id) { return pass }
+            if pays == payer || Front.may_pay(payer) { return pass }
             let said = Front.approve(Question { tool: "use_plan", kind: "plan", title: "Use $words for this errand?", because: "Nothing was sent yet", detail: "An errand from another Bloody", yes: "Only this time", strict: true })
             if !said.allow { Front.end_here("You did not let this errand use $words"); fail genai.Error.Cancelled }
-            Front.let_pay(maker.id)
+            Front.let_pay(payer)
             return pass
         },
-        .Guest { guest, rule, today, theirs } => if entrance(rule, guest, .Some(maker.clone()), true, today, theirs) is .Goes { return pass },
+        .Guest { guest, rule, today, theirs } => if entrance(rule, guest, .Some(maker.clone()), true, today, theirs, as_it_is) is .Goes { return pass },
         .Job { bot, id } => {
             if !maker.alone { fail CallFailed { why: "${maker.runs} only works when you ask it yourself, so nothing was sent." } }
             let own = home.of(bot)
             for job in load_jobs(own) ?? [] {
                 if job.id != id { continue }
-                if job.may_use(maker.id) { return pass }
-                if Front.may_pay(maker.id) { return pass }
+                if job.may_use(payer) || Front.may_pay(payer) { return pass }
+                let other = job.may_use(maker.payer(!as_it_is).id)
                 let said = Front.approve(Question {
                     tool: "use_plan", kind: "plan", title: if helper.is_empty() { "Use $words for this job?" } else { "Let $helper use $words for this job?" }
-                    because: "Nothing was sent yet", detail: "${job_when(job)}: ${job.text}", yes: "Allow for this job", ways: [Way { label: "Only this time", choice: "time" }], bot: helper.clone(), branch: branch.clone(), step: branch.clone()
+                    because: if other { "${maker.runs} pays in another way than you allowed. Nothing was sent yet" } else { "Nothing was sent yet" }, detail: "${job_when(job)}: ${job.text}", yes: "Allow for this job", ways: [Way { label: "Only this time", choice: "time" }], bot: helper.clone(), branch: branch.clone(), step: branch.clone()
                 })
                 // The bot that asked for help can go on without it.
                 if !said.allow && helper.is_empty() { Front.end_here("You did not let this job use $words"); fail genai.Error.Cancelled }
                 if !said.allow { fail CallFailed { why: "You did not let this job use $words, so nothing was sent." } }
-                if said.way != "time" { let _ = try let_job(own, id, maker.id) }
-                Front.let_pay(maker.id)
+                if said.way != "time" { let _ = try let_job(own, id, payer) }
+                Front.let_pay(payer)
                 return pass
             }
         },

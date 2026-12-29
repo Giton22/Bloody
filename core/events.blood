@@ -35,7 +35,7 @@ pub struct EventRule {
     pub labels: Vec<str> = [],
     /// Another model than the one of the bot.
     pub model: Option<Once> = .None,
-    /// The plans that may pay for what other people start, by the ID of their maker. The person said so.
+    /// What may pay for what the person starts there, see `Payer.id`. They said so. For others it asks each time.
     pub plans: Vec<str> = [],
     pub a_day: u64 = 10,
     pub on: bool = true,
@@ -224,9 +224,8 @@ pub fn rule_terms(rule: EventRule, payer: Payer) -> str {
     }
     let place = if rule.repo.is_empty() { "the repository" } else { name_of(rule.repo) }
     let who = match rule.who { "me" => "Only you", "chosen" => "Only the people you chose", "anyone" => "Everybody", _ => "People who can write to $place" }
-    let start = if payer.id.is_empty() { "$who may start this." } else { "$who may start this. It uses ${payer.words}." }
-    let else_ = if rule.who == "write" && rule.kind != "call" { " For everybody else you get a card first." } else if rule.who == "anyone" && !payer.id.is_empty() { " For people who can’t write to $place you get a card first." } else { "" }
-    "$start$else_"
+    if !payer.id.is_empty() { return if rule.who == "me" { "$who may start this. It uses ${payer.words}." } else { "$who may start this. What you start uses ${payer.words}. For the others you get a card first." } }
+    "$who may start this.${if rule.who == "write" && rule.kind != "call" { " For everybody else you get a card first." } else { "" }}"
 }
 
 /// One sentence if a rule cannot be used, else "".
@@ -279,6 +278,9 @@ priv fn rule_config(own: Home, rule: EventRule) -> Config needs { std.sys.Fs } f
 /// The program that would pay for it, or `.None` with a key.
 priv fn payer_for(home: Home, rule: EventRule) -> Option<Maker> needs { std.sys.Fs } { let config = rule_config(home.of(rule.bot), rule) catch { _ => return .None }; config.this().maker() }
 
+/// Whether that program pays however it is set up.
+priv fn pays_as_it_is(home: Home, rule: EventRule) -> bool needs { std.sys.Fs } { let config = rule_config(home.of(rule.bot), rule) catch { _ => return false }; config.this().as_it_is }
+
 /// Whether a plan of the person would pay for it that comes with a key.
 priv fn plan_for(home: Home, rule: EventRule) -> bool needs { std.sys.Fs } { let config = rule_config(home.of(rule.bot), rule) catch { _ => return true }; config.this().about.plan }
 
@@ -295,7 +297,7 @@ pub fn save_event_rule(home: Home, rule: EventRule, id: str, now_ms: i64) -> str
     let waits = !rule_off(rule, all).is_empty() && load_events(home).rules.any({ one => one.id == rule.id && one.kind == rule.kind && one.repo_id == rule.repo_id && one.chat.channel == rule.chat.channel })
     let wrong = if waits { words_problem(home, rule) } else { rule_problem(home, rule) }
     if !wrong.is_empty() { return wrong }
-    let next = EventRule { task: rule.task.trim(), label: rule.label.trim(), plans: if payer_for(home, rule) is .Some(maker) { [maker.id.clone()] } else { [] }, ..rule.clone() }
+    let next = EventRule { task: rule.task.trim(), label: rule.label.trim(), plans: if payer_for(home, rule) is .Some(maker) { [maker.payer(pays_as_it_is(home, rule)).id] } else { [] }, ..rule.clone() }
     if next.id.is_empty() { next.id = id.clone() }
     if next.chat.on() { next.repo = ""; next.repo_id = 0; next.labels = []; if !waits { next.chat = all.discord.spot(next.chat.channel) } } else { for repo in all.github.bot.repos() { if repo.id == next.repo_id { next.repo = repo.name.clone() } } }
     change_events(home) { mut book =>
@@ -473,7 +475,7 @@ priv enum Fate {
 /// What the rules about plans see of an arrival.
 priv fn guest_of(one: HubEvent) -> Guest {
     if one.chat.on() { return Guest { place: "chat", who: one.who.name.clone(), what: one.chat.name.clone(), writes: false, program: one.program } }
-    Guest { place: "github", who: if one.who.name.is_empty() { "Somebody" } else { one.who.name.clone() }, what: "#${one.number}", writes: one.writes || one.mine, program: one.program, fork: one.fork && one_of(["opened", "updated", "checks"][..], one.rule.kind), open: one.open }
+    Guest { place: "github", who: if one.who.name.is_empty() { "Somebody" } else { one.who.name.clone() }, what: "#${one.number}", writes: one.writes || one.mine, mine: one.mine, program: one.program, fork: one.fork && one_of(["opened", "updated", "checks"][..], one.rule.kind), open: one.open }
 }
 priv fn guest_rule(one: HubEvent) -> GuestRule { GuestRule { id: one.rule.id.clone(), task: one.rule.task.clone(), plans: one.rule.plans.clone(), a_day: one.rule.a_day, each: if one.mine { one.rule.a_day + 1 } else { (one.rule.a_day + 1) / 2 } } }
 
@@ -481,8 +483,8 @@ priv fn guest_rule(one: HubEvent) -> GuestRule { GuestRule { id: one.rule.id.clo
 fn HubEvent.may_start(one: HubEvent) -> bool { match one.rule.who { "me" => one.mine, "chosen" => one.mine || one.rule.chosen.any({ person => person.same(one.who) }), "anyone" => true, _ => (one.writes || one.mine) && !one.chat.on() } }
 
 /// `today` and `theirs` count what this rule started today already, for everybody and for this person.
-/// `plan` says that a plan pays which comes with a key.
-priv fn fate_of(one: HubEvent, maker: Option<Maker>, plan: bool, today: u64, theirs: u64) -> Fate {
+/// `plan` says that a plan pays which comes with a key, and `as_it_is` that the program pays however it is set up.
+priv fn fate_of(one: HubEvent, maker: Option<Maker>, plan: bool, today: u64, theirs: u64, as_it_is: bool = false) -> Fate {
     let rule = one.rule
     let who = if one.who.name.is_empty() { "Somebody" } else { one.who.name.clone() }
     if one.program { return .Ignored { why: "Programs start nothing here" } }
@@ -501,9 +503,9 @@ priv fn fate_of(one: HubEvent, maker: Option<Maker>, plan: bool, today: u64, the
     let let_in = one.may_start()
     let place = name_of(one.repo)
     if !let_in && (rule.who != "write" || rule.kind == "call") { return .Ignored { why: "$who may not start this" } }
-    match entrance(guest_rule(one), guest_of(one), maker.clone(), true, today, if one.mine { 0 } else { theirs }) {
+    match entrance(guest_rule(one), guest_of(one), maker.clone(), true, today, if one.mine { 0 } else { theirs }, as_it_is) {
         .Stays { why } => .Held { why: why.clone() },
-        .Asks { .. } => .Asks { why: if !writes { "Not somebody who can write to $place, so it waits for you" } else if fork { "The changes come from a copy of $place, so it waits for you" } else if maker is .Some(program) { if rule.plans.contains(program.id) { "In a public repository ${program.runs} only starts with your word" } else { "You have not let your ${program.name} plan pay for this yet" } } else { "It waits for you" } },
+        .Asks { .. } => .Asks { why: if !writes { "Not somebody who can write to $place, so it waits for you" } else if fork { "The changes come from a copy of $place, so it waits for you" } else if maker is .Some(program) { if !one.mine { "${if as_it_is { program.runs.clone() } else { "Your ${program.name} plan" }} only works for you, so it waits for your word" } else if rule.plans.contains(program.payer(as_it_is).id) { "In a public repository ${program.runs} only starts with your word" } else { "You have not let ${program.payer(as_it_is).words} pay for this yet" } } else { "It waits for you" } },
         .Goes => if !let_in { .Asks { why: "Not somebody who can write to $place, so it waits for you" } } else if fork && !writes && rule.who == "write" { .Asks { why: "The changes come from a copy of $place, so it waits for you" } } else { .Runs },
     }
 }
