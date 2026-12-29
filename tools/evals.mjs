@@ -65,7 +65,7 @@ async function stops() {
 
 /** A proxy that lets nothing through but the provider, and never sees what is inside. */
 async function gate() {
-  const open = new Set(), held = { broke: 0, refused: new Set(), cut: () => { held.broke += open.size; for (const one of open) one.destroy(); } };
+  const open = new Set(), held = { broke: 0, armed: false, refused: new Set(), cut: () => { for (const one of open) one.destroy(); } };
   const server = createServer((socket) => {
     socket.on("error", () => {});
     socket.once("data", (first) => {
@@ -73,11 +73,15 @@ async function gate() {
       if (!to || to[1] !== HOST || to[2] !== "443") { held.refused.add(to?.[1] ?? first.toString("latin1").split("\r\n")[0].slice(0, 80)); socket.end("HTTP/1.1 403 Forbidden\r\n\r\n"); return; }
       const there = connect(443, HOST, () => { socket.write("HTTP/1.1 200 OK\r\n\r\n"); socket.pipe(there); there.pipe(socket); });
       open.add(socket);
+      // A cut before the answer begins is simply asked again by the library. What has to break is an answer that is on its way.
+      let pieces = 0;
+      socket.on("data", () => (pieces = 0));
+      there.on("data", () => { if (++pieces >= 6 && held.armed) { held.armed = false; held.broke += 1; held.cut(); } });
       for (const [one, other] of [[socket, there], [there, socket]]) { one.on("error", () => other.destroy()); one.on("close", () => { other.destroy(); open.delete(socket); }); }
     });
   });
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
-  return { ...held, held, port: server.address().port, busy: () => open.size, close: () => { held.cut(); server.close(); } };
+  return { held, port: server.address().port, close: () => { held.cut(); server.close(); } };
 }
 
 // ---------- One run
@@ -110,7 +114,7 @@ async function once(task, build, count, fake) {
         // The person is somewhere else. What would need them does not happen, but one more time to go on is fine.
         for (const one of page.asks) { run.asked += 1; await ask("do/decide", { session, number: one.id, choice: "no" }).catch(() => {}); }
         if (!page.busy) break;
-        if (!run.broke && task.breaks?.(dir) && way.busy()) { way.held.cut(); run.broke = true; }
+        if (!run.broke && task.breaks?.(dir)) { way.held.armed = run.broke = true; }
         if (Date.now() - began > MOST_MS || over) { run.late = true; await ask("do/stop", { session }).catch(() => {}); await pause(1500); break; }
       }
       if (run.late) break;
@@ -118,6 +122,7 @@ async function once(task, build, count, fake) {
     // The name of the session may still be on its way.
     await pause(400);
   } catch (e) { run.trouble = String(e.message ?? e); }
+  run.broke = way.held.broke > 0;
   gateway.kill();
   await Promise.race([new Promise((done) => gateway.once("exit", done)), pause(3000)]);
   way.close();
