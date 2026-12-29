@@ -278,7 +278,7 @@ priv fn clear_places(scene: ui.Scene<Msg>, s: State) -> Vec<ui.Rect> {
     let found: Vec<ui.Rect> = []
     for id in [
         side.child("head").child("search"), side.child("head").child("hide"), side.child("bots-title").child("new"), panel_id().child("show-side").child("button-place")
-        main.child("bot"), main.child("page"), main.child("changes"), panel_id().child("talk").child("page").child("box").child("head"), panel_id().child("talk").child("changes").child("box").child("head"), ui.key("root").child("toast").child("box")
+        main.child("bot"), main.child("shell"), main.child("page"), main.child("changes"), panel_id().child("talk").child("page").child("box").child("head"), panel_id().child("talk").child("changes").child("box").child("head"), ui.key("root").child("toast").child("box")
     ] { if scene.rect_of(id) is .Some(rect) { found.push(rect) } }
     found
 }
@@ -486,7 +486,7 @@ priv fn settle(mut s: State, mut sh: ui.Window, scene: ui.Scene<Msg>, ids: Vec<(
     changed
 }
 
-priv fn run_window(move first: State, assets: str, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>, chores: std.sync.Channel<Chore>, done: std.sync.Channel<Done>, glances: std.sync.Channel<Glance>, seen: std.sync.Channel<Seen>, asks: std.sync.Channel<VoiceAsk>, told: std.sync.Channel<VoiceTold>) -> u8
+priv fn run_window(move first: State, assets: str, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>, chores: std.sync.Channel<Chore>, done: std.sync.Channel<Done>, glances: std.sync.Channel<Glance>, seen: std.sync.Channel<Seen>, asks: std.sync.Channel<VoiceAsk>, told: std.sync.Channel<VoiceTold>, typed: std.sync.Channel<TermAsk>, wrote: std.sync.Channel<TermTold>) -> u8
     needs { ui.WindowHost, WinFrame, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, bloody.Board, bloody.gateway.Porch, bloody.Vault }
 {
     let state = move first
@@ -523,6 +523,7 @@ priv fn run_window(move first: State, assets: str, queue: std.sync.Channel<blood
             // Windows is asked for this itself.
             if std.os.target() is .MacOs { shell.on_change({ info => Msg.Front(info.focused) }) }
             if s.bleeds() { shell.every("bleed", std.time.millis(16), .Bleed) }
+            if s.term_warm() { shell.every("terminal", std.time.millis(16), .Stay) }
         },
         { id, s, mut v => if id == Win.Quick { if s.quick.open { draw_quick(s, mut v); ring_focus(mut v, s.ink(), s.held) } } else { draw(s, mut v) } },
         { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds, queue, looks) })
@@ -641,6 +642,7 @@ priv fn run_window(move first: State, assets: str, queue: std.sync.Channel<blood
                 slot.session.scene.prefer(if state.config.motion && state.moves { .Full } else { .Reduced })
                 if mind_voice(mut state, slot.session.scene) { changed = true }
                 if serve(mut state, mut slot.sh, slot.session.scene, window, chores, asks) { changed = true }
+                if mind_terms(mut state, mut slot.sh, slot.session.scene, typed, wrote) { changed = true }
                 if want_shots(mut state, glances) { changed = true }
                 if take_shots(mut state, mut slot.sh, seen) { changed = true }
                 if settle(mut state, mut slot.sh, slot.session.scene, area_ids(state)) { changed = true }
@@ -698,9 +700,9 @@ priv fn run_window(move first: State, assets: str, queue: std.sync.Channel<blood
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, WinFrame } { widen_path() }
+    provide { std.sys.Host, WinFrame } { widen_path(); heed_breaks() }
     provide { std.sys.Host } { if bloody.bridge_asked() is .Some(folder) { return bloody.serve_bridge(folder) } }
-    provide { std.sys.Host, bloody.WinCredSys, bloody.WinSignSys, std.tasks.PoolTasks, bloody.Board.Memory, ui.WindowHost, WinFrame, WinPicture, bloody.gateway.Porch.Memory } {
+    provide { std.sys.Host, bloody.WinCredSys, bloody.WinSignSys, std.tasks.PoolTasks, bloody.Board.Memory, ui.WindowHost, WinFrame, WinPicture, bloody.gateway.Porch.Memory, pty.PtySys, std.os.Libc } {
         // The workers read the environment too, so it has to be a copy that cannot change.
         provide { std.sys.Env.Snapshot, bloody.Vault.Windows(bloody.wants_vault()) } { run() }
     }
@@ -709,7 +711,7 @@ pub fn main() -> u8 {
 priv fn run() -> u8
     needs {
         std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks
-        bloody.Board, bloody.Vault, ui.WindowHost, WinFrame, WinPicture, bloody.gateway.Porch
+        bloody.Board, bloody.Vault, ui.WindowHost, WinFrame, WinPicture, bloody.gateway.Porch, pty.PtySys, std.os.Libc
     }
 {
     let start = prepare() catch {
@@ -732,6 +734,8 @@ priv fn run() -> u8
     let seen = std.sync.Channel.new<Seen>(16)
     let asks = std.sync.Channel.new<VoiceAsk>(16)
     let told = std.sync.Channel.new<VoiceTold>(16)
+    let typed = std.sync.Channel.new<TermAsk>(256)
+    let wrote = std.sync.Channel.new<TermTold>(16)
     let code: u8 = 0
     bloody.restore_waiting(home)
     scope {
@@ -748,18 +752,21 @@ priv fn run() -> u8
         let five = fork { do_chores(queue, chores, done) }
         let six = fork { look_at_pictures(glances, seen) }
         let seven = fork { do_voice(asks, told) }
-        code = run_window(move start, assets, queue, looks, chores, done, glances, seen, asks, told)
+        let eight = fork { do_shells(typed, wrote) }
+        code = run_window(move start, assets, queue, looks, chores, done, glances, seen, asks, told, typed, wrote)
         bloody.Board.close()
         queue.close()
         looks.close()
         chores.close()
         glances.close()
         asks.close()
+        typed.close()
         work.join_ok()
         four.join_ok()
         five.join_ok()
         six.join_ok()
         seven.join_ok()
+        eight.join_ok()
         porch.join_ok()
         hub.join_ok()
         keeper.join_ok()
@@ -777,6 +784,8 @@ priv fn run() -> u8
     std.sync.Channel.release(move seen)
     std.sync.Channel.release(move asks)
     std.sync.Channel.release(move told)
+    std.sync.Channel.release(move typed)
+    std.sync.Channel.release(move wrote)
     if code == 2 { report("Could not open a window.") }
     code
 }

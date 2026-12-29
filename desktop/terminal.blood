@@ -1,0 +1,364 @@
+/// A terminal of the person below a session, in its folder. What they type here is theirs: no rule looks at it, no bot reads
+/// it, and nothing of it reaches the browser or a phone. The pane is the one of Blood, and only a worker talks to the shell.
+namespace bloody.desktop
+
+pub enum TermAsk { Open { id: u64, folder: str, size: vt.GridSize }, Send { id: u64, bytes: std.bytes.Bytes }, Size { id: u64, size: vt.GridSize, pixels: Option<vt.PixelSize> }, End { id: u64 } }
+/// What a shell wrote, or why there is no more.
+pub struct TermTold { pub id: u64, pub bytes: std.bytes.Bytes, pub over: str }
+
+pub enum TermMsg { Show, In { event: ui.InputEvent }, End, Again }
+
+pub struct Term {
+    pub id: u64,
+    /// Whose folder it works in.
+    pub session: str,
+    pub folder: str,
+    pub shown: bool = true,
+    pub pane: ui.terminal.PaneState,
+    /// False until the window knows how much room there is, so that the shell starts with the right size.
+    pub begun: bool = false,
+    pub over: str = "",
+    /// For how long the window looks often, since something moved a moment ago.
+    pub warm_ms: i64 = 0,
+    priv wide: f32 = 0.0,
+    priv high: f32 = 0.0,
+    priv ground: u32 = 0,
+    priv letters: u32 = 0,
+    priv roll: f32 = 0.0,
+}
+
+/// How many shells there are at once, in all sessions.
+priv const SHELLS: u64 = 6
+priv const TERM_SIZE: f32 = 12.5
+
+pub fn State.term(s: State) -> Option<u64> {
+    if s.session.is_empty() || s.is_far() { return .None }
+    for i in 0..s.shells.len() { if s.shells[i].session == s.session { return .Some(i) } }
+    .None
+}
+
+pub fn State.term_shows(s: State) -> bool { if s.term() is .Some(i) { s.shells[i].shown && s.page == .Talk } else { false } }
+
+/// A session has a folder here in which a terminal can open.
+pub fn State.may_shell(s: State) -> bool { s.page == .Talk && !s.session.is_empty() && !s.is_far() && !s.folder.is_empty() }
+
+pub fn State.term_warm(s: State) -> bool { if s.term() is .Some(i) { s.shells[i].shown && s.shells[i].warm_ms > s.now_ms } else { false } }
+
+pub fn term_id() -> ui.Id { panel_id().child("talk").child("main").child("terminal").child("pane") }
+
+pub fn on_term(mut s: State, msg: TermMsg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .In(event) => s.term_in.push(event.clone()),
+        .End => if s.term() is .Some(i) { s.term_ends.push(s.shells[i].id); s.drop_term(i); cmds.focus(composer_id(s)) },
+        .Again => if s.term() is .Some(i) { s.term_ends.push(s.shells[i].id); s.drop_term(i); open_term(mut s); cmds.focus(term_id()) },
+        .Show => {
+            if !s.may_shell() { return }
+            if s.term() is .Some(i) {
+                // From the message field the same keys lead into the terminal, and from there back and away.
+                let on = s.now_on == term_id()
+                if s.shells[i].shown && !on { cmds.focus(term_id()); return }
+                s.shells[i].shown = !s.shells[i].shown
+                cmds.focus(if s.shells[i].shown { term_id() } else { composer_id(s) })
+                return
+            }
+            if s.shells.len() >= SHELLS { complain(mut s, "$SHELLS terminals are open already. Close one first"); return }
+            open_term(mut s)
+            cmds.focus(term_id())
+        },
+    }
+}
+
+priv fn open_term(mut s: State) {
+    s.term_count += 1
+    s.shells.push(Term { id: s.term_count, session: s.session.clone(), folder: s.folder.clone(), pane: ui.terminal.PaneState.new(24, 80, if s.is_dark() { .Dark } else { .Light }), warm_ms: s.now_ms + 3000 })
+}
+
+priv fn plain_path(path: str) -> str { std.text.ascii_lower_str(path.replace("\\", "/")) }
+
+/// Ends the terminals of a session that goes, or in a folder that goes. Windows keeps a folder as long as a shell is in it.
+pub fn end_terms(mut s: State, session: str, folder: str) {
+    for i in 0..s.shells.len() {
+        let at = s.shells.len() - 1 - i
+        if (!session.is_empty() && s.shells[at].session == session) || (!folder.is_empty() && "${plain_path(s.shells[at].folder)}/".starts_with("${plain_path(folder)}/")) { s.term_ends.push(s.shells[at].id); s.drop_term(at) }
+    }
+}
+
+priv fn State.drop_term(mut s: State, at: u64) { let _ = try s.shells.remove(at) }
+
+// ---------- The keys
+
+priv fn term_mods(mods: ui.Mods) -> vt.KeyMods {
+    let mac = std.os.target() is .MacOs
+    vt.KeyMods { shift: mods.shift, alt: mods.opt, ctrl: if mac { mods.ctrl } else { mods.cmd }, super_key: if mac { mods.cmd } else { mods.ctrl }, caps_lock: false, num_lock: false, alt_side: .Either }
+}
+
+priv fn term_key(key: ui.KeyIn) -> Option<vt.Key> {
+    .Some(match key {
+        .Tab => vt.Key.Tab, .Enter => vt.Key.Enter, .Escape => vt.Key.Escape, .Backspace => vt.Key.Backspace, .Space => vt.Key.Char(32), .Insert => vt.Key.Insert, .Delete => vt.Key.Delete
+        .Home => vt.Key.Home, .End => vt.Key.End, .PageUp => vt.Key.PageUp, .PageDown => vt.Key.PageDown, .Left => vt.Key.Left, .Right => vt.Key.Right, .Up => vt.Key.Up, .Down => vt.Key.Down
+        .F { n } => vt.Key.F(n), .Char { ch } => vt.Key.Char(ch), .Hotkey { .. } => return .None
+    })
+}
+
+/// Whether the window gets a key that was pressed in the terminal: only the one that leads out of it.
+priv fn leaves_term(event: ui.InputEvent) -> bool {
+    match event.kind { .Key { key, .. } => key is .Hotkey { .. } || (key == ui.KeyIn.Char { ch: 't' } && event.mods.cmd), .Mods | .KeyUp { .. } | .Leave | .Cancel => true, _ => false }
+}
+
+/// What a press or a key means for the pane, or nothing.
+priv fn term_input(pane: ui.terminal.PaneState, event: ui.InputEvent, mut roll: f32) -> Option<ui.terminal.PaneInput> {
+    let mods = term_mods(event.mods)
+    let (col, row) = pane.metrics.hit_cell(event.x, event.y, pane.snap.size)
+    let primary = event.mods.cmd
+    .Some(match event.kind {
+        .Text(text) => ui.terminal.PaneInput.Commit { text: text.clone(), composed: false },
+        .Composing { text, caret } => ui.terminal.PaneInput.Preedit { text: text.clone(), cursor: caret },
+        .Focus => ui.terminal.PaneInput.Focus(true),
+        .Blur => ui.terminal.PaneInput.Focus(false),
+        .Key { key, repeat } => {
+            // With something chosen, Ctrl C copies it. Otherwise it stops what runs, as everywhere.
+            if primary && key is .Char { ch } {
+                if (ch == 'c' || ch == 'C') && (event.mods.shift || pane.selection is .Some(_)) { return .Some(ui.terminal.PaneInput.Copy) }
+                if (ch == 'f' || ch == 'F') && event.mods.shift { return .Some(ui.terminal.PaneInput.OpenFind) }
+            }
+            let .Some(one) = term_key(key) else { return .None }
+            ui.terminal.PaneInput.Key(vt.KeyEvent { key: one, mods, action: if repeat { .Repeat } else { .Press } })
+        },
+        .Down { button, clicks } => ui.terminal.PaneInput.PointerDown { button: term_button(button), col, row, x_pt: event.x, y_pt: event.y, clicks: match clicks { 1 => .Single, 2 => .Double, _ => .Triple }, mods },
+        .Up { button } => ui.terminal.PaneInput.PointerUp { button: term_button(button), col, row, x_pt: event.x, y_pt: event.y, mods },
+        .Move => ui.terminal.PaneInput.PointerMove { col, row, x_pt: event.x, y_pt: event.y, mods },
+        .Wheel { dy, .. } => {
+            // Up is more there and less here. What is not a whole line yet counts for the next turn of the wheel.
+            roll -= dy / pane.metrics.cell_h
+            let lines = if roll < 0.0 { roll.ceil() } else { roll.floor() }
+            roll -= lines
+            if lines == 0.0 { return .None }
+            ui.terminal.PaneInput.Scroll { delta_lines: lines.to_i64(), mods, col, row, x_pt: event.x, y_pt: event.y }
+        },
+        _ => return .None,
+    })
+}
+
+priv fn term_button(button: ui.Button) -> vt.MouseButton { match button { .Left => .Left, .Right => .Right, _ => .Middle } }
+
+priv fn wants_paste(event: ui.InputEvent) -> bool {
+    match event.kind {
+        .Key { key: .Char { ch }, .. } => event.mods.cmd && (ch == 'v' || ch == 'V'),
+        .Key { key: .Insert, .. } => event.mods.shift,
+        .Down { button, .. } => button == .Right,
+        _ => false,
+    }
+}
+
+// ---------- The colours
+
+priv fn rgb_of(rgb: u32) -> vt.Rgb { vt.Rgb { r: ((rgb >> 16) & 255).to_u8(), g: ((rgb >> 8) & 255).to_u8(), b: (rgb & 255).to_u8() } }
+
+priv fn term_theme(t: Ink, dark: bool) -> ui.terminal.Theme {
+    let base = ui.terminal.Theme.for_kind(if dark { .Dark } else { .Light })
+    ui.terminal.Theme { fg: rgb_of(t.ink), bg: rgb_of(t.card), cursor: rgb_of(t.red), cursor_text: rgb_of(t.on_red), selection_bg: rgb_of(mix(t.card, t.red, 0.4)), link_color: rgb_of(t.ink), ..base }
+}
+
+// ---------- In the loop of the window
+
+/// Carries what was typed to the shells and what they wrote into their panes. Returns true if something changed.
+pub fn mind_terms(mut s: State, mut sh: ui.Window, scene: ui.Scene<Msg>, asks: std.sync.Channel<TermAsk>, told: std.sync.Channel<TermTold>) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    for id in std.mem.take(mut s.term_ends) { let _ = asks.try_send(.End(id)) }
+    let events = std.mem.take(mut s.term_in)
+    if s.shells.is_empty() { return false }
+    let now = std.sys.Clock.wall().ns.to_u64()
+    let now_ms = (now / 1000000).to_i64()
+    let changed = false
+    let actions: Vec<ui.terminal.PaneAction> = []
+    // One that writes without an end leaves room for everything else.
+    for _ in 0..8 {
+        let .Ok(news) = told.try_recv() else { break }
+        for i in 0..s.shells.len() {
+            if s.shells[i].id != news.id { continue }
+            if !news.over.is_empty() { s.shells[i].over = news.over.clone(); changed = true; continue }
+            s.shells[i].pane.feed(news.bytes.view_of(), now, mut actions)
+            s.shells[i].warm_ms = now_ms + 700
+            changed = changed || s.shells[i].session == s.session
+        }
+        carry(mut s, mut sh, news.id, mut actions, asks)
+    }
+    let .Some(at) = s.term() else { return changed }
+    if !s.shells[at].shown { return changed }
+    let id = s.shells[at].id
+    if scene.rect_of(term_id()) is .Some(room) { if room.w > 40.0 && room.h > 40.0 {
+        let kind: ui.terminal.ThemeKind = if s.is_dark() { .Dark } else { .Light }
+        let (ground, letters) = (s.ink().card, s.ink().ink)
+        if !s.shells[at].begun {
+            let wide = sh.measure_text("MMMMMMMMMM", TERM_SIZE, MONO, "") / 10.0
+            let high = (TERM_SIZE * 1.5).round()
+            let metrics = ui.terminal.CellMetrics { cell_w: wide, cell_h: high, ascent: TERM_SIZE * ascent(MONO), descent: TERM_SIZE * (1.6 - ascent(MONO)), pad_x: 16.0, pad_y: 8.0, scale_factor: 1.0 }
+            let size = metrics.grid_for(room.w, room.h)
+            let pane = ui.terminal.PaneState.new(size.rows, size.cols, kind)
+            pane.mono_face = MONO
+            pane.bold_face = MONO_MEDIUM
+            pane.italic_face = MONO
+            pane.bold_italic_face = MONO_MEDIUM
+            pane.set_metrics(metrics, TERM_SIZE)
+            pane.set_custom_theme(term_theme(s.ink(), s.is_dark()), kind)
+            pane.handle_input(.Resize { width_pt: room.w, height_pt: room.h }, now, mut actions)
+            actions.clear()
+            s.shells[at].pane = move pane
+            s.shells[at].begun = true
+            s.shells[at].ground = ground
+            s.shells[at].letters = letters
+            let _ = asks.try_send(.Open { id, folder: s.shells[at].folder.clone(), size })
+        } else {
+            let sized = (room.w - s.shells[at].wide).abs() > 0.5 || (room.h - s.shells[at].high).abs() > 0.5
+            let colours = ground != s.shells[at].ground || letters != s.shells[at].letters
+            if sized { s.shells[at].pane.handle_input(.Resize { width_pt: room.w, height_pt: room.h }, now, mut actions) }
+            if colours { let theme = term_theme(s.ink(), s.is_dark()); s.shells[at].pane.set_custom_theme(move theme, kind) }
+            if sized || colours { s.shells[at].ground = ground; s.shells[at].letters = letters; s.shells[at].warm_ms = now_ms + 700; changed = true }
+        }
+        s.shells[at].wide = room.w
+        s.shells[at].high = room.h
+    } }
+    let roll = s.shells[at].roll
+    for event in events {
+        if !s.shells[at].over.is_empty() { continue }
+        if wants_paste(event) { if sh.clipboard_read() is .Some(text) { s.shells[at].pane.handle_input(.Paste(text), now, mut actions) } }
+        else if term_input(s.shells[at].pane, event, mut roll) is .Some(input) { s.shells[at].pane.handle_input(input, now, mut actions) }
+        if !(event.kind is .Move) { s.shells[at].warm_ms = now_ms + 1500 }
+        changed = true
+    }
+    s.shells[at].roll = roll
+    s.shells[at].pane.tick(now, mut actions)
+    if s.shells[at].pane.dirty { changed = true; s.shells[at].pane.mark_presented() }
+    carry(mut s, mut sh, id, mut actions, asks)
+    changed
+}
+
+/// Windows makes one key with a count out of two that are the same and come quickly, and PowerShell reads that count one too
+/// high: a pasted "--stat" would arrive as "---stat". A key that comes up, and is none, keeps them apart. Who reads a
+/// terminal as text never sees it.
+priv fn set_apart(bytes: std.bytes.Bytes) -> std.bytes.Bytes {
+    let up = "\x1b[0;0;0;0;0;1_"
+    let view = bytes.view_of()
+    let out = std.bytes.Bytes.new()
+    // What begins with an escape is a key or has marks around it, and stays whole.
+    if view.len() > 0 && view[0] != 27 {
+        for i in 0..view.len() {
+            // A letter of several bytes is no reason, and nothing goes into the middle of one.
+            if i > 0 && view[i] == view[i - 1] && view[i] < 128 { out.push_str(up) }
+            out.push_byte(view[i])
+        }
+    } else { out.push_bytes(view) }
+    out.push_str(up)
+    out
+}
+
+/// Does what a pane asks for.
+priv fn carry(mut s: State, mut sh: ui.Window, id: u64, mut actions: Vec<ui.terminal.PaneAction>, asks: std.sync.Channel<TermAsk>) needs { ui.WindowHost } {
+    for action in actions {
+        match action {
+            .SendBytes(bytes) => { let _ = asks.try_send(.Send { id, bytes: if std.os.target() is .Windows { set_apart(bytes) } else { bytes.clone() } }) },
+            .ResizePty { size, pixels } => { let _ = asks.try_send(.Size { id, size, pixels }) },
+            .CopyText(text) => { let _ = sh.clipboard_write(text) },
+            // What a program writes there is not checked, so only a page of the web opens.
+            .OpenLink(.Url(page)) => if page.starts_with("https://") || page.starts_with("http://") { s.wants.push(.Visit(page.clone())) },
+            _ => {},
+        }
+    }
+    actions.clear()
+}
+
+// ---------- The worker
+
+/// Runs the shells. All of them end with the window.
+pub fn do_shells(asks: std.sync.Channel<TermAsk>, told: std.sync.Channel<TermTold>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let ids: Vec<u64> = []
+    let shells = Vec.new_linear<ui.terminal.LocalSession>()
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let next: Option<TermAsk> = if ids.is_empty() { try asks.recv() } else { asks.try_recv().ok() }
+        if next is .None && asks.is_closed() { break }
+        if next is .Some(ask) {
+            match ask {
+                .Open { id, folder, size } => {
+                    let (program, words) = bloody.own_shell()
+                    match try ui.terminal.LocalSession.spawn(program, words, folder, size) {
+                        .Ok(shell) => { ids.push(id); shells.push_linear(move shell) },
+                        .Err(_) => { let _ = told.try_send(TermTold { id, bytes: std.bytes.Bytes.new(), over: "The shell did not start" }) },
+                    }
+                },
+                .Send { id, bytes: typed } => for i in 0..ids.len() { if ids[i] == id { let _ = try shells[i].send(typed.view_of()) } },
+                .Size { id, size, pixels } => for i in 0..ids.len() { if ids[i] == id { let _ = try shells[i].resize(size, pixels) } },
+                .End { id } => for i in 0..ids.len() { if ids[i] == id { end_shell(mut ids, mut shells, i); break } },
+            }
+            continue
+        }
+        let quiet = true
+        for i in 0..ids.len() {
+            if shells[i].has_pending_tx() { let _ = try shells[i].flush_tx() }
+            bytes.clear()
+            let got = shells[i].poll_read(mut bytes) catch { std.sys.IoError { .. } => ui.terminal.PollRead.Eof }
+            if got is .Ready(_) { quiet = false; tell_out(told, asks, ids[i], bytes) }
+            if got is .Eof || shells[i].try_wait() is .Some(_) {
+                tell_over(told, asks, ids[i])
+                end_shell(mut ids, mut shells, i)
+                break
+            }
+        }
+        if quiet { std.sys.Clock.sleep(std.time.millis(4)) }
+    }
+    shells.drain_with { move one => { let _ = ui.terminal.LocalSession.kill_and_close(move one) } }
+}
+
+/// Ends one. Those behind it change their places, in both lists alike.
+priv fn end_shell(mut ids: Vec<u64>, mut shells: Vec<ui.terminal.LocalSession>, at: u64) needs { pty.PtySys, std.os.Libc } {
+    let later = Vec.new_linear<ui.terminal.LocalSession>()
+    let left = ids.slice(0, at)
+    for i in 1..ids.len() - at { left.push(ids[ids.len() - i]) }
+    while shells.len_linear() > at {
+        let last = shells.len_linear() == at + 1
+        let one = shells.pop_linear() catch { std.NotFound { .. } => break }
+        if last { let _ = ui.terminal.LocalSession.kill_and_close(move one) } else { later.push_linear(move one) }
+    }
+    later.drain_with { move one => shells.push_linear(move one) }
+    ids = move left
+}
+
+priv fn tell_out(told: std.sync.Channel<TermTold>, asks: std.sync.Channel<TermAsk>, id: u64, bytes: std.bytes.Bytes) needs { std.sys.Clock } {
+    // A shell that writes faster than the window draws waits for it.
+    while !asks.is_closed() {
+        if told.try_send(TermTold { id, bytes: bytes.clone(), over: "" }) is .Ok(_) { return }
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+}
+
+priv fn tell_over(told: std.sync.Channel<TermTold>, asks: std.sync.Channel<TermAsk>, id: u64) needs { std.sys.Clock } {
+    while !asks.is_closed() {
+        if told.try_send(TermTold { id, bytes: std.bytes.Bytes.new(), over: "It ended" }) is .Ok(_) { return }
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+}
+
+// ---------- What it looks like
+
+/// How high it is in a window of this height.
+priv fn term_high(high: f32) -> f32 { std.num.clamp((high * 0.38).round(), 180.0, 420.0) }
+
+pub fn draw_term(mut v: ui.View<Msg>, s: State, t: Ink, wide: f32, high: f32) {
+    let .Some(i) = s.term() else { return }
+    let one = s.shells[i]
+    v.col("terminal", ui.Box { w: .Fixed(wide), h: .Fixed(term_high(high)), style: v.style(ui.Style { bg: .Some(paint(t.card)), clip_children: true }) }) { mut v =>
+        rule(mut v, "edge", t)
+        v.row("head", ui.Box { h: .Fixed(38.0), gap: 9.0, align: .Center, pad: around(16.0, 0.0, 8.0, 0.0) }) { mut v =>
+            sign(mut v, "icon", .Term, 14.0, t.muted)
+            line(mut v, "name", folder_name(one.folder), words(13.0, MEDIUM, t.second), wide - 260.0)
+            v.space()
+            if !one.over.is_empty() { v.text("over", one.over, v.style(words(13.0, REGULAR, t.muted))); plain_word(mut v, "again", "Start again", t, .Term(.Again)) }
+            icon_button(mut v, "hide", "Hide the terminal, $CTRL T", t, .Down, 14.0, ui.Size { w: 30.0, h: 30.0 }, t.muted, .Term(.Show))
+            icon_button(mut v, "end", "Close the terminal", t, .Cross, 14.0, ui.Size { w: 30.0, h: 30.0 }, t.muted, .Term(.End))
+        }
+        v.col("pane", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            v.describe(0, "Terminal in ${folder_name(one.folder)}")
+            if one.begun { ui.terminal.view_pane(one.pane, mut v) }
+        }
+        v.on_input { move event => if leaves_term(event) { .Pass } else { .Send(.Term(.In(move event))) } }
+    }
+}
