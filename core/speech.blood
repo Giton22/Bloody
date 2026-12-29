@@ -156,6 +156,8 @@ struct Asking {
     pass: Pass = Pass {},
     /// How a program that stays itself should work, and in which folder.
     mode: str = "", folder: str = "",
+    /// Counts the messages that Bloody sends for one of the person, see steady.blood.
+    round: u64 = 0,
 }
 
 /// What a talk began with. If any of this changes, a new one begins.
@@ -218,7 +220,7 @@ priv struct Talked { messages: Vec<genai.Message>, id: str, thread: str }
 
 /// Runs one turn with a program. It starts one if none is left that knows this session. The talk stays busy until the caller
 /// gives it back with `Others.talk_rest`, once everything is written down.
-priv fn talk_through(desk: Desk, ask: Asking) -> Talked needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Front, Others, genai.Tools } fails { genai.Error, CallFailed, std.sys.IoError } {
+priv fn talk_through(desk: Desk, ask: Asking) -> Talked needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Front, Others, Progress, genai.Tools } fails { genai.Error, CallFailed, std.sys.IoError } {
     let key = "${desk.session}/${desk.branch}"
     let id = Others.talk_again(key, ask.mark(), ask.said)
     let fresh = id.is_empty()
@@ -268,7 +270,7 @@ fn Sofar.put_due(mut far: Sofar) {
     for text in std.mem.take(mut far.due) { far.messages.push(genai.Message { role: .User, text: text.clone() }) }
 }
 
-priv fn have_turn(desk: Desk, ask: Asking, mut s: Speech, fresh: bool, who: str) -> Vec<genai.Message> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, Others, Lines, genai.Tools } fails { genai.Error, CallFailed } {
+priv fn have_turn(desk: Desk, ask: Asking, mut s: Speech, fresh: bool, who: str) -> Vec<genai.Message> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, Others, Lines, Progress, genai.Tools } fails { genai.Error, CallFailed } {
     if ask.pass.maker != s.maker.id { fail CallFailed { why: "Nobody let this use ${s.maker.runs}, so nothing was sent." } }
     defer { let _ = Others.hold_login(s.maker.id, who, false) }
     let mark = "$who ${desk.turn}"
@@ -278,7 +280,7 @@ priv fn have_turn(desk: Desk, ask: Asking, mut s: Speech, fresh: bool, who: str)
     mind_limits(desk.reins, desk.branch)?
     take_login(desk, s.maker, who)?
     let ready = !fresh
-    if fresh { for line in hello(mut s) { Lines.say(line) } } else { Lines.say(message_line(mut s, uuid_of("$who ${desk.turn}"), blocks_of(ask.message))) }
+    if fresh { for line in hello(mut s) { Lines.say(line) } } else { Lines.say(message_line(mut s, uuid_of("$who ${desk.turn}${if ask.round == 0 { "" } else { " ${ask.round}" }}"), blocks_of(ask.message))) }
     let far = Sofar {}
     let quiet_since = std.sys.Clock.wall().ns / 1000000000
     loop {
@@ -290,7 +292,7 @@ priv fn have_turn(desk: Desk, ask: Asking, mut s: Speech, fresh: bool, who: str)
         }
         let .Some(line) = Lines.hear() else {
             let why = Lines.over()
-            if !why.is_empty() { fail CallFailed { why: if ready { "${s.maker.runs} ended in the middle of it. $why." } else { "${s.maker.runs} did not start. $why." } } }
+            if !why.is_empty() { fail CallFailed { why: if ready { "${s.maker.runs} ended in the middle of it. $why." } else { "${s.maker.runs} did not start. $why." }, kind: if ready { "passing" } else { "" } } }
             if std.sys.Clock.wall().ns / 1000000000 - quiet_since > (if ready { SILENT_S } else { HELLO_S }) { fail CallFailed { why: "${s.maker.runs} does not answer." } }
             if ready { pass_on(desk, mut s, mut far) }
             // The last answer was to everything. What it does not answer any more does not keep the person waiting.
@@ -301,7 +303,7 @@ priv fn have_turn(desk: Desk, ask: Asking, mut s: Speech, fresh: bool, who: str)
         for said in understand(mut s, line) {
             match said {
                 .Answer(line) => Lines.say(line),
-                .Ready => { ready = true; Lines.say(message_line(mut s, uuid_of("$who ${desk.turn}"), blocks_of(ask.message))) },
+                .Ready => { ready = true; Lines.say(message_line(mut s, uuid_of("$who ${desk.turn}${if ask.round == 0 { "" } else { " ${ask.round}" }}"), blocks_of(ask.message))) },
                 .Wrong { why, kind } => fail CallFailed { why: why.clone(), kind: kind.clone() },
                 .Asks => { if !far.due.is_empty() { far.put_text(); far.put_due() }; Front.on_call() },
                 .Text(text) => { far.text.push(text); Front.on_text(desk.branch, text) },
@@ -312,6 +314,7 @@ priv fn have_turn(desk: Desk, ask: Asking, mut s: Speech, fresh: bool, who: str)
                     if Front.cancelled(desk.branch) { continue }
                     let _ = Others.hold_login(s.maker.id, who, false)
                     let (blocks, failed) = do_call(desk, s, mut far, genai.ToolCall { id: id.clone(), name: name.clone(), arguments: arguments.clone() })?
+                    Progress.keep(far.messages)
                     mind_limits(desk.reins, desk.branch)?
                     take_login(desk, s.maker, who)?
                     // What the person said in the meantime comes first, so that the next step knows it.
@@ -426,7 +429,7 @@ priv fn ask_program(home: Home, cause: Cause, service: Service, model: str, mess
     cmd.env = start.env.clone()
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => fail CallFailed { why: "${maker.runs} did not start." } }
     let speech = Speech { maker: maker.clone(), model: model.clone(), system: ask.system.clone(), as_it_is: ask.as_it_is, cwd: talk_cwd(home, maker) }
-    let messages = provide { Lines.Child(move child), NoFront, NoHands } { have_turn(desk, ask, mut speech, true, who)? }
+    let messages = provide { Lines.Child(move child), NoFront, NoHands, KeepsNothing } { have_turn(desk, ask, mut speech, true, who)? }
     answer_from(messages)
 }
 

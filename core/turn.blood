@@ -43,8 +43,11 @@ priv layer Relay(branch: str): genai.Observer needs { Front } {
 }
 
 /// Looks after what the calls of one bot use, and gives it what the person says in the meantime.
-priv layer Watch(desk: Desk, config: Config): genai.Middleware needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front } {
-    fn prepare(_step: u64, mut _history: Vec<genai.Message>, mut _options: genai.Options) fails { genai.Error } {
+/// `before` is how many messages there were when the turn began.
+priv layer Watch(desk: Desk, config: Config, before: u64): genai.Middleware needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, Progress } {
+    fn prepare(_step: u64, mut history: Vec<genai.Message>, mut _options: genai.Options) fails { genai.Error } {
+        // What the steps before gave is safe now, whatever happens to this one.
+        Progress.keep(history.slice(before, history.len()))
         mind_limits(desk.reins, desk.branch)?
         Front.on_call()
     }
@@ -52,13 +55,15 @@ priv layer Watch(desk: Desk, config: Config): genai.Middleware needs { std.sys.F
     fn cancelled() -> bool { Front.cancelled(desk.branch) }
     /// A step is over, and the next one can take a message along. Bots that help hear nothing, because the
     /// person talks to the one that asked them.
-    fn steer(_info: genai.StepInfo, mut steering: genai.Steering) {
+    fn steer(info: genai.StepInfo, mut steering: genai.Steering) {
         if Front.cancelled("") { return }
+        // Its input ends somewhere in the middle, and it would only write the same once more.
+        if info.finish == .Length && info.calls > 0 { show_hint(desk, "hint-step-${info.step}-${std.sys.Clock.wall().ns}", "that its step was cut off"); steering.add(genai.SteeringMessage { id: "hint-${info.step}", text: hint_text("Your last step was cut off, because it was longer than you can write at once. Do the same in several smaller steps.") }) }
         if sight_message(desk) is .Some(sight) { steering.add(sight.clone()) }
         if !desk.branch.is_empty() { return }
         for message in Front.tidings() { steering.add(told_message(desk, message)) }
     }
-    fn delivery(outcome: genai.SteeringOutcome) { if outcome.message.id.starts_with("see-") { return }; Front.heard(std.num.parse_u64(outcome.message.id) ?? 0, outcome.step is .Some(_)) }
+    fn delivery(outcome: genai.SteeringOutcome) { if outcome.message.id.starts_with("see-") || outcome.message.id.starts_with("hint-") { return }; Front.heard(std.num.parse_u64(outcome.message.id) ?? 0, outcome.step is .Some(_)) }
 }
 
 /// What a person says in the middle of a turn, for the model. Keys in it are asked about like in any other message.
@@ -117,12 +122,15 @@ pub struct Answer {
     pub text: str,
     /// The agent used all its steps before it finished.
     pub out_of_steps: bool = false,
+    /// It is not whole, because it is longer than the model can write at once.
+    pub cut_off: bool = false,
 }
 
 /// A model call that the provider or the network ended, in one sentence for the person.
 pub struct CallFailed {
     pub why: str,
-    /// Like the one of `Halt`, "failed" for a program that did something else, or "".
+    /// Like the one of `Halt`, "passing" for what is over by itself, "cut" for an answer that was cut off, "unclear" if the turn
+    /// could have gone on and a step has no clear end, "failed" for a program that did something else, or "".
     pub kind: str = "",
     /// When the plan has something again, or 0 if nobody said.
     pub back_ms: i64 = 0,
@@ -130,32 +138,36 @@ pub struct CallFailed {
 
 /// What went wrong according to the library's report. With `stream_retries` set it returns a
 /// failed call as a finished run, and this report is the only sign of it.
-priv fn report_text(report: genai.SDKError) -> str {
+priv fn report_text(report: genai.SDKError) -> CallFailed {
     let last = report.details.get("lastError") ?? .Null
     let call = if last.is_null() { report.details.clone() } else { move last }
-    if report.message.contains("Cannot connect") { return explain_error(.TransportFailed(.None)) }
-    let (why, said) = if (call.get("responseBody") ?? .Null).as_str() is .Some(text) {
+    if report.message.contains("Cannot connect") { return CallFailed { why: explain_error(.TransportFailed(.None)), kind: "passing" } }
+    let status = (call.get("statusCode") ?? .Null).as_u64() ?? 0
+    let (why, said, passes) = if (call.get("responseBody") ?? .Null).as_str() is .Some(text) {
         let error = (std.json.Value.parse(text) ?? .Null).get("error") ?? .Null
-        (explain_error(.Http((call.get("statusCode") ?? .Null).as_u64() ?? 0)), (error.get("message") ?? .Null).as_str() ?? "")
+        (explain_error(.Http(status)), (error.get("message") ?? .Null).as_str() ?? "", passing(.Http(status)))
     } else {
         // An error in the middle of an answer. Its status is one that the library made up.
-        (explain_error(.StreamFailed), report.message.clone())
+        (explain_error(.StreamFailed), report.message.clone(), true)
     }
     said = one_line(plain(said), 200)
-    if said.is_empty() { why } else { "$why It says: $said" }
+    CallFailed { why: if said.is_empty() { why } else { "$why It says: $said" }, kind: if passes && !is_about_money(said) { "passing" } else { "" } }
 }
 
 priv fn check_run(run: genai.AgentRun) fails { CallFailed } {
-    if run.start_error is .Some(report) { fail CallFailed { why: report_text(report) } }
+    if run.start_error is .Some(report) { fail report_text(report) }
     for step in run.steps {
-        if step.stream_error is .Some(report) { if !step.stream_recovered { fail CallFailed { why: report_text(report) } } }
-        if step.finish == .Error { fail CallFailed { why: explain_error(.StreamFailed) } }
+        if step.stream_error is .Some(report) { if !step.stream_recovered { fail report_text(report) } }
+        if step.finish == .Error { fail CallFailed { why: explain_error(.StreamFailed), kind: "passing" } }
     }
 }
 
 /// What the bot said in the end, like `take_answer`.
-priv fn answer_in(run: genai.AgentRun) -> str { last_said([(step.text.clone(), step.calls.all({ call => only_notes(call.name) })) for step in run.steps]) }
-priv fn answer_from(messages: Vec<genai.Message>) -> str { last_said([(one.text.clone(), one.calls.all({ call => only_notes(call.name) })) for one in messages if one.role == .Assistant]) }
+priv fn answer_from(messages: Vec<genai.Message>) -> str {
+    let from: u64 = 0
+    for i in 0..messages.len() { if is_hint(messages[i].text) { from = i + 1 } }
+    last_said([(one.text.clone(), one.calls.all({ call => only_notes(call.name) })) for one in messages.slice(from, messages.len()) if one.role == .Assistant])
+}
 
 /// The last of these texts, with the ones before it that belong to it. Behind each stands whether only notes came of it.
 priv fn last_said(steps: Vec<(str, bool)>) -> str {
@@ -330,8 +342,7 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
             maker: maker.clone(), choice: config.choice(), model: config.model.clone(), as_it_is: config.this().as_it_is, system: words, tools: if maker.itself { lent_tools(desk, true) } else { desk_tools(desk, true) }, mode: bot.agent_mode.clone(), folder: if maker.itself { turn.workspace.clone() } else { "" }
             history: history.slice(0, history.len() - 1), message: last, said: said_mark(whole.slice(0, whole.len() - 1)), pass
         }
-        let made = provide { DeskTools(desk) } { talk_through(desk, ask)? }
-        append_entries(home, turn.session, from_messages(made.messages, 0, std.sys.Clock.wall().ns / 1000000, Front.all_told()))?
+        let made = provide { DeskTools(desk) } { talk_on(desk, mut ask, turn.session)? }
         // What it noted down itself is nothing new to it.
         if !maker.itself && made.messages.any({ one => one.calls.any({ call => only_notes(call.name) }) }) {
             ask.system = sift_all(desk, "${system_prompt(home, bot, turn.workspace, local_now(), others, desk.terms, desk.far)?}", "your notes and instructions", false)
@@ -342,12 +353,77 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
         return Answer { text: answer_from(made.messages) }
     }
     let system = sift_all(desk, "${system_prompt(home, bot, turn.workspace, local_now(), others, desk.terms, desk.far)?}${goal_words(goal, asked.at_ms, zone_ms())}${more_tools(home, desk.linked)}", "your notes and instructions", false)
-    let run = provide { DeskTools(desk), Watch(desk.clone(), config.clone()) } { genai.stream_agent(model, history, agent_options(home, config, turn.session, system, true, desk))? }
-    check_run(run)?
-    append_entries(home, turn.session, from_messages(run.history, history.len(), std.sys.Clock.wall().ns / 1000000, Front.all_told()))?
-    Answer {
-        text: answer_in(run),
-        out_of_steps: run.stop == .StepLimit,
+    provide { Keeping(home, turn.session) } { run_on(desk, config, model, history, agent_options(home, config, turn.session, system, true, desk))? }
+}
+
+/// Runs the agent until it is done. It goes on after what passes by itself, and tells the bot once if its answer was cut off.
+priv fn run_on(desk: Desk, config: Config, model: genai.Model, history: Vec<genai.Message>, options: genai.AgentOptions) -> Answer
+    needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Front, Others, Progress, genai.Observer, genai.StreamTransport }
+    fails { genai.Error, CallFailed, std.sys.IoError }
+{
+    let effort = Effort {}
+    let start = history.len()
+    loop {
+        let now = joined_messages(history, Progress.made())
+        let run = try {
+            let run = provide { DeskTools(desk), Watch(desk.clone(), config.clone(), start) } { genai.stream_agent(model, now, options)? }
+            check_run(run)?
+            run
+        } catch {
+            CallFailed { why, kind, back_ms } => {
+                // A model on this computer that is not there does not come by itself.
+                if desk.to.is_empty() && Progress.made().is_empty() { fail CallFailed { why, kind, back_ms } }
+                go_on_after(desk, mut effort, CallFailed { why, kind, back_ms })?
+                continue
+            },
+            e => {
+                if desk.to.is_empty() && Progress.made().is_empty() { fail e }
+                go_on_after(desk, mut effort, failure_of(desk, config, e)?)?
+                continue
+            },
+        }
+        let made = run.history.slice(start, run.history.len())
+        let cut = !run.steps.is_empty() && run.steps[run.steps.len() - 1].finish == .Length
+        let words = if cut { after_cut(desk, mut effort) } else { "" }
+        if cut { made = whole_messages(made) }
+        if !words.is_empty() { made.push(genai.Message { role: .User, text: words }); Progress.keep(made); continue }
+        let lost = Progress.close(made)
+        if !lost.is_empty() { fail std.sys.IoError { kind: .Denied, path: lost } }
+        return Answer { text: answer_from(Progress.made()), out_of_steps: run.stop == .StepLimit, cut_off: cut }
+    }
+}
+
+/// What a program made of a whole turn, with everything that it took to get there.
+priv struct TalkedOn { messages: Vec<genai.Message>, id: str, thread: str }
+
+/// The same as `run_on` for a program of a maker. After a break a new talk begins, which hears the history as words.
+priv fn talk_on(desk: Desk, mut ask: Asking, session: str) -> TalkedOn
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Front, Others, genai.Tools }
+    fails { genai.Error, CallFailed, std.sys.IoError }
+{
+    let effort = Effort {}
+    let first = joined_messages(ask.history, [ask.message.clone()])
+    provide { Keeping(desk.base, session) } {
+        loop {
+            let made = talk_through(desk, ask) catch {
+                CallFailed { why, kind, back_ms } => {
+                    // A program that stays itself has done things that only it knows.
+                    if ask.maker.itself { fail CallFailed { why, kind, back_ms } }
+                    let words = if kind == "cut" { after_cut(desk, mut effort) } else { "" }
+                    if words.is_empty() { go_on_after(desk, mut effort, CallFailed { why, kind, back_ms })?; words = hint_text(WENT_ON) }
+                    Progress.go_on()
+                    ask.round += 1
+                    ask.history = joined_messages(first, Progress.made())
+                    ask.message = genai.Message { role: .User, text: words }
+                    continue
+                },
+                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+                e => fail e,
+            }
+            let lost = Progress.close(made.messages)
+            if !lost.is_empty() { fail std.sys.IoError { kind: .Denied, path: lost } }
+            return TalkedOn { messages: Progress.made(), id: made.id, thread: made.thread }
+        }
     }
 }
 
@@ -437,15 +513,14 @@ priv fn help_once(home: Home, desk: Desk, id: str, errand: Errand) -> str
         if config.this().maker() is .Some(maker) {
             let pass = pass_for(own, desk.cause, maker, config.this().as_it_is, bot.name, id)?
             let asking = Asking { maker: maker.clone(), choice: config.choice(), model: config.model.clone(), as_it_is: config.this().as_it_is, system: sift_all(inner, system, "your notes and instructions", false), tools: if maker.itself { lent_tools(inner, false) } else { desk_tools(inner, false) }, history: [], message: ask[0].clone(), said: "", pass, mode: bot.agent_mode.clone() }
-            let made = provide { OnlyTalks } { provide { DeskTools(inner) } { talk_through(inner, asking)? } }
+            let made = provide { OnlyTalks } { provide { DeskTools(inner) } { talk_on(inner, mut asking, "")? } }
             Others.talk_end(made.id)
             answer_from(made.messages)
         } else {
             let options = agent_options(home, config, desk.session, sift_all(inner, "$system${more_tools(inner.home, inner.linked)}", "your notes and instructions", false), false, inner)
             let (from, to) = config.this().road()
-            let run = provide { Relay(id.clone()), NoOthers } { provide { genai.StreamCurl } { provide { Road(from, to) } { provide { DeskTools(inner), Watch(inner.clone(), config.clone()) } { genai.stream_agent(model, ask, options)? } } } }
-            check_run(run)?
-            answer_in(run)
+            let done = provide { Relay(id.clone()), NoOthers, Keeping(own, "") } { provide { genai.StreamCurl } { provide { Road(from, to) } { run_on(inner, config, model, ask, options)? } } }
+            if done.cut_off { "${done.text}\n\n[$CUT_OFF]" } else { done.text }
         }
     } catch {
         CallFailed { why, .. } => { step.failed = true; why },

@@ -1,0 +1,175 @@
+/// What keeps a turn going. Each finished step is written into the session while the turn still runs, so nothing of it is
+/// lost, however the turn ends. When a connection breaks, the turn goes on from the last finished step. When an answer was
+/// cut off, the bot hears of it once.
+namespace bloody
+
+/// No tool: Bloody went on by itself after the connection broke.
+pub const AGAIN: str = "again"
+/// No tool: something that Bloody told the bot.
+pub const HINT: str = "hint"
+
+/// How what Bloody says to a bot begins, so that nobody takes it for words of the person.
+priv const FROM_BLOODY: str = "(From Bloody, not from the person: "
+
+/// How long to wait before each new try, in seconds. After the last one the turn ends.
+priv const AGAIN_AFTER: [u64; 3] = [5, 20, 60]
+
+/// Whether a step is only a line for the person and no work of the bot.
+pub fn is_aside(name: str) -> bool { name == TOLD || name == AGAIN || name == HINT }
+
+// ---------- What the turn made until now
+
+/// The messages of the turn that runs, after the one that began it.
+priv shareable service Progress {
+    /// These came of the present try. What is complete goes into the session.
+    fn keep(news: Vec<genai.Message>)
+    /// The next try begins behind what there is now.
+    fn go_on()
+    fn made() -> Vec<genai.Message>
+    /// Everything is complete. Returns what could not be written, or "".
+    fn close(news: Vec<genai.Message>) -> str
+}
+
+priv struct SoFar {
+    all: Vec<genai.Message> = [],
+    /// How many of them are from tries before, and how many are in the session.
+    base: u64 = 0,
+    saved: u64 = 0,
+    /// How many of the messages of the person are in the session.
+    told: u64 = 0,
+}
+
+/// Writes into a session, or only remembers if `session` is "", as for a bot that helps.
+priv layer Keeping(home: Home, session: str): Progress needs { std.sys.Fs, std.sys.Clock, Front } {
+    let state: std.sync.Mutex<SoFar> = std.sync.Mutex.new(SoFar {})
+    fn keep(news: Vec<genai.Message>) {
+        let next = state.with { s => s.clone() }
+        next.all = joined_messages(next.all.slice(0, next.base), news)
+        // What stands at the end without an answer may still be taken back.
+        if save_made(home, session, mut next, complete_until(next.all)) && !session.is_empty() { Front.kept() }
+        state.with { mut s => s = next.clone() }
+    }
+    fn go_on() { state.with { mut s => { s.all = whole_messages(s.all); s.base = s.all.len() } } }
+    fn made() -> Vec<genai.Message> { state.with { s => s.all.clone() } }
+    fn close(news: Vec<genai.Message>) -> str {
+        let next = state.with { s => s.clone() }
+        next.all = joined_messages(next.all.slice(0, next.base), news)
+        let end = next.all.len()
+        let good = save_made(home, session, mut next, end)
+        state.with { mut s => s = next.clone() }
+        if good || next.saved == end { "" } else { "${home.sessions_dir()}/$session.jsonl" }
+    }
+}
+
+/// For a short question, of which nothing is kept.
+priv layer KeepsNothing: Progress {
+    fn keep(_news: Vec<genai.Message>) {}
+    fn go_on() {}
+    fn made() -> Vec<genai.Message> { [] }
+    fn close(_news: Vec<genai.Message>) -> str { "" }
+}
+
+priv fn joined_messages(first: Vec<genai.Message>, rest: Vec<genai.Message>) -> Vec<genai.Message> {
+    let all = first.clone()
+    for one in rest { all.push(one.clone()) }
+    all
+}
+
+/// Where the last message ends that something came after, or that has the result of a tool.
+priv fn complete_until(all: Vec<genai.Message>) -> u64 {
+    let end = all.len()
+    while end > 0 && all[end - 1].results.is_empty() { end -= 1 }
+    end
+}
+
+/// The messages without calls that have no result, which no model takes. Words next to such a call stay.
+priv fn whole_messages(all: Vec<genai.Message>) -> Vec<genai.Message> {
+    let done: Vec<str> = []
+    for one in all { for result in one.results { done.push(result.id.clone()) } }
+    let kept: Vec<genai.Message> = []
+    for one in all {
+        if one.calls.all({ call => done.contains(call.id) }) { kept.push(one.clone()); continue }
+        if !one.text.trim().is_empty() { kept.push(genai.Message { role: one.role, text: one.text.clone() }) }
+    }
+    kept
+}
+
+/// Writes the messages up to `end` into the session, each one once. False if there was nothing to write or it did not work.
+priv fn save_made(home: Home, session: str, mut kept: SoFar, end: u64) -> bool needs { std.sys.Fs, std.sys.Clock, Front } {
+    if end <= kept.saved { return false }
+    if session.is_empty() { kept.saved = end; return true }
+    let told = Front.all_told()
+    let entries = from_messages(kept.all.slice(0, end), kept.saved, std.sys.Clock.wall().ns / 1000000, told.slice(std.num.min(kept.told, told.len()), told.len()))
+    if (try append_entries(home, session, entries)) is .Err(_) { return false }
+    kept.saved = end
+    kept.told += [1u64 for one in entries if one.told && !one.hint].len()
+    true
+}
+
+// ---------- Going on
+
+/// What a turn did to keep going.
+priv struct Effort { tries: u64 = 0, cut: bool = false }
+
+/// The words for the bot, and whether they are Bloody's.
+priv fn hint_text(words: str) -> str { "$FROM_BLOODY$words)" }
+priv fn is_hint(text: str) -> bool { text.starts_with(FROM_BLOODY) }
+
+/// Tells the person in one quiet line that Bloody told the bot something.
+priv fn show_hint(desk: Desk, id: str, label: str) needs { std.sys.Clock, Front } {
+    Front.count(TurnCounts { hints: 1 })
+    Front.on_step(desk.branch, Step { id: id.clone(), name: HINT.clone(), label: label.clone(), over: true, at_ms: std.sys.Clock.wall().ns / 1000000 })
+}
+
+/// Whether nobody knows how one of these steps ended. A service that did not answer may have done it all the same.
+priv fn is_unsure(steps: Vec<Step>) -> bool {
+    steps.any({ step => !step.name.is_empty() && (!step.over || !step.unclear.is_empty() || step.output == UNKNOWN || step.output.contains("nobody knows whether") || is_server_tool(step.name) && step.failed && (step.output.contains(" did not do this. It stopped") || step.output.contains(" did not do this. It does not answer")) || is_unsure(step.inner)) })
+}
+
+/// The same for the steps of one bot, which are in the step `branch` if it helps.
+priv fn is_unsure_in(steps: Vec<Step>, branch: str) -> bool {
+    if branch.is_empty() { return is_unsure(steps) }
+    steps.any({ step => step.id == branch && is_unsure(step.inner) })
+}
+
+/// Waits after a failure, or ends the turn with it. It only goes on after something that is over by itself, when every step
+/// has a clear end, and always with the same model and whoever pays for it already.
+priv fn go_on_after(desk: Desk, mut effort: Effort, failure: CallFailed) needs { std.sys.Clock, Front } fails { genai.Error, CallFailed } {
+    let CallFailed { why, kind, back_ms } = failure.clone()
+    if Front.cancelled(desk.branch) { fail .Cancelled }
+    if kind != "passing" { fail CallFailed { why, kind, back_ms } }
+    if Front.unsure(desk.branch) { fail CallFailed { why: "${if why.ends_with(".") { why.clone() } else { "$why." }} Nobody knows how the last step ended, so this did not go on by itself.", kind: "unclear" } }
+    if effort.tries >= AGAIN_AFTER.len() { fail CallFailed { why: "${if why.ends_with(".") { why.clone() } else { "$why." }} ${AGAIN_AFTER.len()} more tries did not help.", kind } }
+    let seconds = AGAIN_AFTER[effort.tries]
+    effort.tries += 1
+    let since = std.sys.Clock.wall().ns / 1000000
+    if desk.branch.is_empty() { Front.waits("The connection broke. This goes on in $seconds seconds") }
+    for _ in 0..seconds * 10 { if Front.cancelled(desk.branch) { Front.waits(""); fail .Cancelled }; std.sys.Clock.sleep(std.time.millis(100)) }
+    if desk.branch.is_empty() { Front.waits("") }
+    Front.count(TurnCounts { retries: 1 })
+    let now = std.sys.Clock.wall().ns / 1000000
+    Front.on_step(desk.branch, Step { id: "again-$since-${effort.tries}", name: AGAIN.clone(), label: "after $seconds seconds, because the connection broke", output: why, over: true, at_ms: since, ms: std.num.max(now - since, 0).to_u64() })
+}
+
+/// What a bot hears whose answer was cut off. "" the second time, because then it does not help.
+priv fn after_cut(desk: Desk, mut effort: Effort) -> str needs { std.sys.Clock, Front } {
+    if effort.cut { return "" }
+    effort.cut = true
+    show_hint(desk, "hint-cut", "that its answer was cut off")
+    hint_text("Your last message was cut off, because it was longer than you can write at once. Nothing that it asked for was done. If you wanted to write something long into a file, do it in several smaller steps. If it was your answer, write all of it once more and make it shorter, because the person only sees your last message.")
+}
+
+/// What a program hears that begins once more in the middle of a turn.
+priv const WENT_ON: str = "The connection broke in the middle of this. What you did until then stands above, and it counts. Go on from there and do nothing again that is done already. Put the whole answer into your last message."
+
+/// What an answer says that stayed cut off.
+priv const CUT_OFF: str = "The answer was cut off, because it is longer than this model can write at once."
+
+/// The failure that an error of the library comes to, if it is one that can pass.
+priv fn failure_of(desk: Desk, config: Config, e: genai.Error) -> CallFailed needs { Front } fails { genai.Error } {
+    if !passing(e) || e == .Http(429) && Front.used_up(config) { fail e.clone() }
+    CallFailed { why: explain_error(e), kind: "passing" }
+}
+
+/// Whether what a provider says about too many requests is about money and not about a moment.
+priv fn is_about_money(said: str) -> bool { let low = std.text.ascii_lower_str(said); ["quota", "billing", "credit", "balance", "payment", "usage limit"].any({ word => low.contains(word) }) }

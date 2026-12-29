@@ -1,0 +1,194 @@
+namespace bloody
+
+/// A model that follows a script, one line for each time that it is asked. A line has the words "say TEXT" or "call TOOL {json}",
+/// and what happens in the end: "break", "cut" or nothing. What it got stands in /sent.
+priv layer ByScript(script: Vec<str>): genai.StreamTransport needs { genai.Observer, std.sys.Fs } {
+    fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        let count: u64 = 1
+        while std.sys.Fs.exists("/sent/$count") ?? false { count += 1 }
+        let _ = try std.sys.Fs.make_dir_all("/sent")
+        let _ = try std.sys.write_text("/sent/$count", request.body)
+        if count > script.len() { fail .Http(400) }
+        let line = script[count - 1]
+        let (what, end) = if line.ends_with(" !break") { (line[0..line.len() - 7].clone(), "break") } else if line.ends_with(" !cut") { (line[0..line.len() - 5].clone(), "cut") } else { (line.clone(), "") }
+        if what == "gone" { fail .TransportFailed(.None) }
+        if what.starts_with("http ") { fail .Http(std.num.parse_u64(what[5..what.len()]) ?? 500) }
+        if what.starts_with("say ") { stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":${std.json.encode(what[4..what.len()].clone())}}}]}\n\n")? }
+        let calls = what.starts_with("call ")
+        if calls {
+            let rest = what[5..what.len()].clone()
+            let gap = rest.find(" ") ?? rest.len()
+            stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c$count\",\"type\":\"function\",\"function\":{\"name\":\"${rest[0..gap]}\",\"arguments\":${std.json.encode(rest[gap + 1..rest.len()].clone())}}}]}}]}\n\n")?
+        }
+        if end == "break" { fail .TransportFailed(.None) }
+        stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"${if end == "cut" { "length" } else if calls { "tool_calls" } else { "stop" }}\"}]}\n\ndata: [DONE]\n\n")?
+    }
+}
+
+/// How often a model was asked, and what it got with this call.
+priv fn asked_times() -> u64 needs { std.sys.Fs } { (std.sys.Fs.list("/sent") ?? []).len() }
+priv fn got(count: u64) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("/sent/$count") ?? "" }
+
+/// One turn from its message to its end, like `run_claimed` does it.
+priv fn whole_turn(home: Home, script: Vec<str>, text: str = "go", config: Config = Config { approvals: "auto" }) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Board, Vault }
+{
+    let _ = try std.sys.Fs.make_dir_all("/work")
+    if !Board.begin(FIRST_BOT, "s-1", 5) { return "busy" }
+    let model = genai.Model { provider: .Compatible("http://127.0.0.1:1/v1"), id: "test" }
+    let state = "done"
+    let cut = false
+    let said = provide { BoardFront(home, "s-1") } { provide { Relay(""), NoOthers } { provide { ByScript(script) } {
+        try { let answer = run_with(home, config, model, Turn { bot: FIRST_BOT, session: "s-1", text: text.clone(), workspace: "/work" })?; cut = answer.cut_off; answer.text } catch {
+            CallFailed { why, kind, .. } => { state = "failed"; "$kind: $why" }, std.sys.IoError { path, .. } => { state = "failed"; path.clone() }, e => { state = "failed"; explain_error(e) }
+        }
+    } } }
+    let _ = close_turn(home, "s-1", state, if state == "failed" { said } else { "" }, cut, config, Halt {}, .Answer)
+    let _ = Board.finish("s-1", "", false, 9)
+    said
+}
+
+priv fn all_results(entries: Vec<Entry>) -> Vec<str> { let all: Vec<str> = []; for entry in entries { for result in entry.results { all.push(result.json.clone()) } }; all }
+priv fn write_line(n: u64) -> str { "call write_file {\"path\":\"f$n.txt\",\"content\":\"text $n\"}" }
+
+test "a turn goes on after the connection broke, and no step runs twice" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        let script = [write_line(i) for i in 1..=5]
+        script.push("say Now I will !break")
+        for i in 6..=8 { script.push(write_line(i)) }
+        script.push("say All eight are there.")
+        assert whole_turn(home, script) == "All eight are there."
+        let entries = load_entries(home, "s-1")?
+        // The whole work is in the session once, with every result, and it goes on from the fifth step.
+        let results = all_results(entries)
+        assert results.len() == 8 && [1u64 for entry in entries if !entry.calls.is_empty()].len() == 8
+        assert got(7).contains("text 5") && got(7).split("tool_call_id").len() == 6 && !got(7).contains("Now I will")
+        assert load_changes(home, "s-1")?.len() == 8
+        let turn = turn_views(entries, LiveView {})[0]
+        assert turn.state == "done" && turn.answer_text == "All eight are there." && turn.took.ends_with("8 steps")
+        assert turn.work.any({ piece => if piece is .Do(did) { did.tool == AGAIN && did.label == "after 5 seconds, because the connection broke" } else { false } })
+        let .Some(end) = entries[entries.len() - 1].end else { assert false; return }
+        assert end.counts.retries == 1 && end.counts.calls == 10
+    }
+}
+
+test "what a failed turn did is there with the next message, and only once" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/plan.txt", "The gate is blue.")?
+        assert whole_turn(home, ["call read_file {\"path\":\"plan.txt\"}", "say It is !break", "gone", "gone", "gone"]).starts_with("passing: The connection to the provider broke.")
+        assert asked_times() == 5
+        let said = whole_turn(home, ["", "", "", "", "", "say Blue."], "which colour?")
+        assert said == "Blue." && got(6).split("The gate is blue.").len() == 2 && got(6).contains("ended here with an error")
+        // Words that were on their way when it broke are told as well.
+        assert got(6).contains("It is")
+    }
+}
+
+test "what does not pass by itself ends the turn at once" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        assert whole_turn(home, ["http 401"]) == ": The provider refused the API key." && asked_times() == 1
+    }
+}
+
+test "nothing goes on by itself while a step has no clear end" {
+    let lost = Step { id: "c1", name: "shop__order", failed: true, over: true, output: "Shop did not answer. The connection broke, $NOBODY_KNOWS" }
+    assert is_unsure([lost.clone()]) && is_unsure([Step { id: "c2", name: "run_command" }]) && is_unsure([Step { id: "h", name: HELP.clone(), over: true, inner: [lost.clone()] }])
+    assert !is_unsure([Step { id: "c2", name: "run_command", over: true, failed: true, output: "Exit code 1" }, Step { id: "t", text: "Hm" }])
+    // A bot that helps only looks at its own steps.
+    let both: Vec<Step> = [Step { id: "a", name: HELP.clone(), inner: [Step { id: "x", name: "read_file", over: true }] }, Step { id: "b", name: HELP.clone(), inner: [lost] }]
+    assert !is_unsure_in(both, "a") && is_unsure_in(both, "b") && is_unsure_in(both, "")
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        assert Board.begin(FIRST_BOT, "s-1", 5)
+        Board.add_step("s-1", "", both[1].inner[0], 6)
+        provide { BoardFront(home, "s-1") } {
+            let effort = Effort {}
+            let end = try { go_on_after(Desk { home: home.clone(), workspace: "/work" }, mut effort, CallFailed { why: "It broke.", kind: "passing" })?; "goes on" } catch { CallFailed { kind, .. } => kind, _ => "" }
+            assert end == "unclear" && effort.tries == 0
+        }
+    }
+}
+
+test "an answer that was cut off is written again, and is never taken for whole" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        assert whole_turn(home, ["say The first half of a long !cut", "say Short."]) == "Short."
+        assert got(2).contains("was cut off") && got(2).contains("The first half")
+        let turn = turn_views(load_entries(home, "s-1")?, LiveView {})[0]
+        assert turn.answer_text == "Short." && !turn.unfinished && turn.text == "go"
+        // Twice is enough. Then the person hears of it.
+        let _ = whole_turn(home, ["", "", "say One !cut", "say Two !cut"])
+        let turns = turn_views(load_entries(home, "s-1")?, LiveView {})
+        assert asked_times() == 4 && turns.len() == 2 && turns[1].unfinished && turns[1].answer_text == "Two"
+        assert whole_turn(home, ["", "", "", "", "say Still here."], "and now?") == "Still here."
+    }
+}
+
+test "a tool call that was cut off is not done, and the session goes on" {
+    for thoughts in [false, true] {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+            let home = test_home()
+            home.prepare()?
+            let config = if thoughts { Config { approvals: "auto", provider: "opencode-go" } } else { Config { approvals: "auto" } }
+            assert whole_turn(home, ["call write_file {\"path\":\"a.txt\",\"content\":\"It was a dark !cut", "call write_file {\"path\":\"a.txt\",\"content\":\"Dark.\"}", "say Written."], "go", config) == "Written."
+            assert got(2).contains("was cut off") && std.sys.Fs.read_text("/work/a.txt")? == "Dark." && load_changes(home, "s-1")?.len() == 1
+            assert whole_turn(home, ["", "", "", "say Yes."], "sure?", config) == "Yes."
+        }
+    }
+}
+
+test "sixty steps with large results are all in the session" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        std.sys.Fs.make_dir_all("/work")?
+        for i in 1..=60 { std.sys.write_text("/work/f$i.txt", "mark $i\n${std.text.join(["line $k of a long file" for k in 0..600], "\n")}")? }
+        let script = ["call read_file {\"path\":\"f$i.txt\"}" for i in 1..=60]
+        script.push("say Read.")
+        assert whole_turn(home, script, "read all", Config { approvals: "auto", limits: "none" }) == "Read."
+        let results = all_results(load_entries(home, "s-1")?)
+        assert results.len() == 60
+        for i in 1..=60 { assert results[i - 1].contains("mark $i\\n") && results[i - 1].contains("line 599 ") }
+    }
+}
+
+test "the steps of a turn are in the session before it ends, so a crash loses none" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/plan.txt", "The gate is blue.")?
+        assert Board.begin(FIRST_BOT, "s-1", 5)
+        let model = genai.Model { provider: .Compatible("http://127.0.0.1:1/v1"), id: "test" }
+        provide { BoardFront(home, "s-1") } { provide { Relay(""), NoOthers } { provide { ByScript(["call read_file {\"path\":\"plan.txt\"}", "http 400"]) } {
+            let _: Option<Answer> = try run_with(home, Config {}, model, Turn { bot: FIRST_BOT, session: "s-1", text: "look", workspace: "/work" })
+        } } }
+        // Nobody closed this turn, as if Bloody were gone.
+        recover(home)
+        let entries = load_entries(home, "s-1")?
+        let turn = turn_views(entries, LiveView {})[0]
+        assert turn.state == "cut" && turn.took.ends_with("1 step")
+        let told = to_messages(entries, false)
+        assert told.len() == 4 && told[2].results[0].json.contains("The gate is blue.") && !told[3].text.contains("gate")
+    }
+}
+
+test "what a step gave is told to the next turn without keys" {
+    let key = "sk-${"proj"}-a1B2c3D4e5F6g7H8i9J0k1L2"
+    let end = TurnEnd { state: "stopped", steps: [Step { id: "c1", name: "read_file", label: "a.txt", over: true, output: "one" }, Step { id: "c2", name: "read_file", label: "b.txt", over: true, output: "key $key" }] }
+    assert end.report([], ["c1"]).contains("Read b.txt. It gave: ‹key sk-") && !end.report([], ["c1"]).contains("a.txt") && end.report().contains("a.txt")
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, TestFront(false) } {
+        let desk = Desk { home: test_home(), workspace: "/work", to: "example.com" }
+        let kept = sift_entries(desk, [Entry { speaker: .User, text: "x" }, Entry { speaker: .Note, end: .Some(end) }], 1)
+        assert !to_messages(kept, false)[1].text.contains(key) && to_messages(kept, false)[1].text.contains(LEFT_OUT)
+    }
+}
