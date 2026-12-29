@@ -26,6 +26,27 @@ priv fn all_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoE
     found
 }
 
+/// What a command does to some files, some of them no text.
+priv fn mess_by_command(mut d: Dice, home: Home, turn: i64, step: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<Differs> = []
+    let known = load_changes(home, "s-1")?.len()
+    let words = "$turn command"
+    for _ in 0..1 + d.roll(3) {
+        let path = "/work/${PLACES_TO_MESS[d.roll(9)]}"
+        if found.any({ one => one.path == path }) || (std.sys.Fs.list(path) ?? []).len() > 0 { continue }
+        let before: Option<Vec<u8>> = try std.sys.Fs.read(path)
+        let after: Option<Vec<u8>> = match d.roll(4) { 0 => .None, 1 => .Some([0, (step % 100).to_u8()]), _ => .Some(std.bytes.of_str("command $step\n")) }
+        if before is .None && after is .None { continue }
+        let made = ""
+        if after is .Some(bytes) { made = make_folders_for(path) catch { std.sys.IoError { .. } => continue }; if (try std.sys.Fs.write(path, bytes)) is .Err(_) { continue } } else { std.sys.Fs.remove(path)? }
+        words.push(" $path")
+        found.push(Differs { path, before, after, made })
+    }
+    if found.is_empty() { return "" }
+    let _ = note_differs(home, "s-1", turn, known, found, "command $step")?
+    words
+}
+
 /// One thing that a bot does to its files. Some of it is refused, which is fine.
 priv fn mess(mut d: Dice, turn: i64, step: u64) -> str needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front } {
     let (one, other) = (PLACES_TO_MESS[d.roll(9)], PLACES_TO_MESS[d.roll(9)])
@@ -53,7 +74,7 @@ test "whatever a session did to its files can be taken back, and done again" (se
             append_entries(home, "s-1", [Entry { speaker: .User, text: "go", at_ms: turn }, Entry { speaker: .Agent, text: "Done.", at_ms: turn }])?
             before.push(all_in("/work")?)
             for step in 0..1 + d.roll(4) {
-                let said = mess(mut d, turn, story.len() * 10 + step)
+                let said = if d.roll(4) == 0 { mess_by_command(mut d, home, turn, story.len() * 10 + step)? } else { mess(mut d, turn, story.len() * 10 + step) }
                 if !said.is_empty() { story.push(said) }
             }
         }
@@ -67,7 +88,16 @@ test "whatever a session did to its files can be taken back, and done again" (se
             let left = return_from(home, "s-1", gone.copy)? ?? ["no way back"]
             std.test.assert_eq("on again from $to, stayed ${std.text.join(left, ", ")}\n$told", all_in("/work")?, end)
         }
-        let stayed = undo_changes(home, "s-1", "")?
+        // The plan says what the undo does, and touches nothing.
+        let plan = undo_plan(home, "s-1", "/work", "")?
+        std.test.assert_eq("plan\n$told", all_in("/work")?, end)
+        let held = std.text.join(["${row.path} ${row.state}" for row in plan.rows if row.state == "stays"], ", ")
+        std.test.assert_eq("nothing stays but $held\n$told", held.clone(), "")
+        let _ = undo_changes(home, "s-1", "", 0, false, true)?
+        std.test.assert_eq("undo and\n$told", all_in("/work")?, before[0])
+        if !story.is_empty() { std.test.assert_eq("way back\n$told", undo_undo(home, "s-1")? ?? ["(no way)"], []) }
+        std.test.assert_eq("the undo is undone\n$told", all_in("/work")?, end)
+        let stayed = undo_changes(home, "s-1", "", 0, false, true)?
         std.test.assert_eq("undo all, stayed ${std.text.join(stayed, ", ")}\n$told", all_in("/work")?, before[0])
         assert list_changes(home, "s-1", "/work")?.is_empty()
     }

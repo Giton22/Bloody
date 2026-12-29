@@ -1,7 +1,7 @@
 // Runs the built gateway against the fake model, in throwaway folders.
 // Usage: node tools/smoke.mjs dist/bloody-gateway.exe
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { randomBytes } from "node:crypto";
 import { crc32 } from "node:zlib";
@@ -226,6 +226,24 @@ try {
   assert.deepEqual((await order("undo", { session: id, path: "" })).left, []);
   assert(!existsSync(join(work, "list.txt")));
   console.log("ok  changes are listed and undone");
+
+  const repo = join(work, "repo"), git = (...args) => assert.equal(spawnSync("git", ["-C", repo, "-c", "user.name=Ada", "-c", "user.email=ada@localhost", ...args]).status, 0, args.join(" "));
+  mkdirSync(repo);
+  git("init", "-q");
+  writeFileSync(join(repo, "kept.txt"), "mine\n");
+  git("add", "-A");
+  git("commit", "-qm", "First");
+  const ran = await send("run: echo made > made.txt; echo other > kept.txt", { folder: repo });
+  await idle(ran);
+  assert.deepEqual((await talk(ran)).changed.map((one) => [one.label, one.state, one.locked]).sort(), [["kept.txt", "changed", false], ["made.txt", "new", false]]);
+  const plan = (await order("undo", { session: ran, path: "" })).undo;
+  assert.deepEqual([plan.commands.length, plan.rows.map((row) => row.state).sort(), existsSync(join(repo, "made.txt"))], [1, ["changes", "goes"], true]);
+  assert.deepEqual((await order("undo", { session: ran, path: "", again: true })).left, []);
+  assert.deepEqual([existsSync(join(repo, "made.txt")), readFileSync(join(repo, "kept.txt"), "utf8")], [false, "mine\n"]);
+  assert.deepEqual((await order("redo", { session: ran })).left, []);
+  assert.deepEqual([existsSync(join(repo, "made.txt")), /other/.test(readFileSync(join(repo, "kept.txt"), "utf16le") + readFileSync(join(repo, "kept.txt"), "utf8"))], [true, true]);
+  await call("/api/do/redo", { session: ran }).then((answer) => assert.equal(answer.status, 409));
+  console.log("ok  what a command changed goes back after a look at it");
 
   const slow = await send(`slow ${"word ".repeat(40)}`);
   await until("some text", async () => last(await talk(slow))?.work.length);
