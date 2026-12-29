@@ -73,18 +73,19 @@ priv fn Change.is_book(change: Change) -> bool { !change.moved.is_empty() && !ch
 priv const FOLLOWED: u64 = 300
 
 /// The files of a turn that are worth a line below its answer: the ones that it made, and an older one that it changed and
-/// the answer names. Each stands with the name that it has now.
-priv fn made_in(home: Home, turn: TurnView, changes: Vec<Change>) -> Vec<str> {
+/// the answer names. Each stands with the name that it has now. With `fresh`, only what was
+/// not there before counts.
+priv fn made_in(home: Home, turn: TurnView, changes: Vec<Change>, most: u64 = EXTRAS, fresh: bool = false) -> Vec<str> {
     let found: Vec<str> = []
     let left = FOLLOWED
     let i = changes.len()
-    while i > 0 && left > 0 && found.len() < EXTRAS {
+    while i > 0 && left > 0 && found.len() < most {
         i -= 1
         if changes[i].turn != turn.at_ms { continue }
         left -= 1
         let one = changes[i]
         if one.gone || (!one.moved.is_empty() && !one.is_book()) { continue }
-        if one.moved.is_empty() && one.existed && !turn.answer_text.contains(name_of(one.path)) { continue }
+        if one.moved.is_empty() && one.existed && (fresh || !turn.answer_text.contains(name_of(one.path))) { continue }
         let path = if !one.moved.is_empty() { one.moved.clone() } else { one.path.clone() }
         for k in i + 1..changes.len() {
             let later = changes[k]
@@ -98,17 +99,36 @@ priv fn made_in(home: Home, turn: TurnView, changes: Vec<Change>) -> Vec<str> {
     [found[found.len() - 1 - n].clone() for n in 0..found.len()]
 }
 
+/// Whether this session wrote the file that has this name now, in any of its turns.
+priv fn own_work(home: Home, path: str, changes: Vec<Change>) -> bool {
+    if inside(made_dir(home), path) { return false }
+    let at = fold_path(path)
+    let i = changes.len()
+    while i > 0 {
+        i -= 1
+        let one = changes[i]
+        if one.moved.is_empty() { if fold_path(one.path) == at { return !one.gone }; continue }
+        if one.is_book() { if fold_path(one.moved) == at { return true } }
+        else if relocated(at, fold_path(one.moved), fold_path(one.path)) is .Some(before) { at = before.clone() }
+    }
+    false
+}
+
 /// What stands below the answer of a turn that is over. Pictures come first.
 priv fn offered_in(home: Home, turn: TurnView, changes: Vec<Change>) -> Vec<Offered> {
     if turn.state == "live" || turn.state == "asks" { return [] }
     let made = made_in(home, turn, changes)
+    // A picture is what the session wrote also if the turn made too many files to name them all.
+    let every = if turn.pictures.is_empty() { [] } else { made_in(home, turn, changes, FOLLOWED) }
     let all: Vec<Offered> = []
     // An answer may name any file as a picture. One that is none is no reason to hand it out.
     for one in turn.pictures {
         let (is_made, path) = (false, one.path.clone())
         // The list of changes has it in the way that this computer writes it.
-        for other in made { if fold_path(other) == fold_path(path) { is_made = true; path = other.clone() } }
-        if one.state == "gone" && is_made && shown_type(one.path).is_empty() { continue }
+        for other in every { if fold_path(other) == fold_path(path) { is_made = true; path = other.clone() } }
+        if shown_type(one.path).is_empty() && made.any({ other => other == path }) { continue }
+        // Something that another turn of this session made, such as a web page, is a file like any other.
+        if one.state == "file" { all.push(Offered { path, made: true }); continue }
         all.push(Offered { path, words: one.name.clone(), made: is_made, trouble: if one.state == "gone" { one.about.clone() } else if shown_type(one.path).is_empty() { "Cannot be shown" } else { "" } })
     }
     for path in made { if all.len() < EXTRAS && !all.any({ other => fold_path(other.path) == fold_path(path) }) { all.push(Offered { path: path.clone(), made: true }) } }
@@ -157,7 +177,7 @@ pub fn extra_for(home: Home, now: ChatNow, ask: ExtraAsk) -> Sight needs { std.s
     let changes = load_changes(own, ask.session) ?? []
     let found: Option<Offered> = .None
     for turn in turn_views(load_entries(own, ask.session) ?? [], LiveView {}) {
-        let seen = TurnView { pictures: seen_pictures(turn), ..turn.clone() }
+        let seen = TurnView { pictures: seen_pictures(own, turn, changes), ..turn.clone() }
         for one in offered_in(own, seen, changes) { if extra_id(ask.session, one.path) == ask.id { found = .Some(one.clone()) } }
         if found is .Some(_) { break }
     }

@@ -54,3 +54,78 @@ test "only a text that is a drawing as a whole counts as one" {
     for good in [svg.clone(), "<svg/>", "<svg a=\"1 > 0\"><style><![CDATA[ a > b {} ]]></style><g><!-- </svg> --><path d='M0'/></g></svg>\n<!--end-->", "\u{FEFF}<?xml version=\"1.0\"?>\n<!-- made > here -->\n<!DOCTYPE svg PUBLIC \"a\" \"b\">\n$svg\n", "<!DOCTYPE svg [<!ENTITY a \"b\">]>$svg"] { assert is_drawing(good) }
     for bad in ["", "Notes about <svg and more", "a,b\n$svg", "$svg\npassword: x", "<svgx/>", "<!-- <svg/>", "<html>$svg</html>", "<svg/>\npassword: x\n<!--end-->", "$svg<b/>", "<svg><g></svg>password: x</g>", "<svg>< g></ g></svg>", "<svg><g></svg>", "<svg a=\"/>", "</svg>"] { assert !is_drawing(bad) }
 }
+
+test "a drawing shows nothing where a picture from elsewhere would be" {
+    let far = "<svg><image\n xlink:href = 'https://a.example/x.png' width=\"9\"/><g><feImage href=\"x.png\"/></g><a href=\"https://b.example\"><text>href=\"y.png\"</text></a></svg>"
+    let own = std.text.from_utf8_lossy(svg_in("a.svg", std.bytes.of_str(far))?.data)
+    assert own == "<svg><image\n xlink:href = '$NOTHING_THERE' width=\"9\"/><g><feImage href=\"$NOTHING_THERE\"/></g><a href=\"https://b.example\"><text>href=\"y.png\"</text></a></svg>"
+    for same in ["<svg><image href=\"data:image/png;base64,AA\"/></svg>", "<svg><!-- <image href='x.png'/> --><image/></svg>", "<svg><filter><feImage href=\"#a\"/><feImage href=\"&#35;a\"/></filter></svg>"] { assert svg_in("a.svg", std.bytes.of_str(same))?.data == std.bytes.of_str(same) }
+}
+
+test "an address that some models write for a file here is its plain path" {
+    for (address, path) in [("sandbox:/work/a.png", "/work/a.png"), ("sandbox:///work/a.png", "/work/a.png"), ("Sandbox:/work/my%20chart.PNG", "/work/my chart.PNG"), ("<SANDBOX:/work/a.png>", "/work/a.png"), ("sandbox:out/a.png", "/here/out/a.png"), ("file:/work/a.png", "/work/a.png"), ("FILE:///work/a.png", "/work/a.png")] { assert local_path(address, "/here") == path }
+    // Another computer stays another computer, whatever stands in front and whichever way the strokes lean.
+    for bad in ["sandbox://server/a.png", "sandbox:////server/share/a.png", "file://server/share/a.png", "file:////server/share/a.png", "file:\\\\server\\share\\a.png", "file:/\\server\\share\\a.png", "/\\server\\share\\a.png", "sandbox:https://example.com/a.png", "sandbox:data:image/png;base64,AA", "sandbox:", "file:///", "sandbox:/work/*.png"] { assert local_path(bad, "/here") == "" }
+    if std.os.target() is .Windows { for address in ["file:///C:/work/a.png", "file:/C:/work/a.png", "sandbox:/C:/work/a.png", "sandbox:C:\\work\\a.png"] { assert local_path(address, "/here") == "C:/work/a.png" }; assert local_path("/./\\server\\share\\a.png", "/here") == "" }
+}
+
+test "what a turn made stands there once, however the answer writes its place" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Board.Memory } {
+        let home = test_home().serve(["/work"])
+        home.prepare()?
+        for folder in ["/work/out", "/work/two", "/else"] { std.sys.Fs.make_dir_all(folder)? }
+        for name in ["small-chart.svg", "out/days.svg", "out/twin.svg", "two/twin.svg", "old.svg"] { std.sys.write_text("/work/$name", "<svg/>")? }
+        for name in ["chart.html", "theirs.html"] { std.sys.write_text("/work/$name", "<p>1</p>")? }
+        let id = "20261228-080000-aaaaaaaa"
+        append_entries(home, id, [
+            Entry { speaker: .User, at_ms: 1000, text: "Draw", folder: "/work" }
+            Entry { speaker: .Agent, at_ms: 2000, text: "Here:\n![Small bar chart](sandbox:/work/small-chart.svg)\n![Small chart page preview](sandbox:/work/chart.html)" }
+            Entry { speaker: .User, at_ms: 5000, text: "More", folder: "/work" }
+            Entry { speaker: .Agent, at_ms: 6000, text: "![Days](/mnt/data/days.svg)\n![Days again](out/days.svg)\n![Twin](/mnt/data/twin.svg)\n![Old](/mnt/data/old.svg)\n![Page](sandbox:/work/chart.html)\n![Not ours](theirs.html)\n![Lost](lost.html)" }
+        ])?
+        save_changes(home, id, [
+            Change { path: "/work/small-chart.svg", existed: false, after: "<svg/>", turn: 1000 }, Change { path: "/work/chart.html", existed: false, after: "<p>1</p>", turn: 1000 }
+            Change { path: "/work/out/days.svg", existed: false, after: "<svg/>", turn: 5000 }, Change { path: "/work/out/twin.svg", existed: false, after: "<svg/>", turn: 5000 }, Change { path: "/work/two/twin.svg", existed: false, after: "<svg/>", turn: 5000 }
+        ])?
+        let rows = [[(file.path.clone(), file.state.clone(), file.about.clone()) for file in turn.pictures] for turn in dress_turns(home, id, turn_views(load_entries(home, id)?, LiveView {}))]
+        assert rows[0] == [("/work/small-chart.svg", "ready", ""), ("/work/chart.html", "file", "Web page")]
+        // Two of the same name could both be meant, and an old one was not made here.
+        assert rows[1] == [("/work/out/days.svg", "ready", ""), ("/mnt/data/twin.svg", "gone", "Not there any more"), ("/mnt/data/old.svg", "gone", "Not there any more"), ("/work/chart.html", "file", "Web page"), ("/work/theirs.html", "gone", "Cannot be shown"), ("/work/lost.html", "gone", "Not there any more")]
+        assert may_show(home, id, "/work/small-chart.svg") && may_show(home, id, "/work/out/days.svg") && !may_show(home, id, "/work/two/twin.svg") && !may_show(home, id, "/work/old.svg") && !may_show(home, id, "/work/chart.html")
+        // The phone hears the same, and gets the page as a file.
+        let now = ChatNow { bot: FIRST_BOT.clone(), session: id.clone(), parts: [id.clone()] }
+        let said = talk_for(home, now, ChatAsk {})
+        assert [(one.name.clone(), one.words.clone(), one.trouble.clone()) for one in said.turns[0].extras] == [("small-chart.svg", "Small bar chart", ""), ("chart.html", "", "")]
+        assert [(one.name.clone(), one.trouble.clone()) for one in said.turns[1].extras] == [("days.svg", ""), ("twin.svg", "Not there any more"), ("old.svg", "Not there any more"), ("chart.html", ""), ("theirs.html", "Cannot be shown"), ("lost.html", "Not there any more"), ("twin.svg", ""), ("twin.svg", "")]
+        for turn in said.turns { for one in turn.extras { assert (try extra_for(home, now, ExtraAsk { session: id.clone(), id: one.id.clone(), size: "whole" })).is_ok() == one.trouble.is_empty() } }
+        // Once it is really gone, one row says so.
+        std.sys.Fs.remove("/work/small-chart.svg")?
+        std.sys.Fs.remove("/work/chart.html")?
+        assert [(one.name.clone(), one.trouble.clone()) for one in talk_for(home, now, ChatAsk { count: 31 }).turns[0].extras] == [("small-chart.svg", "Not there any more"), ("chart.html", "Not there any more")]
+    }
+}
+
+test "a file that a turn made is found among very many, and the new one before an old one of the same name" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Board.Memory } {
+        let home = test_home().serve(["/work"])
+        home.prepare()?
+        for folder in ["/work/out", "/work/archive"] { std.sys.Fs.make_dir_all(folder)? }
+        for name in ["out/chart.svg", "archive/chart.svg"] { std.sys.write_text("/work/$name", "<svg/>")? }
+        std.sys.write_text("/work/new.html", "<p>1</p>")?
+        let id = "20261228-080000-aaaaaaaa"
+        append_entries(home, id, [Entry { speaker: .User, at_ms: 1000, text: "Draw", folder: "/work" }, Entry { speaker: .Agent, at_ms: 2000, text: "![Chart](sandbox:/missing/chart.svg)\n![Page](new.html)" }])?
+        let changes: Vec<Change> = [Change { path: "/work/out/chart.svg", existed: false, after: "<svg/>", turn: 1000 }, Change { path: "/work/archive/chart.svg", before: "<svg />", after: "<svg/>", turn: 1000 }, Change { path: "/work/page.html", existed: false, after: "<p>1</p>", turn: 1000 }, Change { path: "/work/page.html", moved: "/work/new.html", turn: 1000 }]
+        for i in 0..12u64 { changes.push(Change { path: "/work/a$i", existed: false, after: "x", turn: 1000 }) }
+        for i in 0..400u64 { changes.push(Change { path: "/work/b$i", existed: false, after: "x", turn: 5000 }) }
+        save_changes(home, id, changes)?
+        let rows = dress_turns(home, id, turn_views(load_entries(home, id)?, LiveView {}))[0].pictures.clone()
+        assert [(one.path.clone(), one.state.clone()) for one in rows] == [("/work/out/chart.svg", "ready"), ("/work/new.html", "file")]
+        let now = ChatNow { bot: FIRST_BOT.clone(), session: id.clone(), parts: [id.clone()] }
+        let all = talk_for(home, now, ChatAsk {}).turns[0].extras.clone()
+        assert all[0].name == "chart.svg" && all[1].name == "new.html" && all[1].trouble.is_empty() && all.len() == EXTRAS
+        for i in 0..2u64 { assert (try extra_for(home, now, ExtraAsk { session: id.clone(), id: all[i].id.clone(), size: "whole" })) is .Ok(_) }
+        // Another drawing in its place is not what the session made.
+        std.sys.write_text("/work/out/chart.svg", "<svg><g/></svg>")?
+        assert (try extra_for(home, now, ExtraAsk { session: id.clone(), id: all[0].id.clone(), size: "whole" })) is .Err(refused) && refused.why.contains("changed outside")
+    }
+}

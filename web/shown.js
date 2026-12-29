@@ -40,13 +40,20 @@ export const isShown = (file) => Boolean(file.picture && file.path && !file.load
 
 /** One picture among `all`, which the arrows go through once it is open. */
 export function shot(file, all, stamp = "", more = "") {
-  const from = source(file, false, stamp);
-  if (from.gone) return h("div.file.off", { key: file.path, title: file.path }, icon("image", 14), h("span.cut", {}, file.name), h("span.about", {}, file.about || "Cannot be shown"));
+  // A file of another kind, or one that is not there, is a row with its name.
+  const from = file.state === "file" || file.state === "gone" ? { gone: true } : source(file, false, stamp);
+  if (from.gone) return h("div.file.off", { key: file.path, title: file.path }, icon(file.state === "file" ? "file" : "image", 14), h("span.cut", {}, named(file) ? `${file.name} · ${last(file)}` : file.name), h("span.about", {}, file.about || "Cannot be shown"));
   return button({ key: file.path, class: `shot ${more} ${from.url ? "" : "waits"}`, title: file.name, "aria-label": `Look at ${file.name}`, onclick: () => { S.shown = { all, at: all.indexOf(file), stamp }; render(); } }, from.url ? h("img", { src: from.url, width: from.wide, height: from.high, alt: file.name, draggable: "false" }) : icon("image", 18));
 }
 
-/** What an answer shows. */
-export const shots = (files, stamp) => files.length > 0 && h("div.shots", { key: "shots", class: files.length === 1 ? "one" : "" }, files.map((file) => shot(file, files, stamp)), files.length === 1 && files[0].name !== files[0].path.split("/").pop() && h("small", {}, files[0].name));
+const last = (file) => file.path.split("/").pop();
+const named = (file) => file.name !== last(file);
+
+/** What an answer shows: its pictures, and below them the names of the rest. */
+export function shots(files, stamp) {
+  const seen = files.filter((file) => file.state === "ready"), rest = files.filter((file) => file.state !== "ready");
+  return files.length > 0 && h("div.shots", { key: "shots", class: seen.length === 1 ? "one" : "" }, seen.map((file) => shot(file, seen, stamp)), seen.length === 1 && named(seen[0]) && h("small", {}, seen[0].name), rest.map((file) => shot(file, rest, stamp)));
+}
 
 export const step = (by) => { const s = S.shown; if (s && s.all[s.at + by]) { s.at += by; render(); } };
 export const shut = () => { S.shown = undefined; render(); };

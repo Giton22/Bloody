@@ -28,6 +28,7 @@
 //   book: FILE              writes an Excel file with two sheets, and answers with a table
 //   bill: FILE              makes an invoice from a table of hours, at the price that its skill bill-hours says
 //   show: FILE & FILE       shows pictures in its answer
+//   draw: FILE & FILE       makes them, a chart for .svg and a page for .html, and shows them with addresses such as "sandbox:/work/FILE"
 //   Look ...                says which pictures came along, and how large they are
 //   where: FILE & FILE      asks for the time and the place of photos
 //   code: PROJECT TITLE => TASK  starts a coding job, whose task is one of these lines, too
@@ -365,6 +366,7 @@ const plan = (messages) => {
     if ((found = /^code: (\S+) (.+?) => (.+)/s.exec(text))) return { calls: [call("start_coding", { project: found[1], title: found[2], task: found[3], asked: found[3] })] };
     if ((found = /^use: (\S+) ?(.*)/s.exec(text))) return { calls: [call(offered.find((one) => one === found[1]) ?? offered.find((one) => one.endsWith(`_${found[1]}`)) ?? found[1], JSON.parse(found[2] || "{}"))] };
     if ((found = /^look for a tool: (.+)/s.exec(text))) return { calls: [call("tool_search", { query: found[1] })] };
+    if ((found = /^draw: (.+)/.exec(text))) return { calls: found[1].split(" & ").map((path) => { const chart = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 160">${[40, 90, 60, 120, 75].map((high, i) => `<rect x="${20 + i * 60}" y="${150 - high}" width="40" height="${high}" fill="#4a7ebb"/>`).join("")}</svg>\n`; return call("write_file", { path, content: path.endsWith(".svg") ? chart : `<!doctype html>\n<title>Small chart</title>\n${chart}`, why: "You asked for a chart." }); }) };
     if ((found = /^book: (\S+)/.exec(text))) return { calls: [call("write_spreadsheet", { path: found[1], sheets: [{ name: "Receipts", rows: [["Day", "Shop", "Amount", "Phone"], ["2026-12-03", "Penny", 41.9, "0036 30 123 45 67"], ["2026-12-04", "Lidl, the one near the station", 1284, ""], ["2026-12-05", "=1+1", 3, ""]] }, { name: "Sum", rows: [["What", "Amount"], ["All of December", 1328.9]] }], why: "You asked for a workbook that you can go on working in." })] };
     if ((found = /^dates: (\S+)/.exec(text))) return { calls: [call("write_calendar", { path: found[1], events: [{ title: "Handover of the flat", day: "2027-01-14", at: "10:00", place: "Lindengasse 4" }, { title: "Swimming", day: "2027-01-12", at: "17:30", minutes: 90, every: "week", until: "2027-03-30" }, { title: "School holidays", day: "2027-02-01", days: 7 }], why: "Three dates from the letter." })] };
     if (/^what waits on github/i.test(text)) return { calls: [call("github_mine", {})] };
@@ -373,6 +375,7 @@ const plan = (messages) => {
     if ((found = /^offer (\S+)/.exec(text))) return { calls: [call("offer_skill", { name: found[1], description: "When a release is due.", body: "1. Read `CHANGELOG.md` and the commits since the last tag.\n2. Group them: **New**, **Better**, **Fixed**.\n3. Write one line for each, in plain words.\n4. Leave out what nobody can see.\n5. Show the text before you publish anything.\n6. Wait for a yes.\n7. Publish it." })] };
     if ((found = /^remember (.+)/s.exec(text))) return { calls: [call("remember", { book: "user", text: found[1] })] };
   }
+  if (/^draw: /.test(text) && results.length) return { say: `Here they are.\n\n${text.slice(6).split(" & ").map((path) => `![${path.endsWith(".svg") ? "Small bar chart" : "Small chart page preview"}](sandbox:/work/${path})`).join("\n")}` };
   if (/^book: /.test(text) && results.length) return { say: "The workbook is ready. December in short:\n\n| Shop | Visits | Amount | Remark |\n| --- | --- | --- | --- |\n| Penny | 4 | 1,241.90 | Mostly food |\n| Lidl | 2 | 84.10 | |\n| Größe & Co | 1 | -12.50 | =refund, 007 |\n" };
   if (/^want: /.test(text) && results.length) {
     const { answer, waits, next, error } = JSON.parse(results[0]);

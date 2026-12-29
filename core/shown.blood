@@ -26,11 +26,16 @@ pub fn drawing_in(path: str) -> Sight needs { std.sys.Fs } fails { Unread } {
 }
 priv fn svg_in(name: str, data: Vec<u8>) -> Sight fails { Unread } {
     if data.len() > DRAWING_LIMIT { fail Unread { why: "$name is too large to show" } }
-    if !is_drawing(std.text.from_utf8_lossy(data)) { fail Unread { why: "$name cannot be shown" } }
-    Sight { media_type: SVG.clone(), data: data.clone() }
+    let text = std.text.from_utf8_lossy(data)
+    let .Some(tags) = tags_in(text) else { fail Unread { why: "$name cannot be shown" } }
+    let own = if text.len() == data.len() { without_far(text, tags) } else { "" }
+    Sight { media_type: SVG.clone(), data: if own.is_empty() { data.clone() } else { std.bytes.of_str(own) } }
 }
 /// Whether all of a text is a drawing, and not one that only talks about some or has other things behind it.
-priv fn is_drawing(text: str) -> bool {
+priv fn is_drawing(text: str) -> bool { tags_in(text) is .Some(_) }
+/// Where the elements of a drawing begin and end, or `.None` if it is not one as a whole.
+priv fn tags_in(text: str) -> Option<Vec<(u64, u64)>> {
+    let tags: Vec<(u64, u64)> = []
     let at: u64 = if text.starts_with("\u{FEFF}") { 3 } else { 0 }
     // The elements that are open, by their names.
     let open: Vec<str> = []
@@ -38,34 +43,65 @@ priv fn is_drawing(text: str) -> bool {
     loop {
         // Outside of the drawing there is only room for what stands between these signs.
         while open.is_empty() && at < text.len() && text.byte(at) <= 32 { at += 1 }
-        if at == text.len() { return done && open.is_empty() }
-        if !open.is_empty() { at = text.find_from("<", at) catch { NotFound { .. } => return false } }
+        if at == text.len() { return if done && open.is_empty() { .Some(tags) } else { .None } }
+        if !open.is_empty() { at = text.find_from("<", at) catch { NotFound { .. } => return .None } }
         let left = text[at..text.len()]
         let end = if left.starts_with("<?") { "?>" } else if left.starts_with("<!--") { "-->" } else if left.starts_with("<![CDATA[") && !open.is_empty() { "]]>" } else if left.starts_with("<!") && !done && open.is_empty() { ">" } else { "" }
         if !end.is_empty() {
-            let stop = text.find_from(end, at) catch { NotFound { .. } => return false }
+            let stop = text.find_from(end, at) catch { NotFound { .. } => return .None }
             // A type can have a list in it, with more of these signs.
-            if end == ">" && text[at..stop].contains("[") { stop = (text.find_from("]>", at) catch { NotFound { .. } => return false }) + 1 }
+            if end == ">" && text[at..stop].contains("[") { stop = (text.find_from("]>", at) catch { NotFound { .. } => return .None }) + 1 }
             at = stop + end.len()
             continue
         }
-        if open.is_empty() && (done || !left.starts_with("<svg") || left.len() < 6 || (left.byte(4) > 32 && left.byte(4) != '>' && left.byte(4) != '/')) { return false }
+        if open.is_empty() && (done || !left.starts_with("<svg") || left.len() < 6 || (left.byte(4) > 32 && left.byte(4) != '>' && left.byte(4) != '/')) { return .None }
         let closes = left.starts_with("</")
         let quote: u8 = 0
         let i: u64 = 1
         while i < left.len() && (quote != 0 || left.byte(i) != '>') { let b = left.byte(i); if quote == 0 && (b == '"' || b == '\'') { quote = b } else if b == quote { quote = 0 }; i += 1 }
-        if i == left.len() { return false }
+        if i == left.len() { return .None }
         let from: u64 = if closes { 2 } else { 1 }
         let to = from
         while to < i && left.byte(to) > 32 && left.byte(to) != '/' { to += 1 }
-        if to == from { return false }
+        if to == from { return .None }
         if closes {
-            if open[open.len() - 1] != left[from..to] { return false }
+            if open[open.len() - 1] != left[from..to] { return .None }
             open = open.slice(0, open.len() - 1)
         } else if left.byte(i - 1) != '/' { open.push(left[from..to].clone()) }
+        if !closes { tags.push((at, at + i)) }
         if open.is_empty() { done = true }
         at += i + 1
     }
+}
+
+/// A picture that one can see through, as small as can be.
+priv const NOTHING_THERE: str = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+/// Nobody loads what a drawing wants from somewhere else. Without this there would be the sign of a broken picture instead.
+priv fn without_far(text: str, tags: Vec<(u64, u64)>) -> str {
+    let out = ""
+    let from: u64 = 0
+    for (start, end) in tags {
+        let name = text[start + 1..end]
+        for i in 0..name.len() { if name.byte(i) <= 32 || name.byte(i) == '/' { name = name[0..i]; break } }
+        if name != "image" && name != "feImage" && !name.ends_with(":image") && !name.ends_with(":feImage") { continue }
+        let at = start
+        while at < end {
+            let quote = text.byte(at)
+            if quote != '"' && quote != '\'' { at += 1; continue }
+            let stop = at + 1
+            while stop < end && text.byte(stop) != quote { stop += 1 }
+            let before = text[start..at].trim()
+            let value = std.text.ascii_lower_str(text[at + 1..stop].trim())
+            if before.ends_with("=") && before[0..before.len() - 1].trim().ends_with("href") && !value.starts_with("data:") && !value.starts_with("#") && !value.starts_with("&") && !value.starts_with("data&") {
+                out.push(text[from..at + 1])
+                out.push(NOTHING_THERE)
+                from = stop
+            }
+            at = stop + 1
+        }
+    }
+    if from > 0 { out.push(text[from..text.len()]) }
+    out
 }
 
 /// A picture for the screen, upright and no larger than needed. It is made once and kept.
@@ -132,9 +168,13 @@ pub fn may_show(home: Home, session: str, path: str) -> bool needs { std.sys.Fs 
     if !home.closed_to(home.bot_id(), "", [Attached { path: path.clone(), name: "" }]).is_empty() { return false }
     if inside(home.files_dir(), path) { return true }
     let want = fold_path(path)
-    for turn in turn_views(load_entries(home, session) ?? [], LiveView {}) {
-        if turn.files.any({ file => fold_path(file.path) == want }) || turn.pictures.any({ file => fold_path(file.path) == want }) { return true }
-    }
+    let turns = turn_views(load_entries(home, session) ?? [], LiveView {})
+    for turn in turns { if turn.files.any({ file => fold_path(file.path) == want }) || turn.pictures.any({ file => fold_path(file.path) == want }) { return true } }
+    // An answer may have named the place of one in a wrong way.
+    let odd = [turn.clone() for turn in turns if asks_changes(turn)]
+    if odd.is_empty() { return false }
+    let changes = load_changes(home, session) ?? []
+    for turn in odd { if seen_pictures(home, turn, changes).any({ file => file.state == "ready" && fold_path(file.path) == want }) { return true } }
     false
 }
 
@@ -190,24 +230,66 @@ priv fn add_picture(mut found: Vec<Attached>, path: str, name: str, state: str) 
 priv fn local_path(target: str, folder: str, any: bool = false) -> str {
     let path = target.trim()
     if path.starts_with("<") && path.ends_with(">") { path = path[1..path.len() - 1].clone() }
-    let cut: u64 = if std.os.target() is .Windows { 8 } else { 7 }
-    if std.text.ascii_lower_str(path).starts_with("file:///") { path = path[cut..path.len()].clone() }
+    path = without_scheme(path)
     if path.contains("://") || path.starts_with("data:") || path.contains("*") || path.contains("\n") || path.len() > 1000 || path.trim().is_empty() || path.starts_with("#") || (!any && shown_type(path).is_empty()) { return "" }
     path = path.replace("%20", " ")
     // Windows asks other computers for paths like this one.
-    if path.starts_with("\\\\") || path.starts_with("//") { return "" }
-    std.path.normalize(if is_full(path) { path } else { std.path.join(folder, path) }).replace("\\", "/")
+    if path.replace("\\", "/").starts_with("//") { return "" }
+    let full = is_full(path)
+    let there = std.path.normalize(if full { path } else { std.path.join(folder, path) }).replace("\\", "/")
+    if full && there.starts_with("//") { "" } else { there }
 }
 
-/// The pictures of an answer. One that it wanted to show and that is not there says so with its name, and one that it only names
-/// counts if it was made in this turn.
-priv fn seen_pictures(turn: TurnView) -> Vec<Attached> needs { std.sys.Fs } {
+/// The plain path of an address such as "sandbox:/work/chart.png", which some models know from elsewhere, or "file:///work/chart.png".
+/// One with the name of a computer keeps its "//" in front, and is refused for that.
+priv fn without_scheme(address: str) -> str {
+    let low = std.text.ascii_lower_str(address)
+    let cut: u64 = if low.starts_with("sandbox:") { 8 } else if low.starts_with("file:") { 5 } else { return address.clone() }
+    let path = address[cut..address.len()].clone()
+    if path.starts_with("///") { path = path[2..path.len()].clone() }
+    if std.os.target() is .Windows && path.len() > 2 && path.starts_with("/") && path.byte(2) == ':' { path = path[1..path.len()].clone() }
+    path
+}
+
+/// Whether the pictures of an answer can only be settled with the changes of its session. See `seen_pictures`.
+priv fn asks_changes(turn: TurnView) -> bool needs { std.sys.Fs } {
+    for one in turn.pictures { if one.state == "other" || (one.state == "shown" && written_at(one.path) is .None) { return true } }
+    false
+}
+
+/// When a file was written, or `.None` if there is none.
+priv fn written_at(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch { _ => return .None }
+    if stat.kind == .File { .Some(stat.modified.ns / 1000000) } else { .None }
+}
+
+/// The pictures of an answer. One that it only names counts if it was made in this turn. One that it wanted to show and that is
+/// not there means the file of that name which this turn made, if there is exactly one, and says otherwise that it is not there.
+/// A file of another kind that the session made, such as a web page, has the state "file" and is a row with its name.
+priv fn seen_pictures(home: Home, turn: TurnView, changes: Vec<Change>) -> Vec<Attached> needs { std.sys.Fs } {
     let there: Vec<Attached> = []
     for one in turn.pictures {
         if there.len() == SHOWN_AT_ONCE { break }
-        let stat = std.sys.Fs.stat(one.path) catch { _ => { if one.state != "named" { there.push(Attached { state: "gone", about: "Not there any more", ..one.clone() }) }; continue } }
-        if stat.kind != .File || (one.state == "named" && stat.modified.ns / 1000000 < turn.at_ms) { continue }
-        there.push(if one.state == "other" { Attached { state: "gone", about: "Cannot be shown", ..one.clone() } } else { Attached { state: "ready", ..one.clone() } })
+        let (path, at) = (one.path.clone(), written_at(one.path))
+        if at is .None && one.state != "named" {
+            // A new file comes before one that was there and only changed.
+            for fresh in [true, false] {
+                let same = [other.clone() for other in made_in(home, turn, changes, FOLLOWED, fresh) if name_of(fold_path(other)) == name_of(fold_path(one.path))]
+                if same.len() == 1 { path = same[0].clone(); at = written_at(path) }
+                if !same.is_empty() { break }
+            }
+        }
+        if there.any({ other => fold_path(other.path) == fold_path(path) }) { continue }
+        let (state, about) = ("ready", "")
+        if at is .Some(ms) {
+            if one.state == "named" && ms < turn.at_ms { continue }
+            if one.state == "other" { if own_work(home, path, changes) { state = "file"; about = kind_words(name_of(path)) } else { state = "gone"; about = "Cannot be shown" } }
+        } else {
+            if one.state == "named" { continue }
+            state = "gone"
+            about = "Not there any more"
+        }
+        there.push(Attached { path, state, about, ..one.clone() })
     }
     there
 }
