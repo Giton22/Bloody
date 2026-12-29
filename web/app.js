@@ -308,7 +308,7 @@ function arrive() {
     if (moved) {
       // What was typed while the first message was on its way belongs to the session that it began.
       const typed = !was.id && next.id && S.sent?.id === next.id ? { text: S.text, files: S.files } : {};
-      if (typed.text !== undefined) saveDraft(draftKey(was), nothing);
+      if (typed.text !== undefined) { saveDraft(draftKey(was), nothing); for (const one of coming) if (one.key === draftKey(was)) one.key = draftKey(next); }
       const draft = draftOf(draftKey(next)) ?? nothing;
       Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: draft.instead ?? "", changes: undefined, farJob: "", showChanges: false, showPage: false, sight: undefined, file: "", files: begun && writes(was) && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: opens(draft.folder) || pickFolder(next), remarks: draft.remarks ?? [], remark: undefined, terms: typed.text !== undefined ? S.terms : !next.id && draft.brief ? { brief: true } : {}, redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
       soon = undefined;
@@ -336,6 +336,7 @@ export async function setTerms(change) {
   const next = { no_notes: false, brief: false, ...terms(), ...change }, { bot, id } = S.route;
   const key = draftKey(), quiet = next.brief;
   S.terms = next;
+  for (const one of coming) if (one.key === key) one.quiet = Boolean(quiet);
   if (id) { if (!(await act("terms", { bot, session: id, terms: next }))) return; await loadHome(); }
   // What was written down before moves along at once, so that nothing of it stays where it may not be.
   if (draftKey() === key) keepDraft(); else { const draft = draftOf(key); if (draft) saveDraft(key, { ...draft, passes: Boolean(quiet) }); }
@@ -1095,39 +1096,46 @@ async function redo(bot, session) {
   if (done.left.length) complain(`${done.left.length === 1 ? "One file was" : `${done.left.length} files were`} changed since and stay as they are.`); else tell("The changes are there again");
 }
 
+/** Files on their way, and the message that each one was chosen for: the draft with this key, or an older message that is being
+ * changed. `quiet` says that nothing of it may be written down for good. No draft has them in it before they are there. */
+const coming = new Set();
+
 export async function attach(list) {
-  const { bot, id } = S.route, key = draftKey(), quiet = Boolean(id ? keepsNothing(id) : S.terms.brief);
-  // All of them stand in the field at once. Each one stays with the draft that it was chosen for, also if the person goes elsewhere.
-  const chosen = [];
+  const { bot, id } = S.route, chosen = [];
   for (const file of list) {
     if (file.size > 26214400) { complain(`${file.name} is larger than 25 MB.`); continue; }
     const name = file.name && file.name !== "image.png" ? file.name : `Picture ${new Date().toISOString().slice(0, 19).replace("T", " ").replaceAll(":", "")}.png`;
-    chosen.push({ file, name, chip: { name, picture: file.type.startsWith("image/") ? file.type : "", loading: true } });
+    chosen.push({ file, name, key: draftKey(), older: Boolean(S.redo), quiet: Boolean(id ? keepsNothing(id) : S.terms.brief), chip: { name, picture: file.type.startsWith("image/") ? file.type : "", loading: true } });
   }
+  for (const one of chosen) coming.add(one);
   S.files = [...S.files, ...chosen.map((one) => one.chip)];
   render();
-  for (const { file, name, chip } of chosen) {
+  for (const one of chosen) {
+    const { chip } = one;
     try {
-      const kept = await call(`/api/bots/${bot}/files/${encodeURIComponent(name)}`, file, true);
-      // The chip itself becomes the file, wherever it stands: in the field, or below a message that is being changed.
-      Object.assign(chip, kept);
+      // The chip itself becomes the file, wherever it stands by now.
+      Object.assign(chip, await call(`/api/bots/${bot}/files/${encodeURIComponent(one.name)}`, one.file, true));
       delete chip.loading;
-      if (writes() && draftKey() === key) {
-        if (!S.files.includes(chip) && !S.redo?.files.includes(chip)) {
-          // They were elsewhere in the meantime, and nothing was written down of a file on its way.
-          if (S.redo) S.redo.files = [...S.redo.files, chip]; else S.files = [...S.files, chip];
-          if (quiet && !id) S.terms = { ...S.terms, brief: true };
-        }
-      } else { const draft = draftOf(key) ?? nothing; saveDraft(key, { ...draft, files: [...draft.files, kept], passes: Boolean(quiet || draft.brief) }); }
+      arrived(one);
     } catch (problem) {
-      for (const at of [S, S.redo, ...[...redos.values()].flatMap((one) => [one, one.redo])]) if (at?.files) at.files = at.files.filter((one) => one !== chip);
+      for (const at of [S, S.redo, ...[...redos.values()].flatMap((kept) => [kept, kept.redo])]) if (at?.files) at.files = at.files.filter((file) => file !== chip);
       complain(problem.message);
     }
+    coming.delete(one);
     render();
   }
-  if (!writes() || draftKey() !== key) return;
+  if (!writes() || !chosen.some((one) => one.key === draftKey())) return;
   if (S.files.filter((file) => file.picture).length > 8) complain("A bot sees 8 pictures at once, so it will not see the last ones.");
   if (!phone()) requestAnimationFrame(() => document.getElementById("write")?.focus());
+}
+/** Puts a file that is there now into its message, if it does not stand there already. */
+function arrived({ chip, key, older, quiet }) {
+  // The words of a change that somebody left out or sent are gone, and its files with them.
+  if (older) return;
+  if (!writes() || draftKey() !== key) { const draft = draftOf(key) ?? nothing; saveDraft(key, { ...draft, files: [...draft.files, chip], passes: Boolean(quiet || draft.brief) }); return; }
+  if (S.files.includes(chip) || S.redo?.files.includes(chip)) return;
+  if (S.redo) S.redo.files = [...S.redo.files, chip]; else S.files = [...S.files, chip];
+  if (quiet && !S.route.id) S.terms = { ...S.terms, brief: true };
 }
 
 /** Puts a smaller copy of a picture in its place. */
