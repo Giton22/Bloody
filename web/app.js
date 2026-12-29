@@ -232,12 +232,18 @@ export const goWaiting = () => { if (S.toast?.bot !== undefined) S.toast = undef
 export const fresh = () => go(`/${S.route.bot || "bloody"}`);
 
 const draftKey = (r = S.route) => `${r.bot}/${r.id}`;
+/** Drafts for sessions that keep nothing. They are gone with the tab. */
+const briefDrafts = () => { try { return JSON.parse(sessionStorage.getItem("bloody.drafts")) ?? {}; } catch { return {}; } };
 /** What was written and not sent, with its files and the folder that was chosen for it. */
-export function draftOf(key) { const kept = read("drafts", {})[key]; return typeof kept === "string" ? { text: kept, files: [], folder: "" } : kept; }
+export function draftOf(key) { const kept = briefDrafts()[key] ?? read("drafts", {})[key]; return typeof kept === "string" ? { text: kept, files: [], folder: "" } : kept; }
 function saveDraft(key, { text, files, folder, remarks = draftOf(key)?.remarks ?? [], instead = draftOf(key)?.instead ?? "" }) {
-  const drafts = read("drafts", {}), ready = plain(files.filter((file) => !file.loading));
-  if (text.trim() || ready.length || remarks.length || instead.trim()) drafts[key] = { text, files: ready, folder, remarks, instead }; else delete drafts[key];
+  const id = key.slice(key.indexOf("/") + 1), brief = Boolean(id ? info(id)?.terms?.brief ?? briefDrafts()[key] : key === draftKey() ? S.terms.brief : briefDrafts()[key]);
+  const drafts = read("drafts", {}), passing = briefDrafts(), ready = plain(files.filter((file) => !file.loading));
+  delete drafts[key];
+  delete passing[key];
+  if (text.trim() || ready.length || remarks.length || instead.trim()) (brief ? passing : drafts)[key] = { text, files: ready, folder, remarks, instead, brief };
   write("drafts", drafts);
+  try { sessionStorage.setItem("bloody.drafts", JSON.stringify(passing)); } catch { /* a private window may refuse */ }
 }
 /** While a message is being changed, what stood in the field before is the draft. */
 const keepDraft = (key = draftKey()) => saveDraft(key, { ...(S.redo ?? S), remarks: S.remark ? put(S.remarks, S.remark) : S.remarks, instead: S.instead });
@@ -264,7 +270,9 @@ function arrive() {
   finish(was);
   if (moved && was.id && S.redo) redos.set(was.id, { redo: S.redo, text: S.text, files: S.files, folder: S.folder });
   S.route = next;
-  S.menu = S.palette = S.edit = undefined;
+  S.menu = S.palette = undefined;
+  S.edit = reopened;
+  reopened = undefined;
   S.drawer = false;
   S.sure = "";
   // The list says the same as a message about a bot.
@@ -277,7 +285,7 @@ function arrive() {
       const typed = !was.id && next.id && S.sent?.id === next.id ? { text: S.text, files: S.files } : {};
       if (typed.text !== undefined) saveDraft(draftKey(was), nothing);
       const draft = draftOf(draftKey(next)) ?? nothing;
-      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: draft.instead ?? "", changes: undefined, showChanges: false, showPage: false, sight: undefined, file: "", files: begun && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: opens(draft.folder) || pickFolder(next), remarks: draft.remarks ?? [], remark: undefined, terms: typed.text !== undefined ? S.terms : {}, redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
+      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: draft.instead ?? "", changes: undefined, showChanges: false, showPage: false, sight: undefined, file: "", files: begun && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: opens(draft.folder) || pickFolder(next), remarks: draft.remarks ?? [], remark: undefined, terms: typed.text !== undefined ? S.terms : !next.id && draft.brief ? { brief: true } : {}, redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
       soon = undefined;
       redos.delete(next.id);
       S.unfolded.clear();
@@ -322,16 +330,20 @@ async function leaveLast(next) {
 /** Messages that were being changed when their session was left. */
 const redos = new Map();
 
-/** What was being written on a page is too much work to lose with one click elsewhere. */
-function finish({ bot }) {
+/** The form that the next page opens again. */
+let reopened;
+const reopen = (edit, path) => { reopened = edit; go(path); };
+/** What was being written on a page is too much work to lose with one click elsewhere. A rule and a job allow or start
+ * something, and that takes their own button: they are not saved, but can come back. */
+function finish({ bot, part }) {
   const edit = S.edit;
   if (!edit) return;
   S.edit = undefined;
   const text = edit.text?.trim();
   if (edit.kind === "soul" && edit.text !== edit.was) act("save-soul", { bot, text: edit.text }).then((done) => done && tell("Instructions saved"));
   if (edit.kind === "note" && text && text !== edit.old) act("save-note", { bot: edit.bot ?? bot, choice: edit.book, old: edit.old, text }).then((done) => done && tell("Note saved"));
-  if (edit.kind === "rule" && text && !hasRule(text, edit.of)) act("save-rules", { rules: [...S.settings.rules, { text, kind: edit.of ?? "", action: "allow", folder: "" }] }).then((done) => done && tell("Rule saved"));
-  if (edit.kind === "job" && edit.job.text.trim() && JSON.stringify(jobOf(edit)) !== edit.was) act("save-job", { bot, job: jobOf(edit) }).then((done) => done && tell("Job saved"));
+  if (edit.kind === "rule" && text && !hasRule(text, edit.of)) tell(`The rule “${text}” was not added`, () => reopen(edit, "/settings/permissions"), "Bring it back");
+  if (edit.kind === "job" && edit.job.text.trim() && JSON.stringify(jobOf(edit)) !== edit.was) tell("The job was not saved", () => reopen(edit, `/${bot}/page${part ? `/${part}` : ""}`), "Bring it back");
   if (edit.kind === "name" && text && text !== mate(bot).bot.name) saveBot(bot, { name: text });
   if (edit.kind === "job-line" && text !== mate(bot).bot.job) saveBot(bot, { job: text });
 }
@@ -760,7 +772,8 @@ export async function decide(id, choice) {
 }
 export async function unqueue(id, edit) {
   if (edit && S.redo) await cancelRedo();
-  const message = await act("unqueue", { session: S.route.id, number: id });
+  const session = S.route.id, message = await act("unqueue", { session, number: id });
+  if (message && edit && S.route.id !== session) { await act("put-back", waited(session, id, message)); loadHome().catch(() => {}); return; }
   if (message && edit) change(message.text, message.files, { waited: id, message });
   loadTalk();
   loadHome().catch(() => {});
@@ -791,9 +804,11 @@ export const suggest = (text) => bringBack({ text });
 const waited = (session, number, { text, files, folder, held, now }) => ({ session, number, text, files: plain(files), folder, held, now });
 /** Sends a message that waits for the person, or lets it go after the turn that runs. */
 export async function sendWaiting(id) {
-  const session = S.route.id;
+  const { bot, id: session } = S.route;
   if (busy()) { await act("let-go", { session, number: id }); loadTalk(); loadHome().catch(() => {}); return; }
   const message = await act("unqueue", { session, number: id });
+  // Another session may be open by now, and the message is not for that one.
+  if (message && (S.route.id !== session || S.route.bot !== bot)) { await act("put-back", waited(session, id, message)); loadHome().catch(() => {}); return; }
   if (message && !(await send(message.text, message.files, false, message.folder || S.folder))) { await act("put-back", waited(session, id, message)); loadTalk(); }
 }
 export const focusWrite = () => { render(); requestAnimationFrame(() => { const node = document.getElementById("write"); node?.focus(); node?.setSelectionRange(node.value.length, node.value.length); }); };

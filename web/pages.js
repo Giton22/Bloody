@@ -88,7 +88,7 @@ function jobForm(cheap) {
   const e = S.edit, { payer } = S.bot, pays = payer.id && payer.alone, cap = pays ? capOf(e) : 0, allows = pays && cap > 0 && !mayUse(e.job), hourly = e.job.days === "hourly", other = e.job.id && e.job.text.trim() !== JSON.parse(e.was).text.trim(), put = () => {
     if (!e.job.text.trim()) { e.problem = "Say what it should do."; render(); return; }
     const job = jobOf(e), plan = S.bot.payer.id;
-    // This button says so, and leaving the page does not.
+    // Only this button says so.
     saveJob(allows ? { ...job, plans: [...(job.plans ?? []), plan], a_day: cap } : job);
   };
   return h("div.job-form", { key: "edit" }, area({ class: "field", value: e.job.text, placeholder: `What should it do? For example: ${S.home.server ? "Read what is new in this folder and tell me what needs an answer" : "Run the tests and tell me only if one fails"}`, "aria-label": "What should it do", ref: focused, oninput: (event) => { e.job.text = event.target.value; render(); } }),
