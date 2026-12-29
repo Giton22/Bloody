@@ -63,7 +63,7 @@ export function pullDialog(d) {
 /** How a job stands, with what the person can do now. */
 export function codeCard(one) {
   const p = page(), busy = p.busy.endsWith(` ${one.id}`), inside = one.child === S.route.id, name = `“${one.title}”`;
-  const bring = async () => { if (await tendCode("in", { id: one.id })) { if (one.place) tell(`${name} goes into your checkout now`); else tell(`${name} is in your checkout`, takeOut); }; };
+  const bring = async () => { if (await tendCode("in", { id: one.id, text: one.tip })) { if (one.place) tell(`${name} goes into your checkout now`); else tell(`${name} is in your checkout`, takeOut); }; };
   const takeOut = async () => { if (await tendCode("out", { id: one.id })) tell(one.place ? `${name} comes out of your checkout now` : "Your checkout is as it was before"); };
   // What was said about its lines goes along.
   const lines = () => (S.farJob === one.id || inside ? S.remarks : []);

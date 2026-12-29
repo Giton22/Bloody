@@ -227,6 +227,7 @@ priv struct BoardState {
     pcs: Vec<PcNow> = [],
     link: LinkNow = LinkNow {},
     chat: FarChat = FarChat {},
+    took: Vec<str> = [],
     sight: CodeSight = CodeSight {},
 }
 
@@ -339,6 +340,8 @@ pub shareable service Board {
     fn rest_talk(id: str, memo: TalkMemo, now_ms: i64)
     fn end_talk(id: str)
     fn hold_login(login: str, who: str, take: bool) -> bool
+    /// Another one each time, for as long as Bloody runs.
+    fn take_number() -> u64
     /// These are for the worker that looks after a program.
     fn take_talk() -> Option<TalkStart>
     fn talk_out(id: str) -> Vec<str>
@@ -411,6 +414,8 @@ pub shareable service Board {
     fn chat_news(mark: str)
     fn chat_shown(until_ms: i64, count: u64)
     fn chat_order(ask: ChatAsk)
+    /// Whether a message with this key came in already. With `add` it is remembered.
+    fn chat_took(key: str, add: bool) -> bool
     /// Takes in what the server said to `order`, or to a look.
     fn chat_heard(seen: str, order: Option<ChatAsk>, says: ChatSays)
     /// An order that did not work, once.
@@ -854,6 +859,7 @@ pub layer Board.Memory: Board {
     fn talk_over(id: str) -> str { state.with { s => if s.talks.get_view(id) is .Some(talk) { if talk.state == "over" && talk.heard.is_empty() { talk.why.clone() } else { "" } } else { STOPPED.clone() } } }
     fn rest_talk(id: str, memo: TalkMemo, now_ms: i64) { state.with { mut s => talk_change(mut s.talks, id) { mut talk => { talk.memo = memo.clone(); talk.busy = false; talk.used_ms = now_ms; if talk.state == "over" { talk.quits = true } } } } }
     fn end_talk(id: str) { state.with { mut s => { talk_change(mut s.talks, id) { mut talk => { talk.busy = false; talk.quits = true } }; if s.talks.get_view(id) is .Some(talk) { if talk.state == "over" { let _ = s.talks.remove(id) } } } } }
+    fn take_number() -> u64 { state.with { mut s => { s.next_id += 1; s.next_id } } }
     fn hold_login(login: str, who: str, take: bool) -> bool {
         state.with { mut s =>
             let holder = s.logins.lookup(login) ?? ""
@@ -978,6 +984,14 @@ pub layer Board.Memory: Board {
     fn chat_gone() { state.with { mut s => { s.chat = FarChat {}; s.touches += 1 } } }
     fn chat_news(mark: str) { state.with { mut s => s.chat.news = mark.clone() } }
     fn chat_shown(until_ms: i64, count: u64) { state.with { mut s => { s.chat.shown_ms = until_ms; s.chat.count = count } } }
+    fn chat_took(key: str, add: bool) -> bool {
+        state.with { mut s =>
+            if key.is_empty() { return false }
+            let there = s.took.contains(key)
+            if add && !there { if s.took.len() >= 200 { s.took = [s.took[i].clone() for i in 100..s.took.len()] }; s.took.push(key.clone()) }
+            there
+        }
+    }
     fn chat_order(ask: ChatAsk) { state.with { mut s => s.chat.orders.push(ask.clone()) } }
     fn chat_heard(seen: str, order: Option<ChatAsk>, says: ChatSays) {
         state.with { mut s =>
@@ -1217,9 +1231,12 @@ pub fn run_claimed(home: Home, first: Turn)
         let error = try {
             if coding {
                 let .Some(job) = code_of(home, turn.session) else { fail CallFailed { why: "Bloody does not know this coding job any more, so nothing was sent." } }
+                // Without the project its rules would be gone, too.
+                let project = project_of(home, job) catch { GitFailed { why } => fail CallFailed { why } }
                 turn.workspace = job.folder.clone()
-                if !(std.sys.Fs.exists(job.folder) ?? false) { let project = project_of(home, job) catch { GitFailed { why } => fail CallFailed { why } }; make_tree(project.folder, job.folder, job.branch, job.base) catch { GitFailed { why } => fail CallFailed { why } } }
+                if !(std.sys.Fs.exists(job.folder) ?? false) { make_tree(project.folder, job.folder, job.branch, job.base) catch { GitFailed { why } => fail CallFailed { why } } }
             }
+            if !turn.knows.is_empty() && brief_reads(own) is .None { fail CallFailed { why: "The morning brief is off, or belongs to another bot now, so it was not written." } }
             let closed = home.closed_to(turn.bot, turn.workspace, turn.files)
             if !closed.is_empty() { fail CallFailed { why: closed } }
             if turn.by_itself && !(std.sys.Fs.exists(turn.workspace) ?? false) { fail CallFailed { why: "The folder ${turn.workspace} is not there any more." } }
@@ -1381,6 +1398,8 @@ pub fn send(queue: std.sync.Channel<Turn>, home: Home, turn: Turn) -> str needs 
     let wrong = agent_send_problem(home, turn)
     if !wrong.is_empty() { return wrong }
     if !Board.begin(bot, turn.session, std.sys.Clock.wall().ns / 1000000) {
+        // Only words of the person wait here. Everything else would come out of the queue as if they had written it.
+        if turn.by_itself || turn.far is .Some(_) || turn.event is .Some(_) { return "This session works right now." }
         return if Board.queue(turn.session, Waiting { id: turn.place, text: turn.text.clone(), files: turn.files.clone(), folder: turn.workspace.clone(), now: turn.now }) { "" } else { "Bloody is closing." }
     }
     let open = [one.session.clone() for one in Board.running() if !one.helps].len()

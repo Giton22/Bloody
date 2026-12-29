@@ -60,6 +60,9 @@ pub struct App {
     pub last_most: f32 = 0.0,
     /// Orders for Java that nobody sent yet.
     pub out: Vec<Ask> = [],
+    /// The order that nobody answered yet, and whether the screen shows less than the server knows.
+    pub pending: Option<bloody.ChatAsk> = .None,
+    pub stale: bool = false,
     pub fonts: bool = false,
     pub reader: Vec<u8> = [],
     pub reading: bool = false,
@@ -88,13 +91,24 @@ pub fn App.ink(app: App) -> Ink { if app.dark { DARK } else { LIGHT } }
 
 /// Asks the server for the chat. A look waits a little, and an order goes at once.
 pub fn App.look(mut app: App, wait_ms: u64) {
-    let ask = bloody.ChatAsk { count: app.view.count, mark: app.view.says.mark.clone() }
+    let ask = bloody.ChatAsk { count: app.view.count, mark: if app.stale { "" } else { app.view.says.mark.clone() } }
     app.out.push(Ask { what: "chat", body: std.json.encode(ask), wait_ms })
 }
 priv fn App.order(mut app: App, ask: bloody.ChatAsk) {
     let whole = bloody.ChatAsk { count: app.view.count, mark: app.view.says.mark.clone(), ..ask.clone() }
     app.out.push(Ask { what: "chat", body: std.json.encode(whole) })
     app.busy = true
+    app.pending = .Some(ask.clone())
+}
+
+/// An order did not work out, or nobody knows. Words go back into the field, and the next look brings back what went away when
+/// the person pressed.
+priv fn App.missed(mut app: App) {
+    let .Some(ask) = app.pending.clone() else { return }
+    app.pending = .None
+    app.stale = true
+    app.view.missed(ask)
+    if ask.what == "send" && app.entry.value.trim().is_empty() { let end = ask.text.len(); app.entry.set(ask.text.clone(), end, end) }
 }
 
 /// Whether there is something new to draw.
@@ -115,9 +129,10 @@ pub fn App.hear(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
             app.lost = false
             let says = std.json.decode<bloody.ChatSays>(data) catch { _ => { app.trouble = "Your server has another version of Bloody"; app.look(8000); return true } }
             let new = !says.same || !says.problem.is_empty() || app.busy
-            if !says.problem.is_empty() { app.trouble = says.problem.clone(); app.view.sent = "" } else if !says.same { app.trouble = "" }
+            if !says.problem.is_empty() { app.trouble = says.problem.clone(); app.missed() } else if !says.same { app.trouble = "" }
+            if says.problem.is_empty() { app.pending = .None }
             app.busy = false
-            if !says.same { app.view.take(says) }
+            if !says.same { app.view.take(says); app.stale = false }
             app.look(if app.view.live().busy { 600 } else { 2500 })
             new
         },
@@ -132,6 +147,7 @@ pub fn App.hear(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
         4 => {
             let had = app.busy || app.trouble != data
             app.busy = false
+            app.missed()
             app.trouble = data.clone()
             if app.paired() { app.lost = true; app.look(4000) }
             had
@@ -161,7 +177,7 @@ pub fn App.act(mut app: App, msg: Msg) {
             app.entry.height = 44.0
             app.follow = true
         },
-        .Stop => app.order(bloody.ChatAsk { what: "stop" }),
+        .Stop => app.order(app.view.stop()),
         .More => { app.view.more(); app.look(0) },
         .Open { id } => app.open = if app.open.contains(id) { [one.clone() for one in app.open if one != id] } else { let more = app.open.clone(); more.push(id.clone()); more },
         .Decide { id, choice } => { app.sure = 0; let ask = app.view.answer(id, choice, ""); app.order(ask) },

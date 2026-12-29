@@ -14,6 +14,12 @@ pub struct ChatAsk {
     pub choice: str = "",
     pub id: str = "",
     pub now: bool = false,
+    /// The bot that this is for, as it was on the screen, and with "decide" what the question said, see `ask_mark`. The
+    /// numbers of questions begin again with every start of the server.
+    pub bot: str = "",
+    pub about: str = "",
+    /// Each message has its own, so one whose answer got lost on the way can go once more without standing there twice.
+    pub key: str = "",
     /// So many messages to show, and the state that is on the screen already.
     pub count: u64 = 30,
     pub mark: str = "",
@@ -53,6 +59,7 @@ pub struct FarChat {
 
 /// A look at the chat has to fit into what a computer takes in at once.
 priv const CHAT_ROOM: u64 = 1500000
+priv const CHAT_TRIES: u64 = 2
 
 // ---------- For whoever shows it
 
@@ -66,6 +73,9 @@ pub struct ChatView {
     pub count: u64 = 30,
     /// How far the person has read.
     pub seen_ms: i64 = 0,
+    /// A message that nobody knows about. The same words take its key when they go again.
+    pub lost: str = "",
+    pub lost_key: str = "",
 }
 
 pub fn ChatView.there(view: ChatView) -> bool { !view.says.bot.is_empty() }
@@ -115,20 +125,36 @@ pub fn ChatView.elsewhere(view: ChatView) -> str {
 pub fn ChatView.say(mut view: ChatView, text: str, now: bool, now_ms: i64) -> ChatAsk {
     // While the bot works a message waits its turn, and the server shows it there.
     if !view.says.live.busy { view.sent = text.clone(); view.sent_ms = now_ms }
-    ChatAsk { what: "send", text: text.clone(), now }
+    let key = if text == view.lost && !view.lost_key.is_empty() { view.lost_key.clone() } else { hash_key("$now_ms $text") }
+    view.lost = ""
+    ChatAsk { what: "send", text: text.clone(), now, key, bot: view.says.bot.clone() }
+}
+/// An order did not get through, or nobody knows. Whoever shows the chat gives the words back to the person.
+pub fn ChatView.missed(mut view: ChatView, ask: ChatAsk) {
+    if ask.what != "send" { return }
+    view.sent = ""
+    view.lost = ask.text.clone()
+    view.lost_key = ask.key.clone()
 }
 /// The question goes away at once, so that nobody answers it twice.
 pub fn ChatView.answer(mut view: ChatView, id: u64, choice: str, text: str) -> ChatAsk {
+    let about = ""
+    for ask in view.says.live.asks { if ask.id == id { about = ask_mark(ask) } }
     view.says.live.asks = [ask.clone() for ask in view.says.live.asks if ask.id != id]
-    ChatAsk { what: "decide", number: id, choice: choice.clone(), text: text.clone() }
+    ChatAsk { what: "decide", number: id, choice: choice.clone(), text: text.clone(), about, bot: view.says.bot.clone() }
 }
 /// Takes back a message that waits.
 pub fn ChatView.unqueue(mut view: ChatView, id: u64) -> (ChatAsk, str) {
     let text = ""
     for one in view.says.live.queue { if one.id == id { text = one.text.clone() } }
     view.says.live.queue = [one.clone() for one in view.says.live.queue if one.id != id]
-    (ChatAsk { what: "unqueue", number: id }, text)
+    (ChatAsk { what: "unqueue", number: id, bot: view.says.bot.clone() }, text)
 }
+pub fn ChatView.stop(view: ChatView) -> ChatAsk { ChatAsk { what: "stop", bot: view.says.bot.clone() } }
+pub fn ChatView.code(view: ChatView, what: str, id: str, text: str = "") -> ChatAsk { ChatAsk { what: "code", choice: what.clone(), id: id.clone(), text: text.clone(), bot: view.says.bot.clone() } }
+
+/// What a question says, for both sides. An answer counts only for exactly that one.
+priv fn ask_mark(ask: Approval) -> str { mark_said(std.json.encode(Approval { question: far_question(ask.question), ..ask.clone() })) }
 pub fn ChatView.more(mut view: ChatView) { view.count += 30 }
 
 // ---------- On the server
@@ -152,6 +178,16 @@ pub fn chat_allows(ask: ChatAsk) -> bool {
         "code" => one_of(["stop", "back", "fix"][..], ask.choice),
         _ => false,
     }
+}
+
+/// Why this may not be done, or "". What the person pressed was about what they saw, and that may be another bot, another
+/// question or a job of somebody else by now.
+pub fn chat_refuses(home: Home, now: ChatNow, ask: ChatAsk) -> str needs { std.sys.Fs, Board } {
+    if now.session.is_empty() { return "Nobody is the assistant on the server." }
+    if ask.bot != now.bot { return "Another bot is the assistant now. Look at the chat first." }
+    if ask.what == "decide" && !Board.view(now.session).asks.any({ one => one.id == ask.number && ask_mark(one) == ask.about }) { return "That question is no longer open." }
+    if ask.what == "code" { let .Some(job) = find_code(home, ask.id) else { return "This coding job is not there any more." }; if job.bot != now.bot || !now.parts.contains(job.session) { return "This coding job does not belong to the chat." } }
+    ""
 }
 
 /// The answer as the question here knows it. A yes to the plan of a job counts for this time only.
@@ -224,11 +260,13 @@ pub fn keep_far_chat(home: Home) needs { std.sys.Fs, std.sys.Env, std.sys.Proces
 
 /// One look if it is time for one. Returns whether it asked the server.
 priv fn step_chat(home: Home) -> bool needs { std.sys.Fs, std.sys.Clock, Board, Vault, Runner } {
+    // The address comes first. Whoever joins another server empties the orders before that address is there.
+    let address = load_link(home).address
     let now = Board.far_chat()
     let link = Board.link_now()
     if !link.up {
         // Without a server there is no chat of it either. A server that sleeps keeps its last words on the screen.
-        if (link.lost || (link == LinkNow {})) && !now.says.bot.is_empty() && load_link(home).address.is_empty() { Board.chat_gone() }
+        if (link.lost || (link == LinkNow {})) && !now.says.bot.is_empty() && address.is_empty() { Board.chat_gone() }
         return false
     }
     let now_ms = std.sys.Clock.wall().ns / 1000000
@@ -238,12 +276,13 @@ priv fn step_chat(home: Home) -> bool needs { std.sys.Fs, std.sys.Clock, Board, 
     let grew = now.count != 30 && !now.says.mark.ends_with("-${now.count}")
     if order is .None && now.news == now.seen && !grew && !(shown && now.says.live.busy) { return false }
     if now.news.is_empty() && order is .None { return false }
-    let address = load_link(home).address
     let key = if address.is_empty() { "" } else { get_key(home, LINK_KEY) ?? "" }
     if key.is_empty() { return false }
     let sent = order ?? ChatAsk {}
     let ask = ChatAsk { count: now.count, mark: now.says.mark.clone(), ..sent.clone() }
     let (status, said) = post_link(address, "/api/link/chat", "Authorization: Bearer $key", std.json.encode(ask))
+    // The answer may have got lost on the way. A message has a key, so it can go again.
+    for _ in 0..CHAT_TRIES { if status != 0 || ask.key.is_empty() || Board.closing() { break }; std.sys.Clock.sleep(std.time.millis(1000)); let (next, words) = post_link(address, "/api/link/chat", "Authorization: Bearer $key", std.json.encode(ask)); status = next; said = words }
     let says = if status == 200 { std.json.decode<ChatSays>(said) ?? ChatSays { problem: "The server has another version of Bloody. Update both." } } else { ChatSays { same: true, problem: "${link_problem(server_name(address), status, said)}." } }
     Board.chat_heard(now.news, order, says)
     // Between two looks at work that goes on there is a moment for everything else.

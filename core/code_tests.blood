@@ -168,11 +168,11 @@ test "a job goes from the message to the checkout, over a check that fails and a
         assert third.text == "Yes, all"
         for _ in 0..3 { step.once(queue) }
         job = find_code(home, "j1") ?? job
-        assert job.state == "done" && job.told && job.checks[0].ok && job.files == 3 && code_changes(home, job).len() == 3 && job.line() == "Done, all checks pass"
+        assert job.state == "done" && !job.told && job.tells == 1 && job.checks[0].ok && job.files == 3 && code_changes(home, job).len() == 3 && job.line() == "Done, all checks pass"
         let news = do_as_coder(home, queue, { _ => {} }, "It is done")?
         assert news.session == "s-1" && news.text.contains("Two is gone") && news.text.contains("-two") && news.text.starts_with("Done, all checks pass: 3 files")
         for _ in 0..2 { step.once(queue) }
-        assert queue.try_recv() is .Err(_)
+        assert queue.try_recv() is .Err(_) && (find_code(home, "j1") ?? job).told
         // The card stands below the news, and the person reads only the first line of that.
         let turns = dress_turns(home, "s-1", turn_views(load_entries(home, "s-1")?, LiveView {}))
         assert turns.len() == 3 && turns[0].codes.is_empty() && turns[2].codes.len() == 1 && turns[2].codes[0].can == ["in", "back"] && !turns[2].text.contains("‹")
@@ -180,9 +180,21 @@ test "a job goes from the message to the checkout, over a check that fails and a
         // Their own work comes first.
         assert std.sys.Fs.read_text("$top/a.txt")?.contains("mine") && bring_in(home, "j1").contains("without a commit")
         std.sys.write_text("$top/a.txt", "one\ntwo\nthree\n")?
-        assert bring_in(home, "j1") == "" && std.sys.Fs.read_text("$top/a.txt")? == "one\nthree\n" && (find_code(home, "j1") ?? job).state == "in"
+        // Only what they looked at goes in.
+        assert bring_in(home, "j1", "abc").contains("changed since") && (find_code(home, "j1") ?? job).state == "done"
+        assert bring_in(home, "j1", job.tip) == "" && std.sys.Fs.read_text("$top/a.txt")? == "one\nthree\n" && (find_code(home, "j1") ?? job).state == "in"
         assert code_changes(home, find_code(home, "j1") ?? job).len() == 3 && bring_out(home, "j1") == "" && std.sys.Fs.read_text("$top/a.txt")?.contains("two")
-        assert bring_in(home, "j1") == "" && drop_tree(home, "j1") == "" && !std.sys.Fs.exists("${job.folder}/a.txt")? && send_code_back(home, "j1", "x").contains("in your checkout")
+        assert bring_in(home, "j1") == ""
+        // Bloody closed right behind it, and the card says where the work is.
+        change_code(home, "j1") { mut one => one.state = "done" }
+        step.once(queue)
+        assert (find_code(home, "j1") ?? job).state == "in"
+        // Or right before it.
+        assert bring_out(home, "j1") == ""
+        change_code(home, "j1") { mut one => one.was = one.base.clone(); one.now = one.tip.clone() }
+        step.once(queue)
+        assert (find_code(home, "j1") ?? job).state == "done" && (find_code(home, "j1") ?? job).now.is_empty() && bring_in(home, "j1") == ""
+        assert drop_tree(home, "j1") == "" && !std.sys.Fs.exists("${job.folder}/a.txt")? && send_code_back(home, "j1", "x").contains("in your checkout")
     } }
 }
 
@@ -235,11 +247,37 @@ test "a restart goes on, a stop stays, and what the person writes counts" {
     } }
 }
 
+test "two jobs with one title get a place each, and only words of a person wait for a session" {
+    provide { std.sys.Host } { provide { Board.Memory, Vault.File } {
+        let root = forward(std.test.TempDir.new()?.keep())
+        let home = Home { root: "$root/.bloody" }
+        home.prepare()?
+        let top = provide { NoFront } { small_repo(root)? }
+        let id = add_project(home, top)?
+        for one in ["j1", "j2"] { assert put_code(home, CodeJob { id: one.clone(), project: id.clone(), title: "Fix it", text: "Fix it" }, "") == "" }
+        provide { NoFront } {
+            // Neither has made anything yet.
+            let project = find_project(home, id) ?? Project { id: "", name: "", folder: "" }
+            let first = place_code(home, project, find_code(home, "j1") ?? CodeJob { id: "", project: "" })?
+            let second = place_code(home, project, find_code(home, "j2") ?? CodeJob { id: "", project: "" })?
+            assert first.branch == "bloody/fix-it" && second.branch != first.branch && second.folder != first.folder
+            assert (find_code(home, "j1") ?? second).branch == first.branch
+        }
+        let queue = std.sync.Channel.new<Turn>(8)
+        defer std.sync.Channel.release(move queue)
+        append_entries(home, "s-1", [Entry { speaker: .User, at_ms: 5, text: "Hi", folder: top.clone() }])?
+        assert Board.begin("", "s-1", 0)
+        assert send(queue, home, Turn { session: "s-1", text: "It is done", workspace: top.clone(), far: .Some(FarTurn { label: "A coding job", code: "j1" }) }).contains("works right now")
+        assert send(queue, home, Turn { session: "s-1", text: "Wait", workspace: top }) == ""
+        assert Board.view("s-1").queue.len() == 1 && queue.try_recv() is .Err(_)
+    } }
+}
+
 /// One look of the worker at the jobs.
 struct CodeStep { home: Home }
 fn CodeStep.once(step: CodeStep, queue: std.sync.Channel<Turn>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, Board, Vault } {
     for one in load_code(step.home) {
-        if !code_moves(one.state) && one.told { continue }
+        if !code_moves(one.state) && one.told && !one.half_in() { continue }
         provide { CodeFront(one.id), BoardOthers(step.home.of(one.bot)) } { step_code(step.home, queue, one) }
     }
 }

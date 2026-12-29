@@ -65,7 +65,11 @@ pub struct CodeJob {
     /// The bot that began it knows how it stands, and on which day it heard that.
     pub told: bool = false,
     pub told_day: str = "",
-    /// The checkout before and after it was brought in.
+    /// Where and when that was sent, and how often. `told` comes once the message stands there.
+    pub tell: str = "",
+    pub tell_ms: i64 = 0,
+    pub tells: u64 = 0,
+    /// The checkout before and after it was brought in. Both are here before anything moves there.
     pub was: str = "",
     pub now: str = "",
     /// Where it runs, if that is a computer and this is the server: its ID, what it is called, and what it still has to hear.
@@ -74,6 +78,8 @@ pub struct CodeJob {
     pub wishes: Vec<CodeWish> = [],
     /// The last wish that was made there, and heard here.
     pub wish_n: u64 = 0,
+    /// How it stood when the server last heard of it, see `far_mark`.
+    pub synced: str = "",
     /// Who began it if that was a bot on the server, and what it is called.
     pub lead: str = "",
     pub from: str = "",
@@ -89,6 +95,8 @@ pub struct CodeJob {
 pub const CODE_ROUNDS: u64 = 3
 /// How often in a day finished jobs may wake bots.
 priv const CODE_WAKES: u64 = 20
+/// How often it tries to tell one of them.
+priv const CODE_TELLS: u64 = 3
 priv const CODE_OPEN: u64 = 12
 priv const CODE_ASKS: u64 = 5
 priv const CODE_HANDS: u64 = 3
@@ -116,19 +124,35 @@ pub fn code_of(home: Home, session: str) -> Option<CodeJob> needs { std.sys.Fs }
     .None
 }
 
-/// Changes the list, one after another.
-priv fn change_codes(home: Home, change: |mut Vec<CodeJob>| -> ()) needs { std.sys.Fs, std.sys.Clock, Board } {
-    let who = "${std.sys.Clock.wall().ns}"
-    for _ in 0..500 { if Board.hold_login("code", who, true) { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+/// Changes the list, one after another. False if it could not be written down, and then nothing may be done that counts on it.
+priv fn keep_codes(home: Home, change: |mut Vec<CodeJob>| -> ()) -> bool needs { std.sys.Fs, std.sys.Clock, Board } {
+    let who = hold_fast("code", "")
+    defer { let _ = Board.hold_login("code", who, false) }
     let all = load_code(home)
     let was = all.clone()
     change(mut all)
-    if all != was { let _ = try save_json(home.code_path(), all); Board.touch() }
-    let _ = Board.hold_login("code", who, false)
+    if all == was { return true }
+    let kept = (try save_json(home.code_path(), all)) is .Ok(_)
+    Board.touch()
+    kept
 }
+
+/// Waits until a lock on the board is free, and takes it. Returns the name that lets it go again.
+priv fn hold_fast(lock: str, name: str) -> str needs { std.sys.Clock, Board } {
+    let who = if name.is_empty() { "${std.sys.Clock.wall().ns} ${Board.take_number()}" } else { name.clone() }
+    while !Board.hold_login(lock, who, true) { std.sys.Clock.sleep(std.time.millis(10)) }
+    who
+}
+
+priv fn change_codes(home: Home, change: |mut Vec<CodeJob>| -> ()) needs { std.sys.Fs, std.sys.Clock, Board } { let _ = keep_codes(home) { mut all => change(mut all) } }
 
 priv fn change_code(home: Home, id: str, change: |mut CodeJob| -> ()) needs { std.sys.Fs, std.sys.Clock, Board } {
     change_codes(home) { mut all => for i in 0..all.len() { if all[i].id == id { change(mut all[i]) } } }
+}
+
+/// The same, for a step that may only happen once it is written down.
+priv fn kept_code(home: Home, id: str, change: |mut CodeJob| -> ()) -> bool needs { std.sys.Fs, std.sys.Clock, Board } {
+    keep_codes(home) { mut all => for i in 0..all.len() { if all[i].id == id { change(mut all[i]) } } }
 }
 
 priv fn code_moves(state: str) -> bool { one_of(["sent", "new", "ready", "works", "checks", "reads"][..], state) }
@@ -213,6 +237,12 @@ priv fn code_step(desk: Desk, call: genai.ToolCall) -> std.json.Value needs { st
             if one.state == "stopped" && desk.asked.is_empty() { fail Refused { why: "The person stopped it. It goes on only if they say so." } }
             if one.asks.is_empty() && one.round >= CODE_ROUNDS && desk.asked.is_empty() { fail Refused { why: "It went back $CODE_ROUNDS times already. Tell the person how it stands, and what is still wrong." } }
             if !find_keys(input.say, desk.secrets).is_empty() { fail Refused { why: "This holds what looks like a key. Leave it out." } }
+            // What a page or a mail says is no word of the person, also if they wrote in this turn.
+            let read = Front.read_outside()
+            if read {
+                if desk.alone { fail Refused { why: "You read something from outside in this turn, and the person is not here. Tell them what you would send back." } }
+                permit(desk, Question { tool: "continue_coding", kind: "code", title: "Go on with this coding job?", because: "The bot read something from outside in this turn", detail: "${one.title}\n\n${input.say.trim()}", yes: "Go on", strict: true })?
+            }
             let wrong = Others.steer_code(one.id, input.say.trim(), !desk.asked.is_empty())
             if !wrong.is_empty() { fail Refused { why: wrong } }
             out.push("ok", .Bool(true))
@@ -235,10 +265,11 @@ priv fn code_step(desk: Desk, call: genai.ToolCall) -> std.json.Value needs { st
     out.finish()
 }
 
-/// Whether these words are really in the message of the person.
+/// Whether these words are really in the message of the person. A few letters would fit anywhere, so it takes three words, or
+/// all of a short message.
 priv fn is_quoted(message: str, words: str) -> bool {
     let (said, part) = (squeeze(fold(message)), squeeze(fold(words)))
-    !part.is_empty() && said.contains(part) && (part.len() >= 8 || part == said)
+    !part.is_empty() && said.contains(part) && (part == said || (part.len() >= 8 && part.split(" ").len() >= 3))
 }
 
 priv fn start_coding(desk: Desk, input: StartInput) -> str needs { std.sys.Fs, std.sys.Clock, Front, Others } fails { Refused } {
@@ -338,11 +369,14 @@ priv fn put_code(home: Home, job: CodeJob, model: str) -> str needs { std.sys.Fs
     for one in [payer_with(config), payer_with(works), payer_with(coder_config(config, next.reader, next.reader_model))] { if !one.is_empty() && !next.pays.contains(one) { next.pays.push(one.clone()) } }
     // The person opened the project for the server when this was what paid.
     if !next.lead.is_empty() && !next.pays.all({ one => (find_project(home, next.project) ?? Project { id: "", name: "", folder: "" }).far_pays.contains(one) }) { return "Something else would pay for it now than when the project was opened for the home server. The person can look at it on the computer, in Settings, Projects." }
+    add_code(home, next)
+}
+
+/// Puts a new job into the list if there is room for it. Returns why not, or "".
+priv fn add_code(home: Home, job: CodeJob) -> str needs { std.sys.Fs, std.sys.Clock, Board } {
     let open = 0u64
-    for one in load_code(home) { if code_moves(one.state) { open += 1 } }
-    if open >= CODE_OPEN { return "$open coding jobs run already. Wait until one is done." }
-    change_codes(home) { mut all => all.push(next.clone()) }
-    ""
+    let kept = keep_codes(home) { mut all => for one in all { if code_moves(one.state) { open += 1 } }; if open < CODE_OPEN { all.push(job.clone()) } }
+    if open >= CODE_OPEN { "$open coding jobs run already. Wait until one is done." } else if !kept { "Could not write ${home.code_path()}." } else { "" }
 }
 
 /// What would pay for the jobs that the server begins in a project.
@@ -353,8 +387,9 @@ priv fn pays_in(home: Home, project: Project) -> Vec<str> needs { std.sys.Fs } {
     pays
 }
 
-/// Something new for a job that rests. `person` is true if the person wrote that in this turn.
-priv fn steer_code(home: Home, id: str, say: str, person: bool) -> str needs { std.sys.Fs, std.sys.Clock, Board } {
+/// Something new for a job that rests. `person` is true if the person wrote that in this turn. `wish` is its number if the
+/// server wants it, which is kept in the same step, so that it never happens twice.
+priv fn steer_code(home: Home, id: str, say: str, person: bool, wish: u64 = 0) -> str needs { std.sys.Fs, std.sys.Clock, Board } {
     let done = false
     let was = find_code(home, id)
     let there = if was is .Some(job) { std.sys.Fs.exists(std.path.join(job.folder, ".git")) ?? false } else { false }
@@ -366,7 +401,10 @@ priv fn steer_code(home: Home, id: str, say: str, person: bool) -> str needs { s
             one.asks = ""
             one.trouble = ""
             one.told = false
+            one.tell_ms = 0
+            one.tells = 0
             one.wrong = ""
+            if wish > 0 { one.wish_n = wish }
             // What failed on GitHub goes along.
             if one.at.is_empty() && one.fails_there() { one.pull.order = "fix" }
             // Its copy may be gone in the meantime, and comes back from the branch.
@@ -401,6 +439,8 @@ priv fn code_began(home: Home, session: str) needs { std.sys.Fs, std.sys.Clock, 
         one.asks = ""
         one.trouble = ""
         one.told = false
+        one.tell_ms = 0
+        one.tells = 0
         one.sent_ms = now
     }
 }
@@ -424,7 +464,7 @@ priv fn mind_code(home: Home, queue: std.sync.Channel<Turn>, hand: u64)
         if Board.paused() == 0 {
             for one in load_code(home) {
                 let pulls = pull_due(one, std.sys.Clock.wall().ns / 1000000)
-                if !code_moves(one.state) && one.told && !pulls { continue }
+                if !code_moves(one.state) && one.told && !pulls && !one.half_in() { continue }
                 if Board.closing() || !Board.hold_login("code/${one.id}", who, true) { continue }
                 // Another one may have done this step in between.
                 if find_code(home, one.id) is .Some(now) { provide { CodeFront(one.id), BoardOthers(home.of(one.bot)) } { if pulls { provide { Runner.Real("") } { tend_pull(home, now) } } else { step_code(home, queue, now) } } }
@@ -441,10 +481,11 @@ priv fn step_code(home: Home, queue: std.sync.Channel<Turn>, job: CodeJob)
 {
     if code_moves(job.state) && Board.code_halted(job.id) && !Board.view(job.child).busy { end_code(home, job.id, "stopped", ""); return }
     if !job.at.is_empty() { step_there(home, queue, job); return }
+    if job.half_in() { settle_in(home, job); return }
     let wrong = try {
         match job.state {
             "new" => ready_code(home, job)?,
-            "ready" => say_to_coder(home, queue, job),
+            "ready" => { let _ = open_project(home, job)?; say_to_coder(home, queue, job) },
             "works" => hear_coder(home, job)?,
             "checks" => check_code(home, job)?,
             "reads" => {
@@ -462,7 +503,7 @@ priv fn step_code(home: Home, queue: std.sync.Channel<Turn>, job: CodeJob)
 /// A job rests now, and whoever began it hears that. The person knows what they stopped themselves.
 priv fn end_code(home: Home, id: str, state: str, trouble: str) needs { std.sys.Fs, std.sys.Clock, Board } {
     let now = std.sys.Clock.wall().ns / 1000000
-    change_code(home, id) { mut one => one.state = state.clone(); one.trouble = trouble.clone(); one.ended_ms = now; one.told = state == "stopped" || state == "cut" }
+    change_code(home, id) { mut one => one.state = state.clone(); one.trouble = trouble.clone(); one.ended_ms = now; one.told = state == "stopped" || state == "cut"; one.tell_ms = 0; one.tells = 0 }
 }
 
 priv fn project_of(home: Home, job: CodeJob) -> Project needs { std.sys.Fs } fails { GitFailed } {
@@ -471,10 +512,19 @@ priv fn project_of(home: Home, job: CodeJob) -> Project needs { std.sys.Fs } fai
     project
 }
 
-/// Makes the worktree. Where it will be is written down first.
-priv fn ready_code(home: Home, job: CodeJob) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, Board, Front } fails { GitFailed } {
+/// The same for work that begins now. What the server asked for goes on only as long as the project is open to it.
+priv fn open_project(home: Home, job: CodeJob) -> Project needs { std.sys.Fs } fails { GitFailed } {
     let project = project_of(home, job)?
+    if !job.lead.is_empty() && !job.by_person && !project.far { fail GitFailed { why: "${project.name} is not open for the home server any more. The person can open it on the computer, in Settings, Projects." } }
+    project
+}
+
+/// Finds a place for the worktree that no other job has, and writes it down. One job after another does this.
+priv fn place_code(home: Home, project: Project, job: CodeJob) -> CodeJob needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, Board, Front } fails { GitFailed } {
     let next = job.clone()
+    let lock = "tree/${project.id}"
+    let who = hold_fast(lock, "tree/${job.id}")
+    defer { let _ = Board.hold_login(lock, who, false) }
     if next.child.is_empty() { next.child = new_session_id() }
     if next.base.is_empty() {
         next.base = git(project.folder, ["rev-parse", "HEAD"])?.trim()
@@ -485,11 +535,20 @@ priv fn ready_code(home: Home, job: CodeJob) needs { std.sys.Fs, std.sys.Process
         let below = std.path.join(work_root(home), project.id)
         let taken = git(project.folder, ["for-each-ref", "--format=%(refname:lstrip=3)", "refs/heads/bloody"])?.lines()
         for one in std.sys.Fs.list(below) ?? [] { taken.push(one.name.clone()) }
+        // Another one may be about to make its own.
+        for one in load_code(home) { if one.project == project.id && one.branch.starts_with("bloody/") { taken.push(one.branch["bloody/".len()..one.branch.len()].clone()) } }
         let name = free_name(slug_of(job.title, 40), taken)
         next.branch = "bloody/$name"
         next.folder = std.path.join(below, name)
     }
-    if next != job { change_code(home, job.id) { mut one => one.child = next.child.clone(); one.base = next.base.clone(); one.onto = next.onto.clone(); one.loose = next.loose; one.branch = next.branch.clone(); one.folder = next.folder.clone(); one.pull.repo = next.pull.repo.clone() } }
+    if next != job { let kept = kept_code(home, job.id) { mut one => one.child = next.child.clone(); one.base = next.base.clone(); one.onto = next.onto.clone(); one.loose = next.loose; one.branch = next.branch.clone(); one.folder = next.folder.clone(); one.pull.repo = next.pull.repo.clone() }; if !kept { fail GitFailed { why: "Could not write ${home.code_path()}." } } }
+    next
+}
+
+/// Makes the worktree.
+priv fn ready_code(home: Home, job: CodeJob) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, Board, Front } fails { GitFailed } {
+    let project = open_project(home, job)?
+    let next = place_code(home, project, job)?
     make_tree(project.folder, next.folder, next.branch, next.base)?
     if !project.setup.is_empty() {
         let ran = run_check(home, next, project, project.setup)?
@@ -532,14 +591,14 @@ priv fn say_to_coder(home: Home, queue: std.sync.Channel<Turn>, job: CodeJob) ne
     if !has_session(own, job.child) { let _ = try { set_terms(own, job.child, terms)?; rename_session(own, job.child, job.title)? } }
     let text = if job.say.is_empty() { job.text.clone() } else { job.say.clone() }
     let now = std.sys.Clock.wall().ns / 1000000
-    change_code(home, job.id) { mut one => one.state = "works"; one.sent_ms = now }
+    let kept = kept_code(home, job.id) { mut one => one.state = "works"; one.sent_ms = now }
+    if !kept { return }
     let from = if job.lead.is_empty() { (load_bot(own) ?? Bot { name: "Bloody" }).name } else { "${job.from} on your home server" }
     let turn = Turn {
         bot: job.bot.clone(), session: job.child.clone(), text, workspace: job.folder.clone(), terms
         far: if job.by_person { .None } else { .Some(FarTurn { label: "$from, for the coding job", code: job.id.clone(), orders: job.pays.clone() }) }
     }
-    if !send(queue, home, turn).is_empty() { change_code(home, job.id) { mut one => one.state = "ready" }; return }
-    change_code(home, job.id) { mut one => one.say = ""; one.by_person = false }
+    if !send(queue, home, turn).is_empty() { change_code(home, job.id) { mut one => one.state = "ready" } }
 }
 
 /// How the label of such a message begins.
@@ -557,8 +616,9 @@ priv fn hear_coder(home: Home, job: CodeJob) needs { std.sys.Fs, std.sys.Process
         if entry.end is .Some(one) { end = .Some(one.clone()) }
     }
     let .Some(over) = end else { change_code(home, job.id) { mut one => one.state = "ready" }; return }
-    // Bloody closed before the message was there.
+    // Bloody closed before the message was there, so it goes once more.
     if !begun { change_code(home, job.id) { mut one => one.state = "ready" }; return }
+    if !job.say.is_empty() || job.by_person { change_code(home, job.id) { mut one => one.say = ""; one.by_person = false } }
     if over.state == "stopped" { end_code(home, job.id, "stopped", ""); return }
     if over.state == "cut" && (over.error == BY_PAUSE || job.again >= CODE_ROUNDS) { end_code(home, job.id, "cut", ""); return }
     if over.state == "cut" || (over.state == "done" && over.unfinished && job.again < CODE_ROUNDS) {
@@ -595,8 +655,10 @@ priv fn sums(changes: Vec<FileChange>) -> (u64, u64, u64) {
 /// Runs the checks. What fails goes back to the coder a few times, without anybody having to look.
 priv fn check_code(home: Home, job: CodeJob) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Board, Front } fails { GitFailed } {
     let project = project_of(home, job)?
+    // What ran before Bloody was closed in between is still right, because the work is the same.
     let made: Vec<CheckRun> = []
-    for command in project.checks {
+    for one in job.checks { if one.ok && made.len() < project.checks.len() && project.checks[made.len()] == one.command { made.push(one.clone()) } else { break } }
+    for command in project.checks.slice(made.len(), project.checks.len()) {
         let ran = run_check(home, job, project, command)?
         made.push(ran.clone())
         change_code(home, job.id) { mut one => one.checks = made.clone() }
@@ -623,7 +685,7 @@ priv fn read_code(home: Home, job: CodeJob) -> str needs { std.sys.Fs, std.sys.E
     try {
         let config = coder_config(bot_config(own) catch { e => fail CallFailed { why: e.explain() } }, job.reader, job.reader_model)
         let model = config.model(own) catch { e => fail CallFailed { why: e.explain() } }
-        let said = ask_model(own, .Order(job.pays.clone()), config.this(), model, [genai.Message { role: .User, text: ask }], 6000)?
+        let said = ask_model(own, .Order(job.pays.clone()), config.this(), model, [genai.Message { role: .User, text: cover(ask, own_keys(own, config)) }], 6000)?
         "${config.model}: ${clip_words(plain(said).trim(), 6000)}"
     } catch { CallFailed { why, .. } => "Nobody read it: $why", _ => "Nobody read it, because the model could not be asked." }
 }
@@ -637,6 +699,12 @@ priv fn tell_lead(home: Home, queue: std.sync.Channel<Turn>, job: CodeJob) needs
         return
     }
     let own = home.of(job.bot)
+    if job.tell_ms > 0 {
+        if Board.view(job.tell).busy { return }
+        // Bloody may have closed before the bot had it.
+        let there = (load_entries(own, job.tell) ?? []).any({ entry => entry.is_prompt() && entry.code == job.id && entry.at_ms >= job.tell_ms })
+        if there || job.tells >= CODE_TELLS { change_code(home, job.id) { mut one => one.told = true }; return }
+    }
     let day = today()
     let woken = 0u64
     for one in load_code(home) { if one.told_day == day { woken += 1 } }
@@ -649,13 +717,14 @@ priv fn tell_lead(home: Home, queue: std.sync.Channel<Turn>, job: CodeJob) needs
     if Board.view(session).busy { return }
     let name = if find_project(home, job.project) is .Some(project) { project.name.clone() } else { job.project.clone() }
     let folder = describe(session, load_entries(own, session) ?? []).folder
-    // Written down first, so it is told once at most.
-    change_code(home, job.id) { mut one => one.told = true; one.told_day = day.clone() }
+    let now = std.sys.Clock.wall().ns / 1000000
+    let kept = kept_code(home, job.id) { mut one => one.told_day = day.clone(); one.tell = session.clone(); one.tell_ms = now; one.tells += 1 }
+    if !kept { return }
     let turn = Turn {
         bot: job.bot.clone(), session: session.clone(), text: code_news(job, name, if !job.at.is_empty() { job.diff.clone() } else if job.state == "done" && job.files > 0 { diff_text(job, DIFF_NEWS) } else { "" }), workspace: folder
         far: .Some(FarTurn { label: "$CODE_NEWS “${job.title}”", code: job.id.clone(), orders: job.pays.clone() })
     }
-    if !send(queue, home, turn).is_empty() { change_code(home, job.id) { mut one => one.told = false; one.told_day = "" } }
+    if !send(queue, home, turn).is_empty() { change_code(home, job.id) { mut one => one.told_day = job.told_day.clone(); one.tell_ms = 0; one.tells = job.tells } }
 }
 
 /// What the bot hears. The first line is what the person sees of it.
@@ -682,7 +751,7 @@ priv fn code_news(job: CodeJob, project: str, diff: str) -> str {
 pub fn stop_code(home: Home, id: str) needs { std.sys.Fs, std.sys.Clock, Board } {
     let .Some(job) = find_code(home, id) else { return }
     if !job.at.is_empty() { if code_moves(job.state) || job.state == "asks" { halt_there(home, job) }; return }
-    if !code_moves(job.state) { if !job.told || job.state == "asks" { end_code(home, id, "stopped", "") }; return }
+    if !code_moves(job.state) { if (!job.told && job.tell_ms == 0) || job.state == "asks" { end_code(home, id, "stopped", "") }; return }
     Board.halt_code(id, true)
     if Board.view(job.child).busy { Board.stop(job.child) }
     Board.touch()
@@ -706,23 +775,45 @@ pub fn fix_code(home: Home, id: str) -> str needs { std.sys.Fs, std.sys.Clock, B
     steer_code(home, id, "A check on GitHub fails with your work. Find out why and put it right. If it failed before your work too, say so.", true)
 }
 
-/// Puts the work into the checkout of the person. Only a front end calls this, after a press.
-pub fn bring_in(home: Home, id: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Board } {
+/// Bloody was closed while the work went into the checkout, or came out of it.
+fn CodeJob.half_in(job: CodeJob) -> bool { job.at.is_empty() && job.state == "done" && !job.now.is_empty() }
+
+/// Looks whether it got there, and says so on the card.
+priv fn settle_in(home: Home, job: CodeJob) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Board, Front } {
+    let folder = if find_project(home, job.project) is .Some(project) { project.folder.clone() } else { "" }
+    let there = if folder.is_empty() { false } else { (git_run(folder, ["merge-base", "--is-ancestor", job.now.clone(), "refs/heads/${job.onto}"]) catch { GitFailed { .. } => return }).code == .Some(0) }
+    if there { end_in(home, folder, job, Brought { was: job.was.clone(), now: job.now.clone() }) } else { change_code(home, job.id) { mut one => one.was = ""; one.now = "" } }
+}
+
+/// The work is in the checkout. What comes after that is only for later, so nothing of it can fail the rest.
+priv fn end_in(home: Home, folder: str, job: CodeJob, brought: Brought) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Board, Front } {
+    // The commit stays there even if the branch goes on from the new place.
+    let kept = (try git(folder, ["update-ref", "refs/bloody/${job.id}", job.tip.clone()])) is .Ok(_)
+    if kept && git_line(job.folder, ["rev-parse", "HEAD"]) == job.tip { let _ = try git(job.folder, ["reset", "--keep", brought.now.clone()]) }
+    change_code(home, job.id) { mut one => one.state = "in"; one.told = true; one.was = brought.was.clone(); one.now = brought.now.clone(); one.base = brought.now.clone() }
+}
+
+/// Puts the work into the checkout of the person. Only a front end calls this, after a press. `seen` is the commit that they
+/// looked at, or "" if nobody said.
+pub fn bring_in(home: Home, id: str, seen: str = "") -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Board } {
     let .Some(job) = find_code(home, id) else { return "This coding job is not there any more." }
     if job.state != "done" || job.tip.is_empty() || job.files == 0 { return "There is nothing to bring in yet." }
+    if !seen.is_empty() && seen != job.tip { return "The work changed since you looked at it. Look once more." }
     if one_of(["open", "merged"][..], job.pull.state) || !job.pull.order.is_empty() { return "It is on its way over GitHub. Merge it there and pull." }
     let who = "bring/$id"
     if !Board.hold_login("code/$id", who, true) { return "It is just being looked after. Try again in a moment." }
     defer { let _ = Board.hold_login("code/$id", who, false) }
+    if (find_code(home, id) ?? CodeJob { id: "", project: "" }).tip != job.tip { return "The work changed since you looked at it. Look once more." }
     provide { NoFront } {
         try {
             let project = project_of(home, job)?
             let bot = (load_bot(home.of(job.bot)) ?? Bot { name: "Bloody" }).name
-            let brought = bring_tree(project.folder, job.onto, job.tip, "${job.title}\n\nBy $bot in Bloody")?
-            // The commit stays there even if the branch goes on from the new place.
-            let _ = git(project.folder, ["update-ref", "refs/bloody/${job.id}", job.tip.clone()])?
-            if git_line(job.folder, ["rev-parse", "HEAD"]) == job.tip { let _ = git(job.folder, ["reset", "--keep", brought.now.clone()])? }
-            change_code(home, id) { mut one => one.state = "in"; one.told = true; one.was = brought.was.clone(); one.now = brought.now.clone(); one.base = brought.now.clone() }
+            let brought = fit_tree(project.folder, job.onto, job.tip, "${job.title}\n\nBy $bot in Bloody")?
+            // Written down first, so that nobody loses the way back if Bloody closes in the middle of it.
+            let kept = kept_code(home, id) { mut one => one.was = brought.was.clone(); one.now = brought.now.clone() }
+            if !kept { fail GitFailed { why: "Could not write ${home.code_path()}. Nothing was changed." } }
+            put_tree(project.folder, brought) catch { GitFailed { why } => { change_code(home, id) { mut one => one.was = ""; one.now = "" }; fail GitFailed { why } } }
+            end_in(home, project.folder, job, brought)
             ""
         } catch { GitFailed { why } => why }
     }
@@ -732,11 +823,15 @@ pub fn bring_in(home: Home, id: str) -> str needs { std.sys.Fs, std.sys.Process,
 pub fn bring_out(home: Home, id: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Board } {
     let .Some(job) = find_code(home, id) else { return "This coding job is not there any more." }
     if job.state != "in" { return "It is not in your checkout." }
+    let who = "bring/$id"
+    if !Board.hold_login("code/$id", who, true) { return "It is just being looked after. Try again in a moment." }
+    defer { let _ = Board.hold_login("code/$id", who, false) }
     provide { NoFront } {
         try {
             let project = project_of(home, job)?
-            unbring_tree(project.folder, job.onto, job.was, job.now)?
-            if git_line(job.folder, ["rev-parse", "HEAD"]) == job.now { let _ = git(job.folder, ["reset", "--keep", job.tip.clone()])? }
+            // It is out already if Bloody was closed before it could write that down.
+            if git_line(project.folder, ["rev-parse", "HEAD"]) != job.was { unbring_tree(project.folder, job.onto, job.was, job.now)? }
+            if git_line(job.folder, ["rev-parse", "HEAD"]) == job.now { let _ = try git(job.folder, ["reset", "--keep", job.tip.clone()]) }
             change_code(home, id) { mut one => one.state = "done"; one.base = job.was.clone(); one.was = ""; one.now = "" }
             ""
         } catch { GitFailed { why } => why }
@@ -788,6 +883,8 @@ pub struct CodeView {
     pub files: u64 = 0,
     pub added: u64 = 0,
     pub removed: u64 = 0,
+    /// The commit with the work that this is about. Who presses "in" says it back.
+    pub tip: str = "",
     /// "stop", "in", "out", "back", "pr", "push" and "fix", as far as they make sense now.
     pub can: Vec<str> = [],
     /// What is on GitHub, such as "PR #12", its page, and the checks there that fail or still run.
@@ -803,7 +900,7 @@ pub fn CodeJob.view(job: CodeJob, project: str) -> CodeView {
     if job.state == "asks" { notes.push(one_line(job.asks, 300)) }
     if !job.trouble.is_empty() { notes.push(one_line(job.trouble, 300)) }
     if !job.wrong.is_empty() { notes.push(one_line(job.wrong, 300)) }
-    if job.wishes.any({ wish => wish.what == "stop" }) { notes.push("Stops as soon as ${job.place} hears of it") }
+    if code_moves(job.state) && job.wishes.any({ wish => wish.what == "stop" }) { notes.push("Stops as soon as ${job.place} hears of it") }
     if job.loose > 0 && job.state != "in" { notes.push("Began without the ${so_many(job.loose, "change")} in your checkout that had no commit") }
     if job.review.contains(": Nothing found") { notes.push("Another model read it and found nothing") } else if job.review.starts_with("Nobody read it") { notes.push(one_line(job.review, 200)) } else if !job.review.is_empty() { notes.push("Another model read it and found something") }
     if job.state == "done" { for note in job.pull.notes(job.tip) { notes.push(one_line(note, 300)) } }
@@ -820,7 +917,7 @@ pub fn CodeJob.view(job: CodeJob, project: str) -> CodeView {
     if job.state == "in" && job.wishes.is_empty() { can.push("out") }
     if one_of(["done", "failed", "stopped", "cut", "asks"][..], job.state) && job.pull.state != "merged" && !sends { can.push("back") }
     let shown = job.state == "done" && job.pull.state == "open" && job.pull.sent == job.tip
-    CodeView { place: job.place.clone(), id: job.id.clone(), title: job.title.clone(), project: project.clone(), bot: job.bot.clone(), child: job.child.clone(), state: job.state.clone(), line: job.line(), busy: code_moves(job.state) || sends, at_ms: if sends && !code_moves(job.state) { job.pull.order_ms } else { job.at_ms }, pull: if job.pull.number > 0 { "PR #${job.pull.number}" } else if job.pull.link.is_empty() { "" } else { "Open the PR on GitHub" }, link: job.pull.link.clone(), runs: if shown { [HubRun { about: "", ..run.clone() } for run in job.pull.runs if run.state == "fails" || run.state == "runs"] } else { [] }, asks: job.state == "asks", notes, checks: job.checks.clone(), files: job.files, added: job.added, removed: job.removed, can }
+    CodeView { place: job.place.clone(), tip: job.tip.clone(), id: job.id.clone(), title: job.title.clone(), project: project.clone(), bot: job.bot.clone(), child: job.child.clone(), state: job.state.clone(), line: job.line(), busy: code_moves(job.state) || sends, at_ms: if sends && !code_moves(job.state) { job.pull.order_ms } else { job.at_ms }, pull: if job.pull.number > 0 { "PR #${job.pull.number}" } else if job.pull.link.is_empty() { "" } else { "Open the PR on GitHub" }, link: job.pull.link.clone(), runs: if shown { [HubRun { about: "", ..run.clone() } for run in job.pull.runs if run.state == "fails" || run.state == "runs"] } else { [] }, asks: job.state == "asks", notes, checks: job.checks.clone(), files: job.files, added: job.added, removed: job.removed, can }
 }
 
 /// The jobs that a session began, with the time of the turn that did, or the one that works in it.
