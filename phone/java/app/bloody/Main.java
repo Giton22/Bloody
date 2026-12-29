@@ -26,7 +26,8 @@ public final class Main extends Activity {
         setContentView(view);
         Wire.open(this, view, isDark());
         // After a turn of the phone the same intent comes again.
-        if (state == null) take(getIntent());
+        // So it does when somebody opens the app from the list of recent ones.
+        if (state == null && (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) take(getIntent());
     }
 
     /** Android would start the page again for a change to the dark look, and attach the view before it has its words back. */

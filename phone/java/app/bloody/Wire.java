@@ -29,7 +29,7 @@ import org.json.JSONObject;
 /** The line to the server, and the key for it. What to ask and what the answers mean is up to Blood. */
 final class Wire {
     // The codes that phone/state.blood knows.
-    private static final int HELLO = 1, SAID = 2, PAIRED = 3, TROUBLE = 4, TENDED = 5, UNTENDED = 6, SHARED = 7;
+    private static final int HELLO = 1, SAID = 2, PAIRED = 3, TROUBLE = 4, TENDED = 5, UNTENDED = 6, SHARED = 7, UNSEEN = 8, HEARD = 9, MISSED = 10;
     private static final String COOKIE = "__Host-bloody";
     private static final int MOST = 8 << 20;
 
@@ -84,7 +84,11 @@ final class Wire {
     }
 
     /** Text from another app. It waits until the app is on the screen, and then it only stands in the field. */
-    static synchronized void share(String text) { shared = text.length() > 20000 ? text.substring(0, 20000) : text; if (shown && view != null) view.post(Wire::hello); }
+    static synchronized void share(String text) {
+        String some = text.length() > 20000 ? text.substring(0, 20000) : text;
+        shared = shared.isEmpty() ? some : shared + "\n" + some;
+        if (shown && view != null) view.post(Wire::hello);
+    }
 
     /** Opens a page in the browser. Nothing else than a page can be opened. */
     private static synchronized void browse(String address) {
@@ -112,17 +116,20 @@ final class Wire {
     }
 
     private static void carry(JSONObject ask) {
-        // What a coding job was asked to do has its own answer, so that it does not look like a lost server.
-        int bad = ask.optString("what").equals("code") ? UNTENDED : TROUBLE;
+        // Each order has an answer of its own, so that a look in between does not count as one.
+        String what = ask.optString("what");
+        int bad = what.equals("code") ? UNTENDED : what.equals("changes") ? UNSEEN : what.equals("chat") ? MISSED : TROUBLE;
         try {
-            switch (ask.optString("what")) {
+            switch (what) {
                 case "pair": pair(ask.optString("address"), ask.optString("code")); break;
-                case "chat": order("/api/link/chat", ask.optString("body"), SAID, bad); break;
-                case "code": order("/api/do/code", ask.optString("body"), TENDED, bad); break;
+                case "look": order("/api/link/chat", ask.optString("body"), SAID, bad); break;
+                case "chat": order("/api/link/chat", ask.optString("body"), HEARD, bad); break;
+                case "changes": case "code": order("/api/do/code", ask.optString("body"), TENDED, bad); break;
                 case "web": browse(ask.optString("body")); break;
                 case "leave": kept.edit().clear().commit(); break;
             }
-        } catch (IOException e) { tell(bad, "No connection to your server"); }
+        } catch (java.net.SocketTimeoutException e) { tell(bad, bad == UNTENDED ? "Your server did not answer. Look whether it got through before you try again" : "No connection to your server"); }
+        catch (IOException e) { tell(bad, "No connection to your server"); }
         catch (Exception e) { tell(bad, "Something went wrong in the app"); }
     }
 
@@ -142,7 +149,7 @@ final class Wire {
 
     private static void order(String path, String body, int good, int bad) throws Exception {
         String address = kept.getString("address", ""), key = key();
-        if (address.isEmpty() || key.isEmpty()) return;
+        if (address.isEmpty() || key.isEmpty()) { tell(bad, "This phone is not connected to a server"); return; }
         HttpURLConnection to = post(address, path, key, body);
         int status = to.getResponseCode();
         if (status == 200) { tell(good, new String(read(to.getInputStream()), StandardCharsets.UTF_8)); return; }

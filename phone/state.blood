@@ -7,9 +7,12 @@ pub const HELLO: i32 = 1
 pub const SAID: i32 = 2
 pub const PAIRED: i32 = 3
 pub const TROUBLE: i32 = 4
+/// The answers to an order to the chat. Those to a look come in between and say nothing about an order.
+pub const HEARD: i32 = 9
+pub const MISSED: i32 = 10
 
-/// What Java does for us. "pair" sends a code to an address, "chat" an order to the chat, "code" one about a coding job, "web"
-/// opens a page in the browser, "leave" forgets the server.
+/// What Java does for us. "pair" sends a code to an address, "look" asks for the chat, "chat" is an order to it, "code" one
+/// about a coding job, "changes" asks for the changes of one, "web" opens a page in the browser, "leave" forgets the server.
 @derive(std.Json)
 pub struct Ask { pub what: str, pub address: str = "", pub code: str = "", pub body: str = "", pub wait_ms: u64 = 0 }
 
@@ -20,18 +23,21 @@ pub struct Hello { pub address: str = "", pub now_ms: i64 = 0, pub zone_ms: i64 
 pub enum Msg {
     Pair, Send, Stop, More
     Open { id: str }
-    Decide { id: u64, choice: str }
+    /// `about` is what the question said, since the number can be another question by now.
+    Decide { id: u64, choice: str, about: str }
     /// A yes that nobody can take back asks for a second tap.
-    Sure { id: u64 }
+    Sure { about: str }
     Unqueue { id: u64 }
     Leave, Down
     /// A button on the card of a coding job.
-    Code { what: str, id: str }
+    Code { what: str, id: str, tip: str }
     File { path: str }
     MoreLines
     Line { at: u64 }
+    /// A remark on the page to write on, to change it or take it out.
+    Said { at: u64 }
     /// The person says something else than yes or no.
-    Instead { id: u64 }
+    Instead { id: u64, about: str }
     Post, Back
 }
 
@@ -55,7 +61,7 @@ pub struct App {
     pub entry: ui.android.Editor = ui.android.Editor {},
     /// Turns whose work is open.
     pub open: Vec<str> = [],
-    pub sure: u64 = 0,
+    pub sure: str = "",
     pub now_ms: i64 = 0,
     pub zone_ms: i64 = 0,
     /// The clock of the wall when that of the view stood at 0.
@@ -69,8 +75,8 @@ pub struct App {
     pub last_most: f32 = 0.0,
     /// Orders for Java that nobody sent yet.
     pub out: Vec<Ask> = [],
-    /// The order that nobody answered yet, and whether the screen shows less than the server knows.
-    pub pending: Option<bloody.ChatAsk> = .None,
+    /// The orders that nobody answered yet, the oldest first, and whether the screen shows less than the server knows.
+    pub pending: Vec<bloody.ChatAsk> = [],
     pub stale: bool = false,
     pub fonts: bool = false,
     pub reader: Vec<u8> = [],
@@ -78,11 +84,15 @@ pub struct App {
     pub reader_rests: bool = false,
     pub desk: Desk = Desk {},
     pub kept: Vec<Kept> = [],
+    pub doing: Doing = Doing {},
+    /// Looks at changes that nobody answered yet.
+    pub looks: u64 = 0,
+    pub rest: Rest = Rest {},
     pub title: ui.android.Editor = ui.android.Editor {},
     pub words: ui.android.Editor = ui.android.Editor {},
     /// An answer in own words that did not get through, and to which question.
     pub reply: str = "",
-    pub reply_to: u64 = 0,
+    pub reply_to: str = "",
 }
 
 priv fn no_edges() -> ui.android.Edges { let none = ui.android.Insets.zero(); ui.android.Edges { status: none, navigation: none, cutout: none, ime: none } }
@@ -113,24 +123,34 @@ pub fn App.ink(app: App) -> Ink { if app.dark { DARK } else { LIGHT } }
 /// Asks the server for the chat. A look waits a little, and an order goes at once.
 pub fn App.look(mut app: App, wait_ms: u64) {
     let ask = bloody.ChatAsk { count: app.view.count, mark: if app.stale { "" } else { app.view.says.mark.clone() } }
-    app.out.push(Ask { what: "chat", body: std.json.encode(ask), wait_ms })
+    app.out.push(Ask { what: "look", body: std.json.encode(ask), wait_ms })
 }
 pub fn App.order(mut app: App, ask: bloody.ChatAsk) {
     let whole = bloody.ChatAsk { count: app.view.count, mark: app.view.says.mark.clone(), ..ask.clone() }
     app.out.push(Ask { what: "chat", body: std.json.encode(whole) })
     app.busy = true
-    app.pending = .Some(ask.clone())
+    app.pending.push(ask.clone())
 }
 
 /// An order did not work out, or nobody knows. Words go back into the field, and the next look brings back what went away when
 /// the person pressed.
-priv fn App.missed(mut app: App) {
-    let .Some(ask) = app.pending.clone() else { return }
-    app.pending = .None
+priv fn App.missed(mut app: App, refused: bool) {
+    let .Some(ask) = app.answered() else { return }
     app.stale = true
     app.view.missed(ask)
-    if ask.what == "decide" && !ask.text.is_empty() { app.reply = ask.text.clone(); app.reply_to = ask.number }
-    if ask.what == "send" && app.entry.value.trim().is_empty() { let end = ask.text.len(); app.entry.set(ask.text.clone(), end, end) }
+    // The server says no to an answer when the question is gone, so its words would never show again there.
+    if ask.what == "decide" && !ask.text.is_empty() && !refused { app.reply = ask.text.clone(); app.reply_to = ask.about.clone() }
+    else if ask.what == "send" || ask.what == "decide" { let all = joined(ask.text, app.entry.value); let end = all.len(); app.entry.set(move all, end, end) }
+}
+/// Exactly this question is still open.
+pub fn App.asks(app: App, id: u64, about: str) -> bool { app.view.says.live.asks.any({ ask => ask.id == id && bloody.ask_mark(ask) == about }) }
+/// Java carries one order after another, so an answer is always about the oldest.
+priv fn App.answered(mut app: App) -> Option<bloody.ChatAsk> {
+    if app.pending.is_empty() { return .None }
+    let first = app.pending[0].clone()
+    app.pending = [app.pending[i].clone() for i in 1..app.pending.len()]
+    app.busy = !app.pending.is_empty()
+    .Some(first)
 }
 
 /// Whether there is something new to draw.
@@ -147,13 +167,12 @@ pub fn App.hear(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
             if app.paired() { app.look(0) }
             true
         },
-        2 => {
+        2 | 9 => {
             app.lost = false
-            let says = std.json.decode<bloody.ChatSays>(data) catch { _ => { app.trouble = "Your server has another version of Bloody"; app.look(8000); return true } }
-            let new = !says.same || !says.problem.is_empty() || app.busy
-            if !says.problem.is_empty() { app.trouble = says.problem.clone(); app.missed() } else if !says.same { app.trouble = "" }
-            if says.problem.is_empty() { app.pending = .None }
-            app.busy = false
+            let says = std.json.decode<bloody.ChatSays>(data) catch { _ => { if code == HEARD { app.missed(false) }; app.trouble = "Your server has another version of Bloody"; app.look(8000); return true } }
+            let new = !says.same || !says.problem.is_empty() || code == HEARD
+            if !says.problem.is_empty() { app.trouble = says.problem.clone(); if code == HEARD { app.missed(true) } } else if !says.same { app.trouble = "" }
+            if code == HEARD && says.problem.is_empty() { let _ = app.answered() }
             if !says.same { app.view.take(says); app.stale = false }
             app.mind_desk()
             app.look(if app.view.live().busy { 600 } else { 2500 })
@@ -167,24 +186,24 @@ pub fn App.hear(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
             app.look(0)
             true
         },
-        4 => {
+        4 | 10 => {
             let had = app.busy || app.trouble != data
-            app.busy = false
-            app.missed()
+            if code == MISSED { app.missed(false) } else if !app.paired() { app.busy = false }
             app.trouble = data.clone()
             if app.paired() { app.lost = true; app.look(4000) }
             had
         },
         5 => app.tended(data),
         6 => app.untended(data),
+        8 => app.unseen(data),
         // It only stands in the field. Sending is up to the person.
         7 => {
             let had = app.entry.value.trim().clone()
             let all = if had.is_empty() { data.clone() } else { "$had\n$data" }
             let end = all.len()
             app.entry.set(move all, end, end)
+            app.put_aside()
             app.desk.open = false
-            app.desk.letter = .None
             true
         },
         _ => false,
@@ -215,21 +234,27 @@ pub fn App.act(mut app: App, msg: Msg) {
         .Stop => app.order(app.view.stop()),
         .More => { app.view.more(); app.look(0) },
         .Open { id } => app.open = if app.open.contains(id) { [one.clone() for one in app.open if one != id] } else { let more = app.open.clone(); more.push(id.clone()); more },
-        .Decide { id, choice } => { app.sure = 0; let ask = app.view.answer(id, choice, ""); app.order(ask) },
-        .Sure { id } => app.sure = id,
+        .Decide { id, choice, about } => { app.sure = ""; if !app.asks(id, about) { app.trouble = "The question just changed. Look once more"; return }; let ask = app.view.answer(id, choice, ""); app.order(ask) },
+        .Sure { about } => app.sure = about.clone(),
         .Unqueue { id } => {
             let (ask, text) = app.view.unqueue(id)
             app.order(ask)
             if app.entry.value.trim().is_empty() { let end = text.len(); app.entry.set(move text, end, end) }
         },
-        .Code { what, id } => app.press_code(what, id),
+        .Code { what, id, tip } => app.press_code(what, id, tip),
         .File { path } => { app.desk.path = path.clone(); app.desk.lines = PAGE },
         .MoreLines => app.desk.lines += PAGE,
-        .Line { at } => if app.file() is .Some(file) { if at < file.diff.lines.len() { let one = file.diff.lines[at].clone(); let old = app.remark_on(file.path, one); app.write(.AboutLine { line: one }, old) } },
-        .Instead { id } => for ask in app.view.says.live.asks.clone() { if ask.id == id { let old = if app.reply_to == id { app.reply.clone() } else { "" }; app.write(.Instead { id, title: ask.question.title.clone() }, old) } },
-        .Post => if app.desk.doing.is_empty() { app.send_letter() },
+        .Line { at } => if app.file() is .Some(file) { if at < file.diff.lines.len() { let one = file.diff.lines[at].clone(); let old = app.remark_on(file.path, one); app.write(.AboutLine { line: one, path: file.path.clone(), label: file.label.clone() }, old) } },
+        .Said { at } => if at < app.desk.remarks.len() {
+            let one = app.desk.remarks[at].clone()
+            app.put_aside()
+            app.write(.AboutLine { line: bloody.DiffLine { mark: one.mark.clone(), line: one.line, text: one.code.clone() }, path: one.path.clone(), label: one.label.clone() }, one.text)
+        },
+        .Instead { id, about } => for ask in app.view.says.live.asks.clone() { if ask.id == id && bloody.ask_mark(ask) == about { let old = if app.reply_to == about { app.reply.clone() } else { "" }; app.write(.Instead { id, title: ask.question.title.clone(), about: about.clone() }, old) } },
+        // Only an order to a job has to wait for the one before it.
+        .Post => if app.doing.what.is_empty() || app.desk.letter is .AboutLine { .. } || app.desk.letter is .Instead { .. } { app.send_letter() },
         .Back => app.back(),
-        .Leave => { app.desk = Desk {}; app.kept = []; app.out.push(Ask { what: "leave" }); app.address = ""; app.view = bloody.ChatView {}; app.trouble = "" },
+        .Leave => { app.desk = Desk {}; app.kept = []; app.doing = Doing {}; app.rest = Rest {}; app.reply = ""; app.pending = []; app.busy = false; app.looks = 0; app.out.push(Ask { what: "leave" }); app.address = ""; app.view = bloody.ChatView {}; app.trouble = "" },
         .Down => app.follow = true,
     }
 }
