@@ -9,6 +9,7 @@
 //   ask: BOT TASK           gives work to another bot, several with " & " between them
 //   again in 20: WHY        comes back to its session, also "again at 2027-01-14 14:30: WHY" and "again when PATH: WHY", which looks
 //                           without a model. Back there it tries to write a file if WHY says "write", and is quiet if it says "nothing"
+//   news in PATH            for a job: tells if the file has the word NEW, or ends quietly
 //   every day TASK          makes a job, also with "every weekday" and "every hour"
 //   cron 0 9 1 * *: TASK    makes a job for other times
 //   remember TEXT           saves a note
@@ -299,6 +300,10 @@ const plan = (messages) => {
     : { say: /write/.test(back) ? `I could not write it: ${results[0]}` : /nothing/.test(back) ? "Nothing to report" : `It is time. ${/This changed/.test(back) ? `There is news: ${back.split("\n").at(-1)}` : "The build went through, and all 48 tests pass."}` };
   const again = /^again (?:in (\d+)|at (\S+) (\S+)|when (\S+)): (.+)/s.exec(text);
   if (again) return results.length ? { say: /"ok":true/.test(results[0]) ? "It is not ready yet. I look again by myself." : results[0] } : { calls: [call("look_again", { why: again[5], ...(again[1] ? { minutes: Number(again[1]) } : again[2] ? { day: again[2], at: again[3] } : { minutes: 120, watch: again[4] }) })] };
+  // A job "news in PATH" tells what is new there, or ends quietly. It says so in words if Bloody does not let it.
+  const news = /^news in (\S+)/m.exec(text)?.[1];
+  if (news) return !results.length ? { calls: [call("read_file", { path: news })] } : results.length > 1 ? { say: /"ok":true/.test(results[1]) ? "All as before." : `Something is wrong: ${results[1]}` }
+    : /NEW/.test(results[0]) ? { say: `There is news in ${news}.` } : { calls: [call("end_quietly", { why: `Nothing new in ${news}` })] };
   if (/^Morning brief\n/.test(text)) {
     if (!done) { const looks = [["google-calendar__list_events", {}], ["gmail__search_threads", { query: "is:unread newer_than:1d" }]].filter(([name]) => new RegExp(`${name.startsWith("g") && name.includes("calendar") ? "Look up the dates" : "Look for unread mail"}`).test(text)); if (looks.length) return { calls: looks.map(([name, input]) => call(name, input)) }; }
     const waits = [...text.matchAll(/^- (.+)$/gm)].map(([, one]) => one.replace(/[‹›]/g, "")), titles = results.flatMap((one) => [...one.matchAll(/\\"(?:summary|subject)\\":\\"([^"\\]+)/g)].map(([, title]) => title));

@@ -1,0 +1,62 @@
+namespace bloody
+
+// A job that finds nothing new ends without a message.
+
+const END_QUIETLY: str = "end_quietly"
+/// How older bots say the same at the beginning of their answer. A bot that comes back to a session of the person says it
+/// this way, too, because another tool for one turn would cost the whole beginning of the prompt.
+priv const NOTHING_NEW: str = "nothing to report"
+
+@derive(std.Json)
+priv struct QuietInput { why: str = "" }
+
+priv fn quiet_tool() -> genai.Tool {
+    genai.Tool {
+        name: END_QUIETLY.clone(), description: "End a run of this task without a message, when there is nothing that the person needs to know. Not if something failed or could not be looked at: say that in words."
+        schema: r#"{"type":"object","properties":{"why":{"type":"string","minLength":3,"maxLength":160,"description":"Such as: No new invoices since Monday"}},"required":["why"],"additionalProperties":false}"#
+    }
+}
+
+/// How a bot hears about it in a turn that nobody waits for.
+priv fn quiet_words(desk: Desk) -> str { "If there is nothing that they need to know, ${if desk.quiet { "call $END_QUIETLY" } else { "begin your answer with: Nothing to report" }}" }
+
+/// Whether a job began this session, so that its bot has the tool for as long as the session lasts.
+priv fn by_a_job(entries: Vec<Entry>) -> bool {
+    for entry in entries { if entry.is_prompt() { return entry.by_itself && entry.event.is_empty() } }
+    false
+}
+
+/// A step that failed and was not done later, in a few words, or "". What the person did not want is no failure, and neither
+/// is a call that was only written wrong.
+priv fn failed_still(steps: Vec<Step>) -> str {
+    for i in 0..steps.len() {
+        let step = steps[i]
+        if !step.failed || step.name.is_empty() || one_of([END_QUIETLY, AGAIN, "hint", "told", "held", "fold"][..], step.name) || declined(step) is .Some(_) || step.output.contains(BAD_INPUT) { continue }
+        let made_good = false
+        for j in i + 1..steps.len() { if steps[j].name == step.name && steps[j].label == step.label && !steps[j].failed { made_good = true } }
+        if !made_good { return if step.name == "run_command" { "“${step.label}” did not work" } else { "${failed_title(step.name)}${if step.label.is_empty() { "" } else { " ${step.label}" }}" } }
+    }
+    ""
+}
+
+priv fn end_quietly(desk: Desk, input: QuietInput) -> std.json.Value needs { Front } fails { Refused } {
+    if !desk.alone || !desk.quiet || !desk.branch.is_empty() { fail Refused { why: "The person is here and waits for an answer. Write it." } }
+    if one_line(plain(input.why), 160).is_empty() { fail Refused { why: "Say in a few words why there is nothing new." } }
+    let trouble = failed_still(Front.steps())
+    if !trouble.is_empty() { fail Refused { why: "$trouble. The person has to hear that, so say it in your answer instead." } }
+    let out = std.json.object()
+    out.push("ok", .Bool(true))
+    out.push("next", text_value("End now with one short line. The person is not told."))
+    out.finish()
+}
+
+/// Why a turn ended quietly, or `.None`. Whatever the bot says, a failure is never quiet.
+priv fn quiet_end(steps: Vec<Step>, said: str) -> Option<str> {
+    // Somebody who said something in between waits for an answer.
+    if !failed_still(steps).is_empty() || steps.any({ step => step.name == "told" }) { return .None }
+    for step in steps { if step.name == END_QUIETLY && !step.failed { return .Some(step.label.clone()) } }
+    if says_nothing_new(said) { .Some("") } else { .None }
+}
+
+/// Whether an answer begins with the words of older bots.
+priv fn says_nothing_new(said: str) -> bool { std.text.ascii_lower_str(said.trim()).starts_with(NOTHING_NEW) }

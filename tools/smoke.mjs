@@ -168,6 +168,19 @@ try {
   assert.deepEqual((await talk(later)).agains, []);
   console.log("ok  a bot comes back to its session, only reads then, and a look without a model wakes it for a change");
 
+  // Five runs with news in one, and a sixth that cannot read its file: two messages, and four times quiet.
+  for (const n of [1, 2, 3, 4, 5]) writeFileSync(join(work, `news-${n}.txt`), n === 3 ? "NEW\n" : "old\n");
+  for (const n of [1, 2, 3, 4, 5, 6]) await order("save-job", { job: { text: `news in news-${n}.txt`, days: "daily", at: 0, folder: work } });
+  writeFileSync(jobsFile, JSON.stringify(jobsNow().map((job) => ({ ...job, last: "" }))));
+  await until("six runs", () => jobsNow().filter((job) => /^(quiet|done)$/.test(job.outcome)).length === 6, TICK);
+  assert.deepEqual(jobsNow().map((job) => job.outcome), ["quiet", "quiet", "done", "quiet", "quiet", "done"]);
+  assert.equal(jobsNow()[0].said, "Nothing new in news-1.txt");
+  const outcome = (await get("home")).matters.filter((one) => jobsNow().some((job) => job.session === one.session));
+  assert.equal(outcome.length, 2);
+  assert(outcome.some((one) => /There is news in news-3/.test(JSON.stringify(one))) && outcome.some((one) => /Something is wrong/.test(JSON.stringify(one))));
+  for (const job of jobsNow()) await order("delete-job", { job });
+  console.log("ok  a job with nothing new ends quietly, and never hides news or a failure");
+
   // A question waits as long as the person wants. That must not keep others from working, helpers included.
   const helper = (await order("make-bot", { made: { name: "Scribe" }, text: "Write." })).id;
   const waits = [];
