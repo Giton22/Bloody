@@ -1,0 +1,169 @@
+/// What commands change, and the way back from it, with real repositories.
+namespace bloody
+
+/// Runs `does` in the place of a command.
+priv fn as_command(home: Home, top: str, turn: i64, command: str, does: || -> () fails E) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, E } {
+    let marks = take_marks(home, "s-1", top)
+    does()?
+    note_marks(home, "s-1", turn, marks, command)?
+}
+
+priv fn plan_told(plan: UndoPlan) -> str {
+    let rows = ["${row.label} ${row.state}" for row in plan.rows]
+    rows.sort()
+    std.text.join(rows, ", ")
+}
+
+priv fn lies_there(path: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? std.bytes.of_str("(gone)")) }
+
+test "what a command changed goes back, whatever git thought of the file before" {
+    provide { std.sys.Host } { provide { NoFront } {
+        let root = forward(real_path(std.test.TempDir.new()?.keep()))
+        let home = Home { root: "$root/home" }
+        home.prepare()?
+        let top = small_repo(root)?
+        std.sys.write_text("$top/c.txt", "with\r\nreturns\r\n")?
+        std.sys.Fs.write("$top/pic.bin", [0, 1, 2, 255, 10])?
+        std.sys.write_text("$top/.gitignore", "out/\n")?
+        let _ = commit_all(top, "Second")?
+        // One is staged, one only changed, one is new.
+        std.sys.write_text("$top/b.txt", "staged\n")?
+        let _ = git(top, ["add", "b.txt"])?
+        std.sys.write_text("$top/mine.txt", "mine\n")?
+        std.sys.Fs.make_dir_all("$top/out")?
+        let names = ["a.txt", "b.txt", "c.txt", "pic.bin", "mine.txt", "new/x.txt", "new.bin"]
+        let before = [lies_there("$top/$name") for name in names]
+        let back = as_command(home, top, 7, "tidy --all") {
+            std.sys.write_text("$top/a.txt", "one\n2\nthree\n")?
+            std.sys.write_text("$top/b.txt", "again\n")?
+            std.sys.write_text("$top/c.txt", "with\nreturns\n")?
+            std.sys.Fs.write("$top/pic.bin", [0, 9])?
+            std.sys.Fs.remove("$top/mine.txt")?
+            std.sys.Fs.make_dir_all("$top/new")?
+            std.sys.write_text("$top/new/x.txt", "x\n")?
+            std.sys.Fs.write("$top/new.bin", [0, 0, 7])?
+            std.sys.write_text("$top/out/left.txt", "nobody asks\n")?
+        }?
+        std.test.assert_eq("here", back.len(), 7)
+        let after = [lies_there("$top/$name") for name in names]
+        let rows = list_changes(home, "s-1", top)?
+        std.test.assert_eq("here", rows.len(), 7)
+        assert rows.all({ row => row.command == "tidy --all" && !row.locked && row.turns == [7i64] })
+        // Without a look at the plan nothing happens.
+        assert undo_changes(home, "s-1", "")?.is_empty() && [lies_there("$top/$name") for name in names] == after
+        let plan = undo_plan(home, "s-1", top, "")?
+        std.test.assert_eq("here", plan_told(plan), "a.txt changes, b.txt changes, c.txt changes, mine.txt back, new.bin goes, new/x.txt goes, pic.bin changes")
+        assert plan.about.starts_with("These files changed while “tidy --all” ran.") && [lies_there("$top/$name") for name in names] == after
+        assert undo_changes(home, "s-1", "", 0, false, true)?.is_empty()
+        std.test.assert_eq("here", [lies_there("$top/$name") for name in names], before)
+        assert list_changes(home, "s-1", top)?.is_empty() && !std.sys.Fs.exists("$top/new")? && lies_there("$top/out/left.txt") == "nobody asks\n"
+        // The undo has a way back too, once.
+        assert undo_undo(home, "s-1")? == .Some([]) && [lies_there("$top/$name") for name in names] == after
+        assert undo_undo(home, "s-1")? is .None && list_changes(home, "s-1", top)?.len() == 7
+        drop_changes(home, "s-1")
+        assert (std.sys.Fs.list("${home.changes_dir()}/kept")?).is_empty()
+    } }
+}
+
+test "undo of a command never goes over newer work, and says so before" {
+    provide { std.sys.Host } { provide { NoFront } {
+        let root = forward(real_path(std.test.TempDir.new()?.keep()))
+        let home = Home { root: "$root/home" }
+        home.prepare()?
+        let top = small_repo(root)?
+        let _ = as_command(home, top, 1, "one") {
+            std.sys.write_text("$top/a.txt", "by a command\n")?
+            std.sys.write_text("$top/b.txt", "by a command\n")?
+            std.sys.write_text("$top/n.txt", "by a command\n")?
+        }?
+        std.sys.write_text("$top/a.txt", "by the person\n")?
+        std.sys.Fs.remove("$top/b.txt")?
+        let plan = undo_plan(home, "s-1", top, "", 1)?
+        std.test.assert_eq("here", plan_told(plan), "a.txt stays, b.txt stays, n.txt goes")
+        std.test.assert_eq("here", undo_changes(home, "s-1", "", 1, false, true)?.len(), 2)
+        assert lies_there("$top/a.txt") == "by the person\n" && lies_there("$top/b.txt") == "(gone)" && lies_there("$top/n.txt") == "(gone)"
+        // A deleted file that somebody made again is theirs.
+        let _ = as_command(home, top, 2, "two") { std.sys.Fs.remove("$top/a.txt")? }?
+        std.sys.write_text("$top/a.txt", "")?
+        std.test.assert_eq("here", undo_changes(home, "s-1", "$top/a.txt", 2, false, true)?, ["$top/a.txt"])
+        // One that went on after an undo is not taken back over.
+        let _ = as_command(home, top, 3, "three") { std.sys.write_text("$top/z.txt", "z\n")? }?
+        assert undo_changes(home, "s-1", "$top/z.txt", 3, false, true)?.is_empty()
+        let _ = as_command(home, top, 4, "four") { std.sys.write_text("$top/y.txt", "y\n")? }?
+        assert undo_undo(home, "s-1")? is .None
+    } }
+}
+
+test "a commit, a rename and a tool at the same time are told apart" {
+    provide { std.sys.Host } { provide { NoFront } {
+        let root = forward(real_path(std.test.TempDir.new()?.keep()))
+        let home = Home { root: "$root/home" }
+        home.prepare()?
+        let top = small_repo(root)?
+        std.sys.write_text("$top/b.txt", "mine\n")?
+        // A command that commits changes no file by that.
+        assert as_command(home, top, 1, "git commit") { let _ = commit_all(top, "Mine")? }?.is_empty()
+        let _ = as_command(home, top, 2, "git mv") { let _ = git(top, ["mv", "a.txt", "c.txt"])? ; let _ = commit_all(top, "Moved")? }?
+        std.test.assert_eq("here", plan_told(undo_plan(home, "s-1", top, "", 2)?), "a.txt back, c.txt goes")
+        assert undo_changes(home, "s-1", "", 2, false, true)?.is_empty() && lies_there("$top/a.txt") == "one\ntwo\nthree\n" && lies_there("$top/c.txt") == "(gone)"
+        let _ = commit_all(top, "Back")?
+        // A helper writes one file while the command runs, and the command another and the same one after it.
+        let _ = as_command(home, top, 3, "both") {
+            note_change(home, "s-1", 3, "$top/a.txt", .Some("one\ntwo\nthree\n"), "by a tool\n")?
+            std.sys.write_text("$top/a.txt", "by a tool\n")?
+            note_change(home, "s-1", 3, "$top/b.txt", .Some("mine\n"), "by a tool\n")?
+            std.sys.write_text("$top/b.txt", "and then by the command\n")?
+        }?
+        let all = load_changes(home, "s-1")?
+        std.test.assert_eq("here", [one.command.clone() for one in all], ["", "", "both"])
+        assert all[2].before == "by a tool\n" && all[2].after == "and then by the command\n"
+        assert undo_changes(home, "s-1", "", 3, false, true)?.is_empty() && lies_there("$top/a.txt") == "one\ntwo\nthree\n" && lies_there("$top/b.txt") == "mine\n"
+        // The command first, and the tool after it.
+        let _ = as_command(home, top, 4, "first") {
+            std.sys.write_text("$top/a.txt", "by the command\n")?
+            note_change(home, "s-1", 4, "$top/a.txt", .Some("by the command\n"), "by a tool\n")?
+            std.sys.write_text("$top/a.txt", "by a tool\n")?
+        }?
+        std.test.assert_eq("here", [one.command.clone() for one in load_changes(home, "s-1")?], ["first", ""])
+        assert undo_changes(home, "s-1", "", 4, false, true)?.is_empty() && lies_there("$top/a.txt") == "one\ntwo\nthree\n"
+    } }
+}
+
+test "ends of lines come back as they were, and keys are not kept" {
+    provide { std.sys.Host } { provide { NoFront } {
+        let root = forward(real_path(std.test.TempDir.new()?.keep()))
+        let home = Home { root: "$root/home" }
+        home.prepare()?
+        let top = small_repo(root)?
+        let _ = git(top, ["config", "core.autocrlf", "true"])?
+        std.sys.write_text("$top/w.txt", "one\r\ntwo\r\n")?
+        std.sys.write_text("$top/.env", "WORD=1\n")?
+        let _ = commit_all(top, "Returns")?
+        std.sys.write_text("$top/deep.key", "word\n")?
+        let _ = as_command(home, top, 1, "all") {
+            std.sys.write_text("$top/w.txt", "changed\r\n")?
+            std.sys.write_text("$top/.env", "WORD=2\n")?
+            std.sys.write_text("$top/deep.key", "other\n")?
+        }?
+        std.test.assert_eq("here", [(row.label.clone(), row.locked) for row in list_changes(home, "s-1", top)?].len(), 3)
+        assert !std.json.encode(load_changes(home, "s-1")?).contains("WORD")
+        let _ = undo_changes(home, "s-1", "", 1, false, true)?
+        assert lies_there("$top/w.txt") == "one\r\ntwo\r\n" && lies_there("$top/.env") == "WORD=2\n"
+        // Without a repository nothing is written down.
+        std.sys.Fs.make_dir_all("$root/plain")?
+        assert take_marks(home, "s-1", "$root/plain").top.is_empty()
+    } }
+}
+
+test "a command of a bot shows what it changed" {
+    provide { std.sys.Host } { provide { TestFront(true), NoOthers } {
+        let root = forward(real_path(std.test.TempDir.new()?.keep()))
+        let home = Home { root: "$root/home" }
+        home.prepare()?
+        let top = provide { NoFront } { small_repo(root)? }
+        let desk = Desk { home: home.clone(), base: home.clone(), workspace: top.clone(), session: "s-1", turn: 5, mode: "auto" }
+        let _ = run_tool(desk, genai.ToolCall { id: "c", name: "run_command", arguments: "{\"command\":\"echo hello > made.txt; exit 3\"}" })?
+        let rows = list_changes(home, "s-1", top)?
+        assert rows.len() == 1 && rows[0].label == "made.txt" && rows[0].state == "new" && rows[0].command.starts_with("echo hello")
+    } }
+}

@@ -46,7 +46,7 @@ pub fn touch(mut s: State) needs { bloody.Board } {
     if up_to_date { s.touches = bloody.Board.touches() }
 }
 
-priv fn drop_forms(mut s: State) { s.soul = .None; s.skill = .None; s.source = .None; s.gallery = .None; s.rewind = 0; s.note = .None; s.aim = .None; s.job = .None; s.new_rule = .None; s.renames = ""; s.sought = ""; s.events.open = false; s.events.rule = .None }
+priv fn drop_forms(mut s: State) { s.soul = .None; s.skill = .None; s.source = .None; s.gallery = .None; s.rewind = 0; s.undoing = .None; s.note = .None; s.aim = .None; s.job = .None; s.new_rule = .None; s.renames = ""; s.sought = ""; s.events.open = false; s.events.rule = .None }
 
 priv const SHOWN: u64 = 30
 
@@ -909,6 +909,7 @@ priv fn take_back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.
         },
         .Words(was) => bring_back(mut s, was, mut cmds),
         .Back { bot, session, copy, text } => come_back(mut s, bot, session, copy, text, mut cmds),
+        .Undone { bot, session } => redo_here(mut s, bot, session),
         .Files { bot, session, paths, turn } => bring_files_back(mut s, bot, session, paths, turn),
         .Held { session, message } => { bloody.Board.put_back(session, message); load_matters(mut s) },
         .Missed { bot, job, was } => { let _ = try bloody.miss_again(s.home.of(bot), job, was); load_matters(mut s) },
@@ -961,6 +962,7 @@ priv fn back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.C
     else if s.gallery is .Some(_) { s.gallery = .None; cmds.focus(composer_id(s)) }
     else if s.source is .Some(_) { s.source = .None }
     else if s.rewind != 0 { s.rewind = 0; cmds.focus(composer_id(s)) }
+    else if s.undoing is .Some(_) { cmds.send(.DropUndo) }
     else if !s.voice.card.is_empty() { close_card(mut s); cmds.focus(composer_id(s)) }
     else if !s.voice.on.is_empty() { drop_voice(mut s); cmds.focus(composer_id(s)) }
     else if s.skill is .Some(_) { s.skill = .None }
@@ -1180,7 +1182,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             cmds.focus(find_id())
         },
         .FindHere => {
-            if s.palette || s.draft is .Some(_) || s.skill is .Some(_) || s.source is .Some(_) || s.gallery is .Some(_) || s.rewind != 0 || !s.voice.card.is_empty() { return }
+            if s.palette || s.draft is .Some(_) || s.skill is .Some(_) || s.source is .Some(_) || s.gallery is .Some(_) || s.asks_back() || !s.voice.card.is_empty() { return }
             close_menu(mut s)
             if s.find is .None { s.find = .Some(Find {}); if !s.at_end { s.back_at = s.eyes.clone() } }
             cmds.focus(find_id())
@@ -1251,6 +1253,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             else if s.gallery is .Some(_) { s.gallery = .None; cmds.focus(composer_id(s)) }
             else if s.source is .Some(_) { s.source = .None }
             else if s.rewind != 0 { cmds.send(.Rewind { at: s.rewind, sure: true }) }
+            else if s.undoing is .Some(_) { cmds.send(.UndoSure) }
             else if !s.voice.card.is_empty() { enter_card(s, mut cmds) }
             else if s.skill is .Some(_) { cmds.send(.SaveSkill) }
             else if !s.renames.is_empty() { cmds.send(.SaveName) }
@@ -1293,6 +1296,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             if s.draft is .Some(_) { cmds.send(.Create) }
             else if s.source is .Some(_) || s.gallery is .Some(_) {}
             else if s.rewind != 0 { cmds.send(.Rewind { at: s.rewind, sure: true }) }
+            else if s.undoing is .Some(_) { cmds.send(.UndoSure) }
             else if !s.voice.card.is_empty() { enter_card(s, mut cmds) }
             else if s.skill is .Some(_) { cmds.send(.SaveSkill) }
             else if s.soul is .Some(_) { cmds.send(.SaveSoul) }
@@ -1369,15 +1373,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .ProveAgain(turn) => if s.proving == 0 { s.proving = turn; s.wants.push(.Prove(turn)) },
         .ShowProof(path) => s.wants.push(.OpenProof(path.clone())),
         .GoOn => if !s.live.busy { let _ = send_text(mut s, bloody.GO_ON, [], "", queue, looks) },
-        .UndoTurn(at) => {
-            let was = s.changes.clone()
-            let words = undone_words([change.clone() for change in was if change.turns.contains(at)])
-            let all = bloody.undo_changes(s.own(), s.session, "", at) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
-            let left = really_left(all, was)
-            load_session(mut s)
-            if !left.is_empty() { complain(mut s, "${folder_name(left[0])} was changed since, so it stays as it is.") }
-            else { tell(mut s, words) }
-        },
+        .UndoTurn(at) => undo_here(mut s, "", at, false),
         .Visit(page) => s.wants.push(.Visit(page)),
         .JobThere(page) => { s.wants.push(.Visit(page)); tell(mut s, "Save it there, then switch it off here") },
         .Bar(button) => s.wants.push(.Bar(button)),
@@ -1400,20 +1396,10 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .Changes => { s.showed_changes = false; s.show_changes = !s.show_changes; if s.show_changes { load_session(mut s) } },
         .OpenFile(path) => s.file = path.clone(),
         .ShowFile(path) => { s.showed_changes = false; s.show_changes = true; s.file = path.clone(); load_session(mut s) },
-        .UndoFile(path) => {
-            let left = bloody.undo_changes(s.own(), s.session, path) catch { std.sys.IoError { path: at, .. } => { complain(mut s, "Could not write $at."); return } }
-            load_session(mut s)
-            if left.is_empty() { tell(mut s, "Put back ${bloody.short_path(s.folder, path)}") } else { complain(mut s, "${folder_name(path)} was changed since, so it stays as it is.") }
-        },
-        .UndoAll => if sure == "undo" {
-            let was = s.changes.clone()
-            let words = undone_words(was)
-            let all = bloody.undo_changes(s.own(), s.session, "") catch { std.sys.IoError { path: at, .. } => { complain(mut s, "Could not write $at."); return } }
-            let left = really_left(all, was)
-            load_session(mut s)
-            if left.is_empty() { tell(mut s, words) }
-            else { complain(mut s, "${left.len()} ${if left.len() == 1 { "file was" } else { "files were" }} changed since and stay as they are.") }
-        } else { s.sure = "undo" },
+        .UndoFile(path) => undo_here(mut s, path, 0, false),
+        .UndoAll => undo_here(mut s, "", 0, false),
+        .UndoSure => if s.undoing is .Some(open) { let (path, turn) = (open.path.clone(), open.turn); undo_here(mut s, path, turn, true); cmds.focus(composer_id(s)) },
+        .DropUndo => { s.undoing = .None; cmds.focus(composer_id(s)) },
 
         .Open { menu, at } => {
             if menu is .Letters(i) { s.readings = if i < s.files.len() { bloody.readings(s.files[i].path) } else { [] } }

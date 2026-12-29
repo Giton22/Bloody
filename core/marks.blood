@@ -1,0 +1,361 @@
+/// What a command changed. Bloody looks at the Git repository around the folder before a command runs and again after it,
+/// and what is different becomes a change like any other, with the old text to go back to. Git is only read here: no commit,
+/// no stash, and nothing new in its folder. What it leaves out, such as ignored files, has no way back.
+namespace bloody
+
+/// The repository before a command ran.
+struct Marks {
+    /// The folder of the repository, or "" if there is none, or if it could not be read.
+    top: str = "",
+    /// The commit that was checked out, or "" before the first one.
+    head: str = "",
+    began_ns: i64 = 0,
+    /// Every file that was not as in that commit, by its path below `top`.
+    held: Map<str, HeldFile> = Map.new(),
+    /// How long each file of the index was.
+    sizes: Map<str, u64> = Map.new(),
+    /// There was more than it could keep.
+    full: bool = false,
+    /// How many changes the session had by then.
+    known: u64 = 0,
+}
+
+/// One file as it was. `kept` is false if it was too large or holds keys.
+priv struct HeldFile { there: bool = false, kept: bool = false, bytes: Vec<u8> = [] }
+
+/// A file that is different now. `.None` means that it was not there, or is not any more.
+struct Differs { path: str, before: Option<Vec<u8>> = .None, after: Option<Vec<u8>> = .None, sure: bool = true, made: str = "" }
+
+/// How many files it keeps, how large each may be, and all of them together.
+priv const MARK_FILES: u64 = 3000
+priv const MARK_FILE: u64 = 5000000
+priv const MARK_ALL: u64 = 60000000
+/// How many changed files of one command have a way back, and how much text they may be.
+priv const MARK_BACK: u64 = 300
+priv const MARK_TEXT: u64 = 20000000
+/// So long may Git take for one look.
+priv const MARK_SECONDS: u64 = 10
+
+/// What `git status` says: the commit, and every file that is not as in it.
+priv fn look_around(top: str) -> Option<(str, Vec<str>)> needs { std.sys.Process, std.sys.Clock, Front } {
+    let ran = git_run(top, ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=all"], "", MARK_SECONDS) catch { GitFailed { .. } => return .None }
+    if ran.code != .Some(0) || ran.truncated { return .None }
+    let head = ""
+    let paths: Vec<str> = []
+    for row in std.text.from_utf8_lossy(ran.stdout).split("\0") {
+        if row.starts_with("# branch.oid ") { let id = row[13..row.len()]; if !id.starts_with("(") { head = id.clone() }; continue }
+        // The path stands behind a fixed number of words.
+        let skip: u64 = if row.starts_with("? ") { 1 } else if row.starts_with("1 ") { 8 } else if row.starts_with("u ") { 10 } else { 0 }
+        if skip == 0 { continue }
+        let at: u64 = 0
+        while skip > 0 && at < row.len() { if row.byte(at) == ' ' { skip -= 1 }; at += 1 }
+        if skip == 0 && at < row.len() && !row.ends_with("/") { paths.push(row[at..row.len()].clone()) }
+    }
+    .Some((head, paths))
+}
+
+priv fn be32(bytes: [u8], at: u64) -> u64 { bytes[at].to_u64() * 16777216 + bytes[at + 1].to_u64() * 65536 + bytes[at + 2].to_u64() * 256 + bytes[at + 3].to_u64() }
+
+/// The length of each file, from the index of a repository. Git writes it down to see quickly what changed, and here it says
+/// which ends of lines a file had. `id` is the length of its hashes in bytes. What it cannot read is left out.
+priv fn index_sizes(bytes: [u8], id: u64) -> Map<str, u64> {
+    let sizes: Map<str, u64> = Map.new()
+    if bytes.len() < 12 || bytes[0] != 'D' || bytes[1] != 'I' || bytes[2] != 'R' || bytes[3] != 'C' { return sizes }
+    let version = be32(bytes, 4)
+    if version < 2 || version > 4 { return sizes }
+    let count = be32(bytes, 8)
+    let at: u64 = 12
+    let last: Vec<u8> = []
+    for _ in 0..count {
+        let flags = at + 40 + id
+        if flags + 4 > bytes.len() { return sizes }
+        let name = flags + 2 + (if bytes[flags] / 64 % 2 == 1 { 2 } else { 0 })
+        if version == 4 {
+            // It only says how much of the name before goes, and what comes instead.
+            let drop = (bytes[name] % 128).to_u64()
+            while bytes[name] >= 128 {
+                name += 1
+                if name + 1 >= bytes.len() || drop > 100000 { return sizes }
+                drop = (drop + 1) * 128 + (bytes[name] % 128).to_u64()
+            }
+            name += 1
+            if drop > last.len() { return sizes }
+            last = last.slice(0, last.len() - drop)
+        } else { last = [] }
+        let end = name
+        while end < bytes.len() && bytes[end] != 0 { last.push(bytes[end]); end += 1 }
+        if end >= bytes.len() { return sizes }
+        sizes.insert(std.text.from_utf8_lossy(last), be32(bytes, at + 36))
+        at = if version == 4 { end + 1 } else { at + (end - at + 8) / 8 * 8 }
+    }
+    sizes
+}
+
+/// Where the index is. In a worktree `.git` is a file that names the folder.
+priv fn git_index(top: str) -> str needs { std.sys.Fs } {
+    let git = std.path.join(top, ".git")
+    let text = std.sys.Fs.read_text(git) catch { _ => return "$git/index" }
+    if !text.starts_with("gitdir: ") { return "$git/index" }
+    let folder = forward(text[8..text.len()].trim())
+    if folder.starts_with("/") || (folder.len() > 1 && folder.byte(1) == ':') { "$folder/index" } else { std.path.join(top, "$folder/index") }
+}
+
+/// The bytes of a file if they may be kept. A file with keys stays where it is.
+priv fn hold_file(path: str, room: u64) -> HeldFile needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { kind, .. } => return HeldFile { there: kind != .NotFound && kind != .NotDir, kept: kind == .NotFound || kind == .NotDir } }
+    // Behind a link lies another file, which is not the one that Git means.
+    if stat.kind != .File || stat.len > std.num.min(MARK_FILE, room) || is_touchy(path) || fold_path(forward(real_path(path))) != fold_path(forward(path)) { return HeldFile { there: true } }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return HeldFile { there: true } }
+    HeldFile { there: true, kept: true, bytes }
+}
+
+/// Looks at the repository around `folder` before something runs there.
+fn take_marks(home: Home, session: str, folder: str) -> Marks needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let marks = Marks {}
+    let top = if session.is_empty() { "" } else { repo_top(forward(real_path(folder))) }
+    if top.is_empty() { return marks }
+    provide { NoFront } {
+        let .Some((head, paths)) = look_around(top) else { return marks }
+        let room = MARK_ALL
+        for path in paths {
+            if marks.held.len() >= MARK_FILES { marks.full = true; break }
+            let one = hold_file(std.path.join(top, path), room)
+            room -= one.bytes.len()
+            marks.held.insert(path.clone(), one)
+        }
+        let index = git_index(top)
+        if (std.sys.Fs.stat(index) catch { std.sys.IoError { .. } => return marks }).len < MARK_ALL { marks.sizes = index_sizes(std.sys.Fs.read(index) ?? [], std.num.max(head.len() / 2, 20)) }
+        // Git leaves out the length of a file that changed in the same moment as the index.
+        let looked: u64 = 0
+        let empty = [path.clone() for path in marks.sizes.keys_view() if marks.sizes.lookup(path) == .Some(0)]
+        for path in empty {
+            if looked >= MARK_FILES { break }
+            looked += 1
+            if (try std.sys.Fs.stat(std.path.join(top, path))) is .Ok(stat) { marks.sizes.insert(path.clone(), stat.len) }
+        }
+        marks.head = head
+        marks.known = (load_changes(home, session) ?? []).len()
+        marks.began_ns = std.sys.Clock.wall().ns
+        marks.top = top.clone()
+    }
+    marks
+}
+
+/// The files as they are in the commit `head`, for those that have them. The filters of the repository never run here.
+priv fn blobs(top: str, head: str, paths: Vec<str>) -> Map<str, Vec<u8>> needs { std.sys.Process, std.sys.Clock, Front } {
+    let found: Map<str, Vec<u8>> = Map.new()
+    if head.is_empty() { return found }
+    let from: u64 = 0
+    while from < paths.len() {
+        // A few at a time, so that neither side waits for the other with a full pipe.
+        let part = paths.slice(from, std.num.min(from + 20, paths.len()))
+        from += 20
+        let ask = std.text.join(["$head:$path\n" for path in part], "")
+        let ran = git_run(top, ["cat-file", "--batch"], ask, MARK_SECONDS * 3) catch { GitFailed { .. } => return found }
+        let out = ran.stdout.view_of()
+        let at: u64 = 0
+        for path in part {
+            let end = at
+            while end < out.len() && out[end] != '\n' { end += 1 }
+            if end >= out.len() { break }
+            let line = std.text.from_utf8_lossy(out[at..end])
+            at = end + 1
+            let said = line.split(" ")
+            if said.len() != 3 || said[1] != "blob" { if line.ends_with(" missing") || line.ends_with(" ambiguous") { continue }; if said.len() != 3 { break } }
+            let size = std.num.parse_u64(said[2]) catch { _ => break }
+            if at + size > out.len() { break }
+            if said[1] == "blob" { let bytes = std.bytes.Bytes.new(); bytes.push_bytes(out[at..at + size]); found.insert(path.clone(), std.bytes.Bytes.into_vec(move bytes)) }
+            at += size + 1
+        }
+    }
+    found
+}
+
+priv fn with_returns(bytes: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len() + bytes.len() / 20)
+    for i in 0..bytes.len() { if bytes[i] == '\n' && (i == 0 || bytes[i - 1] != '\r') { out.push('\r') }; out.push(bytes[i]) }
+    out
+}
+
+/// The first folder on the way to a new file that had nothing in it for Git, or "".
+priv fn Marks.new_folder(marks: Marks, folders: Set<str>, path: str) -> str {
+    let made = ""
+    let at = std.path.parent(path) ?? ""
+    while !at.is_empty() && !folders.contains(at) { made = "${marks.top}/$at"; at = std.path.parent(at) ?? "" }
+    made
+}
+
+/// What is different from before, with both sides where Bloody is sure of them.
+fn Marks.seen(marks: Marks) -> Vec<Differs> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let all: Vec<Differs> = []
+    if marks.top.is_empty() { return all }
+    provide { NoFront } {
+        let .Some((head, now)) = look_around(marks.top) else { return all }
+        let paths: Vec<str> = [path.clone() for path in marks.held.keys_view()]
+        let known: Set<str> = Set.new()
+        for path in paths { let _ = known.insert(path.clone()) }
+        for path in now { if known.insert(path.clone()) { paths.push(path.clone()) } }
+        // What a commit took in, and what came from another one, is no difference any more.
+        if head != marks.head && !head.is_empty() && !marks.head.is_empty() {
+            for path in (git(marks.top, ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", marks.head.clone(), head.clone()]) ?? "").split("\0") { if !path.is_empty() && known.insert(path.clone()) { paths.push(path.clone()) } }
+        }
+        let old = blobs(marks.top, marks.head, [path.clone() for path in paths if marks.held.get_view(path) is .None && marks.sizes.get_view(path) is .Some(_) && !path.contains("\n")])
+        let room = 2 * MARK_ALL
+        let folders: Set<str> = Set.new()
+        for path in marks.sizes.keys_view() { let _ = folders.insert(std.path.parent(path) ?? "") }
+        for path in marks.held.keys_view() { let _ = folders.insert(std.path.parent(path) ?? "") }
+        for path in [one.clone() for one in folders.items_view()] { let at = std.path.parent(path) ?? ""; while !at.is_empty() && folders.insert(at.clone()) { at = std.path.parent(at) ?? "" } }
+        for path in paths {
+            let full = std.path.join(marks.top, path)
+            let one = hold_file(full, room)
+            room -= one.bytes.len()
+            let after: Option<Vec<u8>> = if one.there { .Some(one.bytes.clone()) } else { .None }
+            if marks.held.get_view(path) is .Some(was) {
+                if !was.there && !one.there { continue }
+                if was.there && one.there && was.kept && one.kept && was.bytes == one.bytes { continue }
+                // Nobody can tell whether a file that was not kept is different.
+                if was.there && one.there && !was.kept && !one.kept { if !touched_since(full, marks.began_ns) { continue } }
+                all.push(Differs { path: full, before: if was.there { .Some(was.bytes.clone()) } else { .None }, after, sure: was.kept && one.kept })
+                continue
+            }
+            let .Some(size) = marks.sizes.lookup(path) else {
+                // It was not there, unless Git only did not say so. What is older than the command is nothing that it made.
+                if one.there { all.push(Differs { path: full, after, sure: one.kept && !marks.full && touched_since(full, marks.began_ns), made: marks.new_folder(folders, path) }) }
+                continue
+            }
+            let before: Option<Vec<u8>> = .None
+            if old.get_view(path) is .Some(blob) {
+                // Git may keep other ends of lines than the file has. Its length says which ones those were.
+                if blob.len() == size { before = .Some(blob.to_owned()) } else { let other = with_returns(blob); if other.len() == size { before = .Some(other) } }
+            }
+            if before is .Some(bytes) { if one.kept && one.there && bytes == one.bytes { continue } }
+            all.push(Differs { path: full, sure: before is .Some(_) && one.kept && !is_touchy(full), before: if before is .Some(bytes) { .Some(bytes.clone()) } else { .Some([]) }, after })
+        }
+    }
+    all
+}
+
+/// Whether the disk says that a file was written since then. Not every disk counts smaller steps than two seconds.
+priv fn touched_since(path: str, ns: i64) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    std.num.max(stat.modified.ns, stat.changed.ns) >= ns - 2000000000
+}
+
+// ---------- Into the list of changes
+
+/// The word in `Change.charset` for a file that is no text. Its two sides are hashes, and the bytes lie in `kept`.
+const RAW: str = "bytes"
+
+priv fn kept_dir(home: Home) -> str { "${home.changes_dir()}/kept" }
+
+priv fn keep_bytes(home: Home, bytes: Vec<u8>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mark = mark_of(bytes)
+    let path = "${kept_dir(home)}/$mark"
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.make_dir_all(kept_dir(home))?; std.sys.Fs.write_atomic(path, bytes)? }
+    mark
+}
+
+/// Writes one side of a change into its file.
+fn write_side(home: Home, path: str, side: str, charset: str) needs { std.sys.Fs } fails { std.sys.IoError, Unread } {
+    if charset != RAW { write_words(path, side, charset)?; return }
+    let bytes = std.sys.Fs.read("${kept_dir(home)}/$side")?
+    if mark_of(bytes) != side { fail Unread { why: "What Bloody kept of it is damaged" } }
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+priv fn as_text(bytes: Vec<u8>) -> Option<str> {
+    for i in 0..bytes.len() { if bytes[i] == 0 { return .None } }
+    try std.text.from_utf8(bytes.clone())
+}
+
+/// One change, with its sides as text if both are. The bytes of others are kept.
+priv fn change_of(home: Home, path: str, before: Option<Vec<u8>>, after: Option<Vec<u8>>, base: Change) -> Change needs { std.sys.Fs } fails { std.sys.IoError } {
+    let made = Change { path: path.clone(), existed: before is .Some(_), gone: after is .None, ..base.clone() }
+    let (old, new) = (as_text(before ?? []), as_text(after ?? []))
+    if old is .Some(a) { if new is .Some(b) { made.before = a.clone(); made.after = b.clone(); return made } }
+    made.charset = RAW.clone()
+    if before is .Some(bytes) { made.before = keep_bytes(home, bytes)? }
+    if after is .Some(bytes) { made.after = keep_bytes(home, bytes)? }
+    made
+}
+
+/// Writes down what a command changed. `by` is the maker of a program that works by itself, and then `command` is its name.
+/// Returns the paths that have a way back. What the tools of Bloody did at the same time is in the list already.
+fn note_marks(home: Home, session: str, turn: i64, marks: Marks, command: str, by: str = "") -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    note_differs(home, session, turn, marks.known, marks.seen(), command, by)?
+}
+
+/// The same for what is known to be different. `known` is how many changes the session had before.
+priv fn note_differs(home: Home, session: str, turn: i64, known: u64, found: Vec<Differs>, command: str, by: str = "") -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if found.is_empty() { return [] }
+    let list = load_changes(home, session)?
+    let base = Change { path: "", turn, command: one_line(command, 200), by: by.clone() }
+    let back: Vec<str> = []
+    let room = MARK_TEXT
+    let loose: u64 = 0
+    for one in found {
+        let path = one.path.clone()
+        // The same file may have another spelling in the list.
+        let since: Vec<u64> = []
+        let last: Option<u64> = .None
+        let moved = false
+        for i in 0..list.len() {
+            if !list[i].moved.is_empty() { if i >= known && (relocated(fold_path(path), fold_path(list[i].path), "") is .Some(_) || relocated(fold_path(path), fold_path(list[i].moved), "") is .Some(_)) { moved = true }; continue }
+            if fold_path(list[i].path) != fold_path(path) { continue }
+            path = list[i].path.clone()
+            last = .Some(i)
+            if i >= known { since.push(i) }
+        }
+        if moved { continue }
+        let size = (one.before ?? []).len() + (one.after ?? []).len()
+        let sure = one.sure && back.len() < MARK_BACK && size <= room
+        if sure && since.is_empty() {
+            // A tool wrote it a moment ago, in a change that was there before.
+            if last is .Some(i) { if list[i].turn == turn && !list[i].gone && look_at(path, list[i].charset) == .Text(list[i].after.clone()) { continue } }
+            list.push(Change { made: one.made.clone(), ..change_of(home, path, one.before, one.after, base)? })
+        } else if sure {
+            let (from, to) = (since[0], since[since.len() - 1])
+            let now = look_at(path, list[to].charset)
+            let whole = if now is .Text(text) { !list[to].gone && text == list[to].after } else { now is .Gone && list[to].gone }
+            if !whole {
+                if now is .Unreadable { loose += 1; if loose <= LOOSE_SHOWN { list[to].loose = true }; continue }
+                list.push(Change { path: path.clone(), existed: !list[to].gone, before: list[to].after.clone(), after: if now is .Text(text) { text.clone() } else { "" }, gone: now is .Gone, charset: list[to].charset.clone(), ..base.clone() })
+            }
+            // The command was there before the tool.
+            let start = Change { made: one.made.clone(), ..change_of(home, path, one.before, .None, base)? }
+            if (start.existed != list[from].existed || start.before != list[from].before) && start.charset == list[from].charset {
+                start.after = list[from].before.clone()
+                start.gone = !list[from].existed
+                let rest = list.slice(from, list.len())
+                list = list.slice(0, from)
+                list.push(start)
+                for next in rest { list.push(next.clone()) }
+            }
+        } else {
+            loose += 1
+            if loose > LOOSE_SHOWN { continue }
+            if last is .Some(i) { if list[i].turn == turn { list[i].loose = true; continue } }
+            list.push(Change { path, existed: one.before is .Some(_), loose: true, ..base.clone() })
+            continue
+        }
+        room -= size
+        back.push(path)
+    }
+    save_changes(home, session, list)?
+    back
+}
+
+/// Deletes what is kept about the changes of a session, and the bytes that no other session needs.
+pub fn drop_changes(home: Home, session: str) needs { std.sys.Fs } {
+    let kept: Vec<str> = []
+    for one in load_changes(home, session) ?? [] { if one.charset == RAW { for side in [one.before.clone(), one.after.clone()] { if !side.is_empty() && !kept.contains(side) { kept.push(side.clone()) } } } }
+    let _ = try { std.sys.Fs.remove(changes_path(home, session)?)? }
+    let _ = try std.sys.Fs.remove(undone_path(home, session))
+    if kept.is_empty() { return }
+    for file in std.sys.Fs.list(home.changes_dir()) ?? [] {
+        if file.kind == .Dir { continue }
+        let text = std.sys.Fs.read_text("${home.changes_dir()}/${file.name}") ?? ""
+        kept = [mark.clone() for mark in kept if !text.contains(mark)]
+    }
+    for mark in kept { let _ = try std.sys.Fs.remove("${kept_dir(home)}/$mark") }
+}

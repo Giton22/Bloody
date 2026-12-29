@@ -1,6 +1,6 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ALT, CTRL, ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { yours, shadesOf, skinFor, capOf, mayUse, checkPlans, tendPlan, pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, chat, inChat, chooseAssistant, saveBrief, briefNow, sessionsOf, configOf, connect, copyText, deleteJob, deleteSkill, settleCheaper, disconnect, farTime, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, loadSettings, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, shutToast, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock, thatPlace } from "/app.js";
+import { undo, yours, shadesOf, skinFor, capOf, mayUse, checkPlans, tendPlan, pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, chat, inChat, chooseAssistant, saveBrief, briefNow, sessionsOf, configOf, connect, copyText, deleteJob, deleteSkill, settleCheaper, disconnect, farTime, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, loadSettings, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, shutToast, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock, thatPlace } from "/app.js";
 import { hubCard } from "/hub.js";
 import { eventsPage, lookCard, openRule, ruleLines } from "/events.js";
 import { inbox, inboxRow } from "/inbox.js";
@@ -478,8 +478,17 @@ function rewindDialog() {
   const ran = (pieces) => pieces.some((piece) => piece.Do?.did.tool === "run_command" || (piece.Help && ran(piece.Help.pieces)));
   return h("div.over-all.top", { key: "rewind" }, h("div.veil.dim", { onclick: shut }), h("div.dialog.asks-first", { role: "alertdialog", "aria-label": "Rewind to before this message?" }, h("h2", {}, "Rewind to before this message?"),
     h("p", {}, files.length === 1 ? "This file goes back to how it was:" : `These ${files.length} files go back to how they were:`), h("ul.paths", {}, files.slice(0, 6).map((file) => h("li.cut", {}, file.label)), files.length > 6 && h("li", {}, `and ${files.length - 6} more`)),
-    h("p", {}, `${after.some((one) => ran(one.work)) ? "What commands did stays as it is. " : ""}What was said since is kept in “${keptName()}”, so nothing is lost.`),
+    h("p", {}, `${after.some((one) => ran(one.work)) ? "What commands did to files that Git leaves out stays as it is. " : ""}What was said since is kept in “${keptName()}”, so nothing is lost.`),
     h("div.acts", {}, h("span.grow"), small("Cancel", shut), button({ class: "small main", ref: focused, onclick: () => rewind(turn, true) }, "Rewind"))));
+}
+
+/** An undo of what a command changed says first what it does. */
+function undoDialog() {
+  if (!S.undoing) return undefined;
+  const { plan, path, turn } = S.undoing, shut = () => { S.undoing = undefined; render(); }, title = plan.rows.length === 1 ? "Undo this change?" : `Undo these ${plan.rows.length} changes?`;
+  return h("div.over-all.top", { key: "undoing" }, h("div.veil.dim", { onclick: shut }), h("div.dialog.asks-first.undoing", { role: "alertdialog", "aria-label": title }, h("h2", {}, title), h("p", {}, plan.about),
+    h("ul.paths", {}, plan.rows.map((row) => h("li", { key: row.path, class: row.state === "stays" ? "stays" : "" }, h("span.cut", { title: row.path }, row.label), row.note && h("small", {}, row.note), row.state === "changes" && row.added > 0 && h("small.add", {}, `+${row.added}`), row.state === "changes" && row.removed > 0 && h("small.del", {}, `−${row.removed}`)))),
+    h("p", {}, plan.rest), h("div.acts", {}, h("span.grow"), small("Cancel", shut), button({ class: "small main", ref: focused, onclick: () => undo(path, turn, true) }, "Undo"))));
 }
 
 function toast() {
@@ -491,7 +500,7 @@ function toast() {
 export function page() {
   if (S.locked) return locked();
   if (!S.home) return h("div.wait", { key: "wait" }, S.away && h("p", {}, "Cannot reach Bloody. Is it still open on your computer?"));
-  const small = phone(), { page: which, id } = S.route, top = [renameDialog(), rewindDialog(), draft(), skillDialog(), actionDialog(), sourceDialog(), shownDialog(), folderDialog(), palette(), menu(), toast(), S.away && h("div.toast.away", { key: "away", role: "status" }, h("i.dot"), "Cannot reach Bloody. Trying again")];
+  const small = phone(), { page: which, id } = S.route, top = [renameDialog(), rewindDialog(), undoDialog(), draft(), skillDialog(), actionDialog(), sourceDialog(), shownDialog(), folderDialog(), palette(), menu(), toast(), S.away && h("div.toast.away", { key: "away", role: "status" }, h("i.dot"), "Cannot reach Bloody. Trying again")];
   if (!hasModel()) { if (!S.settings || !S.account) import("/app.js").then((app) => { if (!S.asking) { S.asking = true; app.loadSettings().finally(() => { S.asking = false; }); } }); return [h("main.panel.alone", { key: "panel" }, setup()), ...top]; }
   const inner = which === "waiting" ? inbox() : which === "settings" ? settings() : which === "bot" ? botPage() : which === "home" ? phoneHome() : id ? session() : small ? phoneBotStart() : start();
   return [docked() && sidebar(), S.wide < 960 && S.drawer && h("div.drawer", { key: "drawer" }, h("div.veil.dim", { onclick: () => { S.drawer = false; render(); } }), sidebar()), h("main.panel", { key: "panel", class: !small && !docked() ? "alone" : "" }, inner, which === "bot" && !small && !docked() && h("div.show-side.plain", { key: "show-side" }, iconButton("side", `Show the sidebar, ${CTRL} B`, showSide))), ...top];

@@ -188,7 +188,7 @@ export const busy = () => Boolean(S.talk?.busy || (S.sent && S.route.id));
  * its own for it. `held` says that we are on such a step, `leaving` that we are on the way off it.
  */
 let held = Boolean(history.state?.over), leaving = 0, after_leaving;
-const over = () => phone() && Boolean((S.menu && S.menu.kind !== "mention") || S.palette || S.ask || S.draft || S.skill || S.quick || S.source || S.shown || S.rewind || S.drawer || S.edit?.kind === "rename" || (S.showChanges && S.route.id));
+const over = () => phone() && Boolean((S.menu && S.menu.kind !== "mention") || S.palette || S.ask || S.draft || S.skill || S.quick || S.source || S.shown || S.rewind || S.undoing || S.drawer || S.edit?.kind === "rename" || (S.showChanges && S.route.id));
 function hold() {
   if (leaving || S.locked) return;
   if (over() && !held) { history.pushState({ over: true }, "", location.hash); held = true; }
@@ -207,7 +207,7 @@ function popped() {
 function clear() {
   S.menu = S.palette = S.ask = undefined;
   if (S.draft) closeDraft();
-  S.skill = S.quick = S.source = S.shown = S.rewind = undefined;
+  S.skill = S.quick = S.source = S.shown = S.rewind = S.undoing = undefined;
 }
 
 export function go(path, replace) {
@@ -1010,20 +1010,32 @@ export async function sendHeld(one) {
   loadHome().catch(() => {});
 }
 
-export async function undo(path = "", turn = 0) {
-  if (!path && !turn && S.sure !== "undo") { S.sure = "undo"; render(); return; }
+/** What a command changed comes back as a plan first. With `seen` the person said yes to it. */
+export async function undo(path = "", turn = 0, seen = false) {
+  const risky = S.talk.changed.some((file) => file.command && !file.locked && (!path || file.path === path) && (!turn || file.turns.includes(turn)));
+  if (!path && !turn && !risky && S.sure !== "undo") { S.sure = "undo"; render(); return; }
   const all = S.talk.changed.filter((file) => !turn || file.turns.includes(turn)), locked = all.filter((file) => file.locked), about = all.filter((file) => !file.locked), count = about.length;
   if (!count) return;
   if (count === 1 && !locked.length) ({ path } = about[0]);
   S.sure = "";
-  const done = await act("undo", { bot: S.route.bot, session: S.route.id, path, turn });
-  if (!done) return;
+  S.undoing = undefined;
+  const { bot, id } = S.route, done = await act("undo", { bot, session: id, path, turn, again: seen });
+  if (!done || S.route.id !== id) return;
+  if (done.undo.commands.length) { S.undoing = { plan: done.undo, path, turn }; render(); return; }
   done.left = done.left.filter((one) => !locked.some((file) => file.path === one));
   const stay = path || !locked.length ? "" : `. ${locked.length === 1 ? "One file stays as it is" : `${locked.length} files stay as they are`}`;
   await loadTalk();
   loadChanges();
   if (done.left.length) complain(path ? "That file was changed since, so it stays as it is." : `${done.left.length === 1 ? "One file was" : `${done.left.length} files were`} changed since and stay as they are.`);
-  else tell(path ? `Put back ${path.replaceAll("\\", "/").split("/").pop()}` : about.some((file) => ["moved", "deleted"].includes(file.state)) ? `Everything is back${stay}` : `Put back ${count === 1 ? about[0].path.replaceAll("\\", "/").split("/").pop() : `${count} files`}${stay}`);
+  else tell(path ? `Put back ${path.replaceAll("\\", "/").split("/").pop()}` : about.some((file) => ["moved", "deleted"].includes(file.state)) ? `Everything is back${stay}` : `Put back ${count === 1 ? about[0].path.replaceAll("\\", "/").split("/").pop() : `${count} files`}${stay}`, () => redo(bot, id), "Redo");
+}
+
+/** Takes the last undo back. */
+async function redo(bot, session) {
+  const done = await act("redo", { bot, session });
+  if (!done) return;
+  if (S.route.id === session) { await loadTalk(); loadChanges(); }
+  if (done.left.length) complain(`${done.left.length === 1 ? "One file was" : `${done.left.length} files were`} changed since and stay as they are.`); else tell("The changes are there again");
 }
 
 export async function attach(list) {
@@ -1406,6 +1418,7 @@ function closeTop() {
   else if (S.shown) S.shown = undefined;
   else if (S.source) S.source = undefined;
   else if (S.rewind) S.rewind = undefined;
+  else if (S.undoing) S.undoing = undefined;
   else if (S.skill) S.skill = undefined;
   else if (S.quick) S.quick = undefined;
   else if (S.edit) S.edit = undefined;
@@ -1433,7 +1446,7 @@ export function back() {
   else return false;
   render();
   // What lies over the page keeps the keyboard, and a field that opened a menu gets it back.
-  if (S.route.page === "talk" && !phone() && !menu && !S.draft && !S.skill && !S.quick && !S.ask && !S.source && !S.shown && !S.rewind) (document.getElementById("instead") ?? document.getElementById("write"))?.focus();
+  if (S.route.page === "talk" && !phone() && !menu && !S.draft && !S.skill && !S.quick && !S.ask && !S.source && !S.shown && !S.rewind && !S.undoing) (document.getElementById("instead") ?? document.getElementById("write"))?.focus();
   return true;
 }
 
@@ -1493,7 +1506,7 @@ function keys(event) {
   if (S.locked || event.isComposing) return;
   if (mod && key === "k") { event.preventDefault(); S.menu = undefined; S.palette = S.palette ? undefined : { text: "", at: 0, hits: [], notes: [] }; render(); return; }
   // The browser itself finds nothing in messages that are not here yet. In our own field Ctrl F is the browser's again.
-  if (mod && key === "f" && !event.shiftKey && !event.altKey && S.route.page === "talk" && S.route.id && ![S.menu, S.palette, S.ask, S.draft, S.skill, S.quick, S.source, S.shown, S.rewind].some(Boolean) && document.activeElement?.id !== "find") { event.preventDefault(); findHere(); return; }
+  if (mod && key === "f" && !event.shiftKey && !event.altKey && S.route.page === "talk" && S.route.id && ![S.menu, S.palette, S.ask, S.draft, S.skill, S.quick, S.source, S.shown, S.rewind, S.undoing].some(Boolean) && document.activeElement?.id !== "find") { event.preventDefault(); findHere(); return; }
   if (mod && key === "g" && S.find) { event.preventDefault(); findNext(event.shiftKey ? -1 : 1); return; }
   if (mod && key === "b" && !phone()) { event.preventDefault(); if (S.wide < 960 ? S.drawer : S.side) hideSide(); else showSide(); return; }
   // With Option a Mac writes another letter.
@@ -1514,14 +1527,14 @@ function keys(event) {
       if (one && one.ask.id === top.id && Date.now() - top.since > 700 && !onlyFirst(one.ask)) answerMatter(one, "once");
       return;
     }
-    if (S.draft) { event.preventDefault(); makeBot(); } else if (S.skill) { event.preventDefault(); S.skill.pull ? sendPull() : S.skill.fold ? saveFold() : takeOffer(S.skill.offer, S.skill); } else if (S.quick) { event.preventDefault(); saveAction(); } else if (ask && !S.palette && !S.menu && !S.ask && !S.source && !S.rewind && !S.drawer) { event.preventDefault(); if (saysInstead()) decide(ask.id, "no"); else if (!onlyFirst(ask)) decide(ask.id, "once"); }
+    if (S.draft) { event.preventDefault(); makeBot(); } else if (S.skill) { event.preventDefault(); S.skill.pull ? sendPull() : S.skill.fold ? saveFold() : takeOffer(S.skill.offer, S.skill); } else if (S.quick) { event.preventDefault(); saveAction(); } else if (ask && !S.palette && !S.menu && !S.ask && !S.source && !S.rewind && !S.undoing && !S.drawer) { event.preventDefault(); if (saysInstead()) decide(ask.id, "no"); else if (!onlyFirst(ask)) decide(ask.id, "once"); }
     else if (S.route.page === "talk" && S.talk?.turns.at(-1)?.unfinished && !busy() && !S.text.trim() && !S.files.length && !S.remarks.length && !S.remark && !S.palette && !S.menu && !S.ask && !S.drawer) { event.preventDefault(); send("Go on.", []); }
     return;
   }
   // With nothing written, Ctrl Z is about what was just deleted.
   if (mod && key === "z" && !event.shiftKey && S.toast?.undo && !document.activeElement?.value) { event.preventDefault(); const { undo } = S.toast; shutToast(); undo(); return; }
   // Typing anywhere goes to the field for messages.
-  if (!mod && !event.altKey && event.key.length === 1 && event.key !== " " && S.route.page === "talk" && !S.menu && !S.palette && !S.draft && !S.skill && !S.quick && !S.source && !S.shown && !S.rewind && !S.ask && !/^(input|textarea|select)$/i.test(document.activeElement?.tagName ?? "")) document.getElementById("write")?.focus();
+  if (!mod && !event.altKey && event.key.length === 1 && event.key !== " " && S.route.page === "talk" && !S.menu && !S.palette && !S.draft && !S.skill && !S.quick && !S.source && !S.shown && !S.rewind && !S.undoing && !S.ask && !/^(input|textarea|select)$/i.test(document.activeElement?.tagName ?? "")) document.getElementById("write")?.focus();
 }
 
 /** What this is, for the list of devices. */

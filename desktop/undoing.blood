@@ -1,0 +1,68 @@
+/// Taking back what a session did to files. What a command changed goes back only after a look at what that means.
+namespace bloody.desktop
+
+/// An undo that waits for a yes.
+pub struct Undoing { pub plan: bloody.UndoPlan, pub path: str, pub turn: i64 }
+
+/// Takes back one file, one turn, or with neither all of it.
+priv fn undo_here(mut s: State, path: str, turn: i64, sure: bool) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
+    if !sure {
+        let plan = bloody.undo_plan(s.own(), s.session, s.folder, path, turn) ?? bloody.UndoPlan {}
+        if !plan.commands.is_empty() { s.sure = ""; s.undoing = .Some(Undoing { plan, path: path.clone(), turn }); return }
+        if path.is_empty() && turn == 0 && s.sure != "undo" { s.sure = "undo"; return }
+    }
+    s.undoing = .None
+    s.sure = ""
+    let was = [change.clone() for change in s.changes if (path.is_empty() || change.path == path) && (turn == 0 || change.turns.contains(turn))]
+    let left = really_left(bloody.undo_changes(s.own(), s.session, path, turn, false, true) catch { std.sys.IoError { path: at, .. } => { complain(mut s, "Could not write $at."); return } }, was)
+    load_session(mut s)
+    if left.len() == 1 { complain(mut s, "${folder_name(left[0])} was changed since, so it stays as it is.") }
+    else if !left.is_empty() { complain(mut s, "${left.len()} files were changed since and stay as they are.") }
+    else { tell(mut s, if path.is_empty() { undone_words(was) } else { "Put back ${bloody.short_path(s.folder, path)}" }, .Undone { bot: s.bot.clone(), session: s.session.clone() }) }
+}
+
+/// Takes that back as well.
+priv fn redo_here(mut s: State, bot: str, session: str) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
+    let left = bloody.undo_undo(s.home.of(bot), session) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
+    if s.session == session { load_session(mut s) }
+    let .Some(files) = left else { complain(mut s, "The session went on since, so the files stay as they are."); return }
+    if files.is_empty() { tell(mut s, "The changes are there again") } else { complain(mut s, "${some_files(files)} ${if files.len() == 1 { "was changed since and stays as it is" } else { "were changed since and stay as they are" }}.") }
+}
+
+pub fn draw_undoing(mut v: ui.View<Msg>, s: State, t: Ink) {
+    let .Some(open) = s.undoing else { return }
+    let page = v.vp()
+    let wide = std.num.min(520.0, page.w - 32.0)
+    let left = ((page.w - wide) / 2.0).round()
+    let rows = open.plan.rows.clone()
+    v.stack("undoing", ui.Box { h: .Fill }) { mut v =>
+        draw_veil(mut v, t, true, .DropUndo)
+        v.stack("place", ui.Box { w: .Fixed(left + wide), h: .Hug, pad: around(left, std.num.min(120.0, page.h * 0.147), 0.0, 0.0) }) { mut v =>
+            draw_floor(mut v)
+            v.col("box", ui.Box { w: .Fixed(wide), gap: 14.0, style: v.style(ui.Style { blocks_input: true, ..float(t, 20.0, 24.0) }) }) { mut v =>
+                v.text("title", if rows.len() == 1 { "Undo this change?" } else { "Undo these ${rows.len()} changes?" }, v.style(words(19.0, HEAD, t.ink)))
+                v.text_box("about", open.plan.about, .Fill, .Hug, v.style(words(15.0, REGULAR, t.second)))
+                v.scroll("rows", ui.Box { h: .Fixed(std.num.min(rows.len().to_f32() * 26.0, std.num.max(page.h * 0.36, 78.0))) }) { mut v =>
+                    for i in 0..rows.len() {
+                        v.row_at("row", i, ui.Box { h: .Fixed(26.0), gap: 10.0, align: .Center }) { mut v =>
+                            let (plus, minus) = ("+${rows[i].added}", "−${rows[i].removed}")
+                            let counts = rows[i].state == "changes"
+                            let side = v.measure_text(rows[i].note, font(13.0)) + (if counts { v.measure_text(plus, font(12.0, MONO)) + v.measure_text(minus, font(12.0, MONO)) + 20.0 } else { 0.0 })
+                            line(mut v, "path", rows[i].label, words(13.0, MONO, if rows[i].state == "stays" { t.muted } else { t.ink }), wide - 48.0 - side - 24.0)
+                            v.space()
+                            if !rows[i].note.is_empty() { v.text("note", rows[i].note, v.style(words(13.0, REGULAR, t.muted))) }
+                            if counts && rows[i].added > 0 { v.text("plus", plus, v.style(words(12.0, MONO, t.add))) }
+                            if counts && rows[i].removed > 0 { v.text("minus", minus, v.style(words(12.0, MONO, t.del))) }
+                        }
+                    }
+                }
+                v.text_box("rest", open.plan.rest, .Fill, .Hug, v.style(words(15.0, REGULAR, t.second)))
+                v.row("acts", ui.Box { gap: 8.0, pad: around(0.0, 6.0, 0.0, 0.0) }) { mut v =>
+                    v.space()
+                    small_button(mut v, "cancel", "Cancel", t, false, .DropUndo)
+                    small_button(mut v, "yes", "Undo", t, true, .UndoSure)
+                }
+            }
+        }
+    }
+}
