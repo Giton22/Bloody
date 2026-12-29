@@ -36,8 +36,19 @@ public final class Calls extends Service {
 
     private static Calls running;
 
+    /** What the server said and nobody was told of yet: the chat was on the screen, or Android shows nothing right now. */
+    private static final class Ring {
+        final String mark, text; final Wire.Pass with; final long at = SystemClock.elapsedRealtime();
+        Ring(String mark, String text, Wire.Pass with) { this.mark = mark; this.text = text; this.with = with; }
+    }
+    private static Ring waits;
+    /** When the notification came that may stand there: 1 if that was before the app started, 0 if there is none. */
+    private static long rang = 1;
+
     private final Object lock = new Object();
     private boolean over, hurry;
+    /** Counts the networks, so that a line that began on one from before is seen as that. */
+    private int net;
     private HttpURLConnection open;
     private long heard;
     private Network on;
@@ -48,6 +59,7 @@ public final class Calls extends Service {
             synchronized (lock) {
                 if (now.equals(on)) return;
                 on = now;
+                net++;
                 stayAwake();
                 // What is open went over the network from before, also if that one is gone for a while already.
                 if (open == null) { hurry = true; lock.notifyAll(); } else renew();
@@ -65,6 +77,7 @@ public final class Calls extends Service {
         synchronized (Calls.class) {
             Wire.kept(at).edit().putBoolean(ON, on).commit();
             if (on) { start(at); return; }
+            waits = null;
             at.stopService(new Intent(at, Calls.class));
             seen(at);
         }
@@ -76,8 +89,37 @@ public final class Calls extends Service {
         try { at.startForegroundService(new Intent(at, Calls.class)); } catch (RuntimeException e) { /* Not now. */ }
     }
 
-    /** The person looks at the chat. */
-    static void seen(Context at) { at.getSystemService(NotificationManager.class).cancel(RING); }
+    /** The chat is on the screen the way that it stood after `since`. Only that shows what rang before, and not the chat from an hour ago. */
+    static void saw(Context at, long since) {
+        synchronized (Calls.class) {
+            if (waits != null) {
+                if (waits.at > since) return;
+                if (Wire.current(at, waits.with)) Wire.kept(at).edit().putString(TOLD, waits.mark).commit();
+                waits = null;
+            }
+            if (rang != 0 && rang <= since) seen(at);
+        }
+    }
+
+    /** The chat went away before the person can have seen it there, or Android shows notifications again. */
+    static void again(Context at) {
+        synchronized (Calls.class) {
+            if (waits == null || Wire.chatShown() || !wanted(at) || !allowed(at)) return;
+            Ring one = waits;
+            waits = null;
+            if (Wire.current(at, one.with)) tell(at, one);
+        }
+    }
+
+    private static void tell(Context at, Ring one) {
+        if (one.text.isEmpty()) return;
+        ring(at, one.text.length() > 120 ? one.text.substring(0, 120) : one.text);
+        Wire.kept(at).edit().putString(TOLD, one.mark).commit();
+    }
+
+    static void seen(Context at) {
+        synchronized (Calls.class) { rang = 0; at.getSystemService(NotificationManager.class).cancel(RING); }
+    }
 
     /** Android can hide all of the app, or only what rings. */
     static boolean allowed(Context at) {
@@ -119,12 +161,15 @@ public final class Calls extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int id) {
         try {
-            Notification stand = standing("Connects to your server");
+            // Also whenever somebody opens the app, and then the line may be there for a long time.
+            String now;
+            synchronized (lock) { now = stands; }
+            Notification stand = standing(now.isEmpty() ? "Connects to your server" : now);
             if (Build.VERSION.SDK_INT >= 34) startForeground(STANDING, stand, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE); else startForeground(STANDING, stand);
         } catch (RuntimeException e) { stopSelf(); return START_NOT_STICKY; }
         if (!wanted(this) || !Wire.paired(this)) { stopSelf(); return START_NOT_STICKY; }
         synchronized (Calls.class) {
-            if (running == this) { show(stands); return START_STICKY; }
+            if (running == this) return START_STICKY;
             running = this;
         }
         arm();
@@ -150,7 +195,7 @@ public final class Calls extends Service {
         long rest = SHORT;
         for (;;) {
             // Without a server there is nothing to try again.
-            if (!Wire.paired(this)) { stopSelf(); return; }
+            synchronized (Calls.class) { if (!Wire.paired(this)) { stopSelf(); return; } }
             long began = SystemClock.elapsedRealtime();
             String why;
             try { why = listen(); } catch (Exception e) { why = "No connection to your server"; }
@@ -171,9 +216,11 @@ public final class Calls extends Service {
     private String listen() throws Exception {
         Wire.Pass with = Wire.pass(this);
         if (with == null) throw new java.io.IOException("not connected");
+        int began;
+        synchronized (lock) { began = net; }
         HttpURLConnection to = Wire.watch(with, QUIET);
-        synchronized (lock) { if (over) { to.disconnect(); return ""; } open = to; heard = SystemClock.elapsedRealtime(); }
         try {
+            synchronized (lock) { if (over) return ""; if (began != net) { hurry = true; return ""; } open = to; heard = SystemClock.elapsedRealtime(); }
             int status = to.getResponseCode();
             if (status == 401) { Wire.forgotten(this, with); return "No connection to your server"; }
             if (status == 404) return "Your server needs a newer Bloody for this";
@@ -195,19 +242,18 @@ public final class Calls extends Service {
             synchronized (lock) { if (over) return; }
             if (!wanted(this) || !Wire.current(this, with)) return;
             SharedPreferences kept = Wire.kept(this);
+            waits = null;
             if (mark.isEmpty()) { kept.edit().remove(TOLD).commit(); seen(this); return; }
             if (mark.equals(kept.getString(TOLD, ""))) return;
-            if (!Wire.chatShown()) {
-                if (text.isEmpty() || !allowed(this)) return;
-                ring(this, text.length() > 120 ? text.substring(0, 120) : text);
-            }
-            kept.edit().putString(TOLD, mark).commit();
+            Ring now = new Ring(mark, text, with);
+            if (Wire.chatShown() || !allowed(this)) waits = now; else tell(this, now);
         }
     }
 
     /** The server does not know this phone any more. Whoever counts on being told has to hear of that, unless the app says it. */
     static void cast(Context at) {
         synchronized (Calls.class) {
+            waits = null;
             if (!wanted(at)) return;
             at.stopService(new Intent(at, Calls.class));
             if (Wire.onScreen()) seen(at); else ring(at, "This phone is not connected to your server any more");
@@ -218,6 +264,7 @@ public final class Calls extends Service {
         Notification.Builder quiet = new Notification.Builder(at, RINGS).setSmallIcon(R.drawable.note).setContentTitle("Bloody");
         Notification one = new Notification.Builder(at, RINGS).setSmallIcon(R.drawable.note).setContentTitle(text).setContentIntent(page(at)).setAutoCancel(true)
             .setCategory(Notification.CATEGORY_MESSAGE).setVisibility(Notification.VISIBILITY_PRIVATE).setPublicVersion(quiet.build()).build();
+        rang = SystemClock.elapsedRealtime();
         at.getSystemService(NotificationManager.class).notify(RING, one);
     }
 

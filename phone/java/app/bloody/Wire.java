@@ -80,20 +80,21 @@ final class Wire {
 
     /** The server does not know this key any more. If there is another one by now, that one stays. */
     static void forgotten(Context at, Pass with) {
-        synchronized (Wire.class) {
-            if (!current(at, with)) return;
-            kept.edit().remove("key").commit();
-            tell(PAIRED, "");
+        // Together with what the service does about it, so that this never stops the line of the next pairing.
+        synchronized (Calls.class) {
+            synchronized (Wire.class) {
+                if (!current(at, with)) return;
+                kept.edit().remove("key").commit();
+                tell(PAIRED, "");
+            }
+            Calls.cast(at);
         }
-        Calls.cast(at);
     }
 
     /** What is on the screen changed. Nobody listens behind a page that has no button to stop it. */
     private static synchronized void sight(boolean on) {
         chat = on;
-        if (view == null) return;
-        if (!on) view.post(Ear::leave);
-        else if (shown) Calls.seen(owner);
+        if (view != null && !on) { view.post(Ear::leave); line.execute(() -> Calls.again(app)); }
     }
 
     /** What Android allows and what the person switched on. */
@@ -105,6 +106,9 @@ final class Wire {
         if (owner == null) return;
         try { tell(PHONE, phone(new JSONObject()).toString()); } catch (org.json.JSONException e) { throw new IllegalStateException(e); }
     }
+
+    /** The person may come from a page of Android where they let notifications through again. */
+    static void back() { line.execute(() -> Calls.again(app)); }
 
     /** What the microphone heard: `said` so far while it is on, and in the end all of it. */
     static void heard(boolean on, String said, String why) {
@@ -129,9 +133,10 @@ final class Wire {
         shown = now;
         if (look != null) look.cancel(false);
         look = null;
-        if (!now) { Ear.leave(); return; }
+        if (!now) { Ear.leave(); line.execute(() -> Calls.again(app)); return; }
         view.post(Wire::hello);
-        if (chat) Calls.seen(owner);
+        // The page to connect says itself that this phone is not connected any more.
+        line.execute(() -> { if (!paired(app)) Calls.seen(app); });
         Calls.start(owner);
     }
 
@@ -230,23 +235,27 @@ final class Wire {
             if (cookies != null) for (String one : cookies) if (one.startsWith(COOKIE + "=")) found = one.substring(COOKIE.length() + 1).split(";")[0];
             if (found.isEmpty()) { tell(TROUBLE, "This is not a Bloody server"); return; }
             String sealed = seal(found);
-            synchronized (Wire.class) { kept.edit().putString("address", address).putString("key", sealed).commit(); }
-            tell(PAIRED, address);
-            Main at;
-            synchronized (Wire.class) { at = owner; }
-            if (at != null) Calls.start(at);
+            synchronized (Calls.class) {
+                synchronized (Wire.class) { kept.edit().putString("address", address).putString("key", sealed).commit(); }
+                tell(PAIRED, address);
+                Calls.start(app);
+            }
         } finally { to.disconnect(); }
     }
 
     private static void order(BloodView from, String path, String body, int good, int bad) throws Exception {
         Pass with = pass(app);
         if (with == null) { answer(from, bad, "This phone is not connected to a server"); return; }
+        long since = android.os.SystemClock.elapsedRealtime();
         HttpURLConnection to = post(with.address, path, with.key, body);
         int status = to.getResponseCode();
         if (status == 200) {
             String said = new String(read(to.getInputStream()), StandardCharsets.UTF_8);
             if (good == HEARD && !new JSONObject(said).optString("problem").isEmpty()) Clips.again();
             answer(from, good, said);
+            boolean here;
+            synchronized (Wire.class) { here = from == view && shown && chat; }
+            if (here && (good == SAID || good == HEARD)) Calls.saw(app, since);
             return;
         }
         // A server that does not know this phone any more is one to connect with again.

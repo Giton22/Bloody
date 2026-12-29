@@ -110,7 +110,7 @@ public final class Main extends Activity {
     }
 
     /** Back from a page of Android, where something may have changed. */
-    @Override protected void onResume() { super.onResume(); Wire.phone(); }
+    @Override protected void onResume() { super.onResume(); Wire.phone(); Wire.back(); }
 
     private boolean isDark() {
         return (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_NO;
