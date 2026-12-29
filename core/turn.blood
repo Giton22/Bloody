@@ -49,6 +49,8 @@ priv layer Watch(desk: Desk, config: Config, before: u64): genai.Middleware need
     fn prepare(_step: u64, mut history: Vec<genai.Message>, mut _options: genai.Options) fails { genai.Error } {
         // What the steps before gave is safe now, whatever happens to this one.
         Progress.keep(history.slice(before, history.len()))
+        // Some models of Claude refuse a thought once their tools are others than when they had it, and a search adds some.
+        if config.this().about.speaks == "anthropic" && history.any({ one => one.results.any({ result => result.name == "tool_search" }) }) { for i in 0..history.len() { drop_thoughts(mut history[i]) } }
         mind_limits(desk.reins, desk.branch)?
         Front.on_call()
     }
@@ -258,8 +260,9 @@ priv fn agent_options(home: Home, config: Config, session: str, system: str, oth
         max_tokens: config.max_tokens,
         max_retries: 2,
         allow_empty: true,
-        // This also makes the library keep what a model thinks, and send it back between steps.
-        stream_retries: if service.about.thoughts { .Some(0) } else { .None },
+        // No try more after words of an answer came, because `run_on` does that. But only with this set the library sends back
+        // between steps what a model thought, says what a provider wrote about an error, and waits as long as it asks for.
+        stream_retries: .Some(0),
         headers: service.headers(session),
         provider_settings: if service.about.keeps { std.json.Value.parse("{\"${service.about.speaks}\":{\"cacheControl\":{\"type\":\"ephemeral\"}}}") ?? .Null } else { .Null }
         provider_settings_present: service.about.keeps
@@ -384,6 +387,9 @@ priv fn run_on(desk: Desk, config: Config, model: genai.Model, history: Vec<gena
             run
         } catch {
             CallFailed { why, kind, back_ms } => {
+                if why.starts_with(explain_error(.Http(429))) && Front.used_up(config) { fail genai.Error.Http(429) }
+                // A provider can write the key into what it says about it.
+                why = cover(why, desk.secrets)
                 // A model on this computer that is not there does not come by itself.
                 if desk.to.is_empty() && Progress.made().is_empty() { fail CallFailed { why, kind, back_ms } }
                 go_on_after(desk, mut effort, CallFailed { why, kind, back_ms })?
@@ -398,7 +404,10 @@ priv fn run_on(desk: Desk, config: Config, model: genai.Model, history: Vec<gena
         let made = run.history.slice(start, run.history.len())
         let cut = !run.steps.is_empty() && run.steps[run.steps.len() - 1].finish == .Length
         let words = if cut { after_cut(desk, mut effort) } else if run.stop == .StepLimit { "" } else { look_before_done(desk, mut effort, options.options.tools.any({ tool => tool.name == "run_command" })) }
-        if cut { made = whole_messages(made) }
+        // Calls that did not run, because their step had no good end, are not kept.
+        made = whole_messages(made)
+        // Half a thought cannot go back to who signs or keeps them. The others need theirs.
+        if cut && !config.this().about.thoughts && !made.is_empty() { let last = made.len() - 1; drop_thoughts(mut made[last]) }
         if !words.is_empty() { made.push(genai.Message { role: .User, text: words }); Progress.keep(made); continue }
         let lost = Progress.close(made)
         if !lost.is_empty() { fail std.sys.IoError { kind: .Denied, path: lost } }

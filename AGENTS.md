@@ -90,7 +90,7 @@
 - Never send a key to a front end. `KeyState` holds its last four characters at most.
 - `work` reads the settings and the key for each turn, so a change needs no restart.
 - OpenCode Go refuses a request without `x-opencode-session`. Its description has it. `free_header` keeps a description from setting the header of the key, the host or the connection.
-- `stream_retries` in `core/turn.blood` is set because genai-blood keeps a model's thoughts only then. DeepSeek and others refuse a conversation whose thoughts are missing.
+- `stream_retries` in `core/turn.blood` is set for every service, because genai-blood only then sends a model's thoughts back between steps, says what the provider wrote about an error, and waits as long as it asks for. DeepSeek and others refuse a conversation whose thoughts are missing. `about.thoughts` only says whose thoughts the session keeps for the next turn: those of Claude, OpenAI and Gemini are signed, so they stay in their turn (`from_messages` takes only "compatible").
 
 ## Plans that run through a maker's program
 
