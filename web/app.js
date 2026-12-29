@@ -46,6 +46,8 @@ export const S = {
   edit: undefined, account: undefined,
   /** Answers that are being written in the list of what waits. */
   replies: {},
+  /** What was chosen for the questions of a bot that are still open. */
+  picks: {},
   wide: innerWidth, high: innerHeight,
 };
 /** For trying the page out. */
@@ -761,7 +763,7 @@ export const stop = async () => { await act("stop", { session: S.route.id }); lo
 /** Whether the person wrote what goes out themselves, so the words of the bot stay here. */
 export const ownReply = (q, text = S.instead) => q.kind === "reply" && text.trim() !== "";
 /** Says no. Where the words in the field would go out as an answer, they stay here too. */
-export function refuse({ id, question }) { if (question.kind === "reply") S.instead = ""; decide(id, "no"); }
+export function refuse({ id, question }) { if (question.kind === "reply" || question.kind === "ask") S.instead = ""; decide(id, "no"); }
 export async function decide(id, choice) {
   keepRemark(false);
   const takes = choice === "no" && asksAboutLines(), text = choice === "no" ? withRemarks(S.instead.trim(), takes ? S.remarks : []) : "";
@@ -782,7 +784,7 @@ export async function decide(id, choice) {
   if (more && !phone()) requestAnimationFrame(() => requestAnimationFrame(() => S.typing || document.getElementById("instead")?.focus()));
   const late = q && isLate(id), step = q?.step, turn = S.talk?.turns.at(-1)?.at_ms, bot = S.route.bot;
   const answered = await act("decide", { bot, session: S.route.id, number: id, choice, text });
-  if (answered && late && choice === "no" && !text) tell("It will not be done", () => ruleStep(bot, was.session, turn, step, ""));
+  if (answered && late && choice === "no" && !text) tell(q.kind === "ask" ? "The question is gone" : "It will not be done", () => ruleStep(bot, was.session, turn, step, ""));
   if (answered && choice === "place") tell(`${folderName(q.place)} is one of ${mate(q.asker).bot.name}’s places now`, () => setPlace(q.place, "drop", q.asker));
   if (answered === undefined && asked && S.route.id === was.session && S.talk && !S.talk.asks.some((ask) => ask.id === id)) {
     // The answer did not arrive, so the question is still open, and what was said with it is still here.
@@ -962,6 +964,12 @@ const folderOf = (one) => info(one.session)?.folder || S.home.workspace;
 /** What to say after an answer about the work itself, and not about one step of it. */
 const saidTo = (name, kind, choice) => (choice === "no" ? `${name} stops here` : choice === "another" ? `${name} tries another way` : kind === "stuck" ? `It is yours now, ${name} waits` : `${name} goes on`);
 export const answerMatter = (one, choice) => one.far ? answerFar(one, choice) : work(one, "decide", { number: one.ask.id, choice }, ["limit", "stuck", "plan"].includes(one.ask.question.kind) ? saidTo(mate(one.bot).bot.name, one.ask.question.kind, choice) : choice === "no" ? `Declined, ${mate(one.bot).bot.name} goes on without it` : choice === "like" ? `“${one.like}” is always allowed here now` : choice === "site" ? `${one.ask.question.ways[0].label} from now on` : `Allowed, ${mate(one.bot).bot.name} goes on`);
+/** Answers what a bot wants to know, or leaves it without an answer. */
+export async function answerPoints(one, text) {
+  const key = one.far?.mark ?? `${one.ask.id}`, { name } = mate(one.bot).bot;
+  if (one.far) return answerFar(one, "no", text);
+  if (await work(one, "decide", { number: one.ask.id, choice: "no", text }, text ? `Sent to ${name}` : `${name} decides it`)) delete S.replies[key];
+}
 export async function replyTo(one, words) {
   const text = words ?? (S.replies[one.session] ?? "").trim();
   if (!text) return;
@@ -1511,10 +1519,10 @@ function keys(event) {
       const yes = document.querySelector(".inbox .approval:not(.event) .yes"), place = yes?.getBoundingClientRect();
       if (place && (place.top < 0 || place.bottom > innerHeight)) { yes.closest(".matter").scrollIntoView({ block: "start" }); top.since = Date.now(); return; }
       // Two quick presses must not allow something that nobody has read.
-      if (one && one.ask.id === top.id && Date.now() - top.since > 700 && !onlyFirst(one.ask)) answerMatter(one, "once");
+      if (one && one.ask.question.kind !== "ask" && one.ask.id === top.id && Date.now() - top.since > 700 && !onlyFirst(one.ask)) answerMatter(one, "once");
       return;
     }
-    if (S.draft) { event.preventDefault(); makeBot(); } else if (S.skill) { event.preventDefault(); S.skill.fold ? saveFold() : takeOffer(S.skill.offer, S.skill); } else if (S.quick) { event.preventDefault(); saveAction(); } else if (ask && !S.palette && !S.menu && !S.ask && !S.source && !S.rewind && !S.drawer) { event.preventDefault(); if (saysInstead()) decide(ask.id, "no"); else if (!onlyFirst(ask)) decide(ask.id, "once"); }
+    if (S.draft) { event.preventDefault(); makeBot(); } else if (S.skill) { event.preventDefault(); S.skill.fold ? saveFold() : takeOffer(S.skill.offer, S.skill); } else if (S.quick) { event.preventDefault(); saveAction(); } else if (ask && !S.palette && !S.menu && !S.ask && !S.source && !S.rewind && !S.drawer) { event.preventDefault(); if (ask.question.kind === "ask") document.querySelector(".wants .instead")?.requestSubmit(); else if (saysInstead()) decide(ask.id, "no"); else if (!onlyFirst(ask)) decide(ask.id, "once"); }
     else if (S.route.page === "talk" && S.talk?.turns.at(-1)?.unfinished && !busy() && !S.text.trim() && !S.files.length && !S.remarks.length && !S.remark && !S.palette && !S.menu && !S.ask && !S.drawer) { event.preventDefault(); send("Go on.", []); }
     return;
   }

@@ -296,7 +296,7 @@ export function passages(all, lead, acts) {
   });
 }
 
-const TOOL = { write_calendar: "pen", write_spreadsheet: "pen", open_page: "globe", use_page: "globe", hand_over: "globe", github_search: "branch", github_read: "branch", github_mine: "branch", github_write: "branch", run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_notes: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", look_at_pictures: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note", held: "shield", told: "up", again: "right", hint: "chat", check_work: "check" };
+const TOOL = { write_calendar: "pen", write_spreadsheet: "pen", open_page: "globe", use_page: "globe", hand_over: "globe", github_search: "branch", github_read: "branch", github_mine: "branch", github_write: "branch", run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_notes: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", look_at_pictures: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note", held: "shield", told: "up", again: "right", hint: "chat", ask_person: "chat", check_work: "check" };
 
 function did(one) {
   const no = one.state === "declined", more = no ? "" : one.output.trim(), there = !more && one.path && S.talk?.changed.some((file) => file.path === one.path), live = one.state === "live" || one.state === "asks", open = more && (live || S.unfolded.has(one.id)), folds = more && !live, bad = one.state === "failed";
@@ -525,7 +525,27 @@ export const itemList = (q) => [h("div.items", { class: q.items[0].to ? "moves" 
 
 /** An answer that stands next to the yes, like `Way.near` in core/tools.blood. */
 const near = (way) => ["one", "another", "time"].includes(way.choice);
+/** What the person chose and wrote, as words. A copy of `picked_words` in the core. */
+const pickedWords = (points, picks, own) => [...points.map((point, i) => picks[i] && (points.length === 1 ? picks[i] : `${point.ask} ${picks[i]}`)), own.trim()].filter(Boolean).join("\n");
+/** The questions of a bot with their answers. They are only words, so nothing here is red, and nothing is a yes. */
+export function pointList(key, { points }, { own, change, send, skip }) {
+  const picks = S.picks[key] ?? [], one = points.length === 1, words = pickedWords(points, picks, own), go = (chosen) => { const said = pickedWords(points, chosen, own); if (said) { delete S.picks[key]; send(said); } };
+  return [h("div.points", {}, points.map((point, i) => h("div.point", { key: i, role: "group", "aria-label": point.ask }, !one && h("h3", {}, point.ask), h("div.picks", {}, point.picks.map((pick) => button({ key: pick, class: `pick-one ${picks[i] === pick ? "on" : ""}`, "aria-pressed": one ? undefined : `${picks[i] === pick}`, onclick: () => { if (one) return go([pick]); S.picks[key] = points.map((_, at) => (at === i ? (picks[i] === pick ? "" : pick) : picks[at] ?? "")); render(); } }, pick)))))),
+    h("form.instead", { onsubmit: (event) => { event.preventDefault(); go(picks); } }, h("input", { id: key.startsWith("ask-") ? "instead" : undefined, value: own, placeholder: one ? "Or write your own answer" : "Anything to add", "aria-label": "Your own answer", autocomplete: "off", enterkeyhint: "send", oninput: (event) => { change(event.target.value); render(); } }),
+      button({ class: "word", type: "button", onclick: () => { delete S.picks[key]; skip(); } }, "Skip"), (!one || own.trim()) && button({ class: "small main", type: "submit", disabled: !words }, "Send"))];
+}
+/** How many things a bot wants to know, or the one thing. */
+const pointsTitle = (q) => (q.points.length > 1 ? `${q.points.length} questions` : q.title);
+
+function wantCard(ask) {
+  const q = ask.question, who = openBot(), more = S.talk.asks.length;
+  return h("section.ask.wants", { key: `ask-${ask.id}`, "aria-label": q.title }, h("i.thread"), h("div.asker", {}, face(who.shape, phone() ? 48 : 36, "asks")),
+    h("h2", {}, h("span.grow", {}, pointsTitle(q)), more > 1 && h("small", {}, `1 of ${more}`)), q.why && h("p", {}, q.why),
+    pointList(`ask-${ask.id}`, q, { own: S.instead, change: (text) => { S.instead = text; }, send: (said) => { S.instead = said; decide(ask.id, "no"); }, skip: () => refuse(ask) }));
+}
+
 function askCard(ask) {
+  if (ask.question.kind === "ask") return wantCard(ask);
   const q = ask.question, run = q.kind === "run", diff = q.diff.lines.length > 0, who = q.bot ? mate(q.bot).bot : openBot(), narrow = phone(), inside = diff && !roomy();
   const offers = !q.strict && (run || q.kind === "change"), own = ownReply(q), yes = own ? "Send my answer" : answers(ask), no = q.no || "Don’t", agree = () => decide(ask.id, own ? "no" : "once");
   // To try one is a step on the way, and the others are for those who look for them.
@@ -646,6 +666,6 @@ export function session() {
         !busy() && eventInTalk(talk?.event),
         !busy() && (talk?.far ?? []).map((line, i) => h("p.far-wait", { key: `far-${i}`, role: "status" }, icon("home", 14), line)))),
       findBar(),
-      h("div.foot", { key: "foot" }, !S.atEnd && button({ key: "latest", class: "latest", onclick: () => { S.follow = true; render(); } }, busy() ? "Follow along" : "Latest", icon("down", 13)), ask ? [askCard(ask), !phone() && [queue(), S.typing && composer()]] : [queue(), composer()])),
+      h("div.foot", { key: "foot" }, !S.atEnd && button({ key: "latest", class: "latest", onclick: () => { S.follow = true; render(); } }, busy() ? "Follow along" : "Latest", icon("down", 13)), ask ? [askCard(ask), ask.question.later ? [queue(), composer()] : !phone() && [queue(), S.typing && composer()]] : [queue(), composer()])),
     talk && (S.showChanges ? changesPanel() : pageShows() && talk.page.whose && pagePanel()));
 }

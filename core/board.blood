@@ -578,7 +578,11 @@ pub layer Board.Memory: Board {
             let id = s.next_id
             s.next_id += 1
             let slot = s.slots.get(session) ?? Slot {}
-            slot.view.asks.push(Approval { id, question: question.clone() })
+            // What a turn waits for comes before what it only wants to know.
+            let (first, last) = ([one.clone() for one in slot.view.asks if question.later || !one.question.later], [one.clone() for one in slot.view.asks if !question.later && one.question.later])
+            first.push(Approval { id, question: question.clone() })
+            first.append_cloned(last)
+            slot.view.asks = move first
             s.slots.insert(session.clone(), move slot)
             id
         }
@@ -1026,6 +1030,14 @@ pub layer BoardFront(home: Home, session: str): Front needs { Board, std.sys.Fs,
             std.sys.Clock.sleep(std.time.millis(50))
         }
     }
+    fn ask_later(question: Question) -> bool {
+        let live = Board.view(session)
+        if live.asks.any({ ask => ask.question.later }) { return false }
+        let _ = Board.ask(session, question)
+        jot(home, session)
+        Board.tell(home.bot_id(), session, "asks", question.title, live.by_itself, false, live.began_ms)
+        true
+    }
     fn on_text(branch: str, delta: str) { Board.add_text(session, branch, delta, std.sys.Clock.wall().ns / 1000000) }
     fn on_step(branch: str, step: Step) {
         Board.add_step(session, branch, step, std.sys.Clock.wall().ns / 1000000)
@@ -1089,7 +1101,9 @@ pub layer BoardFront(home: Home, session: str): Front needs { Board, std.sys.Fs,
 /// Whether the question offers `choice`. What it does not offer is no answer, whoever sends it.
 pub fn offers(question: Question, choice: str) -> bool {
     match choice {
-        "once" | "no" => true,
+        "no" => true,
+        // Words are no permission.
+        "once" => question.kind != "ask",
         "command" | "commands" => question.kind == "run" && !question.strict,
         "like" => question.kind == "run" && !question.strict && !words_like(question.detail).is_empty(),
         "changes" => question.kind == "change" && !question.strict,
@@ -1104,6 +1118,7 @@ pub fn decide(home: Home, session: str, id: u64, choice: str, instead: str) -> b
     for ask in Board.view(session).asks { if ask.id == id { open = .Some(ask.question.clone()) } }
     let .Some(question) = open else { return false }
     if !offers(question, choice) { return false }
+    if question.kind == "ask" { return tell_answer(session, Approval { id, question }, instead) }
     match choice {
         "once" => { if question.kind != "site" { return Board.answer(session, id, Verdict { allow: true }) }; Board.grant(session, "site", question) },
         "site" => {
@@ -1160,9 +1175,9 @@ priv fn close_turn(home: Home, session: str, state: str, error: str, unfinished:
     end_steps(mut steps, now)
     let end = TurnEnd {
         state: state.clone(), error: error.clone(), halt: halt.clone(), counts: TurnCounts { ended, ..Board.counts(session) }, model: config.model.clone(), unfinished, input_tokens: live.input_tokens, output_tokens: live.output_tokens
-        cost: Board.spent(session, now).cost, steps: steps.clone(), ask: if state == "cut" { late_question([ask.question.clone() for ask in live.asks]) } else { .None }, missed: missed_in(session), proofs: if state == "done" { prove(home, steps) } else { [] }, ms: std.num.max(now - live.began_ms, 0).to_u64()
+        cost: Board.spent(session, now).cost, steps: steps.clone(), ask: if state == "cut" { late_question([ask.question.clone() for ask in live.asks]) } else if state == "done" { open_later(live.asks) } else { .None }, missed: missed_in(session), proofs: if state == "done" { prove(home, steps) } else { [] }, ms: std.num.max(now - live.began_ms, 0).to_u64()
     }
-    if end.ask is .Some(ask) { for i in 0..end.steps.len() { if end.steps[i].id == ask.step { end.steps[i].output = NOT_YET } } }
+    if end.ask is .Some(ask) { if !ask.later { for i in 0..end.steps.len() { if end.steps[i].id == ask.step { end.steps[i].output = NOT_YET } } } }
     // The turn is over, so there is nobody left to tell about a second problem.
     let _ = try append_entries(home, session, [Entry { speaker: .Note, at_ms: now, end: .Some(move end) }])
     drop_trace(home, session)
@@ -1266,7 +1281,8 @@ pub fn run_claimed(home: Home, first: Turn)
         if errand && !cut { end_taken(home, turn.session, if state == "stopped" { "stopped" } else { "failed" }, "") }
         let steps = close_turn(own, turn.session, if cut { "cut" } else { state }, error, unfinished, used, if state == "failed" { halt } else { Halt {} }, ended)
         let said = answer_of(steps)
-        let quiet = turn.by_itself && std.text.ascii_lower_str(said.trim()).starts_with("nothing to report") && missed.is_empty()
+        let waits = state == "done" && late_ask(load_entries(own, turn.session) ?? []) is .Some(_)
+        let quiet = !waits && turn.by_itself && std.text.ascii_lower_str(said.trim()).starts_with("nothing to report") && missed.is_empty()
         // An offer is news, even if the rest is not.
         let offers = state == "done" && offers_cheaper(own, turn, began_ms)
         if offers && quiet { said = "I can do this without a model"; quiet = false }
@@ -1274,6 +1290,7 @@ pub fn run_claimed(home: Home, first: Turn)
         if state != "done" || paused_since(home) != 0 { Board.hold_back(turn.session) }
         let end = ending_of(own.bot_id(), turn.session, std.sys.Clock.wall().ns / 1000000, state, error, unfinished, said, turn.by_itself)
         if end.kind == "done" { end.text = with_missed(end.text, missed) }
+        if waits { if late_ask(load_entries(own, turn.session) ?? []) is .Some((_, q)) { end.kind = "asks"; end.asks = true; end.text = q.title.clone() } }
         // Closing Bloody stops it too, and then the job says that it was cut short.
         if !cut || paused { let _ = try job_ended(own, turn.session, if paused { "cut" } else if quiet { "quiet" } else if state == "stopped" { state } else { end.kind }, end.text, used_up, answer_of(steps)) }
         // What a bot found out about an event has its own line in the list, if it wants something from the person.

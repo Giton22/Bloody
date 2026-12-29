@@ -1,0 +1,121 @@
+namespace bloody
+
+/// Somebody who answers every question with these words.
+priv layer Teller(said: str, open: bool): Front, Tally {
+    let seen: std.sync.Mutex<Seen> = std.sync.Mutex.new(Seen {})
+    fn approve(question: Question) -> Verdict { seen.with { mut s => { s.asked += 1; s.last = question.clone() } }; Verdict { allow: false, instead: said.clone() } }
+    fn ask_later(question: Question) -> bool { seen.with { mut s => { s.asked += 100; s.last = question.clone() } }; open }
+    fn last() -> Question { seen.with { s => s.last.clone() } }
+    fn asked() -> u64 { seen.with { s => s.asked } }
+    fn text() -> str { "" }
+}
+
+priv const COLOUR: str = "{\"questions\":[{\"ask\":\"Which colour?\",\"answers\":[\"Blue\",\"Green\"]}]}"
+priv const COLOUR_GUESS: str = "{\"questions\":[{\"ask\":\"Which colour?\",\"answers\":[\"Blue\",\"Green\"]}],\"assume\":\"Blue\"}"
+priv fn asks_with(json: str) -> PersonInput { std.json.decode<PersonInput>(json) ?? PersonInput { questions: [] } }
+priv fn asked_question(later: bool) -> Question { Question { tool: ASK_PERSON.clone(), kind: "ask", title: "Which colour?", points: [Point { ask: "Which colour?", picks: ["Blue", "Green"] }], later, step: "c1" } }
+
+test "a question waits for its answer, or goes on with a guess, or stays for whoever is away" {
+    let desk = Desk { home: test_home(), workspace: "/work", step: "c1" }
+    provide { Teller("Blue", true) } {
+        assert ask_person(desk, asks_with(COLOUR))?.encode() == "{\"answer\":\"Blue\"}" && Tally.asked() == 1
+        assert Tally.last().kind == "ask" && Tally.last().title == "Which colour?" && !Tally.last().later && Tally.last().step == "c1"
+        assert ask_person(desk, asks_with(COLOUR_GUESS))?.encode().contains("Go on with what you assume") && Tally.asked() == 101 && Tally.last().later && Tally.last().why.contains("Blue")
+        assert ask_person(Desk { alone: true, ..desk.clone() }, asks_with(COLOUR))?.encode().contains("Nobody is here") && Tally.asked() == 201 && Tally.last().why.is_empty()
+        // Two answers that are the same are none to choose from.
+        assert (try ask_person(desk, asks_with(COLOUR.replace("Green", "Blue")))) is .Err(_)
+    }
+    provide { Teller("", false) } {
+        assert ask_person(desk, asks_with(COLOUR))?.encode().contains("no answer")
+        assert (try ask_person(desk, asks_with(COLOUR_GUESS))) is .Err(why) && why.why.contains("still open")
+    }
+}
+
+test "helpers, errands, coders, events and the morning brief ask nobody" {
+    let desk = Desk { home: test_home(), workspace: "/work" }
+    let closed: Vec<Desk> = [
+        Desk { branch: "c1", ..desk.clone() }, Desk { morning: true, ..desk.clone() }, Desk { terms: Terms { errand: "pc" }, ..desk.clone() }
+        Desk { terms: Terms { code: "job-1" }, ..desk.clone() }
+    ]
+    provide { Teller("Blue", true) } {
+        for one in closed {
+            assert (try ask_person(one, asks_with(COLOUR))) is .Err(_)
+            assert !desk_tools(one, one.branch.is_empty()).any({ tool => tool.name == ASK_PERSON })
+        }
+        assert Tally.asked() == 0 && desk_tools(desk, true).any({ tool => tool.name == ASK_PERSON })
+    }
+}
+
+test "an answer is never a yes, from the window, a list or a phone" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, Board.Memory, Vault.File } {
+        let home = linked(["p1"])?
+        let session = "20261225-080000-aaaaaaaa"
+        let id = asks_there(asked_question(false))
+        for choice in ["once", "command", "commands", "changes", "like", "site", "always"] { assert !offers(asked_question(false), choice) && !decide(home, session, id, choice, "Blue")? }
+        let says = pc_says(home, load_link(home), RUN)
+        assert says.asks.len() == 1 && says.asks[0].question.points.len() == 1 && says.asks[0].here.is_empty()
+        assert !take_tap(home, RUN, iphone(), fitting_tap(says, "once"))
+        assert take_tap(home, RUN, iphone(), fitting_tap(says, "no", "Which colour? Blue\nWhich size? Large"))
+        assert Board.answered(session, id) is .Some(said) && !said.allow && said.instead == "Which colour? Blue\nWhich size? Large"
+    }
+}
+
+test "what a turn waits for stands before what it only wants to know, and a later answer goes into the turn" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Board.Memory, Vault.File } {
+        let home = test_home()
+        home.prepare()?
+        assert Board.begin(FIRST_BOT, "s-1", 5)
+        provide { BoardFront(home, "s-1") } {
+            assert Front.ask_later(asked_question(true)) && !Front.ask_later(asked_question(true))
+        }
+        let open = Board.view("s-1").asks[0].clone()
+        let _ = Board.ask("s-1", publish_question())
+        assert Board.view("s-1").asks[0].question.kind == "run" && Board.view("s-1").asks[1].id == open.id
+        assert decide(home, "s-1", open.id, "no", " Green ")? && Board.view("s-1").asks.len() == 1
+        let told = Board.tidings("s-1")
+        assert told.len() == 1 && told[0].text == "Which colour? Green" && told[0].now
+        // No answer leaves it with its guess.
+        provide { BoardFront(home, "s-1") } { assert Front.ask_later(asked_question(true)) }
+        assert decide(home, "s-1", Board.view("s-1").asks[1].id, "no", "")? && Board.tidings("s-1").is_empty()
+    }
+}
+
+test "a question that nobody answered stays when the turn is over, and the answer goes on from there" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        assert whole_turn(home, ["call ask_person $COLOUR_GUESS", "say I took blue."]) == "I took blue."
+        let entries = load_entries(home, "s-1")?
+        let turn = turn_views(entries, LiveView {})[0]
+        assert turn.state == "done" && turn.ask is .Some(q) && q.later && got(2).contains("Go on with what you assume")
+        assert with_late(LiveView {}, [turn.clone()]).asks.len() == 1
+        keep_ended(home, Ended { bot: FIRST_BOT, session: "s-1", at_ms: 9, kind: "asks", text: "Which colour?", asks: true })
+        assert !see(home, "s-1") && list_matters(home).len() == 1 && list_matters(home)[0].kind == "approval" && list_matters(home)[0].text == "Which colour?"
+        assert try { let _ = answer_late(home, FIRST_BOT, "s-1", "once", "Blue")?; false } catch { Refused { .. } => true, _ => false }
+        let .Some(next) = answer_late(home, FIRST_BOT, "s-1", "no", "Green")? else { assert false; return }
+        assert next.text == "Which colour? Green" && next.allowed is .None && list_matters(home).is_empty()
+        // Another message is an answer of its own, so the old question is gone.
+        assert whole_turn(home, ["", "", "call ask_person $COLOUR_GUESS", "say Blue then.", "say Fine."]) == "Blue then."
+        assert whole_turn(home, ["", "", "", "", "say Fine."], "leave it") == "Fine." && late_ask(load_entries(home, "s-1")?) is .None
+    }
+}
+
+test "a question comes back after Bloody closed" {
+    for later in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, Board.Memory } {
+            let home = test_home()
+            home.prepare()?
+            half_done(home, Step { id: "c1", name: "ask_person", label: "Which colour?", at_ms: 1000 }, [], [asked_question(later)])?
+            recover(home)
+            assert list_matters(home).len() == 1 && list_matters(home)[0].ask is .Some(open) && open.question.points.len() == 1 && open.question.because.is_empty()
+            let .Some(next) = answer_late(home, FIRST_BOT, "s-1", "no", "Blue")? else { assert false; return }
+            assert next.text == "Which colour? Blue" && list_matters(home).is_empty()
+        }
+    }
+}
+
+test "answers to several questions keep their questions" {
+    let points: Vec<Point> = [Point { ask: "Which colour?", picks: ["Blue", "Green"] }, Point { ask: "Which size?", picks: ["Small", "Large"] }]
+    assert picked_words(points, ["Blue", ""], " not too dark ") == "Which colour? Blue\nnot too dark" && picked_words([points[0].clone()], ["Blue"], "") == "Blue" && picked_words(points, ["", ""], "") == ""
+    assert with_question(Question { tool: "", title: "", points }, "you choose") == "Which colour? Which size? you choose"
+}

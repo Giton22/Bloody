@@ -112,6 +112,25 @@ try {
   assert.equal((await call("/api/do/decide", { session: id, number: question.id, choice: "once" })).status, 409);
   console.log("ok  an allowed command runs and a declined one does not");
 
+  // What a bot wants to know is answered with words. No way of answering makes a yes of it.
+  const wants = await send("want: Which colour? Blue/Green");
+  question = await asked(wants);
+  assert.deepEqual([question.question.kind, question.question.later, question.question.points], ["ask", false, [{ ask: "Which colour?", picks: ["Blue", "Green"] }]]);
+  assert.equal((await call("/api/do/decide", { session: wants, number: question.id, choice: "once", text: "Blue" })).status, 409);
+  await order("decide", { session: wants, number: question.id, choice: "no", text: "Blue" });
+  assert.match(JSON.stringify(last(await idle(wants)).answer), /Then it is this.*Blue/);
+  const guesses = await send("want: Which size? Small/Large => Small");
+  question = await asked(guesses);
+  assert.deepEqual([question.question.later, last(await talk(guesses)).state], [true, "live"]);
+  await order("decide", { session: guesses, number: question.id, choice: "no", text: "Large" });
+  assert.match(JSON.stringify((await idle(guesses)).turns), /Which size\? Large/);
+  // Nobody answers, so it finishes with its guess, and the question stays in the list until somebody does.
+  const left = await send("want: Which paper? Thin/Thick => Thin");
+  assert.match(JSON.stringify(last(await idle(left)).answer), /I went on with Thin/);
+  const matter = () => get("home").then(({ matters }) => matters.find((one) => one.session === left));
+  assert.equal((await matter()).ask.question.title, "Which paper?");
+  console.log("ok  a bot asks and waits, or goes on with a guess, and an answer is no permission");
+
   // A question waits as long as the person wants. That must not keep others from working, helpers included.
   const helper = (await order("make-bot", { made: { name: "Scribe" }, text: "Write." })).id;
   const waits = [];
@@ -350,6 +369,8 @@ try {
   await until("it answers", async () => (await talk(cut)).busy);
   await send("and this", { session: cut });
   await until("the message is written down", () => existsSync(join(home, "waiting.json")) && readFileSync(join(home, "waiting.json"), "utf8").includes("and this"));
+  const open = await send("want: Which door? Left/Right");
+  await asked(open);
   gateway.kill();
   await new Promise((done) => gateway.once("exit", done));
   begin();
@@ -357,6 +378,16 @@ try {
   const after = await until("the message is back", async () => { const page = await talk(cut); return page.queue.length && page; });
   assert.deepEqual([after.busy, after.queue[0].text, after.queue[0].held, last(after).state], [false, "and this", true, "cut"]);
   assert((await get("home")).waiting.includes(cut));
+  for (const [id, said] of [[open, "Left"], [left, "Thick"]]) {
+    question = await asked(id);
+    assert.equal(question.question.kind, "ask");
+    assert.equal((await call("/api/do/decide", { session: id, number: question.id, choice: "once" })).status >= 400, true);
+    await order("decide", { session: id, number: question.id, choice: "no", text: said });
+    const page = await until("the answer is there", async () => { const now = await talk(id); return !now.busy && now.turns.length === 2 && now; });
+    assert.match(page.turns[1].text, new RegExp(`Which (door|paper)\\? ${said}`));
+  }
+  assert.equal((await get("home")).matters.some((one) => one.session === left && one.ask), false);
+  console.log("ok  questions are still open after a crash, and their answers go on from there");
   console.log("ok  a message that waited comes back after a crash, and is not sent by itself");
 } finally {
   gateway.kill();

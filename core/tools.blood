@@ -26,7 +26,7 @@ pub struct Question {
     pub tool: str,
     /// "run" for a command, "change" for a file in the folder, "delete" for files that go, "outside" for what is
     /// not in the folder, "site" for the web, "github" for a text that goes there, "tool" for one of a connected program, "press" for a button in the browser, "hand" for something that the person does there, "key" for a key on its way to a
-    /// model, "limit" when a task used what it may, "plan" when nobody said yet that a plan may pay for this, "stuck" when the same thing failed too often, "other" for the rest.
+    /// model, "ask" for something that the bot wants to know, see asking.blood, "limit" when a task used what it may, "plan" when nobody said yet that a plan may pay for this, "stuck" when the same thing failed too often, "other" for the rest.
     pub kind: str = "other",
     /// The question itself, such as "Run this command?".
     pub title: str,
@@ -60,6 +60,9 @@ pub struct Question {
     pub no: str = "",
     pub other: str = "",
     pub ways: Vec<Way> = [],
+    /// What the bot wants to know, for "ask", and whether it goes on without the answer.
+    pub points: Vec<Point> = [],
+    pub later: bool = false,
     /// The folder that the way "place" gives to the bot with the ID `asker`.
     pub place: str = "",
     pub asker: str = "",
@@ -93,6 +96,8 @@ pub struct Verdict {
 pub shareable service Front {
     /// Asks the person before something with side effects.
     fn approve(question: Question) -> Verdict
+    /// Keeps a question open while the turn goes on. False if there is one already, or nobody to ask.
+    fn ask_later(_question: Question) -> bool { false }
     /// The next piece of the answer.
     fn on_text(_branch: str, _delta: str) {}
     /// A step that begins, or the same step once it is over.
@@ -407,6 +412,7 @@ priv fn own_tools(others: bool) -> Vec<genai.Tool> {
     ]
     if others {
         tools.push(todos_tool())
+        tools.push(person_tool())
         tools.push(genai.Tool {
             name: "offer_skill", description: "Offer to save a procedure that worked and may come up again. The person sees it below your answer and decides whenever they want, so do not ask about it.",
             schema: r#"{"type":"object","properties":{"name":{"type":"string","description":"Lowercase words joined by hyphens"},"description":{"type":"string","description":"When to use it"},"body":{"type":"string","description":"Steps in Markdown"}},"required":["name","description","body"],"additionalProperties":false}"#,
@@ -1129,6 +1135,7 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
         "ask_bots" => ask_bots(desk, call)?,
         "ask_far" => ask_far(desk, call)?,
         "start_coding" | "continue_coding" | "coding_jobs" => { if !desk.branch.is_empty() || desk.terms.brief { fail Refused { why: "Coding jobs do not go from here." } }; code_step(desk, call)? },
+        "ask_person" => ask_person(desk, read_input<PersonInput>(call)?)?,
         "ask_lead" => { if desk.terms.code.is_empty() || !desk.branch.is_empty() { fail Refused { why: "Ask the person." } }; code_step(desk, call)? },
         "remember" => {
             let input = read_input<NoteInput>(call)?
@@ -1198,6 +1205,7 @@ pub fn call_label(call: genai.ToolCall, workspace: str) -> str {
     if call.name == "delete_files" || call.name == "move_files" || call.name == "photo_details" || call.name == SEE { return list_label(call, workspace) }
     if part_of(call.name) is .Some(part) { return part.label(call) }
     if call.name == CHECK_WORK { let input = std.json.decode<WorkInput>(call.arguments) ?? WorkInput {}; return if input.checks.is_empty() { "" } else { count_of(input.checks.len(), "thing", "things") } }
+    if call.name == ASK_PERSON { return one_line(asked_label(call), 160) }
     if call.name == "ask_far" { let input = std.json.decode<FarInput>(call.arguments) catch { _ => return "" }; return one_line(plain("${input.bot}: ${input.task}"), 160) }
     let input = std.json.Value.parse(call.arguments) catch { std.json.Bad { .. } => return "" }
     for key in ["command", "path", "name", "title", "query", "text", "question"] {
@@ -1276,6 +1284,10 @@ pub layer DeskTools(desk: Desk): genai.Tools needs { std.sys.Fs, std.sys.Dns, st
         if is_browser_tool(call.name) { if value.get_view("did") is .Some(did) { step.label = one_line(plain(did.as_str() ?? step.label), 160) } }
         if call.name == "search_web" || call.name == "read_skill" { if value.get_view("by") is .Some(who) { step.by = plain(who.as_str() ?? "").replace("‹", "").replace("›", "") } }
         if value.get_view("way") is .Some(way) { step.label = "${step.label}, ${way.as_str() ?? ""}" }
+        if call.name == ASK_PERSON && !failed {
+            if value.get_view("answer") is .Some(said) { step.label = one_line("${step.label} ${plain(said.as_str() ?? "")}", 300) }
+            else { step.output = if value.get_view("waits") is .None { "You gave no answer." } else if desk.alone { WAITS_FOR_YOU.clone() } else { "It goes on without the answer for now." } }
+        }
         if call.name == PLAN_STEPS && !failed { step.todos = todos_in_call(call.arguments) }
         if call.name == "check_work" && !failed {
             let input = std.json.decode<WorkInput>(call.arguments) ?? WorkInput {}

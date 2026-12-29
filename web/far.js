@@ -79,4 +79,4 @@ export async function answerFar(one, choice, text = "") {
 }
 
 /** What stands below a question that this device cannot answer now, or "". */
-export const farNote = ({ far, ask }) => (far.sent === "told" ? `Your answer is on its way to ${far.name}` : far.sent ? `${far.sent === "no" ? "Declined" : "Allowed"}. On its way to ${far.name}` : far.here ? `${far.here}.` : !far.awake ? `${far.name} is asleep, or Bloody is closed there. You can answer once it is back.` : "");
+export const farNote = ({ far, ask }) => (far.sent === "told" ? `Your answer is on its way to ${far.name}` : far.sent ? `${far.sent === "no" ? (ask.question.kind === "ask" ? "Skipped" : "Declined") : "Allowed"}. On its way to ${far.name}` : far.here ? `${far.here}.` : !far.awake ? `${far.name} is asleep, or Bloody is closed there. You can answer once it is back.` : "");
