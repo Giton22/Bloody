@@ -304,15 +304,15 @@ priv const OUTPUT_LIMIT: u64 = 30000
 @derive(std.Json)
 priv struct ListInput { path: str = ".", deep: bool = false }
 @derive(std.Json)
-priv struct ReadInput { path: str, offset: u64 = 0, charset: str = "" }
+priv struct ReadInput { path: str, line: u64 = 0, lines: u64 = 0, offset: u64 = 0, charset: str = "" }
 @derive(std.Json)
 priv struct PaperInput { path: str, page: u64 = 1, charset: str = "", look: bool = false }
 @derive(std.Json)
-priv struct FindInput { text: str, path: str = "." }
+priv struct FindInput { text: str, pattern: bool = false, path: str = ".", files: str = "", around: u64 = 0 }
 @derive(std.Json)
 priv struct WriteInput { path: str, content: str, why: str = "" }
 @derive(std.Json)
-priv struct EditInput { path: str, old: str, new: str, why: str = "", charset: str = "" }
+priv struct EditInput { path: str, edits: Vec<Swap> = [], old: str = "", new: str = "", why: str = "", charset: str = "" }
 @derive(std.Json)
 priv struct CommandInput { command: str, timeout_seconds: u64 = 120, why: str = "" }
 @derive(std.Json)
@@ -343,16 +343,16 @@ priv fn own_tools(others: bool) -> Vec<genai.Tool> {
             schema: r#"{"type":"object","properties":{"path":{"type":"string","description":"Use . for the workspace"},"deep":{"type":"boolean","description":"true for the folders inside as well. Up to 500 names, and folders that programs fill are only named"}},"required":["path"],"additionalProperties":false}"#,
         },
         genai.Tool {
-            name: "search_files", description: "Find the lines that contain a text in all text files below a folder. Upper and lower case count as the same. Folders that Git usually ignores are left out. Search the workspace first, and the other places you may read only if it is not there.",
-            schema: r#"{"type":"object","properties":{"text":{"type":"string","minLength":2},"path":{"type":"string","description":"Use . for the workspace"}},"required":["text"],"additionalProperties":false}"#,
+            name: "search_files", description: "Find the lines that contain a text in one text file or all below a folder. Upper and lower case count as the same. What .gitignore names and folders that programs fill are left out. Search the workspace first, and the other places you may read only if it is not there.",
+            schema: r#"{"type":"object","properties":{"text":{"type":"string","minLength":2},"pattern":{"type":"boolean","description":"true if text is a regular expression, for one line"},"path":{"type":"string","description":"Use . for the workspace"},"files":{"type":"string","description":"Only files that fit, such as *.ts or src/**/*.{js,css}"},"around":{"type":"integer","minimum":0,"maximum":10,"description":"Lines to show before and after each"}},"required":["text"],"additionalProperties":false}"#,
         },
         genai.Tool {
             name: "search_notes", description: "Find the passages in the notes and documents of the person that fit a question best: PDF, Word, tables, slides, books, mails and texts, but no code. Without a path it looks in the workspace and in every other place you have. Use it first when something may stand in what the person keeps. It goes by words and knows no meanings, so give several words that could stand there, also in the language of the notes. Each passage comes with a link that the person can check.",
             schema: r#"{"type":"object","properties":{"query":{"type":"string","minLength":2,"maxLength":400,"description":"Words that could stand there, such as: rent notice period Kündigungsfrist Miete"},"path":{"type":"string","description":"Only to look in one folder"}},"required":["query"],"additionalProperties":false}"#,
         },
         genai.Tool {
-            name: "read_file", description: "Read a text file. For a long file, pass the offset from the previous result to continue.",
-            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"charset":{"type":"string","description":"Only for an old file whose letters came out wrong or that the person named one for, such as windows-1250, windows-1251 or shift_jis"}},"required":["path"],"additionalProperties":false}"#,
+            name: "read_file", description: "Read a text file. Each line comes with its number and a tab in front, which are not in the file.",
+            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer","minimum":1,"description":"The first line that you want"},"lines":{"type":"integer","minimum":1,"description":"How many, if not all"},"offset":{"type":"integer","minimum":0,"description":"Only to go on from next_offset"},"charset":{"type":"string","description":"Only for an old file whose letters came out wrong or that the person named one for, such as windows-1250, windows-1251 or shift_jis"}},"required":["path"],"additionalProperties":false}"#,
         },
         genai.Tool {
             name: "read_document", description: "Read a PDF, a text document, a spreadsheet, slides, a book, a saved mail, a calendar file or a table as text, from one page on. The person can check what you take from it if a link stands right behind it, as the result shows: the page, and a few exact words from it.",
@@ -368,8 +368,8 @@ priv fn own_tools(others: bool) -> Vec<genai.Tool> {
             schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},$WHY},\"required\":[\"path\",\"content\"],\"additionalProperties\":false}",
         },
         genai.Tool {
-            name: "edit_file", description: "Replace one piece of a file. The old text must appear exactly once.",
-            schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\",\"minLength\":1},\"new\":{\"type\":\"string\"},\"charset\":{\"type\":\"string\",\"description\":\"Only for an old file: the charset that read_file read it with and that gave the right words. The file keeps it.\"},$WHY},\"required\":[\"path\",\"old\",\"new\"],\"additionalProperties\":false}",
+            name: "edit_file", description: "Replace one or more pieces of a file, all or none. Each old text must be exactly as in the file and appear there once.",
+            schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"edits\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"properties\":{\"old\":{\"type\":\"string\",\"minLength\":1},\"new\":{\"type\":\"string\"}},\"required\":[\"old\",\"new\"],\"additionalProperties\":false}},\"charset\":{\"type\":\"string\",\"description\":\"Only for an old file: the charset that read_file read it with and that gave the right words. The file keeps it.\"},$WHY},\"required\":[\"path\",\"edits\"],\"additionalProperties\":false}",
         },
         dates_tool()
         book_tool()
@@ -594,9 +594,13 @@ priv fn change_file(desk: Desk, tool: str, path: str, why: str, writing: Writing
     loop {
         let before = read_if_there(path, charset)?
         let old = before.clone() ?? ""
-        let text = match writing { .All(all) => all.clone(), .Piece(edit) => edited(before, edit, path) catch {
-            // Even that a text is not there says something about a file.
-            Refused { why } => { let _ = permit_read(desk, tool, path)?; fail Refused { why } }
+        let text = match writing { .All(all) => all.clone(), .Piece(edit) => {
+            if before is .None { let _ = permit_read(desk, tool, path)?; fail Refused { why: io_reason(.NotFound, path) } }
+            swapped(old, edit.swaps()) catch {
+                // Even that a text is not there says something about a file.
+                Unfit { at, count } => { let _ = permit_read(desk, tool, path)?; fail Refused { why: unfit_words(desk, old, path, edit.swaps(), Unfit { at, count }) } }
+                Refused { why } => fail Refused { why }
+            }
         } }
         if text.contains(LEFT_OUT) && !old.contains(LEFT_OUT) { fail Refused { why: "Your text says \"$LEFT_OUT\" where a key stood that you did not get. Use edit_file and leave the lines with keys alone, or the key is lost." } }
         if before is .Some(_) && old == text { return changed(0, 0) }
@@ -800,11 +804,12 @@ priv fn read_file(desk: Desk, input: ReadInput) -> std.json.Value needs { std.sy
         Unread { why } => fail Refused { why: if why != "Not text" { "$why: $path" } else if paper_kind(path).is_empty() { "$path is not a text file." } else { "$path is not a text file. Use read_document." } }
     }
     let text = words.text.clone()
-    let start = text.floor_char_boundary(std.num.min(input.offset, text.len()))
-    let end = text.floor_char_boundary(std.num.min(start + READ_LIMIT, text.len()))
+    let shown = lines_to_show(text, input)
+    let start = shown.start
     let out = std.json.object()
-    out.push("text", text_value(sift(desk, text, name_of(path), start, end, true)))
-    if end < text.len() { out.push("next_offset", count_value(end)) }
+    out.push("text", text_value(std.text.join(numbered(desk, text, name_of(path), shown), "\n")))
+    if shown.cut { out.push("next_offset", count_value(shown.end)) }
+    if shown.end < text.len() || (shown.start == shown.end && input.line > 1) { out.push("lines_in_all", count_value(text.lines().len())) }
     if !words.charset.is_empty() {
         out.push("charset", text_value(words.charset))
         if start == 0 && words.charset != "utf-8" && input.charset.is_empty() { out.push("note", text_value("An old file that does not say how its letters are kept. If words look wrong, take the charset from readings that gives real words, and tell the person which one was right. edit_file takes it too."))
@@ -925,42 +930,58 @@ priv fn search_files(desk: Desk, input: FindInput) -> std.json.Value needs { std
     let ground = ground_of(desk)
     // The person said yes to all of this folder, if it is no place.
     let open = reach_at(ground, real) is .Outside
-    let wanted = fold(input.text)
-    if wanted.trim().is_empty() { fail Refused { why: "Say which text to find." } }
-    let hits: Vec<str> = []
+    let hunt = hunt_for(input)?
+    let around = std.num.min(input.around, 10)
+    let shown: Vec<str> = []
+    let hits: u64 = 0
+    let size: u64 = 0
     let full = false
+    let large: Vec<str> = []
+    let strange: u64 = 0
     // Looked up once, and only if there is an old file.
     let own = ""
-    // Files that may hold keys are left out, and the bot knows how many.
-    let below = files_below(ground, root, real, open)
+    // Files that may hold keys are left out, and the bot knows how many. A file that the bot names itself was allowed by now.
+    let single = if (try std.sys.Fs.stat(root)) is .Ok(stat) { stat.kind == .File } else { false }
+    let below = if single { Below { paths: [root.clone()] } } else { files_below(ground, root, real, open, true, patterns_of(input.files)) }
     for path in below.paths {
         if full { break }
-        let stat = std.sys.Fs.stat(path) catch { _ => continue }
-        if stat.len > 1000000 { continue }
-        // What is not text is passed over in silence.
-        let bytes = std.sys.Fs.read(path) catch { _ => continue }
-        let known = sure_words(bytes.view_of()) catch { Unread { .. } => continue }
+        let label = if single { name_of(path) } else { short_path(root, path) }
+        let stat = std.sys.Fs.stat(path) catch { _ => { strange += 1; continue } }
+        if stat.len > SEARCHED { large.push(label); continue }
+        let bytes = std.sys.Fs.read(path) catch { _ => { strange += 1; continue } }
+        let known = sure_words(bytes.view_of()) catch { Unread { .. } => { strange += 1; continue } }
         if known is .None && own.is_empty() { own = own_charset() }
-        let words = if known is .Some(sure) { sure.clone() } else { old_words(bytes.view_of(), own) catch { Unread { .. } => continue } }
+        let words = if known is .Some(sure) { sure.clone() } else { old_words(bytes.view_of(), own) catch { Unread { .. } => { strange += 1; continue } } }
         let text = words.text
-        if !fold(text).contains(wanted) { continue }
+        let spots = lines_that_fit(hunt, text)
+        if spots.is_empty() { continue }
         // Keys are found in the whole file, because a line alone does not always show one.
-        let keys = !find_keys(text, desk.secrets).is_empty()
-        let lines = text.lines()
-        let at: u64 = 0
-        for i in 0..lines.len() {
-            let start = at
-            at = std.num.min((text.find_from("\n", start) ?? text.len()) + 1, text.len())
-            if !fold(lines[i]).contains(wanted) { continue }
-            if hits.len() == 200 { full = true; break }
-            hits.push("${short_path(root, path)}:${i + 1}: ${one_line(if keys { sift(desk, text, short_path(root, path), start, at, true) } else { lines[i].clone() }, 200)}")
+        let leaks = find_keys(text, desk.secrets)
+        let starts = line_starts(text)
+        let next: u64 = 0
+        for k in 0..spots.len() {
+            if hits == 200 || size > OUTPUT_LIMIT { full = true; break }
+            hits += 1
+            let spot = spots[k]
+            let from = std.num.max(next, if spot > around { spot - around } else { 0 })
+            if around > 0 && !shown.is_empty() && (k == 0 || from > next) { shown.push("--") }
+            // The lines behind this one end where the next one is found.
+            let to = std.num.min(std.num.min(spot + around + 1, starts.len()), if k + 1 < spots.len() { std.num.max(spots[k + 1], spot + 1) } else { starts.len() })
+            for i in from..to {
+                let end = if i + 1 < starts.len() { starts[i + 1] } else { text.len() }
+                let line = one_line(sift_known(desk, text, leaks, label, starts[i], end, true), 200)
+                shown.push(if i == spot { "$label:${i + 1}: $line" } else { "$label-${i + 1}- $line" })
+                size += shown[shown.len() - 1].len()
+            }
+            next = to
         }
     }
     let out = std.json.object()
-    out.push("matches", count_value(hits.len()))
-    out.push("text", text_value(std.text.join(hits, "\n")))
+    out.push("matches", count_value(hits))
+    out.push("text", text_value(std.text.join(shown, "\n")))
     if full || below.full { out.push("truncated", .Bool(true)) }
-    if below.sealed > 0 { out.push("left_out", text_value("${count_words(below.sealed)} ${if below.sealed == 1 { "file" } else { "files" }} that may hold passwords")) }
+    let left = left_out_words(below, large, strange)
+    if !left.is_empty() { out.push("left_out", text_value(left)) }
     let others = [place.folder.clone() for place in ground.places if !inside(real, place.folder) && !inside(place.folder, real)]
     if !others.is_empty() { out.push("not_searched", text_value(std.text.join(others, "\n"))) }
     out.finish()
@@ -970,18 +991,10 @@ priv fn edit_file(desk: Desk, input: EditInput) -> std.json.Value needs { std.sy
     change_file(desk, "edit_file", desk.full(input.path), input.why, .Piece(input.clone()))?
 }
 
-/// The text of a file with one piece replaced.
-priv fn edited(before: Option<str>, input: EditInput, path: str) -> str fails { Refused } {
-    let .Some(text) = before else { fail Refused { why: io_reason(.NotFound, path) } }
-    // Models write \n even for a file with Windows line ends.
-    let crlf = text.contains("\r\n") && !input.old.contains("\r\n")
-    let (old, new) = if crlf { (input.old.replace("\n", "\r\n"), input.new.replace("\n", "\r\n")) } else { (input.old.clone(), input.new.clone()) }
-    if old.is_empty() { fail Refused { why: "Say which text to replace." } }
-    let at = text.find(old) catch { NotFound { .. } => fail Refused { why: "The old text is not in $path." } }
-    if (try text.find_from(old, at + 1)) is .Ok(_) {
-        fail Refused { why: "The old text appears more than once in $path. Include more of the lines around it." }
-    }
-    "${text[0..at]}$new${text[at + old.len()..text.len()]}"
+/// What to replace. Sessions from before have one pair without a list.
+priv fn EditInput.swaps(input: EditInput) -> Vec<Swap> {
+    if input.edits.is_empty() || !input.old.is_empty() { let all: Vec<Swap> = [Swap { old: input.old.clone(), new: input.new.clone() }]; for one in input.edits { all.push(one.clone()) }; return all }
+    input.edits.clone()
 }
 
 priv fn done() -> std.json.Value {

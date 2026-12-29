@@ -3,7 +3,7 @@
 // What it does depends on the message:
 //   run: COMMAND            calls run_command
 //   write: PATH             writes a small file
-//   edit: PATH OLD => NEW   changes one piece of a file
+//   edit: PATH OLD => NEW   changes a piece of a file, or several with " | " between them
 //   delete: PATH & PATH     deletes files, and move: OLD => NEW & OLD => NEW moves them
 //   name my receipts        names the pictures in receipts/ of tools/seed.mjs, and leaves two alone
 //   ask: BOT TASK           gives work to another bot, several with " & " between them
@@ -324,7 +324,7 @@ const plan = (messages) => {
     if ((found = /^run: (.+)/s.exec(text))) return { calls: [call("run_command", { command: found[1], why: "You asked for this command." })] };
     if ((found = /^where: (.+)/.exec(text))) return { calls: [call("photo_details", { paths: found[1].split(" & "), place: true })] };
     if ((found = /^write: (\S+)/.exec(text))) return { calls: [call("write_file", { path: found[1], content: "one\ntwo\nthree\n", why: "You asked for this file." })] };
-    if ((found = /^edit: (\S+) (.+?) => (.*)/s.exec(text))) return { calls: [call("edit_file", { path: found[1], old: found[2], new: found[3], why: "You asked for this change." })] };
+    if ((found = /^edit: (\S+) (.+? => .*)/s.exec(text))) return { calls: [call("edit_file", { path: found[1], edits: found[2].split(" | ").map((one) => { const [old, ...rest] = one.split(" => "); return { old, new: rest.join(" => ") }; }), why: "You asked for this change." })] };
     if ((found = /^break: (\S+) (.+?) => (.*)/s.exec(text))) return { calls: [call("edit_file", { path: found[1], old: found[2], new: found[3], why: "You asked for this change." })] };
     if ((found = /^delete: (.+)/s.exec(text))) return { calls: [call("delete_files", { paths: found[1].split(" & "), why: "You asked for this." })] };
     if ((found = /^move: (.+)/s.exec(text))) return { calls: [call("move_files", { moves: found[1].split(" & ").map((one) => ({ from: one.split(" => ")[0], to: one.split(" => ")[1] })), why: "You asked for this." })] };

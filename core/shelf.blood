@@ -61,14 +61,16 @@ priv fn is_note(path: str) -> bool {
     match std.text.ascii_lower_str(std.path.extension(path.replace("\\", "/")) ?? "") { "md" | "markdown" | "txt" | "text" | "org" | "rst" | "adoc" | "tex" => true, _ => false }
 }
 
-/// The files below a folder.
-priv struct Below { paths: Vec<str> = [], sealed: u64 = 0, full: bool = false }
+/// The files below a folder. `ignored` is how many files and folders `.gitignore` left out.
+priv struct Below { paths: Vec<str> = [], sealed: u64 = 0, full: bool = false, ignored: u64 = 0 }
 
 /// Lists every file below `root` that a bot may read. `real` is the same folder with its links followed, and `open` says
-/// that the person allowed all of it, although it is no place.
-priv fn files_below(ground: Ground, root: str, real: str, open: bool) -> Below needs { std.sys.Fs } {
+/// that the person allowed all of it, although it is no place. `git` leaves out what `.gitignore` names, and `only` keeps the files
+/// that fit one of its patterns.
+priv fn files_below(ground: Ground, root: str, real: str, open: bool, git: bool = false, only: Vec<str> = []) -> Below needs { std.sys.Fs } {
     let below = Below {}
     let left: Vec<str> = [root.clone()]
+    let rules = if git { ignores_above(root) } else { [] }
     // A link can lead back to a folder above it.
     let seen: Set<str> = Set.new()
     loop {
@@ -77,13 +79,19 @@ priv fn files_below(ground: Ground, root: str, real: str, open: bool) -> Below n
         let there = true_path(folder) catch { Refused { .. } => continue }
         let allowed = match reach_at(ground, there) { .Never(_) => false, .Outside => open && inside(real, there), _ => true }
         if !allowed || !seen.insert(fold_path(there)) { continue }
-        for entry in std.sys.Fs.list(folder) ?? [] {
+        let entries = std.sys.Fs.list(folder) ?? []
+        if git && entries.any({ entry => entry.name == ".gitignore" }) { for rule in ignores_at(folder) { rules.push(rule.clone()) } }
+        for entry in entries {
             let path = std.path.join(folder, entry.name)
             if entry.kind == .Dir {
-                if !one_of(SKIPPED[..], entry.name) { left.push(move path) }
+                if one_of(SKIPPED[..], entry.name) { continue }
+                if git && is_ignored(rules, path, true) { below.ignored += 1; continue }
+                left.push(move path)
                 continue
             }
             if entry.kind != .File { continue }
+            if !only.is_empty() && !is_wanted(only, short_path(root, path)) { continue }
+            if git && is_ignored(rules, path, false) { below.ignored += 1; continue }
             if below.paths.len() >= 20000 { below.full = true; return below }
             if is_sealed(path) || is_touchy(path) { below.sealed += 1; continue }
             below.paths.push(move path)

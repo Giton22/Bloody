@@ -163,9 +163,17 @@ try {
   await order("set", { choice: "approvals", text: "auto" });
   await send("write: list.txt", { session: id });
   await idle(id);
-  await send("edit: list.txt two => zwei", { session: id });
+  await send("edit: list.txt two => zwei | one => eins", { session: id });
   await idle(id);
-  assert.match(readFileSync(join(work, "list.txt"), "utf8"), /zwei/);
+  const edits = readFileSync(join(work, "list.txt"), "utf8");
+  assert.match(edits, /eins[^]*zwei/);
+  // One of two does not fit, so neither happens, and the bot sees what is there instead.
+  await send("edit: list.txt eins => 1 | zwei, => 2", { session: id });
+  await idle(id);
+  assert.equal(readFileSync(join(work, "list.txt"), "utf8"), edits);
+  assert.match(last(await talk(id)).answer_text + JSON.stringify(last(await talk(id)).work), /Edit 2 of 2/);
+  const sought = await send('use: search_files {"text":"^(eins|zwei)$","pattern":true,"files":"*.txt","around":1}');
+  assert.match(last(await idle(sought)).answer_text, /list.txt:\d: eins[^]*list.txt[:-]\d[:-] zwei/);
   assert.equal((await get(`bots/bloody/sessions/${id}/changes`)).length, 1);
   assert.deepEqual((await order("undo", { session: id, path: "" })).left, []);
   assert(!existsSync(join(work, "list.txt")));
