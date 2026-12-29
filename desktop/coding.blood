@@ -17,7 +17,7 @@ pub struct CodeForm {
 }
 
 pub enum CodeMove {
-    Do { what: str, id: str }, See { bot: str, child: str }, Changes, Whole { path: str }, Back { id: str }, Words { text: str }, SendBack,
+    Do { what: str, id: str }, See { bot: str, child: str }, Changes, Whole { path: str }, Back { id: str }, Words { text: str }, SendBack, Draft { id: str },
     Edit { id: str }, Name { text: str }, Setup { text: str }, Check { at: u64, text: str }, Single { text: str }, Far, Save, Close
 }
 
@@ -46,6 +46,7 @@ pub fn change_code_form(mut s: State, move what: CodeMove, sure: str, mut cmds: 
         .Back(id) => { s.code.words = ""; s.code.back = if s.code.back == id { "" } else { id } },
         .Words(text) => s.code.words = text,
         .SendBack => if !s.code.words.trim().is_empty() { let (id, text) = (s.code.back.clone(), s.code.words.clone()); order_code(mut s, bloody.CodeOrder { what: "back", id, text }) },
+        .Draft(id) => order_code(mut s, bloody.CodeOrder { what: "draft", id }),
         .Edit(id) => for one in s.code.state.projects { if one.id == id { s.code.edit = .Some(one.clone()); s.code.single = std.text.join(one.single, ", ") } },
         .Name(text) => change_project(mut s) { mut one => one.name = text.clone() },
         .Setup(text) => change_project(mut s) { mut one => one.setup = text.clone() },
@@ -74,6 +75,10 @@ pub fn got_code(mut s: State, next: bloody.CodeState) needs { std.sys.Fs, std.sy
     let title = job_title(s, next.id)
     s.code.busy = ""
     if !next.problem.is_empty() { complain(mut s, next.problem); return }
+    if next.what == "draft" {
+        if next.draft is .Some(draft) { s.skill = .Some(SkillEdit { offer: bloody.SkillOffer {}, name: draft.title.clone(), description: "", body: Area.with(draft.body), pull: .Some(draft.clone()), job: next.id.clone() }) }
+        return
+    }
     let kept = if next.what == "projects" || next.what == "clear" { next.kept.clone() } else { s.code.state.kept.clone() }
     s.code.state = bloody.CodeState { kept, ..next.clone() }
     match next.what {
@@ -87,6 +92,43 @@ pub fn got_code(mut s: State, next: bloody.CodeState) needs { std.sys.Fs, std.sy
         _ => {},
     }
     load_session(mut s)
+}
+
+/// Sends what the person read, and only that commit.
+pub fn send_pull(mut s: State, edit: SkillEdit, pull: bloody.PullDraft) {
+    let title = edit.name.trim().clone()
+    if title.is_empty() && !pull.again { s.skill = .Some(SkillEdit { problem: "Give it a title", ..edit.clone() }); return }
+    order_code(mut s, bloody.CodeOrder { what: "pr", id: edit.job.clone(), text: std.json.encode(bloody.PullText { title, body: edit.body.text.clone(), tip: pull.tip.clone() }) })
+    s.skill = .None
+}
+
+/// What goes to GitHub, in the place of the dialog for a skill.
+pub fn draw_pull(mut v: ui.View<Msg>, s: State, edit: SkillEdit, pull: bloody.PullDraft, t: Ink, inner: f32) {
+    v.text("title", if pull.again { "Push to the PR?" } else if pull.bare { "Push the branch?" } else { "Open a PR?" }, v.style(words(19.0, HEAD, t.ink)))
+    gap(mut v, "gap-1", 6.0)
+    line(mut v, "repo", if pull.base.is_empty() { pull.repo } else { "${pull.repo}, into ${pull.base}" }, words(14.5, REGULAR, t.second), inner)
+    line(mut v, "branch", pull.branch, words(12.5, MONO, t.muted), inner)
+    if !pull.again {
+        gap(mut v, "gap-2", 14.0)
+        v.text("name-label", "Title", v.style(words(13.0, REGULAR, t.muted)))
+        gap(mut v, "gap-3", 6.0)
+        entry(mut v, "name", "What it does", edit.name, t, t.panel, 40.0, 14.5) { move text => Msg.SkillName(move text) }
+        gap(mut v, "gap-4", 14.0)
+        v.text("body-label", "What it says", v.style(words(13.0, REGULAR, t.muted)))
+        gap(mut v, "gap-5", 6.0)
+        v.col("body", ui.Box { style: v.style(ui.Style { bg: .Some(paint(t.panel)), radius: 10.0, border_w: 1.0, border: .Some(paint(t.line)) }) }) { mut v =>
+            draw_area(mut v, "area", edit.body, .Skill, "What is different, and how you tried it", t, 14.5, inner - 30.0, 6, 12, s.now_ms)
+        }
+    }
+    gap(mut v, "gap-6", 12.0)
+    if !pull.alarm.is_empty() { v.text_box("alarm", pull.alarm, .Fill, .Hug, v.style(words(13.5, MEDIUM, t.del))); gap(mut v, "gap-7", 6.0) }
+    for i in 0..pull.notes.len() { v.col_at("note", i, ui.Box { pad: around(0.0, 0.0, 0.0, 4.0) }) { mut v => v.text_box("text", pull.notes[i], .Fill, .Hug, v.style(words(13.5, REGULAR, t.second))) } }
+    if !edit.problem.is_empty() { gap(mut v, "gap-8", 6.0); v.text_box("problem", edit.problem, .Fill, .Hug, v.style(words(13.5, MEDIUM, t.del))) }
+    v.row("acts", ui.Box { gap: 8.0, pad: around(0.0, 14.0, 0.0, 0.0) }) { mut v =>
+        v.space()
+        small_button(mut v, "cancel", "Cancel", t, false, .DropSkill)
+        small_button(mut v, "save", if pull.again || pull.bare { "Push" } else { "Open PR" }, t, true, .SaveSkill)
+    }
 }
 
 priv fn job_title(s: State, id: str) -> str {
@@ -120,22 +162,36 @@ pub fn draw_code_job(mut v: ui.View<Msg>, i: u64, s: State, one: bloody.CodeView
                 v.text("ms", if ran.ok { bloody.short_ms(ran.ms) } else { "Fails" }, v.style(words(13.0, REGULAR, if ran.ok { t.muted } else { t.del })))
             }
         }
+        for n in 0..std.num.min(one.runs.len(), 6) {
+            let ran = one.runs[n]
+            let bad = ran.state == "fails"
+            v.row_at("run", n, ui.Box { gap: 8.0, align: .Center, pad: around(0.0, 6.0, 0.0, 0.0) }) { mut v =>
+                sign(mut v, "icon", if bad { .Cross } else { .Clock }, 13.0, if bad { t.del } else { t.muted })
+                line(mut v, "name", ran.name, words(13.5, REGULAR, t.ink), room - 190.0)
+                v.text("state", if bad { "Fails" } else { "Runs" }, v.style(words(13.0, REGULAR, if bad { t.del } else { t.muted })))
+                if !ran.link.is_empty() { plain_word(mut v, "there", "On GitHub", t, .Visit(ran.link.clone())) }
+            }
+        }
         for n in 0..one.notes.len() { v.col_at("note", n, ui.Box { pad: around(0.0, 6.0, 0.0, 0.0) }) { mut v => v.text_box("text", one.notes[n], .Fixed(room), .Hug, v.style(words(13.5, REGULAR, t.second))) } }
         let busy = s.code.busy.ends_with(" ${one.id}")
         let acts: Vec<(str, str, bool, Msg)> = []
-        if one.can.contains("in") { acts.push(("in", if busy { "Bringing it in" } else { "Bring it in" }, true, .Code(.Do { what: "in", id: one.id.clone() }))) }
+        if one.can.contains("in") { acts.push(("in", if s.code.busy == "in ${one.id}" { "Bringing it in" } else { "Bring it in" }, true, .Code(.Do { what: "in", id: one.id.clone() }))) }
+        if one.can.contains("fix") { acts.push(("fix", "Fix this", true, .Code(.Do { what: "fix", id: one.id.clone() }))) }
+        if one.can.contains("push") { acts.push(("push", "Push to the PR", true, .Code(.Draft(one.id.clone())))) }
+        if one.can.contains("pr") { acts.push(("pr", if s.code.busy == "draft ${one.id}" { "Asking GitHub" } else { "Open a PR" }, false, .Code(.Draft(one.id.clone())))) }
         if one.can.contains("out") { acts.push(("out", "Take it out again", false, .Code(.Do { what: "out", id: one.id.clone() }))) }
         if (one.files > 0 || one.busy) && !(inside && s.show_changes) { acts.push(("see", "See changes", false, if inside { .Code(.Changes) } else { .Code(.See { bot: one.bot.clone(), child: one.child.clone() }) })) }
         if one.can.contains("back") { acts.push(("back", if one.asks { "Answer" } else { "Send it back" }, false, .Code(.Back(one.id.clone())))) }
         if one.can.contains("stop") { acts.push(("stop", "Stop", false, .Code(.Do { what: "stop", id: one.id.clone() }))) }
         if !inside && !one.child.is_empty() { acts.push(("open", "Open", false, .GoSession { bot: one.bot.clone(), id: one.child.clone() })) }
+        if !one.link.is_empty() { acts.push(("there", one.pull.clone(), false, .Visit(one.link.clone()))) }
         if s.code.back == one.id {
             v.row("words", ui.Box { gap: 8.0, align: .Center, pad: around(0.0, 12.0, 0.0, 0.0) }) { mut v =>
                 entry(mut v, "field", if one.asks { "Your answer" } else { "What should be different?" }, s.code.words, t, t.panel, 40.0, 14.0) { move text => Msg.Code(.Words(move text)) }
                 small_button(mut v, "send", "Send", t, true, .Code(.SendBack), !s.code.words.trim().is_empty() && !busy)
             }
         }
-        if !acts.is_empty() { v.row("acts", ui.Box { gap: 8.0, pad: around(0.0, 12.0, 0.0, 0.0) }) { mut v => for (key, name, main, msg) in acts { small_button(mut v, key, name, t, main, msg.clone(), !busy || key == "open") } } }
+        if !acts.is_empty() { v.row("acts", ui.Box { gap: 8.0, pad: around(0.0, 12.0, 0.0, 0.0) }) { mut v => for (key, name, main, msg) in acts { small_button(mut v, key, name, t, main, msg.clone(), !busy || key == "open" || key == "there") } } }
     }
 }
 

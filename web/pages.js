@@ -7,7 +7,7 @@ import { inbox, inboxRow } from "/inbox.js";
 import { DAYS, HUB, hubNote, TABS, tabs, askFolder, browserOf, chosen, countModels, dayAfter, folderDialog, callsOf, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { goTools, serverCards, sourceCard, toolsLine } from "/servers.js";
 import { copiesPage, moverLine } from "/copies.js";
-import { projectsPage } from "/coding.js";
+import { projectsPage, pullDialog } from "/coding.js";
 import { actionCards, actionDialog } from "/making.js";
 import { OFF, isOff, offRow, partCards, searches } from "/plugins.js";
 import { addedCards } from "/adding.js";
@@ -442,6 +442,7 @@ function skillDialog() {
   const d = S.skill;
   if (!d) return undefined;
   if (d.fold) return foldDialog(d);
+  if (d.pull) return pullDialog(d);
   const shut = () => { S.skill = undefined; render(); }, put = () => takeOffer(d.offer, d), type = (name) => (event) => { d[name] = event.target.value; d.problem = ""; render(); };
   return h("div.over-all.top", { key: "skill" }, h("div.veil.dim", { onclick: shut }), h("div.dialog.skill", { role: "dialog", "aria-label": "Edit the skill" }, h("h2", {}, "Edit the skill"),
     !d.saved && h("label", {}, "Name", field({ value: d.name, autocapitalize: "off", ref: focused, oninput: type("name"), onkeydown: enter(put) })), h("label", {}, "When to use it", field({ value: d.description, ref: d.saved ? focused : undefined, oninput: type("description"), onkeydown: enter(put) })), h("label", {}, "What to do", area({ class: "field", value: d.body, oninput: type("body") })),

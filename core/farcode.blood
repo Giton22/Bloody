@@ -12,7 +12,7 @@ pub struct FarProject { pub id: str, pub name: str }
 pub struct CodeWish {
     /// Counts up for each job, so the computer knows which ones it did.
     pub n: u64,
-    /// "start", "say", "stop", "in" or "out".
+    /// "start", "say", "stop", "in", "out" or "pr" with a `PullText` in `say`.
     pub what: str,
     pub say: str = "",
     /// The person wrote it.
@@ -96,14 +96,14 @@ priv fn halt_there(home: Home, job: CodeJob) needs { std.sys.Fs, std.sys.Clock, 
     if !job.wishes.any({ wish => wish.what == "stop" }) { wish_code(home, job.id, CodeWish { n: 0, what: "stop" }) }
 }
 
-/// "in" or "out", from a device that the person allowed on that computer. Returns why not, or "".
-priv fn press_there(home: Home, job: CodeJob, what: str, device: str) -> str needs { std.sys.Fs, std.sys.Clock, Board } {
+/// "in", "out" or "pr", from a device that the person allowed on that computer. Returns why not, or "".
+priv fn press_there(home: Home, job: CodeJob, what: str, device: str, say: str = "") -> str needs { std.sys.Fs, std.sys.Clock, Board } {
     let now_ms = std.sys.Clock.wall().ns / 1000000
     for pc in Board.pcs() {
         if pc.id != job.at { continue }
         if !pc.awake(now_ms) { return "${capital(job.place)} is asleep. You can do that once it is back." }
         if device.is_empty() || !pc.says.phones.contains(device) { return "This device may not do that on ${job.place}. Allow it there, in Settings, Home server." }
-        if job.wishes.is_empty() { wish_code(home, job.id, CodeWish { n: 0, what: what.clone(), phone: device.clone() }) }
+        if job.wishes.is_empty() { wish_code(home, job.id, CodeWish { n: 0, what: what.clone(), phone: device.clone(), say: say.clone() }) }
         return ""
     }
     "${capital(job.place)} is not connected right now."
@@ -136,14 +136,25 @@ priv fn hear_code(home: Home, pc: str, projects: Vec<FarProject>, notes: FarNote
             // It does not know yet what is wanted now, so what it says is about before.
             if !all[i].wishes.is_empty() || !known_state(word.state) { continue }
             let fresh = !code_moves(word.state) && word.ended_ms != all[i].ended_ms && !one_of(["stopped", "cut", "in"][..], word.state)
+            let was = all[i].clone()
             all[i] = CodeJob {
                 state: word.state.clone(), round: word.round, child: one_line(plain(word.child), 64), asks: clip_words(plain(word.asks), 4000), branch: one_line(plain(word.branch), 120), loose: word.loose
                 checks: [CheckRun { command: one_line(plain(one.command), 300), ok: one.ok, ms: one.ms, why: one_line(plain(one.why), 300), said: clip_words(plain(one.said), 3000) } for one in word.checks]
                 review: clip_words(plain(word.review), 6000), report: clip_words(plain(word.report), 6000), trouble: clip_words(plain(word.trouble), 4000), wrong: one_line(plain(word.wrong), 300), diff: clip_words(plain(word.diff), DIFF_NEWS + 100)
-                files: word.files, added: word.added, removed: word.removed, ended_ms: word.ended_ms, told: !fresh && all[i].told, ..all[i].clone()
+                tip: one_line(plain(word.tip), 64), pull: pull_from(word.pull), files: word.files, added: word.added, removed: word.removed, ended_ms: word.ended_ms, told: !fresh && all[i].told, ..all[i].clone()
             }
+            if !all[i].pull.runs.is_empty() { tell_runs(was, all[i].pull, std.sys.Clock.wall().ns / 1000000) }
         }
     } }
+}
+
+/// What a computer says about GitHub, with nothing in it that a page could trip over.
+priv fn pull_from(said: CodePull) -> CodePull {
+    CodePull {
+        repo: repo_of(said.repo) ?? "", number: said.number, link: if said.link.starts_with("https://github.com/") { hub_page(said.link) } else { "" }, state: if one_of(["open", "merged", "closed"][..], said.state) { said.state.clone() } else { "" }, clash: said.clash
+        sent: one_line(plain(said.sent), 64), sent_ms: said.sent_ms, trouble: one_line(plain(said.trouble), 300), order: if said.order == "open" { "open" } else { "" }, order_ms: said.order_ms
+        runs: [HubRun { name: one_line(plain(said.runs[i].name), 100), state: said.runs[i].state.clone(), link: hub_page(said.runs[i].link) } for i in 0..std.num.min(said.runs.len(), 100)]
+    }
 }
 
 priv fn known_state(state: str) -> bool { code_moves(state) || one_of(["asks", "done", "failed", "stopped", "cut", "in"][..], state) }
@@ -212,7 +223,7 @@ priv fn jobs_there(home: Home, now_ms: i64) -> Vec<CodeJob> needs { std.sys.Fs }
         out.push(CodeJob {
             // Until the change is written down for the bot there, it is not done.
             state: if !code_moves(job.state) && !job.told { "checks" } else { job.state.clone() }
-            folder: "", base: "", onto: "", tip: "", was: "", now: "", pays: [], say: "", text: "", session: "", report: without_folders(job.report, hide), trouble: without_folders(job.trouble, hide), review: without_folders(job.review, hide), diff: without_folders(job.diff, hide)
+            folder: "", base: "", onto: "", was: "", now: "", pays: [], say: "", text: "", session: "", report: without_folders(job.report, hide), trouble: without_folders(job.trouble, hide), review: without_folders(job.review, hide), diff: without_folders(job.diff, hide)
             checks: [CheckRun { said: without_folders(clip_words(one.said, 1500), hide), log: "", ..one.clone() } for one in job.checks], ..job.clone()
         })
     }
@@ -238,13 +249,13 @@ priv fn take_errands(home: Home, phones: Vec<LinkPhone>, errands: Vec<CodeErrand
             _ if known is .None => continue,
             "say" => wrong = steer_code(home, one.job, clip_words(plain(one.wish.say), 12000), one.wish.person),
             "stop" => stop_code(home, one.job),
-            "in" | "out" => {
+            "in" | "out" | "pr" => {
                 // The file has the last word, like for a tap.
                 if !load_link(home).phones.contains(one.wish.phone) { wrong = "This device may not do that here." }
                 else {
-                    wrong = if one.wish.what == "in" { bring_in(home, one.job) } else { bring_out(home, one.job) }
+                    wrong = if one.wish.what == "in" { bring_in(home, one.job) } else if one.wish.what == "pr" { order_pull(home, one.job, std.json.decode<PullText>(one.wish.say) ?? PullText {}, true) } else { bring_out(home, one.job) }
                     let title = one_line(plain(one.title), 60)
-                    note_answer(home, PhoneAnswer { at_ms: std.sys.Clock.wall().ns / 1000000, phone: phone_name(phones, one.wish.phone), bot: one_line(plain(one.from), 40), what: if one.wish.what == "in" { "Bring in “$title”" } else { "Take out “$title”" }, said: if wrong.is_empty() { "Done" } else { "It did not work" } })
+                    note_answer(home, PhoneAnswer { at_ms: std.sys.Clock.wall().ns / 1000000, phone: phone_name(phones, one.wish.phone), bot: one_line(plain(one.from), 40), what: if one.wish.what == "in" { "Bring in “$title”" } else if one.wish.what == "pr" { "Open a PR for “$title”" } else { "Take out “$title”" }, said: if wrong.is_empty() { "Done" } else { "It did not work" } })
                 }
             },
             _ => {},
