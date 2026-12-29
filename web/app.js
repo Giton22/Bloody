@@ -1,6 +1,6 @@
 // What the page knows, how it talks to Bloody, and what a person can do. The other files only draw.
 import { ALT, draw, folderName } from "/kit.js";
-import { page } from "/pages.js";
+import { editJob, page } from "/pages.js";
 import { tendHub } from "/hub.js";
 import { loadEvents } from "/events.js";
 import { askFolder, menuShut } from "/menus.js";
@@ -249,7 +249,9 @@ const nothing = { text: "", files: [], folder: "", remarks: [], instead: "" };
 export const hasDraft = (bot, id) => Boolean(draftOf(`${bot}/${id}`));
 
 function arrive() {
-  const parts = location.hash.slice(1).split("/").filter(Boolean), was = S.route;
+  const [path, asked] = location.hash.slice(1).split("?job="), parts = path.split("/").filter(Boolean), was = S.route;
+  // A computer that is connected with this server can bring a job along. It only fills in the form.
+  if (asked) { history.replaceState(null, "", `#${path}`); brought = asked; }
   if (was.bot && begun && (was.page === "talk" || was.page === "home")) keepDraft();
   let next = { page: "home", bot: was.bot || read("bot", "bloody"), id: "" };
   if (parts[0] === "settings") next = { ...next, page: "settings", tab: parts[1] ?? (phone() ? "" : "models"), part: parts[1] === "skills" ? parts[2] ?? "" : "" };
@@ -385,11 +387,19 @@ export async function loadHome() {
   }
   render();
 }
-export async function loadBot() { const { bot } = S.route; try { if (S.route.part === "events") loadEvents(); const page = await call(`/api/bots/${bot}`); if (S.route.bot === bot) { S.bot = { id: bot, ...page }; if (S.edit?.kind === "soul" && S.edit.text === S.edit.was) S.edit.text = S.edit.was = page.soul; render(); } } catch (problem) { complain(problem.message); } }
+let brought = "";
+function bringJob() {
+  const text = brought;
+  brought = "";
+  try { const { text: words, days, at, every } = JSON.parse(decodeURIComponent(text)); if (typeof words === "string") editJob({ text: words, days: String(days), at: Number(at) || 0, every: String(every ?? "") }, String(every ?? "")); } catch { complain("This job did not arrive whole."); }
+}
+export async function loadBot() { const { bot } = S.route; try { if (S.route.part === "events") loadEvents(); const page = await call(`/api/bots/${bot}`); if (S.route.bot === bot) { S.bot = { id: bot, ...page }; if (S.edit?.kind === "soul" && S.edit.text === S.edit.was) S.edit.text = S.edit.was = page.soul; if (brought) bringJob(); render(); } } catch (problem) { complain(problem.message); } }
 /** With `only` it asks for no models. It has to be so for every change that the page hears of, because their answer is one. */
 export async function loadSettings(only = false) {
   try {
     S.settings = await call("/api/settings");
+    // It takes a while with many of them, so only their own page asks.
+    if (S.route.page === "settings" && S.route.tab === "deleted") S.gone = await call("/api/gone");
     if (!S.account) { const { model, provider, base_url } = S.home?.config ?? {}; showProvider(model && !S.settings.providers.find((one) => one.id === provider)?.runs ? { provider: provider === "openai" ? "responses" : provider, base_url: provider === "compatible" ? base_url : "" } : { provider: "opencode-go" }); }
     if (!only) for (const one of S.settings.providers) if (one.asks) wantModels({ provider: one.id, base_url: one.base_url });
     if (S.settings.plans.some((one) => one.state === "asking")) checkPlans();

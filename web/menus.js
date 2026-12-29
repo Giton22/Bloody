@@ -160,6 +160,8 @@ const capItems = () => [...S.bot.caps.map((n) => ({ title: `Up to ${n} times a d
 const callItems = () => S.home.calls.map((one) => ({ title: one.title, note: one.note, on: one.name === (openBot().calls || "brief"), act: () => saveBot(openBot().id, { calls: one.name }) }));
 
 const setFolder = (whose, path) => { if (agentOf() && path && whose !== "job") { if (whose === "bot") act("agent-folder", { bot: S.route.bot, text: path }).then((done) => done && saveBot(openBot().id, { folder: path })); else setAgentFolder(path); } else if (whose === "job") { S.edit.job.folder = path; render(); } else if (whose === "bot") saveBot(openBot().id, { folder: path }); else { S.folder = path; render(); } };
+/** Asks where the next session works. */
+export const pickHere = () => askFolder(S.folder, (path) => setFolder("", path));
 function folderItems({ whose }) {
   const now = (whose === "job" ? S.edit?.job?.folder ?? "" : whose === "bot" ? openBot().folder : S.folder).replaceAll("\\", "/"), list = [];
   if (whose === "job") list.push({ title: "Its usual folder", note: `Now: ${openBot().folder || "the last one that you used"}`, on: !now, act: () => setFolder(whose, "") });
