@@ -37,6 +37,7 @@
 //   clumsy                  asks for a file in the wrong way until somebody says something
 //   slow ...                answers a word at a time
 //   ponder ...              thinks for 20 seconds first
+//   muse ...                thinks aloud for 6 seconds first, and before what comes after "=>", which is one of these lines, too
 //   tour                    reads six files, 4 seconds for each, and ends early if it hears something in between
 //   survey                  looks at a folder, some files and a word, one after another, then runs a command
 //   markdown                answers with every kind of block
@@ -56,6 +57,12 @@ import { createServer } from "node:http";
 
 const port = Number(process.argv[2] ?? 11999);
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+
+const MUSING = `The person wants to know which day of the week sold the most. The table has a row for each day, so I add up the rows by weekday first.
+
+**A closed day** would pull its weekday down, so I leave the days with no sales out and say so. Friday and Saturday look close: 412 against 398.
+
+I check the sum of all rows once more before I write that down.`;
 
 const sample = `## What I found
 
@@ -285,7 +292,7 @@ const plan = (messages) => {
   const at = messages.findLastIndex((m) => m.role === "user" && !hint(m)), hints = messages.slice(at + 1).filter(hint).length;
   const whole = messages[at]?.content, bare = (words) => words.split("\n\n(From Bloody, not from the person: ")[0];
   const content = typeof whole === "string" ? bare(whole) : whole?.map((part) => (part.text ? { ...part, text: bare(part.text) } : part));
-  const text = (typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join(" ")).trim().replace(/^# This coding job\n[\s\S]*?(?=\((?:‹)?(?:Asked|Answer|Your task))/, "").replace(/^\((?:‹)?(?:Asked|Answer|Your task)[^\n]*\)\n\n‹([\s\S]*)›$/, "$1").replace(/^\[The older part[\s\S]*?\]\n\n/, "").replace(/^It is \d\d:\d\d, and [\s\S]*?\n\n/, "").replace(/^\(This happened: [^\n]*\)\n\n/, "");
+  const text = (typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join(" ")).trim().replace(/^# This coding job\n[\s\S]*?(?=\((?:‹)?(?:Asked|Answer|Your task))/, "").replace(/^\((?:‹)?(?:Asked|Answer|Your task)[^\n]*\)\n\n‹([\s\S]*)›$/, "$1").replace(/^\[The older part[\s\S]*?\]\n\n/, "").replace(/^It is \d\d:\d\d, and [\s\S]*?\n\n/, "").replace(/^\(This happened: [^\n]*\)\n\n/, "").replace(/^muse [\s\S]*?=> /, "");
   // What a coding job sends back is long, and an answer to it is short.
   if (/^\(‹Coding job/.test(text)) return { say: /had to change/.test(text) ? "There was nothing to do." : /‹(Question|Asks)|asks:/.test(text) ? "It has a question for you." : "I looked at it. It does what you asked for, and the checks went well. Look at the new file once before you bring it in." };
   const done = messages.slice(at + 1).filter((m) => m.role === "assistant").length;
@@ -489,7 +496,9 @@ createServer(async (request, response) => {
   response.writeHead(200, { "content-type": "text/event-stream" });
   const send = (delta, finish_reason = null) =>
     response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
-  if (model === "thinking") send({ reasoning_content: "Let me see. " });
+  const muses = /^muse /.test(JSON.stringify(messages.findLast((m) => m.role === "user")?.content ?? "").replace(/^[^a-z]*/, ""));
+  if (muses) for (const word of MUSING.split(/(?<= )/)) { send({ reasoning_content: word }); await pause(6000 / MUSING.split(" ").length); }
+  else if (model === "thinking") send({ reasoning_content: "Let me see. " });
   if (/^ponder/.test(String(messages.at(-1)?.content ?? ""))) await pause(20000);
   offered = tools.map((one) => one.function?.name ?? "");
   const next = plan(messages);

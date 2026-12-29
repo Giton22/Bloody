@@ -159,6 +159,8 @@ pub struct TurnView {
     pub answer_text: str = "",
     /// What the answer shows, below its words.
     pub pictures: Vec<Attached> = [],
+    /// The same and the files that it made, for a phone. See extras.blood.
+    pub extras: Vec<Extra> = [],
     /// The pages on the web that the answer points to.
     pub sites: Vec<SiteView> = [],
     /// "live", "asks", "done", "stopped", "cut" if Bloody closed in the middle of it, or "failed".
@@ -599,6 +601,7 @@ priv fn steps_of(entries: Vec<Entry>, folder: str) -> Vec<Step> {
         if entry.hint { steps.push(Step { id: "h${steps.len()}", name: HINT.clone(), over: true, at_ms: entry.at_ms }); continue }
         if entry.told { steps.push(told_step(Waiting { id: steps.len(), text: entry.text.clone(), files: entry.files.clone() }, entry.at_ms)) }
         if entry.speaker != .Agent { continue }
+        if !entry.thought.trim().is_empty() { steps.push(Step { id: "m${steps.len()}", name: THOUGHT.clone(), text: cover(entry.thought.trim(), []), over: true, at_ms: entry.at_ms }) }
         if !entry.text.is_empty() { steps.push(Step { id: "t${steps.len()}", text: entry.text.clone(), over: true, at_ms: entry.at_ms }) }
         for call in entry.calls {
             let (output, failed) = if results.lookup(call.id) is .Some(json) { output_of(json) } else { ("", false) }
@@ -703,14 +706,18 @@ priv fn gather_looks(pieces: Vec<Piece>, sizes: Map<str, Size>) -> Vec<Piece> {
     let out: Vec<Piece> = []
     let run: Vec<Did> = []
     for i in 0..=pieces.len() {
-        if i < pieces.len() && pieces[i] is .Do(did) && did.state == "done" && just_looks(did.tool) { run.push(did.clone()); continue }
-        if run.len() < LOOKS_JOIN { for did in run { out.push(.Do { did: did.clone() }) } }
+        // What the bot thought between two of them goes along.
+        if i < pieces.len() && pieces[i] is .Do(did) && did.state == "done" && (just_looks(did.tool) || did.tool == THOUGHT && !run.is_empty()) { run.push(did.clone()); continue }
+        let behind: Vec<Did> = []
+        while !run.is_empty() && run[run.len() - 1].tool == THOUGHT { behind.push(run.pop() ?? Did { id: "", tool: "", title: "" }) }
+        if [1u64 for did in run if did.tool != THOUGHT].len() < LOOKS_JOIN { for did in run { out.push(.Do { did: did.clone() }) } }
         else {
             let things: u64 = 0
             let ms: u64 = 0
             for did in run { if sizes.lookup(did.id) is .Some(size) { things += size.things; ms += size.ms } }
             out.push(.Do { did: Did { id: "${run[0].id}-looks", tool: "looks", title: "Looked at", label: "$things things", time: short_ms(ms), at_ms: run[0].at_ms, parts: run.clone() } })
         }
+        for k in 0..behind.len() { let did = behind[behind.len() - 1 - k]; out.push(.Do { did: did.clone() }) }
         run.clear()
         if i < pieces.len() { out.push(pieces[i].clone()) }
     }
@@ -727,6 +734,7 @@ priv fn doing_now(steps: Vec<Step>) -> str {
         let step = steps[i]
         if step.name.is_empty() { if step.over || step.text.trim().is_empty() { continue }; return "Writing" }
         if step.name == PLAN_STEPS || step.name == TOLD { continue }
+        if step.name == THOUGHT { if step.over { continue }; return "Thinking" }
         return one_line("${if step.failed { failed_title(step.name) } else { tool_title(step.name, !step.over) }} ${step.label}", 200)
     }
     "Starting"
@@ -772,6 +780,7 @@ priv fn pieces_of(steps: Vec<Step>, live: bool, asks: Vec<Approval>, branch: str
             pieces.push(.Do { did: Did { id: step.id.clone(), tool: TOLD.clone(), title: "Told", label: plain(step.label), output: if step.label.starts_with(whole.trim()) { "" } else { whole }, state: "done", at_ms: step.at_ms } })
             continue
         }
+        if step.name == THOUGHT { if thought_line(step, live) is .Some(did) { pieces.push(.Do { did: did.clone() }) }; continue }
         // It is a line of its own, see `TurnView.todos`.
         if step.name == PLAN_STEPS { continue }
         if step.name == HELP {
@@ -890,7 +899,7 @@ priv fn take_answer(mut steps: Vec<Step>) -> str {
     let end = steps.len()
     loop {
         let at = end
-        while at > 0 && only_notes(steps[at - 1].name) && steps[at - 1].name != TOLD { at -= 1 }
+        while at > 0 && (steps[at - 1].name == THOUGHT || only_notes(steps[at - 1].name) && steps[at - 1].name != TOLD) { at -= 1 }
         if at == end || at == 0 || !steps[at - 1].name.is_empty() { return answer }
         end = at - 1
         if !belongs(steps[end].text, answer) { continue }
@@ -922,7 +931,7 @@ priv fn turn_view(entries: Vec<Entry>, start: u64, end: u64, id: str, live: Live
             turn.stop = done.halt.clone()
             turn.model = done.model.clone()
             turn.ended_ms = entries[i].at_ms
-            steps = done.steps.clone()
+            steps = with_thoughts(done.steps, [entries[k].clone() for k in start..end])
             turn.missed = done.missed.clone()
             put_proofs(mut turn, done.proofs, 0)
             let count = count_steps(steps)

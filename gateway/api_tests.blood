@@ -1,20 +1,23 @@
 namespace bloody.gateway
 
-priv shareable service Sent { fn texts() -> Vec<str>; fn keys() -> Vec<str> }
+priv shareable service Sent { fn texts() -> Vec<str>; fn keys() -> Vec<str>; fn places() -> Vec<str> }
 
 /// Keeps what would go to the workers.
 priv layer Kept(full: bool): Turns, Sent {
     let sent: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
     let tried: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let from: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
     fn send(turn: bloody.Turn) -> str {
         if full { return "Too much is waiting already." }
         sent.with { mut t => t.push("${turn.bot}: ${turn.text}") }
+        from.with { mut f => f.push(turn.from.clone()) }
         ""
     }
     fn look(choice: bloody.Choice) {}
     fn try_key(choice: bloody.Choice, key: str) -> str { tried.with { mut k => k.push("${choice.provider} $key") }; "" }
     fn look_at_plans(_shown: bool) {}
     fn search(query: str) {}
+    fn places() -> Vec<str> { from.with { f => f.clone() } }
     fn texts() -> Vec<str> { sent.with { t => t.clone() } }
     fn keys() -> Vec<str> { tried.with { k => k.clone() } }
 }
@@ -444,7 +447,39 @@ test "a paired computer has only the chat, and the pages of a phone need its coo
         for line in phone.headers.split("\r\n") { if line.starts_with("Set-Cookie: ") { cookie = line[12..line.find(";") ?? line.len()].clone() } }
         let pc = "Host: bloody.example.ts.net\r\nAuthorization: Bearer ${made.text}\r\n"
         assert http.call(.Post, "/api/link/chat", pc, "{}").status == 200 && http.call(.Post, "/api/link/pocket", "${HERE}Cookie: $cookie\r\n", "{}").status == 200
-        for path in ["/api/link/talk", "/api/link/pocket"] { for odd in [pc.clone(), "Host: bloody.example.ts.net\r\nOrigin: https://evil.example\r\nCookie: $cookie\r\n", "Host: bloody.example.ts.net\r\nCookie: $cookie\r\n", HERE.clone()] { assert http.call(.Post, path, odd, "{}").status == 401 } }
+        for path in ["/api/link/talk", "/api/link/pocket", "/api/link/extra"] { for odd in [pc.clone(), "Host: bloody.example.ts.net\r\nOrigin: https://evil.example\r\nCookie: $cookie\r\n", "Host: bloody.example.ts.net\r\nCookie: $cookie\r\n", HERE.clone()] { assert http.call(.Post, path, odd, "{}").status == 401 } }
+    }
+}
+
+test "a drawing or a page that a bot made never opens as a page of this server" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, Drawn, bloody.Board.Memory, bloody.Vault.File, Kept(false), Client.Memory(Map.new()), std.sys.Dns.Memory, Api(served()) } {
+        set_up()
+        let phone = http.call(.Post, "/api/pair", HERE, "{\"code\":\"${bloody.invite_device(served().home, 0)?}\",\"name\":\"Pixel\"}")
+        let cookie = ""
+        for line in phone.headers.split("\r\n") { if line.starts_with("Set-Cookie: ") { cookie = line[12..line.find(";") ?? line.len()].clone() } }
+        let mine = "${HERE}Cookie: $cookie\r\n"
+        let own = served().home.of(bloody.FIRST_BOT)
+        let id = "20261228-080000-aaaaaaaa"
+        std.sys.Fs.make_dir_all(own.files_dir())?
+        std.sys.write_text("${own.files_dir()}/plan.svg", "<svg onload=\"alert(1)\"/>")?
+        bloody.append_entries(own, id, [bloody.Entry { speaker: .User, at_ms: 5, text: "Draw" }, bloody.Entry { speaker: .Agent, at_ms: 6, text: "![Plan](${own.files_dir()}/plan.svg)" }])?
+        let said = std.json.decode<bloody.ChatSays>(text_of(http.call(.Post, "/api/link/talk", mine, "{\"bot\":\"${bloody.FIRST_BOT}\",\"session\":\"$id\"}")))?
+        assert said.turns[0].extras.len() == 1 && said.turns[0].extras[0].name == "plan.svg"
+        let ask = "{\"bot\":\"${bloody.FIRST_BOT}\",\"session\":\"$id\",\"id\":\"${said.turns[0].extras[0].id}\""
+        for (size, kind) in [("tile", "image/svg+xml"), ("whole", "application/octet-stream")] {
+            let got = http.call(.Post, "/api/link/extra", mine, "$ask,\"size\":\"$size\"}")
+            assert got.status == 200 && got.content_type.contains(kind) && got.headers.contains("attachment") && got.headers.contains("sandbox") && got.headers.contains("nosniff")
+        }
+        assert http.call(.Post, "/api/link/extra", mine, "{\"bot\":\"${bloody.FIRST_BOT}\",\"session\":\"$id\",\"id\":\"${own.files_dir()}/plan.svg\"}").status == 404
+        // The browser gets it the same way.
+        let seen = http.call(.Post, "/api/bots/${bloody.FIRST_BOT}/look", mine, "{\"session\":\"$id\",\"path\":\"${own.files_dir()}/plan.svg\",\"choice\":\"tile\"}")
+        assert seen.status == 200 && seen.headers.contains("sandbox")
+        // Where a message comes from is what the key says, and not what a page writes.
+        assert http.call(.Post, "/api/do/send", mine, "{\"text\":\"from a page\",\"from\":\"phone\"}").status == 200 && Sent.places() == [""]
+        assert http.call(.Post, "/api/link/chat", mine, "{\"what\":\"look\"}").status == 200
+        assert http.call(.Post, "/api/link/talk", mine, "{\"what\":\"send\",\"text\":\"from the app\",\"key\":\"k1\",\"sees\":true,\"bot\":\"${bloody.FIRST_BOT}\",\"session\":\"$id\"}").status == 200
+        assert http.call(.Post, "/api/link/talk", mine, "{\"what\":\"send\",\"text\":\"from an old app\",\"key\":\"k2\",\"bot\":\"${bloody.FIRST_BOT}\",\"session\":\"$id\"}").status == 200
+        assert Sent.places() == ["", bloody.PHONE.clone(), bloody.PHONE_WORDS.clone()]
     }
 }
 

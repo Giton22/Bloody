@@ -297,7 +297,7 @@ export function passages(all, lead, acts) {
   });
 }
 
-const TOOL = { looks: "search", write_calendar: "pen", write_spreadsheet: "pen", open_page: "globe", use_page: "globe", hand_over: "globe", github_search: "branch", github_read: "branch", github_mine: "branch", github_write: "branch", run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_notes: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", look_at_pictures: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note", held: "shield", told: "up", again: "right", hint: "chat", ask_person: "chat", look_again: "clock", end_quietly: "check", check_work: "check" };
+const TOOL = { thought: "dots", looks: "search", write_calendar: "pen", write_spreadsheet: "pen", open_page: "globe", use_page: "globe", hand_over: "globe", github_search: "branch", github_read: "branch", github_mine: "branch", github_write: "branch", run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_notes: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", look_at_pictures: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note", held: "shield", told: "up", again: "right", hint: "chat", ask_person: "chat", look_again: "clock", end_quietly: "check", check_work: "check" };
 
 function did(one) {
   if (one.parts?.length) {
@@ -308,11 +308,22 @@ function did(one) {
     ];
   }
   const no = one.state === "declined", more = no ? "" : one.output.trim(), there = !more && one.path && S.talk?.changed.some((file) => file.path === one.path), live = one.state === "live" || one.state === "asks", open = more && (live || S.unfolded.has(one.id)), folds = more && !live, bad = one.state === "failed";
+  // Its own words are no output of a tool, and they open only when somebody wants to read them.
+  if (one.tool === "thought") return thought(one, more);
   const lines = open ? more.replaceAll("\r", "").split("\n") : [];
   return [
     h(folds || there ? "button" : "div", { key: one.id, class: `step ${live ? "live" : ""} ${bad ? "bad" : ""} ${no ? "no" : ""} ${folds ? "more" : there ? "there" : ""}`, type: folds || there ? "button" : undefined, title: there ? "Show the change" : undefined, "aria-expanded": folds ? String(open) : undefined, onclick: folds ? () => unfold(one.id) : there ? () => { S.farJob = ""; S.showChanges = true; S.openedChanges = false; S.file = one.path; loadChanges(); render(); } : undefined },
       h("span.pic", {}, icon(bad || no ? "x" : TOOL[one.tool] ?? (one.tool.includes("__") ? "link" : "file"), 15), folds && icon(open ? "down" : "right", 15, { class: "fold" })), h("b", {}, one.tool === "told" ? `Told ${openBot().name}` : one.title), h("span.what-for.cut", { class: one.tool === "told" ? "said-it" : "" }, one.label), one.instead && h("span.said-no.cut", {}, `“${one.instead}”`), one.waited && h("small.waited", {}, one.waited), h("small", {}, one.added + one.removed > 0 ? [h("span.add", {}, `+${one.added}`), one.removed > 0 && h("span.del", {}, ` −${one.removed}`)] : live ? lasts(one.at_ms) : one.time)),
     open && h("pre.output", { key: `${one.id}-output` }, lines.slice(0, 200).map((line, i) => [i > 0 && "\n", /error|failed|cannot find/i.test(line) ? h("span.del", {}, line) : line]), lines.length > 200 && h("span.dim", {}, `\n… and ${lines.length - 200} more lines`)),
+  ];
+}
+
+function thought(one, more) {
+  const live = one.state === "live", open = more && S.unfolded.has(one.id);
+  return [
+    h(more ? "button" : "div", { key: one.id, class: `step thought ${live ? "live" : ""} ${more ? "more" : ""}`, type: more ? "button" : undefined, "aria-expanded": more ? String(Boolean(open)) : undefined, onclick: more ? () => unfold(one.id) : undefined },
+      h("span.pic", {}, icon(TOOL.thought, 15), more && icon(open ? "down" : "right", 15, { class: "fold" })), h("b", {}, one.title), h("span.what-for.cut.said-it", {}, one.label), h("small", {}, live ? lasts(one.at_ms) : "")),
+    open && h("div.thinking", { key: `${one.id}-output` }, more.replaceAll("**", "").split("\n").filter((line) => line.trim()).map((line, i) => h("p", { key: i }, line))),
   ];
 }
 
@@ -502,6 +513,9 @@ function todoList(turn, live) {
     open && h("ol", { "aria-label": "The steps" }, items.map((one, i) => h("li", { key: i, class: live && one.state === "doing" ? "doing" : one.state === "done" ? "done" : "" }, h("span.mark", { role: "img", "aria-label": one.state === "done" ? "Done" : one.state === "doing" ? "At work" : "Open" }, one.state === "done" ? icon("check", 13) : h("i")), h("span", {}, one.text)))));
 }
 
+/** Whether a piece shows although the work is folded away, like `TurnView.keeps` in the core. */
+const keeps = (turn, piece) => piece.Say?.kept || piece.Do?.did.tool === "told" || (piece.Do?.did.tool === "thought" && !turn.took);
+
 function turnView(turn, last) {
   const live = turn.state === "live", asks = turn.state === "asks", done = !live && !asks, steps = S.home.config.steps, key = `${turn.id}-work`;
   const shows = !done || steps === "full" || S.unfolded.has(key), end = turn.work.at(-1);
@@ -511,7 +525,7 @@ function turnView(turn, last) {
   return h("article.turn", { key: turn.id, id: turn.id, class: `${turn.state} ${helped ? "helped" : ""}` }, turn.fold && foldRow(turn.fold), mine(turn),
     h("div.work", {}, !done && h("i.vein"), live && !helped && h("div.at-end", {}, face(openBot().shape, 26, "live")),
       // What the person said in between is a part of the talk, also when the work is folded.
-      !shows && turn.work.some((piece) => piece.Do?.did.tool === "told") && h("div.steps", {}, pieces(turn.work.filter((piece) => piece.Say?.kept || piece.Do?.did.tool === "told"))),
+      !shows && turn.work.some((piece) => keeps(turn, piece)) && h("div.steps", {}, pieces(turn.work.filter((piece) => keeps(turn, piece)))),
       done && turn.took && steps !== "full" && button({ class: "took", "aria-expanded": String(shows), onclick: () => unfold(key) }, turn.took, icon(shows ? "down" : "right", 13)),
       shows && turn.work.length > 0 && h("div.steps", {}, pieces(work)),
       turn.todos?.line && (shows || turn.todos.left > 0) && todoList(turn, live),

@@ -10,7 +10,8 @@ function source(file, large, stamp) {
   S.looks.set(key, next);
   // Old ones go, so that a long day of pictures does not fill the browser.
   for (const [old, one] of S.looks) { if (S.looks.size <= 160 || old === key) break; if (one.url) URL.revokeObjectURL(one.url); S.looks.delete(old); }
-  peek(file.path, large ? "large" : "tile").then(async (blob) => {
+  peek(file.path, large ? "large" : "tile").then(async (got) => {
+    const blob = got.type.startsWith("image/svg") ? await drawn(got, large ? 2400 : 1200) : got;
     // Its size is known before it is drawn, so that nothing jumps.
     const url = URL.createObjectURL(blob), image = Object.assign(new Image(), { src: url });
     await image.decode();
@@ -19,12 +20,24 @@ function source(file, large, stamp) {
   return next;
 }
 
+/** A drawing as plain points. As a picture nothing in it runs and nothing is loaded, and nobody can open it as a page of this address. */
+async function drawn(blob, most) {
+  const url = URL.createObjectURL(blob), image = Object.assign(new Image(), { src: url });
+  try {
+    await image.decode();
+    const wide = image.naturalWidth || 1200, high = image.naturalHeight || 900, scale = most / Math.max(wide, high);
+    const sheet = Object.assign(document.createElement("canvas"), { width: Math.max(1, Math.round(wide * scale)), height: Math.max(1, Math.round(high * scale)) });
+    sheet.getContext("2d").drawImage(image, 0, 0, sheet.width, sheet.height);
+    return await new Promise((done, fail) => sheet.toBlob((made) => (made ? done(made) : fail(new Error("empty"))), "image/png"));
+  } finally { URL.revokeObjectURL(url); }
+}
+
 export const isShown = (file) => Boolean(file.picture && file.path && !file.loading);
 
 /** One picture among `all`, which the arrows go through once it is open. */
 export function shot(file, all, stamp = "", more = "") {
   const from = source(file, false, stamp);
-  if (from.gone) return h("div.file.off", { key: file.path, title: file.path }, icon("image", 14), h("span.cut", {}, file.name), h("span.about", {}, "Not there any more"));
+  if (from.gone) return h("div.file.off", { key: file.path, title: file.path }, icon("image", 14), h("span.cut", {}, file.name), h("span.about", {}, file.about || "Cannot be shown"));
   return button({ key: file.path, class: `shot ${more} ${from.url ? "" : "waits"}`, title: file.name, "aria-label": `Look at ${file.name}`, onclick: () => { S.shown = { all, at: all.indexOf(file), stamp }; render(); } }, from.url ? h("img", { src: from.url, width: from.wide, height: from.high, alt: file.name, draggable: "false" }) : icon("image", 18));
 }
 

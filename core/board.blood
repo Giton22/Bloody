@@ -19,6 +19,7 @@ pub struct Waiting {
     pub held: bool = false,
     /// It goes to the bot between two steps of the turn that runs, and not after it.
     pub now: bool = false,
+    pub from: str = "",
 }
 
 /// A session with a turn right now.
@@ -153,6 +154,16 @@ priv struct Slot {
     pays: Vec<str> = [],
     /// Pictures for the next step of a bot, with its branch.
     sights: Vec<(str, Vec<Attached>)> = [],
+    /// What each bot of the turn thinks right now, by its branch.
+    musing: Map<str, Musing> = Map.new(),
+    hides: Vec<str> = [],
+}
+
+/// The bot of this branch does something else now, so what it thought is complete.
+priv fn end_thought(mut slot: Slot, branch: str, now_ms: i64) {
+    let .Some(m) = slot.musing.remove(branch) else { return }
+    if branch.is_empty() { think_over(mut slot.view.steps, m, slot.hides, now_ms) }
+    else if find_step(slot.view.steps, branch) is .Some(i) { think_over(mut slot.view.steps[i].inner, m, slot.hides, now_ms) }
 }
 
 /// What a person sees of it. A message on its way still waits.
@@ -248,6 +259,9 @@ pub shareable service Board {
     fn finish(session: str, error: str, go_on: bool, now_ms: i64) -> Option<Waiting>
     fn add_text(session: str, branch: str, delta: str, now_ms: i64)
     fn add_step(session: str, branch: str, step: Step, now_ms: i64)
+    fn add_thought(session: str, branch: str, delta: str, sums: bool, over: bool, now_ms: i64)
+    /// Keys that stay out of the thoughts of this turn.
+    fn hide(session: str, keys: Vec<str>)
     /// The end of what a running command wrote until now.
     fn show_output(session: str, branch: str, step: str, text: str)
     /// Goes on with the step of `bot` that asked.
@@ -510,6 +524,8 @@ pub layer Board.Memory: Board {
             slot.meter = Meter {}
             slot.tried = []
             slot.doing = []
+            slot.musing = Map.new()
+            slot.hides = []
             slot.grants = [grant.clone() for grant in slot.grants if grant.kind != "once"]
             s.slots.insert(session.clone(), move slot)
             next
@@ -518,17 +534,30 @@ pub layer Board.Memory: Board {
     fn add_text(session: str, branch: str, delta: str, now_ms: i64) {
         state.with { mut s =>
             let slot = s.slots.get(session) ?? Slot {}
-            add_text(mut slot.view.steps, branch, delta, now_ms)
+            if !delta.is_empty() { end_thought(mut slot, branch, now_ms); add_text(mut slot.view.steps, branch, delta, now_ms) }
             s.slots.insert(session.clone(), move slot)
         }
     }
     fn add_step(session: str, branch: str, step: Step, now_ms: i64) {
         state.with { mut s =>
             let slot = s.slots.get(session) ?? Slot {}
+            end_thought(mut slot, branch, now_ms)
             add_step(mut slot.view.steps, branch, step, now_ms)
             s.slots.insert(session.clone(), move slot)
         }
     }
+    fn add_thought(session: str, branch: str, delta: str, sums: bool, over: bool, now_ms: i64) {
+        state.with { mut s => change_slot(mut s, session) { mut slot => {
+            if over { end_thought(mut slot, branch, now_ms) }
+            else {
+                let m = slot.musing.remove(branch) ?? Musing {}
+                if branch.is_empty() { think_on(mut slot.view.steps, mut m, delta, sums, slot.hides, now_ms) }
+                else if find_step(slot.view.steps, branch) is .Some(i) { think_on(mut slot.view.steps[i].inner, mut m, delta, sums, slot.hides, now_ms) }
+                slot.musing.insert(branch.clone(), move m)
+            }
+        } } }
+    }
+    fn hide(session: str, keys: Vec<str>) { state.with { mut s => change_slot(mut s, session) { mut slot => for key in keys { if !slot.hides.contains(key) { slot.hides.push(key.clone()) } } } } }
     fn show_output(session: str, branch: str, step: str, text: str) { state.with { mut s => change_slot(mut s, session) { mut slot => put_output(mut slot.view.steps, branch, step, text) } } }
     fn resume(session: str, bot: str, step: str, now_ms: i64) {
         state.with { mut s =>
@@ -1107,6 +1136,8 @@ pub layer BoardFront(home: Home, session: str): Front needs { Board, std.sys.Fs,
         true
     }
     fn on_text(branch: str, delta: str) { Board.add_text(session, branch, delta, std.sys.Clock.wall().ns / 1000000) }
+    fn on_thought(branch: str, delta: str, sums: bool, over: bool) { Board.add_thought(session, branch, delta, sums, over, std.sys.Clock.wall().ns / 1000000) }
+    fn hides(keys: Vec<str>) { Board.hide(session, keys) }
     fn on_step(branch: str, step: Step) {
         Board.add_step(session, branch, step, std.sys.Clock.wall().ns / 1000000)
         if step.over && Board.end_doing(session, step.id) { jot(home, session) }
@@ -1402,7 +1433,7 @@ pub fn run_claimed(home: Home, first: Turn)
 }
 
 /// The turn for a message that waited for another one.
-priv fn turn_after(turn: Turn, waiting: Waiting) -> Turn { Turn { text: waiting.text.clone(), files: waiting.files.clone(), by_itself: false, job: "", far: .None, event: .None, once: .None, allowed: .None, now: false, workspace: if waiting.folder.is_empty() { turn.workspace.clone() } else { waiting.folder.clone() }, ..turn.clone() } }
+priv fn turn_after(turn: Turn, waiting: Waiting) -> Turn { Turn { text: waiting.text.clone(), files: waiting.files.clone(), from: waiting.from.clone(), by_itself: false, job: "", far: .None, event: .None, once: .None, allowed: .None, now: false, workspace: if waiting.folder.is_empty() { turn.workspace.clone() } else { waiting.folder.clone() }, ..turn.clone() } }
 
 /// Lets the model for short jobs name a session after its first turn.
 priv fn name_session(home: Home, turn: Turn, answered: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Board, Vault } {
@@ -1480,7 +1511,7 @@ priv fn Turn.in_the_back(turn: Turn) -> bool { turn.by_itself || !turn.terms.err
 pub fn send(queue: std.sync.Channel<Turn>, home: Home, turn: Turn) -> str needs { std.sys.Fs, std.sys.Clock, Board } {
     let bot = home.of(turn.bot).bot_id()
     if turn.held && turn.place != 0 && !turn.now {
-        Board.hold(bot, turn.session, Waiting { id: turn.place, text: turn.text.clone(), files: turn.files.clone(), folder: turn.workspace.clone() })
+        Board.hold(bot, turn.session, Waiting { id: turn.place, text: turn.text.clone(), files: turn.files.clone(), folder: turn.workspace.clone(), from: turn.from.clone() })
         return ""
     }
     if paused_since(home) != 0 { return PAUSED.clone() }
@@ -1489,7 +1520,7 @@ pub fn send(queue: std.sync.Channel<Turn>, home: Home, turn: Turn) -> str needs 
     if !Board.begin(bot, turn.session, std.sys.Clock.wall().ns / 1000000) {
         // Only words of the person wait here. Everything else would come out of the queue as if they had written it.
         if turn.by_itself || turn.far is .Some(_) || turn.event is .Some(_) { return "This session works right now." }
-        return if Board.queue(turn.session, Waiting { id: turn.place, text: turn.text.clone(), files: turn.files.clone(), folder: turn.workspace.clone(), now: turn.now }) { "" } else { "Bloody is closing." }
+        return if Board.queue(turn.session, Waiting { id: turn.place, text: turn.text.clone(), files: turn.files.clone(), folder: turn.workspace.clone(), now: turn.now, from: turn.from.clone() }) { "" } else { "Bloody is closing." }
     }
     let open = [one.session.clone() for one in Board.running() if !one.helps].len()
     if open > (if turn.in_the_back() { OPEN_TURNS - KEPT_TURNS } else { OPEN_TURNS }) {

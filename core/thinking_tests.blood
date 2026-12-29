@@ -1,0 +1,125 @@
+namespace bloody
+
+priv fn thinks(parts: Vec<str>, own: Vec<str> = [], sums: bool = false) -> (Vec<Step>, Musing) {
+    let steps: Vec<Step> = []
+    let m = Musing {}
+    for part in parts { think_on(mut steps, mut m, part, sums, own, 1000) }
+    (steps, m)
+}
+
+test "a thought shows as it comes and closes with its time" {
+    let (steps, m) = thinks(["I need ", "a fi", "le.\nThen I wr", "ite "])
+    assert steps.len() == 1 && steps[0].text == "I need a file.\nThen I write " && !steps[0].over
+    let live = thought_line(steps[0], true) ?? Did { id: "", tool: "", title: "" }
+    assert live.title == "Thinking" && live.label == "Then I write" && live.state == "live"
+    think_over(mut steps, m, [], 7000)
+    let done = thought_line(steps[0], false) ?? Did { id: "", tool: "", title: "" }
+    assert done.title == "Thought for 6s" && done.label.is_empty() && done.output == "I need a file.\nThen I write"
+    assert count_steps(steps) == 0
+    add_text(mut steps, "", "Here", 7000)
+    assert steps.len() == 2 && steps[1].text == "Here"
+}
+
+test "a key never shows in a thought, not even its first half" {
+    let key = "sk-${"live"}-${"Ab3dE6gH9jK2mN5pQ8rS1tU4vW7xY0z"}"
+    let shown: Vec<str> = []
+    let steps: Vec<Step> = []
+    let m = Musing {}
+    let text = "The key is $key and\nit works. "
+    for i in 0..text.len() { think_on(mut steps, mut m, text[i..i + 1].clone(), false, [], 1000); shown.push(steps[0].text.clone()) }
+    for one in shown { assert !one.contains("Ab3d") }
+    assert steps[0].text.contains(LEFT_OUT) && steps[0].text.contains("it works.")
+    // One of the keys that Bloody works with looks like nothing special.
+    let (own, _) = thinks(["mine is quite-plain-words", "-here ok "], ["quite-plain-words-here"])
+    assert !own[0].text.contains("quite") && own[0].text.contains("ok")
+    // A private key has many lines.
+    let mark = "PRIVATE ${"KEY"}"
+    let (long, rest) = thinks(["So:\n-----BEGIN $mark-----\n", "MIIabc\n", "def\n"])
+    assert long[0].text.starts_with("So:") && !long[0].text.contains("MII") && !long[0].text.contains("def")
+    think_over(mut long, rest, [], 2000)
+    assert !long[0].text.contains("MII")
+}
+
+test "a provider that sends a summary or nothing is told apart" {
+    let (steps, m) = thinks(["**Looking**\n", "at it "], [], true)
+    think_over(mut steps, m, [], 3000)
+    assert thought_line(steps[0], false) is .Some(did) && did.label == "A summary from the provider"
+    let (silent, nothing) = thinks([""], [], true)
+    think_over(mut silent, nothing, [], 5000)
+    assert thought_line(silent[0], false) is .Some(quiet) && quiet.label == "The provider does not show it" && quiet.output.is_empty() && quiet.title == "Thought for 4s"
+    // One that was over at once is not worth a line.
+    let (short, none) = thinks([""], [], true)
+    think_over(mut short, none, [], 1200)
+    assert thought_line(short[0], false) is .None
+}
+
+test "two stretches with nothing between them are one" {
+    let (steps, m) = thinks(["First."])
+    think_over(mut steps, m, [], 2000)
+    let next = Musing {}
+    think_on(mut steps, mut next, "Second.\n", true, [], 2100)
+    think_over(mut steps, next, [], 3000)
+    assert steps.len() == 1 && steps[0].text == "First.\n\nSecond." && steps[0].ms == 2000
+}
+
+test "a long thought keeps its end and says so" {
+    let steps: Vec<Step> = []
+    let m = Musing {}
+    for i in 0..3000u64 { think_on(mut steps, mut m, "Line number $i of it.\n", false, [], 1000) }
+    assert steps[0].text.len() < THOUGHT_ROOM + 200 && steps[0].text.starts_with("… The beginning") && steps[0].text.contains("Line number 2999")
+    assert thought_line(steps[0], true) is .Some(did) && did.output.len() < THOUGHT_LIVE + 200 && did.label == "Line number 2999 of it."
+}
+
+test "thoughts stay out of the answer, the count, the search and what a model is told" {
+    let steps: Vec<Step> = [
+        Step { id: "m0", name: THOUGHT.clone(), text: "Secretly umbrella", over: true, ms: 6000, at_ms: 1 }
+        Step { id: "t1", text: "It rains.", over: true }
+        Step { id: "r", name: "remember", over: true }
+        Step { id: "m3", name: THOUGHT.clone(), text: "umbrella again", over: true, ms: 2000 }
+    ]
+    let end = TurnEnd { steps: steps.clone(), ms: 9000 }
+    assert !end.report().contains("umbrella")
+    let turns = turn_views([Entry { speaker: .User, text: "Weather?" }, Entry { speaker: .Note, end: .Some(end) }], LiveView {})
+    assert turns[0].answer_text == "It rains." && turns[0].took == "Worked for 9s, 1 step"
+    assert find_in(mut turns, "umbrella").is_empty()
+    let plain_turn = turn_views([Entry { speaker: .User, text: "Weather?" }, Entry { speaker: .Note, end: .Some(TurnEnd { steps: [steps[0].clone(), steps[1].clone()], ms: 9000 }) }], LiveView {})
+    assert plain_turn[0].took.is_empty() && plain_turn[0].work.len() == 1 && plain_turn[0].keeps(plain_turn[0].work[0])
+    assert !turns[0].keeps(turns[0].work[0])
+}
+
+test "what a bot thought between two looks goes into the same line" {
+    let steps: Vec<Step> = [read_step("a", "read_file"), think_step("m1"), read_step("b", "list_files"), think_step("m2"), read_step("c", "search_files"), think_step("m3")]
+    let pieces = pieces_of(steps, false, [], "")
+    assert pieces.len() == 2
+    assert pieces[0] is .Do(looks) && looks.tool == "looks" && looks.label == "3 things" && looks.parts.len() == 5
+    assert pieces[1] is .Do(last) && last.id == "m3"
+}
+
+priv fn read_step(id: str, name: str) -> Step { Step { id: id.clone(), name: name.clone(), label: id.clone(), over: true, ms: 100 } }
+priv fn think_step(id: str) -> Step { Step { id: id.clone(), name: THOUGHT.clone(), text: "Hm", over: true, ms: 2000 } }
+
+test "a session from before shows what it kept" {
+    let entries: Vec<Entry> = [
+        Entry { speaker: .User, text: "go" }
+        Entry { speaker: .Agent, thought: "First I look.", calls: [SavedCall { id: "c1", name: "read_file", arguments: "{}" }] }
+        Entry { speaker: .Agent, thought: "Now I say it.", text: "Done." }
+        Entry { speaker: .Note, end: .Some(TurnEnd { steps: [read_step("c1", "read_file"), Step { id: "t1", text: "Done.", over: true }] }) }
+    ]
+    let turn = turn_views(entries, LiveView {})[0].clone()
+    assert turn.answer_text == "Done." && turn.work.len() == 3
+    assert turn.work[0] is .Do(a) && a.output == "First I look." && a.title == "Thought"
+    assert turn.work[2] is .Do(b) && b.output == "Now I say it."
+}
+
+test "stopping in the middle of a thought is no failure" {
+    let (steps, _) = thinks(["I was about to "])
+    end_steps(mut steps, 2000)
+    assert steps[0].over && !steps[0].failed && steps[0].output.is_empty()
+}
+
+test "the programs of makers say what they think" {
+    let s = Speech { maker: find_maker("claude") ?? (fail std.NotFound {}), model: "m" }
+    let said = claude_writes(mut s, std.json.Value.parse(r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Hm"}}"#)?)
+    assert said[0] is .Thinks { text, sums } && text == "Hm" && sums
+    assert codex_tells(mut s, "item/reasoning/textDelta", std.json.Value.parse(r#"{"delta":"raw"}"#)?)[0] is .Thinks { sums: raw, .. } && !raw
+}

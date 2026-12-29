@@ -1,0 +1,111 @@
+/// What a session has for a phone besides its words: the pictures of an answer, and the files that a bot made. A phone never
+/// names a path. It gets an ID for each of them that stands in a session, and what an ID leads to is looked up anew each time.
+namespace bloody
+
+@derive(std.Json, Eq)
+pub struct Extra {
+    pub id: str,
+    /// The part of the chat, or the session, that it stands in.
+    pub session: str = "",
+    /// The name of the file, with its end.
+    pub name: str,
+    /// What the answer says about it, if that is something else.
+    pub words: str = "",
+    /// False for a file that is no picture.
+    pub picture: bool = false,
+    /// Such as "PDF".
+    pub kind: str = "",
+    pub size: u64 = 0,
+    /// Why it cannot be had, or "".
+    pub trouble: str = "",
+}
+
+/// What a phone asks for. `size` is "tile" or "large" for a picture on the screen, and "whole" for the file itself.
+@derive(std.Json, Eq)
+pub struct ExtraAsk { pub bot: str = "", pub session: str = "", pub id: str = "", pub size: str = "tile" }
+
+/// Larger files stay where they are.
+pub const EXTRA_LIMIT: u64 = 50000000
+priv const EXTRAS: u64 = 12
+
+/// The words for the end of a file name.
+priv fn kind_words(name: str) -> str {
+    let parts = std.text.ascii_lower_str(name).split(".")
+    if parts.len() < 2 { return "File" }
+    match parts[parts.len() - 1] {
+        "html" | "htm" => "Web page", "md" | "txt" => "Text", "xlsx" | "xls" => "Excel", "docx" | "doc" => "Word", "pptx" | "ppt" => "PowerPoint", "ics" => "Calendar", "" => "File",
+        end => if end.len() > 5 { "File" } else { std.text.ascii_upper_str(end) },
+    }
+}
+
+priv fn extra_id(session: str, path: str) -> str { std.enc.hex_32(std.hash.blake3(std.bytes.of_str("extra $session ${fold_path(path)}")))[0..32].clone() }
+
+/// Whether this file may leave for a device of the person: a real file of the folders that are open, and nothing that holds a
+/// key or that Bloody keeps about itself. Returns the path without links, or why not.
+priv fn may_leave_here(home: Home, path: str) -> str needs { std.sys.Fs } fails { Refused } {
+    let real = true_path(path) catch { Refused { .. } => fail Refused { why: "Not there any more" } }
+    let own = inside(real_path(home.files_dir()), real)
+    if !own && inside(real_path(home.root), real) { fail Refused { why: "Stays on the server" } }
+    if !home.closed_to(home.bot_id(), "", [Attached { path: real.clone(), name: "" }]).is_empty() || is_sealed(real) || is_touchy(real) || is_private_key(real) { fail Refused { why: "Stays on the server" } }
+    let stat = std.sys.Fs.stat(real) catch { _ => fail Refused { why: "Not there any more" } }
+    if stat.kind != .File { fail Refused { why: "Not there any more" } }
+    if stat.len > EXTRA_LIMIT { fail Refused { why: "Too large for the phone" } }
+    real
+}
+
+priv fn extra_of(home: Home, session: str, path: str, words: str) -> Extra needs { std.sys.Fs } {
+    let name = name_of(path)
+    let size: u64 = 0
+    let trouble = try { let real = may_leave_here(home, path)?; size = (std.sys.Fs.stat(real) catch { _ => fail Refused { why: "Not there any more" } }).len; "" } catch { Refused { why } => why }
+    Extra { id: extra_id(session, path), session: session.clone(), words: if words == name { "" } else { words.clone() }, picture: !shown_type(path).is_empty(), kind: kind_words(name), name, size, trouble }
+}
+
+/// The files of a turn that are worth a line below its answer: the ones that it made, and an older one that it changed and
+/// the answer names. Each stands with the name that it has now.
+priv fn made_in(turn: TurnView, changes: Vec<Change>) -> Vec<str> {
+    let found: Vec<str> = []
+    for i in 0..changes.len() {
+        let one = changes[i]
+        if one.turn != turn.at_ms || !one.moved.is_empty() || one.gone { continue }
+        if one.existed && !turn.answer_text.contains(name_of(one.path)) { continue }
+        let path = one.path.clone()
+        for later in changes.slice(i + 1, changes.len()) { if fold_path(later.path) == fold_path(path) { if later.binned || later.gone { path = ""; break }; if !later.moved.is_empty() { path = later.moved.clone() } } }
+        if !path.is_empty() && !found.any({ other => fold_path(other) == fold_path(path) }) { found.push(path) }
+    }
+    found
+}
+
+/// What stands below the answer of a turn that is over, with the path of each. Pictures come first.
+priv fn extras_with_paths(home: Home, session: str, turn: TurnView, changes: Vec<Change>) -> Vec<(Extra, str)> needs { std.sys.Fs } {
+    if turn.state == "live" || turn.state == "asks" { return [] }
+    let all: Vec<(Extra, str)> = []
+    for one in turn.pictures { all.push((extra_of(home, session, one.path, one.name), one.path.clone())) }
+    for path in made_in(turn, changes) {
+        let id = extra_id(session, path)
+        if !all.any({ other => other.0.id == id }) && all.len() < EXTRAS { all.push((extra_of(home, session, path, ""), path.clone())) }
+    }
+    all
+}
+
+pub fn extras_in(home: Home, session: str, turn: TurnView, changes: Vec<Change>) -> Vec<Extra> needs { std.sys.Fs } { [one.0.clone() for one in extras_with_paths(home, session, turn, changes)] }
+
+/// One of them for a phone: its type and what is in it. The type of a whole file is never one that a browser would open as a page.
+pub fn extra_for(home: Home, now: ChatNow, ask: ExtraAsk) -> Sight needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
+    let gone = "This is not in the session any more"
+    if ask.id.len() != 32 || !now.parts.contains(ask.session) || !valid_session_id(ask.session) { fail Refused { why: gone } }
+    let own = home.of(now.bot)
+    let changes = load_changes(own, ask.session) ?? []
+    let path = ""
+    for turn in turn_views(load_entries(own, ask.session) ?? [], LiveView {}) {
+        let seen = TurnView { pictures: seen_pictures(turn), ..turn.clone() }
+        for (one, at) in extras_with_paths(own, ask.session, seen, changes) { if one.id == ask.id { path = at.clone() } }
+        if !path.is_empty() { break }
+    }
+    if path.is_empty() { fail Refused { why: gone } }
+    let real = may_leave_here(own, path)?
+    if ask.size != "whole" {
+        if shown_type(real) == SVG { return drawing_in(real) catch { Unread { why } => fail Refused { why } } }
+        return picture_for(own, real, if ask.size == "large" { LARGE } else { TILE }) catch { Unread { why } => fail Refused { why } }
+    }
+    Sight { media_type: "application/octet-stream", data: std.sys.Fs.read(real) catch { _ => fail Refused { why: "${name_of(path)} cannot be opened" } } }
+}

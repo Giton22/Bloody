@@ -9,6 +9,23 @@ priv const KEPT_LOOKS: u64 = 300
 /// Larger files are not opened only to look at them.
 priv const LOOK_LIMIT: u64 = 60000000
 
+pub const SVG: str = "image/svg+xml"
+priv const DRAWING_LIMIT: u64 = 3000000
+
+/// The media type of a picture that a person can be shown, or "". Models do not see a drawing in SVG, but a browser and a phone
+/// can draw it.
+pub fn shown_type(path: str) -> str { if std.text.ascii_lower_str(path).ends_with(".svg") { SVG.clone() } else { picture_type(path) } }
+
+/// A drawing in SVG, as it is. It can hold a program and point to other places, so whoever draws it does that as a picture,
+/// where nothing of it runs and nothing is loaded, and nobody opens it as a page with the rights of Bloody.
+pub fn drawing_in(path: str) -> Sight needs { std.sys.Fs } fails { Unread } {
+    let stat = std.sys.Fs.stat(path) catch { _ => fail Unread { why: "${name_of(path)} is gone" } }
+    if stat.len > DRAWING_LIMIT { fail Unread { why: "${name_of(path)} is too large to show" } }
+    let data = std.sys.Fs.read(path) catch { _ => fail Unread { why: "${name_of(path)} cannot be opened" } }
+    if !std.text.from_utf8_lossy(data).contains("<svg") { fail Unread { why: "${name_of(path)} cannot be shown" } }
+    Sight { media_type: SVG.clone(), data }
+}
+
 /// A picture for the screen, upright and no larger than needed. It is made once and kept.
 pub fn picture_for(home: Home, path: str, longest: u32) -> Sight needs { std.sys.Fs } fails { Unread } {
     if picture_type(path).is_empty() { fail Unread { why: "${name_of(path)} is not a picture" } }
@@ -59,7 +76,7 @@ priv fn fitted(picture: image.Image, longest: u32) -> image.Image fails { image.
 /// Whether a front end may open a picture for the person who looks at this session: only what stands in it,
 /// or what they just added to a message.
 pub fn may_show(home: Home, session: str, path: str) -> bool needs { std.sys.Fs } {
-    if picture_type(path).is_empty() { return false }
+    if shown_type(path).is_empty() { return false }
     if !home.closed_to(home.bot_id(), "", [Attached { path: path.clone(), name: "" }]).is_empty() { return false }
     if inside(home.files_dir(), path) { return true }
     let want = fold_path(path)
@@ -84,10 +101,11 @@ priv fn take_pictures(text: str, folder: str) -> (str, Vec<Attached>) {
             let open = left.find_from("![", from) catch { NotFound { .. } => break }
             let turn = left.find_from("](", open) catch { NotFound { .. } => break }
             let end = left.find_from(")", turn) catch { NotFound { .. } => break }
-            let path = local_path(left[turn + 2..end], folder)
+            let path = local_path(left[turn + 2..end], folder, true)
             if path.is_empty() { from = end; continue }
             let name = left[open + 2..turn].trim()
-            add_picture(mut found, path, name, "shown")
+            // A kind that nobody here can draw still has a name, and its description alone would read like a sentence.
+            add_picture(mut found, path, name, if shown_type(path).is_empty() { "other" } else { "shown" })
             left = "${left[0..open]}${left[end + 1..left.len()]}"
             from = open
         }
@@ -112,31 +130,32 @@ priv fn name_pictures(line: str, folder: str, mut found: Vec<Attached>) {
 
 priv fn add_picture(mut found: Vec<Attached>, path: str, name: str, state: str) {
     for i in 0..found.len() { if fold_path(found[i].path) == fold_path(path) { if state == "shown" { found[i].state = "shown" }; return } }
-    found.push(Attached { path: path.clone(), name: if name.is_empty() { name_of(path) } else { one_line(name, 120) }, picture: picture_type(path), state: state.clone() })
+    found.push(Attached { path: path.clone(), name: if name.is_empty() { name_of(path) } else { one_line(name, 120) }, picture: shown_type(path), state: state.clone() })
 }
 
 /// The full path of a picture on this computer, or "". One from the net is never loaded, because its address could
 /// carry off what the bot knows.
-priv fn local_path(target: str, folder: str) -> str {
+priv fn local_path(target: str, folder: str, any: bool = false) -> str {
     let path = target.trim()
     if path.starts_with("<") && path.ends_with(">") { path = path[1..path.len() - 1].clone() }
     let cut: u64 = if std.os.target() is .Windows { 8 } else { 7 }
     if std.text.ascii_lower_str(path).starts_with("file:///") { path = path[cut..path.len()].clone() }
-    if path.contains("://") || path.starts_with("data:") || path.contains("*") || path.contains("\n") || path.len() > 1000 || picture_type(path).is_empty() { return "" }
+    if path.contains("://") || path.starts_with("data:") || path.contains("*") || path.contains("\n") || path.len() > 1000 || path.trim().is_empty() || path.starts_with("#") || (!any && shown_type(path).is_empty()) { return "" }
     path = path.replace("%20", " ")
     // Windows asks other computers for paths like this one.
     if path.starts_with("\\\\") || path.starts_with("//") { return "" }
     std.path.normalize(if is_full(path) { path } else { std.path.join(folder, path) }).replace("\\", "/")
 }
 
-/// The pictures of an answer that are really there. One that is only named counts if it was made in this turn.
+/// The pictures of an answer. One that it wanted to show and that is not there says so with its name, and one that it only names
+/// counts if it was made in this turn.
 priv fn seen_pictures(turn: TurnView) -> Vec<Attached> needs { std.sys.Fs } {
     let there: Vec<Attached> = []
     for one in turn.pictures {
         if there.len() == SHOWN_AT_ONCE { break }
-        let stat = std.sys.Fs.stat(one.path) catch { _ => continue }
+        let stat = std.sys.Fs.stat(one.path) catch { _ => { if one.state != "named" { there.push(Attached { state: "gone", about: "Not there any more", ..one.clone() }) }; continue } }
         if stat.kind != .File || (one.state == "named" && stat.modified.ns / 1000000 < turn.at_ms) { continue }
-        there.push(Attached { state: "ready", ..one.clone() })
+        there.push(if one.state == "other" { Attached { state: "gone", about: "Cannot be shown", ..one.clone() } } else { Attached { state: "ready", ..one.clone() } })
     }
     there
 }

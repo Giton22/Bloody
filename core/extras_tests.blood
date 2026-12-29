@@ -1,0 +1,65 @@
+namespace bloody
+
+test "a phone gets what a session made, by an ID and never by a path" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Board.Memory } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.make_dir_all("/else")?
+        let home = test_home().serve(["/work"])
+        home.prepare()?
+        let id = "20261228-080000-aaaaaaaa"
+        std.sys.Fs.write("/work/chart.png", image.png_encode(two_pixels())?)?
+        for (name, text) in [("page.html", "<script>1</script>"), ("notes.md", "old"), ("quiet.md", "old"), (".env", "A=1"), ("other.txt", "mine"), ("plan.svg", "<svg/>")] { std.sys.write_text("/work/$name", text)? }
+        std.sys.write_text("/else/key.png", "x")?
+        append_entries(home, id, [
+            Entry { speaker: .User, at_ms: 1000, text: "Make it", folder: "/work" }
+            Entry { speaker: .Agent, at_ms: 2000, text: "Here:\n![Chart](chart.png)\n![Plan](plan.svg)\n![Key](/else/key.png)\nI also changed notes.md." }
+            Entry { speaker: .User, at_ms: 5000, text: "Thanks", folder: "/work" }
+            Entry { speaker: .Agent, at_ms: 6000, text: "Gladly" }
+        ])?
+        save_changes(home, id, [
+            Change { path: "/work/draft.html", existed: false, turn: 1000 }, Change { path: "/work/notes.md", turn: 1000 }, Change { path: "/work/quiet.md", turn: 1000 }, Change { path: "/work/.env", existed: false, turn: 1000 }
+            Change { path: "/work/draft.html", moved: "/work/page.html", turn: 5000 }
+        ])?
+        let now = ChatNow { bot: FIRST_BOT.clone(), session: id.clone(), parts: [id.clone()] }
+        let own = home.of(FIRST_BOT)
+        let says = talk_for(home, now, ChatAsk {})
+        let all = says.turns[0].extras.clone()
+        assert [one.name.clone() for one in all] == ["chart.png", "plan.svg", "key.png", "page.html", "notes.md", ".env"]
+        assert all[0].picture && all[0].words == "Chart" && all[0].size > 0 && all[0].trouble.is_empty()
+        assert !all[2].trouble.is_empty() && all[3].kind == "Web page" && !all[3].picture && !all[5].trouble.is_empty()
+        // The answer to a phone has no path, and the turn that only moved the file does not show it twice.
+        assert !std.json.encode(all).contains("/work") && says.turns[1].extras.is_empty() && says.turns[0].pictures.is_empty()
+        assert extra_for(home, now, ExtraAsk { session: id.clone(), id: all[0].id.clone() })?.media_type == "image/png"
+        assert extra_for(home, now, ExtraAsk { session: id.clone(), id: all[1].id.clone(), size: "large" })?.media_type == SVG
+        let page = extra_for(home, now, ExtraAsk { session: id.clone(), id: all[3].id.clone(), size: "whole" })?
+        assert page.media_type == "application/octet-stream" && std.text.from_utf8_lossy(page.data) == "<script>1</script>"
+        // Nothing else comes out: no other file of the folder, no path, no other session, and nothing that stays here.
+        for bad in [extra_id(id, "/work/other.txt"), extra_id(id, "/work/quiet.md"), "/work/other.txt", "../other.txt", "", all[2].id.clone(), all[5].id.clone()] { assert (try extra_for(home, now, ExtraAsk { session: id.clone(), id: bad.clone(), size: "whole" })) is .Err(_) }
+        assert (try extra_for(home, now, ExtraAsk { session: "20261228-080000-bbbbbbbb", id: all[0].id.clone() })) is .Err(_)
+        std.sys.Fs.remove("/work/page.html")?
+        assert (try extra_for(home, now, ExtraAsk { session: id.clone(), id: all[3].id.clone(), size: "whole" })) is .Err(_)
+        assert talk_for(home, now, ChatAsk { count: 31 }).turns[0].extras[3].trouble == "Not there any more"
+    }
+}
+
+test "a bot hears once where the person writes from" {
+    let from_phone = Entry { speaker: .User, text: "Hi", from: PHONE.clone() }
+    let entries: Vec<Entry> = [from_phone.clone()]
+    let .Some(first) = freshen(entries, [], "", "Tuesday", "") else { assert false; return }
+    assert first.begins && first.place == .Some(PHONE.clone())
+    entries.push(Entry { speaker: .Note, fresh: .Some(first) })
+    let told = with_fresh(entries, [])[0].beside.clone()
+    assert told.contains("on their phone") && told.contains("open, save or share") && !told.contains("Tuesday")
+    entries.push(from_phone.clone())
+    assert freshen(entries, [], "", "Tuesday", "") is .None
+    // A job that goes on in the session says nothing about where the person is.
+    entries.push(Entry { speaker: .User, text: "Every day", by_itself: true })
+    assert freshen(entries, [], "", "Tuesday", "") is .None
+    entries.push(Entry { speaker: .User, text: "Back" })
+    let .Some(back) = freshen(entries, [], "", "Tuesday", "") else { assert false; return }
+    assert back.place == .Some("") && fresh_words(back, []).contains("not write from their phone")
+    // An app that shows only words is not promised more.
+    assert place_words(PHONE_WORDS).contains("in the browser") && !place_words(PHONE_WORDS).contains("share")
+    // Whoever never used a phone hears nothing of it.
+    assert freshen([Entry { speaker: .User, text: "Hi" }], [], "", "Tuesday", "") is .Some(plain_one) && plain_one.place is .None
+}
