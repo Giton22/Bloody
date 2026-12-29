@@ -30,6 +30,8 @@ pub struct Login {
     /// What the service said when it refused: where to read more, and what it wants.
     pub meta: str = "",
     pub asks: str = "",
+    /// The person made the name there and gave it to Bloody, because the service lets nobody introduce themselves.
+    pub own: bool = false,
 }
 
 /// A sign-in that goes on in the browser right now.
@@ -237,7 +239,7 @@ pub fn begin_login(home: Home, id: str, back: str, now_ms: i64) -> str needs { s
     if server.address.is_empty() { fail Refused { why: "Nobody signs in to a program" } }
     let state = "$id.${std.text.to_hex(std.sys.Random.bytes(24) catch { _ => fail Refused { why: "Could not make a secret" } })}"
     // A start that went out and never came back may have failed because the service forgot Bloody.
-    let known = if server.start.went { "" } else { server.login.client.clone() }
+    let known = if server.start.went && !server.login.own { "" } else { server.login.client.clone() }
     let _ = change_server(home, id) { mut one => { one.start = LoginStart { state: state.clone(), until_ms: now_ms + SIGN_MS, back: back.clone() }; one.login.client = known.clone(); one.problem = "" } }?
     state
 }
@@ -273,6 +275,8 @@ priv fn login_page(home: Home, state: str, now_ms: i64) -> str needs { std.sys.F
     if !login.scopes.is_empty() { asks.push(("scope", login.scopes.clone())) }
     // Whoever hands out a pass that can be renewed may want to ask the person each time.
     if login.scopes.split(" ").contains("offline_access") { asks.push(("prompt", "consent")) }
+    // Google has a word of its own for that.
+    if login.own { asks.push(("access_type", "offline")); asks.push(("prompt", "consent")) }
     "${login.sign_at}${if login.sign_at.contains("?") { "&" } else { "?" }}${form_text(asks)}"
 }
 
@@ -316,7 +320,10 @@ priv fn find_login(home: Home, server: Server) -> (Login, str) needs { std.sys.F
     let found: Option<std.json.Value> = .None
     for place in issuer_places(issuer) { if web_object(place)? is .Some(meta) { found = .Some(meta.clone()); break } }
     let .Some(keeper) = found else { fail LoginTrouble { why: "$name does not say how to sign in. Use a token instead" } }
-    if ((keeper.get("issuer") ?? .Null).as_str() ?? "") != issuer { fail LoginTrouble { why: "${host_in(issuer)} calls itself something else, so nothing was sent" } }
+    // Google writes its own name with a "/" at the end in one place and without in the other.
+    let called = (keeper.get("issuer") ?? .Null).as_str() ?? ""
+    if issuer == "$called/" && path_in(called).is_empty() { issuer = called.clone() }
+    if called != issuer { fail LoginTrouble { why: "${host_in(issuer)} calls itself something else, so nothing was sent" } }
     if !texts_in(keeper, "code_challenge_methods_supported").contains("S256") { fail LoginTrouble { why: "${host_in(issuer)} does not protect its sign-in the way it has to (PKCE), so nothing was sent" } }
     next.issuer = issuer.clone()
     next.sign_at = (keeper.get("authorization_endpoint") ?? .Null).as_str() ?? ""
@@ -327,7 +334,8 @@ priv fn find_login(home: Home, server: Server) -> (Login, str) needs { std.sys.F
     if !safe_place(next.revoke_at, here) { next.revoke_at = "" }
     // What the service wanted counts more than what it offers. What the person gave before stays.
     next.scopes = joined_scopes(server.login.scopes, if next.asks.is_empty() { if server.login.scopes.is_empty() { offers } else { "" } } else { next.asks })
-    if texts_in(keeper, "scopes_supported").contains("offline_access") { next.scopes = joined_scopes(next.scopes, "offline_access") }
+    if known_of(server.kind) is .Some(known) { next.scopes = known.scopes.clone() } else if texts_in(keeper, "scopes_supported").contains("offline_access") { next.scopes = joined_scopes(next.scopes, "offline_access") }
+    if server.login.own { return (Login { client: server.login.client.clone(), how: server.login.how.clone(), own: true, ..next }, "") }
     if server.login.issuer == issuer && server.login.back == next.back && !server.login.client.is_empty() { return (Login { client: server.login.client.clone(), how: server.login.how.clone(), ..next }, "") }
     get_name(next, keeper, here)?
 }
@@ -399,8 +407,11 @@ priv fn finish_login(home: Home, answer: str, now_ms: i64) -> Server needs { std
         let code = asked_in(query, "code") ?? ""
         if code.is_empty() { fail LoginTrouble { why: "${host_in(login.issuer)} did not send what is needed. Begin again" } }
         let made = ask_pass(home, server.id, login, [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", login.back.clone()), ("code_verifier", verifier), ("resource", login.resource.clone())])?
+        let (more, less) = odd_rights(server.kind, word_at(made, "scope"))
+        if !more.is_empty() { fail LoginTrouble { why: "${host_in(login.issuer)} gave more rights than Bloody asked for (${one_line(plain(std.text.join(more, ", ")), 200)}), so nothing was saved" } }
         let _ = drop_key(home, server_key(server.id, REFRESH))?
         keep_passes(home, server.id, login, made, now_ms)?
+        if !less.is_empty() { let _ = change_server(home, server.id) { mut one => one.login.state = "more" }? }
         ""
     } catch { LoginTrouble { why, .. } => why, std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
     if !why.is_empty() { keep_problem(home, server.id, why); fail Refused { why } }
@@ -491,6 +502,7 @@ priv fn say_farewell(home: Home, id: str) needs { std.sys.Fs, Runner, Vault } {
         let pass = get_key(home, server_key(id, REFRESH)) ?? ""
         let kind = "refresh_token"
         if pass.is_empty() { pass = get_key(home, server_key(id, ACCESS)) ?? ""; kind = "access_token" }
+        if shares_client(home, one.login) { given = true; break }
         if one.login.revoke_at.is_empty() || pass.is_empty() { break }
         let fields: Vec<(str, str)> = [("token", pass), ("token_type_hint", kind)]
         let headers: Vec<(str, str)> = [("Accept", "application/json"), ("Content-Type", "application/x-www-form-urlencoded")]

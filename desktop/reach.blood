@@ -5,6 +5,11 @@ namespace bloody.desktop
 /// What was typed for a value of a program that is switched off.
 pub struct Typed { pub server: str, pub name: str, pub text: str }
 
+/// The way to a client at Google. A `kind` means that it is open, and `typed` that the person types the ID and the secret.
+pub struct GoogleForm { pub kind: str = "", pub text: str = "", pub secret: str = "", pub typed: bool = false, pub problem: str = "" }
+
+pub fn GoogleForm.ready(form: GoogleForm) -> bool { !form.kind.is_empty() && !form.text.trim().is_empty() && (!form.typed || !form.secret.trim().is_empty()) }
+
 pub struct ReachPage {
     pub servers: Vec<bloody.ServerView> = [],
     pub paste: Area = Area {},
@@ -29,6 +34,9 @@ pub struct ReachPage {
     pub page: str = "",
     /// The service with a field for a token.
     pub token: str = "",
+    /// Gmail and Google Calendar, as long as they are not there.
+    pub services: Vec<bloody.KnownView> = [],
+    pub google: GoogleForm = GoogleForm {},
 }
 
 /// How many tools a card shows before somebody asks for the rest.
@@ -39,6 +47,7 @@ pub fn paste_id() -> ui.Id { panel_id().child("settings").child("page").child("i
 pub fn load_servers(mut s: State) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
     s.reach.servers = bloody.server_views(s.home)
     s.reach.farewells = bloody.farewell_views(s.home)
+    s.reach.services = bloody.known_views(s.home)
     if !s.reach.page.is_empty() { mind_signs(mut s) }
     if !s.reach.whose.is_empty() && !s.mates.any({ mate => mate.bot.id == s.reach.whose }) { s.reach.whose = "" }
 }
@@ -67,6 +76,8 @@ pub fn State.token_ready(s: State) -> bool { !s.reach.token.is_empty() && !(s.ty
 priv const TOKEN_FIELD: str = " token"
 
 pub fn login_token_id(server: str) -> ui.Id { panel_id().child("settings").child("page").child("inner").child("servers").child(server).child("signs").child("typed").child("token") }
+
+priv fn google_field_id() -> ui.Id { panel_id().child("settings").child("page").child("inner").child("services").child("google").child("typed").child("text") }
 
 priv fn State.reached(s: State, id: str) -> Option<bloody.ServerView> {
     for one in s.reach.servers { if one.id == id { return .Some(one.clone()) } }
@@ -125,6 +136,22 @@ pub fn change_reach(mut s: State, move what: Reach, sure: str, mut cmds: ui.Cmds
         .Look(id) => { let _ = tend(mut s, bloody.ServerOrder { what: "look", id }) },
         .Seen(id) => { let _ = tend(mut s, bloody.ServerOrder { what: "seen", id }) },
         .Known => s.reach.known = !s.reach.known,
+        .Google(kind) => {
+            // With a client from the other service only the sign-in is left.
+            if s.reach.services.any({ one => one.kind == kind && one.ready }) { add_known(mut s, kind, "", ""); return }
+            s.reach.token = ""
+            s.reach.google = GoogleForm { kind }
+            cmds.focus(google_field_id())
+        },
+        .GoogleField { secret, text } => { s.reach.google.problem = ""; if secret { s.reach.google.secret = text } else { s.reach.google.text = text } },
+        .GoogleHow => { s.reach.google = GoogleForm { kind: s.reach.google.kind.clone(), typed: !s.reach.google.typed }; cmds.focus(google_field_id()) },
+        .GoogleClose => s.reach.google = GoogleForm {},
+        .GoogleAdd => {
+            if !s.reach.google.ready() { return }
+            let (kind, text, secret) = (s.reach.google.kind.clone(), s.reach.google.text.clone(), s.reach.google.secret.clone())
+            add_known(mut s, kind, text, secret)
+        },
+        .Only { server, bot } => { close_menu(mut s); let _ = tend(mut s, bloody.ServerOrder { what: "only", id: server, bot }) },
         .Add => {
             if s.reach.paste.is_blank() { return }
             let done = bloody.tend_server(s.home, bloody.ServerOrder { what: "add", text: s.reach.paste.text.clone() })
@@ -173,6 +200,14 @@ pub fn change_reach(mut s: State, move what: Reach, sure: str, mut cmds: ui.Cmds
     }
 }
 
+/// Adds a service of Google, or gives it another client. What is wrong with that client stands below its field.
+priv fn add_known(mut s: State, kind: str, text: str, secret: str) needs { std.sys.Fs, std.sys.Clock, bloody.Board, bloody.Vault } {
+    let done = bloody.tend_server(s.home, bloody.ServerOrder { what: "google", id: kind.clone(), text: text.clone(), secret: secret.clone() })
+    load_servers(mut s)
+    if done.problem.is_empty() { s.reach.google = GoogleForm {}; tell(mut s, "Now sign in there"); return }
+    if s.reach.google.kind.is_empty() { complain(mut s, done.problem) } else { s.reach.google.problem = done.problem.clone() }
+}
+
 /// Puts choices back the way they were.
 pub fn undo_tools(mut s: State, server: str, bot: str, was: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Clock, bloody.Board, bloody.Vault } {
     for choice in ["", "away", "allow", "ask", "off"] {
@@ -196,6 +231,15 @@ pub fn tool_menu(s: State, server: str, name: str) -> Vec<Item> {
 pub fn whose_menu(s: State) -> Vec<Item> {
     let list = [Item { title: "Every bot", on: s.reach.whose.is_empty(), msg: .Reach(.Whose("")) }]
     for mate in s.mates { list.push(Item { title: mate.bot.name.clone(), side: if mate.bot.tools.is_empty() { "" } else { "Has its own" }, on: s.reach.whose == mate.bot.id, msg: .Reach(.Whose(mate.bot.id.clone())) }) }
+    list
+}
+
+/// Who has a service with a person's mail or dates in it.
+pub fn who_menu(s: State, id: str) -> Vec<Item> {
+    let .Some(server) = s.reached(id) else { return [] }
+    let list: Vec<Item> = []
+    for mate in s.mates { list.push(Item { title: mate.bot.name.clone(), on: server.owner == mate.bot.id, msg: .Reach(.Only { server: id.clone(), bot: mate.bot.id.clone() }) }) }
+    list.push(Item { group: " ", title: "All bots", on: server.owner.is_empty(), msg: .Reach(.Only { server: id.clone(), bot: "" }) })
     list
 }
 
@@ -312,6 +356,64 @@ priv fn draw_signs(mut v: ui.View<Msg>, s: State, server: bloody.ServerView, t: 
     }
 }
 
+/// The one bot that has it, and the way to let every bot have it.
+priv fn draw_who(mut v: ui.View<Msg>, server: bloody.ServerView, t: Ink) {
+    if server.kind.is_empty() { return }
+    rule(mut v, "edge-who", t)
+    v.row("who", ui.Box { h: .Fixed(44.0), align: .Center, pad: around(52.0, 0.0, 12.0, 0.0) }) { mut v =>
+        let at = v.scope_id()
+        v.text("text", if server.only.is_empty() { "Every bot has it" } else { "Only ${server.only} has it" }, v.style(words(13.5, REGULAR, t.second)))
+        v.space()
+        plain_word(mut v, "change", "Change", t, .Open { menu: .WhoHas { server: server.id.clone() }, at: at.child("change") })
+    }
+}
+
+/// The word below a service that wants a sign-in. Google takes no token, only another client.
+priv fn draw_other_way(mut v: ui.View<Msg>, server: bloody.ServerView, t: Ink) {
+    if server.kind.is_empty() { plain_word(mut v, "token", token_word(server), t, .Reach(.Token(server.id.clone()))) }
+    else { plain_word(mut v, "client", "Use another client", t, .Reach(.Google(server.kind.clone()))) }
+}
+
+/// The services of Google that are not there yet, and the way to a client of one's own.
+priv fn draw_services(mut v: ui.View<Msg>, s: State, t: Ink, room: f32) {
+    let form = s.reach.google
+    let all = if s.reach.whose.is_empty() { s.reach.services.clone() } else { [] }
+    let again = !form.kind.is_empty() && !all.any({ one => one.kind == form.kind })
+    if all.is_empty() && !again { return }
+    v.col("services", ui.Box { style: v.style(card(t, 14.0, sides(0.0))) }) { mut v =>
+        for i in 0..all.len() {
+            let one = all[i]
+            if i > 0 { rule(mut v, "edge-$i", t) }
+            v.col("service-$i", ui.Box {}) { mut v => head(mut v, one.name, one.about, false, t, room, if form.kind == one.kind { [] } else { [("Connect", true, true, Msg.Reach(.Google(one.kind.clone())))] }, .Globe) }
+            if form.kind == one.kind { draw_google(mut v, s, t, room) }
+        }
+        if again { draw_google(mut v, s, t, room) }
+    }
+    gap(mut v, "gap-services", 12.0)
+}
+
+priv fn draw_google(mut v: ui.View<Msg>, s: State, t: Ink, room: f32) {
+    let form = s.reach.google
+    let inner = room - 72.0
+    v.col("google", ui.Box { gap: 10.0, pad: around(52.0, 4.0, 18.0, 16.0) }) { mut v =>
+        v.text_box("why", "Google lets in only programs that somebody announced there. You do that once, for free, and nobody else can use it.", .Fixed(inner), .Hug, v.style(words(13.5, REGULAR, t.second)))
+        v.text_box("first", "1. Open Google’s page and make a client of the type Desktop app. Leave “Use this client for an AI-powered agent” on.", .Fixed(inner), .Hug, v.style(words(13.5, REGULAR, t.ink)))
+        v.row("open", ui.Box {}) { mut v => small_button(mut v, "page", "Open Google’s page", t, false, .Visit(bloody.google_page(false))) }
+        v.text_box("then", if form.typed { "2. Paste the client ID and the client secret." } else { "2. Download the JSON file at the end, copy everything in it and paste it here." }, .Fixed(inner), .Hug, v.style(words(13.5, REGULAR, t.ink)))
+        v.row("typed", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            entry(mut v, "text", if form.typed { "Client ID" } else { "What is in the file" }, form.text, t, t.panel, 40.0, 14.0, !form.typed) { move text => Msg.Reach(.GoogleField { secret: false, text }) }
+            if form.typed { entry(mut v, "secret", "Client secret", form.secret, t, t.panel, 40.0, 14.0, true) { move text => Msg.Reach(.GoogleField { secret: true, text }) } }
+            small_button(mut v, "connect", "Connect", t, true, .Reach(.GoogleAdd), form.ready())
+        }
+        if !form.problem.is_empty() { v.text_box("problem", "${form.problem}.", .Fixed(inner), .Hug, v.style(words(13.5, MEDIUM, t.del))) }
+        v.row("foot", ui.Box { h: .Fixed(28.0), align: .Center }) { mut v =>
+            plain_word(mut v, "how", if form.typed { "Paste the file instead" } else { "Type the ID and the secret instead" }, t, .Reach(.GoogleHow))
+            v.space()
+            plain_word(mut v, "cancel", "Cancel", t, .Reach(.GoogleClose))
+        }
+    }
+}
+
 /// A service on the web that is switched off. Bloody has only asked it what it can do.
 priv fn draw_service(mut v: ui.View<Msg>, s: State, server: bloody.ServerView, t: Ink, room: f32) {
     let inner = room - 72.0
@@ -328,7 +430,7 @@ priv fn draw_service(mut v: ui.View<Msg>, s: State, server: bloody.ServerView, t
             else if !server.problem.is_empty() && values.is_empty() { ways.push(("Try again", true, true, Msg.Reach(.Look(server.id.clone())))) }
             else { ways.push(("Switch on", true, s.can_start(server), Msg.Reach(.On(server.id.clone())))) }
         }
-        let note = if waits { "Waits for you in the browser" } else if looks { "Looking at it" } else if !server.problem.is_empty() { server.problem.clone() } else { "Switched off$some" }
+        let note = if waits { "Waits for you in the browser" } else if looks { "Looking at it" } else if !server.problem.is_empty() { server.problem.clone() } else if server.login == "wanted" { "Not signed in yet" } else { "Switched off$some" }
         head(mut v, server.name, note, !server.problem.is_empty() && !waits && !looks && !asks, t, room, ways, .Globe)
         rule(mut v, "edge", t)
         v.col("runs", ui.Box { gap: 8.0, pad: around(52.0, 14.0, 18.0, if wants && !waits && s.reach.token != server.id { 8.0 } else { 18.0 }) }) { mut v =>
@@ -337,7 +439,8 @@ priv fn draw_service(mut v: ui.View<Msg>, s: State, server: bloody.ServerView, t
             if !waits { for one in values { draw_value(mut v, s, server.id, if one.name == "Authorization" { "Token" } else { one.name }, one, t, inner) } }
             v.text_box("rights", server.rights, .Fixed(inner), .Hug, v.style(words(13.5, REGULAR, t.second)))
         }
-        if wants && !waits && s.reach.token != server.id { v.row("other", ui.Box { pad: around(44.0, 0.0, 12.0, 12.0) }) { mut v => plain_word(mut v, "token", token_word(server), t, .Reach(.Token(server.id.clone()))) } }
+        if wants && !waits && s.reach.token != server.id { v.row("other", ui.Box { pad: around(44.0, 0.0, 12.0, 12.0) }) { mut v => draw_other_way(mut v, server, t) } }
+        draw_who(mut v, server, t)
         draw_signs(mut v, s, server, t, room)
     }
 }
@@ -403,8 +506,9 @@ priv fn draw_running(mut v: ui.View<Msg>, s: State, server: bloody.ServerView, t
         draw_signs(mut v, s, server, t, room)
         if bad && again && s.reach.token != server.id {
             rule(mut v, "edge-token", t)
-            v.row("other", ui.Box { h: .Fixed(44.0), align: .Center, pad: around(44.0, 0.0, 12.0, 0.0) }) { mut v => plain_word(mut v, "token", token_word(server), t, .Reach(.Token(server.id.clone()))) }
+            v.row("other", ui.Box { h: .Fixed(44.0), align: .Center, pad: around(44.0, 0.0, 12.0, 0.0) }) { mut v => draw_other_way(mut v, server, t) }
         }
+        draw_who(mut v, server, t)
         for i in 0..count { rule(mut v, "edge-$i", t); draw_tool(mut v, s, server, list[i], t, room) }
         if list.is_empty() || (open && looks.is_empty() && !mine) { return }
         rule(mut v, "edge-foot", t)
@@ -464,6 +568,7 @@ pub fn draw_servers(mut v: ui.View<Msg>, s: State, t: Ink, room: f32) {
     }
     v.col("servers", ui.Box { gap: 12.0 }) { mut v => for one in s.reach.servers { if !one.fits(s.reach.whose) { continue }; if one.on { draw_running(mut v, s, one, t, room) } else if one.host.is_empty() { draw_resting(mut v, s, one, t, room) } else { draw_service(mut v, s, one, t, room) } }; draw_farewells(mut v, s, t, room) }
     if !s.reach.servers.is_empty() || !s.reach.farewells.is_empty() { gap(mut v, "gap-add", 12.0) }
+    draw_services(mut v, s, t, room)
     v.row("add-server", ui.Box { gap: 14.0, align: .Start, style: v.style(card(t, 14.0, around(20.0, 0.0, 16.0, 0.0))) }) { mut v =>
         v.col("mark", ui.Box { w: .Fixed(18.0), pad: around(0.0, 20.0, 0.0, 0.0) }) { mut v => sign(mut v, "icon", .Plus, 18.0, t.muted) }
         v.col("typed", ui.Box { w: .Fixed(room - 38.0 - 32.0 - 28.0 - 54.0) }) { mut v => draw_area(mut v, "area", s.reach.paste, .Paste, if room < 520.0 { "Paste an address or a command" } else { "Paste an address, a command or a config" }, t, 14.5, room - 38.0 - 32.0 - 28.0 - 54.0, 1, 10, s.now_ms) }

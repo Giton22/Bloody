@@ -1,7 +1,7 @@
 // The programs and services that give the bots more tools: what a person pastes, what starts or where it goes, the sign-in,
 // and what each bot may do with it.
 import { agoWords, area, button, focused, h, icon, small } from "/kit.js";
-import { S, act, bots, call, goSettings, loadHome, mate, render, tell, thatPlace } from "/app.js";
+import { S, act, bots, call, copyText, goSettings, loadHome, mate, render, tell, thatPlace } from "/app.js";
 import { openMenu } from "/menus.js";
 
 /** Like `choice_title` and `choice_note` in the core. */
@@ -129,21 +129,65 @@ function signing(server) {
     h("div.typed", {}, h("input.field", { type: "password", value: text, placeholder: "Paste a token", "aria-label": `Token for ${server.name}`, autocomplete: "off", ref: focused, oninput: (event) => { at.values[`${server.id} token`] = event.target.value; render(); } }), h("button.connect", { type: "submit", disabled: !text.trim() }, "Connect")),
     h("div.form-foot", {}, h("span.grow", {}, S.settings?.windows_keeps ? "Windows keeps it on that computer" : `Stays on ${thatPlace()}`), button({ class: "word", onclick: close }, "Cancel")));
 }
+// ---------- Gmail and Google Calendar
+
+/** Google sends the browser back to an address with https, or to a program on this computer. */
+const onWeb = () => location.protocol === "https:";
+const backHere = () => (onWeb() ? `${location.origin}/connect/back` : "");
+/** Adds it. Without a client of Google yet, the way there opens first. */
+async function knownOn(kind, ready, text = "", secret = "") {
+  const at = page();
+  if (!ready && !text) { Object.assign(at, { google: { kind, text: "", secret: "", typed: false, problem: "" } }); render(); return; }
+  if (at.google) at.google.problem = "";
+  let id;
+  try { id = (await call("/api/do/server", { server: { what: "google", id: kind, text, secret, back: backHere() } })).added.ids[0]; } catch (problem) { if (at.google) at.google.problem = problem.message; else tell(problem.message); render(); return; }
+  at.google = undefined;
+  await loadHome();
+  render();
+  tell("Now sign in there");
+  S.sought = undefined;
+  requestAnimationFrame(() => document.getElementById(`sign-${id}`)?.focus());
+}
+/** The way to a client of one's own, because Google lets in only programs that somebody announced there. */
+function googleForm() {
+  const at = page(), now = at.google, web = onWeb(), able = now.text.trim() && (!now.typed || now.secret.trim()), close = () => { at.google = undefined; render(); };
+  const field = (name, props) => h("input.field", { type: "password", value: now[name], autocomplete: "off", autocapitalize: "off", spellcheck: "false", oninput: (event) => { now[name] = event.target.value; now.problem = ""; render(); }, ...props });
+  return h("form.key-form.service-form.google-form", { key: "google", onsubmit: (event) => { event.preventDefault(); if (able) knownOn(now.kind, false, now.text, now.secret); } },
+    h("p.rights", {}, "Google lets in only programs that somebody announced there. You do that once, for free, and nobody else can use it."),
+    h("ol", {},
+      h("li", {}, h("div", {}, "Open Google’s page and make a client of the type ", h("b", {}, web ? "Web application" : "Desktop app"), ". Leave “Use this client for an AI-powered agent” on."), h("a.small", { href: S.home.google[web ? 0 : 1], target: "_blank", rel: "noopener noreferrer" }, "Open Google’s page")),
+      web && h("li", {}, h("div", {}, "Add this under “Authorized redirect URIs” there: ", h("code", {}, backHere())), small("Copy", () => copyText(backHere()))),
+      h("li", {}, h("div", {}, now.typed ? "Paste the client ID and the client secret." : "Download the JSON file at the end, copy everything in it and paste it here."))),
+    h("div.typed", { class: now.typed ? "own" : "" }, field("text", { key: "text", type: now.typed ? "text" : "password", placeholder: now.typed ? "Client ID" : "What is in the file", "aria-label": now.typed ? "Client ID" : "What is in the file" }), now.typed && field("secret", { key: "secret", placeholder: "Client secret", "aria-label": "Client secret" }), h("button.connect", { type: "submit", disabled: !able }, "Connect")),
+    now.problem && h("p.bad", { role: "alert" }, now.problem),
+    h("div.form-foot", {}, button({ class: "word", onclick: () => { Object.assign(now, { typed: !now.typed, text: "", secret: "", problem: "" }); render(); } }, now.typed ? "Paste the file instead" : "Type the ID and the secret instead"), h("span.grow"), button({ class: "word", onclick: close }, "Cancel")));
+}
+/** The services of Google that are not there yet. */
+function knownCard() {
+  const at = page(), all = (S.home.known ?? []).filter(() => !at.whose), again = at.google && !all.some((one) => one.kind === at.google.kind);
+  if (!all.length && !again) return undefined;
+  return h("section.card.reach.known-services", { key: "known", "aria-label": "Google" }, all.map((one) => [h("div.setting.place", { key: one.kind }, icon("globe", 18), h("div.about", {}, h("b", {}, one.name), h("span", {}, one.about)), at.google?.kind !== one.kind && small("Connect", () => knownOn(one.kind, one.ready), true)), at.google?.kind === one.kind && googleForm()]), again && googleForm());
+}
+/** The one bot that has the mail, and the way to let every bot have it. */
+const whoHas = (server) => server.kind && h("div.more-tools.who-has", {}, h("span.grow", {}, server.only ? `Only ${server.only} has it` : "Every bot has it"), button({ class: "word", onclick: (event) => openMenu(event, { kind: "only", server }) }, "Change"));
+export const onlyItems = ({ server }) => { const pick = (bot) => () => { S.menu = undefined; tend({ what: "only", id: server.id, bot }); }; return [...bots().map(({ bot }) => ({ title: bot.name, shape: bot.shape, on: server.owner === bot.id, act: pick(bot.id) })), { title: "All bots", on: !server.only, act: pick("") }]; };
+
 const wantsSign = (server) => ["wanted", "again", "more"].includes(server.login);
-const tokenWord = (server) => page().token !== server.id && button({ class: "word", onclick: () => { Object.assign(page(), { token: server.id }); render(); } }, server.env.some((one) => one.name === "Authorization") ? "Use another token" : "Use a token instead");
+const tokenWord = (server) => (server.kind ? button({ class: "word", onclick: () => { page().google = { kind: server.kind, text: "", secret: "", typed: false, problem: "" }; render(); } }, "Use another client") : page().token !== server.id && button({ class: "word", onclick: () => { Object.assign(page(), { token: server.id }); render(); } }, server.env.some((one) => one.name === "Authorization") ? "Use another token" : "Use a token instead"));
 
 /** A service on the web that is switched off. Bloody has only asked it what it can do. */
 function service(server) {
   const at = page(), looks = server.state === "starting", wants = wantsSign(server), waits = server.login === "waits", empty = server.env.some((one) => !one.ready && !(at.values[`${server.id} ${one.name}`] ?? "").trim());
   // A sign-in takes the place of a token that does not count.
   const values = server.env.filter((one) => !(wants && one.name === "Authorization")), asks = wants && server.problem === "It asks you to sign in";
-  const note = waits ? "Waits for you in the browser" : looks ? "Looking at it" : server.problem || `Switched off${server.tools.length ? ` · ${server.tools.length === 1 ? "1 tool" : `${server.tools.length} tools`}` : ""}`;
+  const note = waits ? "Waits for you in the browser" : looks ? "Looking at it" : server.problem || (server.login === "wanted" ? "Not signed in yet" : `Switched off${server.tools.length ? ` · ${server.tools.length === 1 ? "1 tool" : `${server.tools.length} tools`}` : ""}`);
   return h("section.card.reach.server", { key: server.id, "aria-label": server.name, ref: found(server) },
     h("div.setting.place", {}, icon("globe", 18), h("div.about", {}, h("b", {}, server.name), h("span", { class: server.problem && !waits && !looks && !asks ? "plain" : "" }, note)), !waits && button({ class: "small", onclick: () => remove(server) }, S.sure === `server-${server.id}` ? "Really?" : "Remove"),
-      !waits && !looks && (wants ? small("Sign in", () => signIn(server), true) : server.problem && !empty && !values.length ? small("Try again", () => tend({ what: "look", id: server.id }), true) : button({ class: "small main", disabled: empty, onclick: () => switchOn(server) }, "Switch on"))),
+      !waits && !looks && (wants ? button({ class: "small main", id: `sign-${server.id}`, onclick: () => signIn(server) }, "Sign in") : server.problem && !empty && !values.length ? small("Try again", () => tend({ what: "look", id: server.id }), true) : button({ class: "small main", disabled: empty, onclick: () => switchOn(server) }, "Switch on"))),
     h("div.runs", {}, h("p", {}, "This is a service on the web"), h("pre", {}, server.line), !waits && values.length > 0 && h("div.values", {}, values.map((one) => value(server, one))),
       h("p.rights", {}, server.rights),
       wants && !waits && tokenWord(server)),
+    whoHas(server),
     signing(server));
 }
 
@@ -179,6 +223,7 @@ function running(server) {
   return h("section.card.reach.server", { key: server.id, "aria-label": server.name, ref: found(server) },
     h("div.setting.place", {}, icon(server.host ? "globe" : "link", 18), h("div.about", {}, h("b", {}, server.name), h("span", { class: bad ? "plain" : "", role: bad ? "alert" : undefined }, note)), button({ class: "small", onclick: () => tend({ what: "off", id: server.id }).then((done) => done && tell(`${server.name} is off`, () => tend({ what: "on", id: server.id }))) }, "Switch off"), bad && (again ? small(server.login === "wanted" ? "Sign in" : "Sign in again", () => signIn(server), true) : small("Try again", () => tend({ what: "on", id: server.id }), true))),
     signing(server), bad && again && at.token !== server.id && h("div.more-tools", {}, tokenWord(server)),
+    server.kind && h("div.runs", {}, h("p.rights", {}, server.rights)), whoHas(server),
     shown.length > 0 && h("div.tool-list", {}, shown.map((tool) => toolRow(server, tool))),
     (!open || looks.length > 0 || bot) && list.length > 0 && h("div.more-tools", {}, !open && button({ class: "word", onclick: () => { whole.add(server.id); render(); } }, `Show all ${list.length}`), h("span.grow"),
       looks.length > 0 && button({ class: "word", title: `${server.name} says that these change nothing`, onclick: () => choose(server, looks, "allow", looks.length === 1 ? "1 tool goes ahead by itself now" : `${looks.length} tools go ahead by themselves now`) }, looks.length === 1 ? "Allow the one that only looks" : `Allow the ${looks.length} that only look`),
@@ -212,6 +257,7 @@ export function serverCards() {
   const at = page(), all = servers(), on = all.some((one) => one.on), bot = at.whose && mate(at.whose).bot, away = S.home.server;
   return [h("div.group-label.whose", {}, h("h2", {}, "Other connections"), on && button({ class: "picker", "aria-label": "Whose choices", onclick: (event) => openMenu(event, { kind: "whose" }) }, h("span.cut", {}, bot ? `For ${bot.name}` : "For every bot"), icon("down", 13))),
     all.filter((one) => fits(one, at.whose)).map((one) => (one.on ? running(one) : one.host ? service(one) : resting(one))),
+    knownCard(),
     S.home.farewells.map((one) => h("section.card.reach.server", { key: `gone-${one.id}` }, h("div.setting.place.hub-left", {}, icon("globe", 18), h("div.about", {}, h("p", {}, h("b", {}, one.name), " may still let Bloody in. Take that back in your account there")), small("Done", () => tend({ what: "seen", id: one.id })), h("a.small", { href: one.page, target: "_blank", rel: "noopener noreferrer" }, "Go to its page")))),
     h("form.card.add-server", { key: "add-server", onsubmit: add }, icon("plus", 18), area({ value: at.paste, placeholder: away ? "Paste the address of a service, such as https://example.com/mcp" : "Paste an address, a command or a config", "aria-label": "Address, command or config of an MCP server", autocapitalize: "off", autocomplete: "off", spellcheck: "false", oninput: (event) => { at.paste = event.target.value; at.problem = ""; render(); }, onkeydown: (event) => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) add(event); } }), button({ class: "small main", type: "submit", disabled: !at.paste.trim() || Boolean(at.busy) }, "Add")),
     at.problem ? h("p.hint.bad", { role: "alert" }, at.problem) : h("p.hint", {}, away ? "Any MCP server on the web. Programs do not run on a server yet" : `Any MCP server on the web or on ${thatPlace()}. It stays off until you have seen what it is`)];

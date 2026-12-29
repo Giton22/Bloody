@@ -1,0 +1,163 @@
+/// Gmail and Google Calendar, over the servers that Google itself runs for programs like this one (MCP). Google lets in
+/// only programs that somebody announced there, so the person makes a client of their own and gives its name to Bloody.
+/// What Bloody asks for is written down here and nowhere else: it reads, and it writes drafts. A tool that is not on
+/// these lists is not even kept, and the pass has no right to send.
+namespace bloody
+
+/// A service that Bloody knows by itself.
+priv struct KnownService {
+    kind: str,
+    name: str,
+    about: str,
+    /// What a person reads before and after the sign-in.
+    rights: str,
+    address: str,
+    scopes: str,
+    /// The tools that only look, and those that write something which stays with the person.
+    reads: Vec<str>,
+    writes: Vec<str>,
+}
+
+priv const GOOGLE_RIGHT: str = "https://www.googleapis.com/auth/"
+
+priv fn known_services() -> Vec<KnownService> {
+    [
+        KnownService {
+            kind: "gmail", name: "Gmail", about: "Reads your mail and writes drafts, which you send yourself", address: "https://gmailmcp.googleapis.com/mcp/v1"
+            rights: "It reads your mail and writes drafts. Google gives it no right to send. Whoever writes to you can try to talk your bot into something, so read a draft before you send it"
+            scopes: "${GOOGLE_RIGHT}gmail.readonly ${GOOGLE_RIGHT}gmail.drafts"
+            reads: ["search_threads", "get_thread", "get_message", "list_labels", "list_drafts", "get_draft"], writes: ["create_draft", "update_draft"]
+        },
+        KnownService {
+            kind: "google-calendar", name: "Google Calendar", about: "Reads your calendars and changes nothing", address: "https://calendarmcp.googleapis.com/mcp/v1"
+            rights: "It reads your calendars. Google gives it no right to change anything there"
+            scopes: "${GOOGLE_RIGHT}calendar.readonly"
+            reads: ["list_events", "search_events", "get_event", "list_calendars", "suggest_time"], writes: []
+        },
+    ]
+}
+
+priv fn known_of(kind: str) -> Option<KnownService> {
+    for one in known_services() { if one.kind == kind { return .Some(one.clone()) } }
+    .None
+}
+
+/// The kind of a service by its address, or "". Whoever pastes the address gets the same as with the button.
+priv fn kind_at(address: str) -> str {
+    for one in known_services() { if one.address == trim_slash(address) { return one.kind.clone() } }
+    ""
+}
+
+/// The tools of a known service that Bloody keeps, with its own word about what only looks. A draft goes nowhere, but
+/// changing one could spoil what the person wrote themselves.
+priv fn known_tools(kind: str, now: Vec<ServerTool>) -> Vec<ServerTool> {
+    let .Some(known) = known_of(kind) else { return now.clone() }
+    [ServerTool { reads: known.reads.contains(tool.name), choice: if tool.name == "update_draft" { "ask" } else { "allow" }, ..tool.clone() } for tool in now if known.reads.contains(tool.name) || known.writes.contains(tool.name)]
+}
+
+/// Whether a pass can do more than Bloody ever asks for, or less than it needs: the rights that are too many, and those
+/// that are missing.
+priv fn odd_rights(kind: str, granted: str) -> (Vec<str>, Vec<str>) {
+    let .Some(known) = known_of(kind) else { return ([], []) }
+    let (asked, given) = (known.scopes.split(" "), granted.split(" "))
+    ([one.clone() for one in given if !one.is_empty() && !asked.contains(one)], [one.clone() for one in asked if !granted.is_empty() && !given.contains(one)])
+}
+
+/// Everything from connected programs that a bot may use in this session. A coding job runs commands without a question,
+/// so nobody's mail comes along there.
+fn linked_in(home: Home, bot: Bot, session: str) -> Vec<Linked> needs { std.sys.Fs } {
+    let all = linked_for(home, bot)
+    if session.is_empty() || code_of(home.of(""), session) is .None { return all }
+    let servers = load_connections(home).servers
+    [one.clone() for one in all if !servers.any({ server => server.id == one.server && !server.kind.is_empty() })]
+}
+
+// ---------- The client of the person
+
+/// What Google calls Bloody, and the secret that belongs to it.
+@derive(Eq)
+priv struct GoogleClient { id: str, secret: str, backs: Vec<str> = [], web: bool = false, file: bool = false }
+
+/// Reads the file that Google offers to download, or a client ID with its secret.
+priv fn read_client(text: str, secret: str) -> GoogleClient fails { Refused } {
+    let clean = text.trim().clone()
+    let one = GoogleClient { id: clean.clone(), secret: secret.trim().clone() }
+    if clean.starts_with("{") {
+        let root = std.json.Value.parse(clean) catch { std.json.Bad { .. } => fail Refused { why: "This is not the whole file. Copy everything in it" } }
+        let web = root.get_view("web") is .Some(_)
+        let inside = root.get(if web { "web" } else { "installed" }) ?? .Null
+        one = GoogleClient { id: word_at(inside, "client_id"), secret: word_at(inside, "client_secret"), backs: texts_in(inside, "redirect_uris"), web, file: true }
+    }
+    if !one.id.ends_with(".apps.googleusercontent.com") || !is_pass(one.id) { fail Refused { why: "This is no client ID of Google. It ends in .apps.googleusercontent.com" } }
+    if !is_pass(one.secret) { fail Refused { why: "The client secret is missing" } }
+    one
+}
+
+/// The address to which Google sends the browser back, as the person has to write it down there. On this computer a client
+/// for programs needs none.
+priv fn check_back(client: GoogleClient, back: str) -> str {
+    if !client.file { return "" }
+    let here = back.is_empty() || back.starts_with("http://")
+    if here && client.web && !client.backs.any({ one => one.starts_with("http://127.0.0.1:") }) { return "This client is for a page on the web. Make one of the type Desktop app" }
+    if !here && !client.web { return "This client is for a program on a computer. Make one of the type Web application" }
+    if !here && !client.backs.contains(back) { return "Google does not know the address $back for this client yet. Add it there, then copy the file again" }
+    ""
+}
+
+/// Adds Gmail or the calendar, or gives the one that is there another client. With no `text` it takes the client that the
+/// other one has already. Nothing is asked before the person signs in.
+priv fn add_google(home: Home, kind: str, text: str, secret: str, back: str) -> Added needs { std.sys.Fs, Vault } fails { std.sys.IoError } {
+    let .Some(known) = known_of(kind) else { return Added { problem: "Bloody does not know this service" } }
+    let all = load_connections(home)
+    let there = [one.clone() for one in all.servers if one.kind == kind]
+    let client = GoogleClient { id: "", secret: "" }
+    if text.trim().is_empty() {
+        for one in all.servers { if one.kind != kind && known_of(one.kind) is .Some(_) && one.login.own { client = GoogleClient { id: one.login.client.clone(), secret: get_key(home, server_key(one.id, SECRET))? } } }
+        if client.id.is_empty() { return Added { problem: "Google has to know Bloody first" } }
+    } else {
+        client = read_client(text, secret) catch { Refused { why } => return Added { problem: why } }
+        let why = check_back(client, back)
+        if !why.is_empty() { return Added { problem: why } }
+    }
+    let id = kind.clone()
+    if !there.is_empty() { id = there[0].id.clone() } else { for n in 2..100u64 { if find_server(all, id) is .None && !all.farewells.any({ gone => gone.id == id }) { break }; id = "$kind-$n" } }
+    let login = Login { state: "wanted", client: client.id.clone(), how: "post", own: true }
+    // A client for the web counts only for the port that stands there.
+    for one in client.backs { if one.starts_with("http://127.0.0.1:") { login.back = one.clone() } }
+    put_key(home, server_key(id, SECRET), client.secret)?
+    if there.is_empty() {
+        // Mail is for the one bot that the person talks with, unless they say otherwise.
+        all.servers.push(Server { id: id.clone(), name: known.name.clone(), address: known.address.clone(), kind: kind.clone(), only: load_chat(home).bot, login })
+        save_json(home.connections_path(), all)?
+    } else {
+        for name in [ACCESS, REFRESH] { let _ = drop_key(home, server_key(id, name))? }
+        let _ = change_server(home, id) { mut one => { one.login = login.clone(); one.start = LoginStart {}; one.problem = "" } }?
+    }
+    Added { ids: [id] }
+}
+
+/// Whether another connection lives from the same client. Google takes a client back as a whole, so whoever gives one pass
+/// back ends the other one too.
+priv fn shares_client(home: Home, login: Login) -> bool needs { std.sys.Fs } {
+    login.own && load_connections(home).servers.any({ one => one.login.own && one.login.client == login.client && (one.login.state == "in" || one.login.state == "more") })
+}
+
+// ---------- For the front ends
+
+/// A service that a person can add with one press.
+@derive(std.Json, Eq)
+pub struct KnownView {
+    pub kind: str, pub name: str, pub about: str
+    /// Bloody has a client there already, so that only the sign-in is left.
+    pub ready: bool = false
+}
+
+/// The ones that are not there yet.
+pub fn known_views(home: Home) -> Vec<KnownView> needs { std.sys.Fs } {
+    let all = load_connections(home).servers
+    let ready = all.any({ one => one.login.own && !one.kind.is_empty() })
+    [KnownView { kind: one.kind.clone(), name: one.name.clone(), about: one.about.clone(), ready } for one in known_services() if !all.any({ server => server.kind == one.kind })]
+}
+
+/// Where Google makes such a client in a few clicks, for a page on the web or for a program on a computer.
+pub fn google_page(web: bool) -> str { "https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp&clientType=${if web { "web" } else { "desktop" }}&isAgent=true" }

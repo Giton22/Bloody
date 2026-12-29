@@ -108,6 +108,20 @@ Then write "In pump, make the tests faster". The PC makes a worktree and does th
 
 If the chat uses your plan at Claude, it draws on the same limits as your PC.
 
+### Morning brief
+
+Open the page of the assistant and switch on "Morning brief". It comes into the chat at the time that you choose, once nobody is talking there. It says what needs you, what happened while you were away, and, if you leave the two switches on, your dates and the mail that counts. While it writes, the bot has no tool but the ones that read there. "Send one now" shows you what it looks like.
+
+### Mail and calendar
+
+Under Settings, Connections, press Connect next to Gmail or Google Calendar, from a browser that is at `https://YOUR-SERVER.YOUR-TAILNET.ts.net`. Google lets in only programs that somebody announced there, so you do this once:
+
+1. Open Google's page with the button. It asks for a project and switches on what is needed. Take the type “Web application”, and leave “Use this client for an AI-powered agent” on.
+2. Under “Authorized redirect URIs” add the address that Bloody shows. It is the one of your server with `/connect/back` behind it.
+3. Download the JSON file, copy everything in it, paste it into Bloody and sign in.
+
+Bloody asks for reading and for drafts, and it throws a sign-in away that could do more. The calendar takes the same client. Only the bot of the chat gets them until you say otherwise, and a coding job never does. In the window on your PC take the type “Desktop app” instead, which needs no address.
+
 ## A bot asks one on your other machine
 
 The papers are on your PC, and you talk with a bot on the server. It can ask a bot on the PC for you, and the answer comes back into the same session. The same works from the PC to the server.

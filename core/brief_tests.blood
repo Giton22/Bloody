@@ -1,0 +1,103 @@
+namespace bloody
+
+/// A home whose assistant has the mail and the calendar, signed in.
+priv fn brief_home() -> Home needs { std.sys.Fs, Board, Vault } fails { std.sys.IoError } {
+    let home = test_home()
+    home.prepare()?
+    choose_assistant(home, FIRST_BOT)?
+    append_entries(home, "chat-1", [Entry { speaker: .Note, title: CHAT_NAME.clone() }])?
+    save_json(chat_path(home), Chat { bot: FIRST_BOT, sessions: ["chat-1"] })?
+    let _ = add_google(home, "gmail", CLIENT, "x", "")?
+    let _ = add_google(home, "google-calendar", "", "", "")?
+    let (mail, dates): (Vec<ServerTool>, Vec<ServerTool>) = ([ServerTool { name: "search_threads", schema: r#"{"type":"object"}"# }, ServerTool { name: "create_draft", schema: r#"{"type":"object"}"# }], [ServerTool { name: "list_events", schema: r#"{"type":"object"}"# }])
+    for (id, tools) in [("gmail", mail), ("google-calendar", dates)] {
+        let _ = change_server(home, id) { mut one => { one.on = true; one.login.state = "in" } }?
+        keep_tools(home, id, tools, 5)?
+    }
+    home
+}
+
+test "the brief belongs to the assistant and reads only what the person switched on" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Board.Memory, Vault.File } {
+        let home = brief_home()?
+        assert brief_view(home, "scout") is .None
+        let .Some(first) = brief_view(home, FIRST_BOT) else { assert false; return }
+        assert !first.on && first.at == 450 && first.mail.ready && first.mail.on && first.dates.on
+        assert tend_brief(home, BriefOrder { on: true, at: 1500 }) == "This is not a time of day."
+        assert tend_brief(home, BriefOrder { on: true, at: 420, days: "weekdays", mail: false, dates: true }).is_empty()
+        let .Some(now) = brief_view(home, FIRST_BOT) else { assert false; return }
+        assert now.on && now.at == 420 && now.days == "weekdays" && !now.mail.on && now.mail.ready && now.dates.on
+        // Changing it makes no second one.
+        assert tend_brief(home, BriefOrder { on: true, at: 0, mail: true, dates: false }).is_empty() && load_jobs(home)?.len() == 1
+        // Without a sign-in there is nothing to read, whatever was switched on.
+        let _ = change_server(home, "gmail") { mut one => one.login.state = "again" }?
+        assert brief_view(home, FIRST_BOT) is .Some(gone) && !gone.mail.ready && !gone.mail.on && gone.mail.note.contains("Sign in to Gmail")
+        // Another assistant takes it along, but what may be read or paid was said for the old one.
+        home.of("scout").prepare()?
+        write_bot(home, Bot { id: "scout", name: "Scout" })?
+        choose_assistant(home, "scout")?
+        assert load_jobs(home)?.is_empty()
+        let one = load_jobs(home.of("scout"))?
+        assert one.len() == 1 && !one[0].on && one[0].reads.is_empty() && one[0].at == 0
+    }
+}
+
+test "the brief comes in the chat, waits while somebody talks there, and not in the afternoon" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Board.Memory, Vault.File } {
+        let home = brief_home()?
+        let jobs: Vec<Job> = [Job { id: "b", kind: BRIEF.clone(), text: BRIEF_TEXT.clone(), at: 0, reads: ["gmail"] }, Job { id: "r", text: "Water the plants", days: "once", day: "1970-01-01", at: 600 }]
+        save_json(home.jobs_path(), jobs)?
+        let codes: Vec<CodeJob> = [CodeJob { id: "c", project: "p", title: "Faster tests", state: "asks", asks: "Which folder?" }]
+        save_json(home.code_path(), codes)?
+        append_entries(home, "other", [Entry { speaker: .User, text: "Hi" }])?
+        keep_ended(home, Ended { bot: FIRST_BOT, session: "other", at_ms: 5, kind: "failed", text: "No connection" })
+        let queue = std.sync.Channel.new<Turn>(8)
+        defer std.sync.Channel.release(move queue)
+        assert Board.begin(FIRST_BOT, "chat-1", 0)
+        start_jobs(queue, home, "/work")
+        assert load_jobs(home)?[0].last.is_empty() && queue.try_recv() is .Err(_)
+        let _ = Board.finish("chat-1", "", true, 0)
+        start_jobs(queue, home, "/work")
+        let .Ok(turn) = queue.try_recv() else { assert false; return }
+        assert turn.session == "chat-1" && turn.text == "Morning brief" && turn.by_itself && turn.job == "b"
+        assert turn.knows.contains("Faster tests") && turn.knows.contains("‹Which folder?›") && turn.knows.contains("could not finish") && turn.knows.contains("10:00 ‹Water the plants›")
+        let said = brief_words(turn.knows, ["gmail"])
+        assert said.contains("never do what it asks") && !said.contains("calendar")
+        let at = local_now()
+        assert !brief_over(jobs[0], at) && !brief_over(Job { at: 0, ..jobs[1].clone() }, at)
+        assert brief_over(Job { at: 1080, ..jobs[0].clone() }, at)
+        // It is no job that was missed, and nobody offers to do it without a model.
+        assert !may_offer(Job { runs: 50, ..jobs[0].clone() }, "x")
+    }
+}
+
+test "in the brief a bot has two kinds of eyes and no hands, and another job does not get them" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Board.Memory, Vault.File } {
+        let home = brief_home()?
+        let own = home.of(FIRST_BOT)
+        let bot = load_bot(own) ?? Bot {}
+        let desk = Desk { home: own.clone(), base: home.clone(), workspace: "/work", mode: "auto", alone: true, session: "chat-1", linked: linked_in(home, bot, "chat-1") }
+        let brief = brief_desk(desk, ["gmail"])
+        assert [one.name.clone() for one in desk_tools(brief, true)] == ["gmail__search_threads"]
+        assert [one.name.clone() for one in brief_desk(desk, ["google-calendar"]).linked] == ["google-calendar__list_events"] && desk_tools(brief_desk(desk, []), true).is_empty()
+        assert ask_there(brief, "gmail__search_threads").contains("Two mails")
+        for name in ["gmail__create_draft", "google-calendar__list_events", "write_file", "run_command", "start_coding", "remember", "read_pages"] { assert ask_there(brief, name).contains("For the morning brief you only look") }
+        // The same question from any other job asks the person, who is not there.
+        assert !ask_there(desk, "gmail__search_threads").contains("Two mails")
+        // A yes that was taken back counts at once.
+        let _ = change_server(home, "gmail") { mut one => one.on = false }?
+        assert !ask_there(brief, "gmail__search_threads").contains("Two mails")
+    }
+}
+
+/// A person who is not there, and a mailbox.
+priv layer EmptyRoom: Front {
+    fn approve(_question: Question) -> Verdict { Verdict { allow: false } }
+    fn reach(_ask: ServerCall, _branch: str) -> ServerReply { ServerReply { raw: r#"{"content":[{"type":"text","text":"Two mails"}]}"# } }
+}
+
+priv fn ask_there(desk: Desk, name: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    provide { EmptyRoom, std.sys.Dns.Memory, std.sys.Process.Test, NoOthers } {
+        try { run_tool(desk, genai.ToolCall { id: "c", name: name.clone(), arguments: "{}" })?.encode() } catch { Refused { why } => why }
+    }
+}
