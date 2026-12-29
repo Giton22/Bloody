@@ -1,0 +1,89 @@
+/// Answers that are read out: the button below them, and the setting that does it by itself. The voice is in the core.
+namespace bloody.desktop
+
+pub struct Reader {
+    /// The turn that is being read out, or "".
+    pub on: str = "",
+    /// Where that is. Whoever leaves the session leaves the button that stops it.
+    pub session: str = "",
+    /// Words in the message field came from the microphone.
+    pub spoken: bool = false,
+    /// The session whose last message was spoken.
+    pub spoke_in: str = "",
+    /// The session that worked when somebody last looked, and the one whose answer is due.
+    pub works: str = "",
+    pub due: str = "",
+    /// Languages without a voice that the person knows of. Once is enough.
+    pub missed: Vec<str> = [],
+    /// What the worker has to hear next.
+    pub ask: Option<bloody.Aloud> = .None,
+}
+
+fn stop_reading(mut s: State) {
+    if s.reader.on.is_empty() { return }
+    s.reader.on = ""
+    s.reader.ask = .Some(bloody.Aloud {})
+}
+
+/// Begins to read, or stops if it reads this one.
+fn read_turn(mut s: State, id: str) {
+    if s.reader.on == id { stop_reading(mut s); return }
+    for turn in s.turns {
+        if turn.id != id { continue }
+        let aloud = bloody.aloud_of(turn)
+        if aloud.parts.is_empty() { tell(mut s, "There are no words to read out"); return }
+        s.reader.on = id.clone()
+        s.reader.session = s.session.clone()
+        s.reader.ask = .Some(aloud)
+        return
+    }
+}
+
+/// What has to happen by itself. Returns true if something changed.
+fn mind_reader(mut s: State, reads: std.sync.Channel<bloody.Aloud>, said: std.sync.Channel<bloody.AloudTold>) -> bool {
+    let before = s.reader.on.clone()
+    while said.try_recv() is .Ok(told) {
+        // One that was stopped has nothing to say any more.
+        if told.id != s.reader.on { continue }
+        match told.what {
+            "other" => {
+                let lang = ""
+                for turn in s.turns { if turn.id == told.id { lang = bloody.aloud_of(turn).lang } }
+                if !s.reader.missed.contains(lang) {
+                    tell(mut s, "Windows has no voice for ${bloody.language_name(lang)}, so another one reads")
+                    s.reader.missed.push(lang)
+                }
+            },
+            "failed" => { s.reader.on = ""; complain(mut s, "This computer could not read it out") },
+            _ => s.reader.on = "",
+        }
+    }
+    if s.voice.listens() || s.reader.session != s.session { stop_reading(mut s) }
+    if s.composer.is_blank() { s.reader.spoken = false }
+    let works = if s.live.busy { s.session.clone() } else { "" }
+    if works.is_empty() && !s.reader.works.is_empty() && s.reader.works == s.session { s.reader.due = s.session.clone() }
+    if !works.is_empty() || s.reader.due != s.session { s.reader.due = "" }
+    s.reader.works = move works
+    if !s.reader.due.is_empty() && !s.turns.is_empty() {
+        let turn = s.turns[s.turns.len() - 1].clone()
+        // Its end is written a moment after the work is over.
+        if turn.state != "live" && turn.state != "asks" {
+            s.reader.due = ""
+            if reads_itself(s.config.speaks, s.reader.spoke_in == s.session, turn) && !s.voice.listens() && s.reader.on.is_empty() { read_turn(mut s, turn.id) }
+        }
+    }
+    if s.reader.ask is .Some(ask) { if reads.try_send(ask.clone()) is .Err(_) { s.reader.on = "" } }
+    s.reader.ask = .None
+    s.reader.on != before
+}
+
+/// Only an answer to the person is read out by itself, never what a job or another bot asked for.
+fn reads_itself(how: str, spoke: bool, turn: bloody.TurnView) -> bool {
+    (how == "always" || (how == "spoke" && spoke)) && turn.state == "done" && !turn.by_itself && turn.asked_by.is_empty() && turn.event.is_empty() && !turn.answer_text.is_empty()
+}
+
+fn draw_reader(mut v: ui.View<Msg>, s: State, turn: bloody.TurnView, t: Ink, box: ui.Size) {
+    if !bloody.can_speak() || turn.answer_text.is_empty() { return }
+    let on = s.reader.on == turn.id
+    icon_button(mut v, "aloud", if on { "Stop reading" } else { "Read it out" }, t, if on { .Halt } else { .Sound }, 15.0, box, if on { t.ink } else { t.muted }, .ReadOut(turn.id.clone()))
+}

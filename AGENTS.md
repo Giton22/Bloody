@@ -31,6 +31,7 @@
 9. `core/papers.blood` turns documents into pages of Markdown, once per file and change, and keeps them in `papers/`. `check_file` says what will happen to a file before it is sent. An answer names its place with a link such as `[Lease · p. 4](source:ID#4 "words")`, which `open_source` finds again. Text that leaves Bloody goes through `without_sources`.
    `core/scans.blood` is for pages that are only pictures. A helper process, Windows PowerShell with nothing but what Windows brings, draws the pages of a PDF and reads the words in them, ten pages at a time, with a limit for time and memory. `Paper.seen` says which pages came from a picture, and everything that shows such words says it, too. Pages go as pictures only to a model that is known to see them or that asks with `look`, and the drawings go away as soon as they were sent. Elsewhere than on Windows `can_scan` is false and such pages stay unread.
    `core/voice.blood` asks Hex, a program of its own, to listen and to write. Bloody never fetches it, and only names its page. Hex has to outlive the order that starts it, so it runs with `stays`: whatever `run_watched` starts otherwise ends with it. `desktop/voice.blood` has the microphone and one worker, which ends what it began, also when the window closes. In a trial, `tools/window.ps1` hides an installed Hex; put a stand-in into `TRIAL/AppData/Roaming/hex/bin/hex.com`.
+   `core/aloud.blood` reads an answer out. `aloud_of` makes the words, without what is only for the eyes, and guesses the language. The voice is one that Windows or the Mac brings, in a helper process: whoever ends the process ends the voice. A browser takes the words with the order "aloud" and uses only voices with `localService`, so no word goes to whoever made the others. By itself only the window reads, and only an answer to the person (`reads_itself` in `desktop/aloud.blood`), so that a window and a browser never speak at once. `BLOODY_ALOUD=hush` goes the whole way without a sound, and `window.ps1` sets it.
    `core/sheets.blood` writes new Excel files, for a table in an answer and for `write_spreadsheet`. It never writes one that exists, except what the same session wrote and nobody touched since. `as_number` makes a number only of what plainly is one, and a text that begins like a formula never runs, also not in CSV or from the clipboard (`unready`, and its copy in `web/talk.js`). A file that is no text is a `Change` that moved, with its hash in `after`.
    `core/words.blood` opens text files, also old ones that are not in UTF-8, and says in `charset` which letters it took. `edit_file` changes such a file only with the `charset` named, and only if every byte comes back the same. `Change.charset` lets Undo write it the same way.
    `core/photos.blood` sends pictures without place and camera: only the parts of the file that draw it go out, and what it does not know makes it draw the picture again. If that fails, the picture stays here. `photo_details` tells a bot the day of a photo, and the place after a yes.
@@ -147,9 +148,9 @@
 
 ```sh
 blood test core/turn_tests.blood     # while you work
-blood check core cli gateway desktop
+blood check core cli gateway desktop phone
 blood lint
-blood test core/*_tests.blood cli/*_tests.blood gateway/*_tests.blood
+blood test core/*_tests.blood cli/*_tests.blood gateway/*_tests.blood desktop/*_tests.blood phone/*_tests.blood
 node tools/smoke.mjs dist/bloody-gateway.exe
 ```
 

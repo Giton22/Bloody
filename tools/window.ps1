@@ -84,6 +84,8 @@ if ($Verb -in 'start', 'empty', 'again') {
   $env:BLOODY_HOME = $bhome
   # A trial leaves nothing in the Credential Manager.
   $env:BLOODY_KEYS = 'file'
+  # What is read out goes its whole way, only without a sound.
+  $env:BLOODY_ALOUD = 'hush'
   $env:BLOODY_BROWSER_WINDOW = 'none'
   # What the window saves must not end up among the files of a person.
   $env:USERPROFILE = $Trial

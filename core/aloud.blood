@@ -1,0 +1,239 @@
+/// An answer in the words that a voice can say, and the voice of this computer that says them. No word leaves the computer
+/// for it: on Windows a helper process asks what Windows brings, on a Mac it is `say`. A browser has voices of its own.
+namespace bloody
+
+/// What a voice says, one part after the other. Without parts, it means silence.
+@derive(std.Json, Eq)
+pub struct Aloud {
+    /// Which answer it is, so that its button can stop it.
+    pub id: str = "",
+    pub parts: Vec<str> = [],
+    /// Such as "de", or "" if nothing says which language it is.
+    pub lang: str = "",
+}
+
+/// `what` is "over", "other" if there is no voice for the language and another one reads, or "failed".
+pub struct AloudTold { pub id: str, pub what: str }
+
+/// A longer part takes too long before the first word of it.
+priv const BREATH: u64 = 400
+/// Rows and columns that somebody can still follow by ear.
+priv const ROWS_ALOUD: u64 = 9
+priv const COLUMNS_ALOUD: u64 = 3
+
+/// Whether this computer can read something out.
+pub fn can_speak() -> bool { std.os.target() is .Windows || std.os.target() is .MacOs }
+
+/// The words of a finished answer, without what is only for the eyes.
+pub fn aloud_of(turn: TurnView) -> Aloud {
+    let lines: Vec<str> = []
+    for passage in turn.answer { say_passage(passage, mut lines) }
+    let lang = tongue_of(std.text.join([line.clone() for line in lines if line != TO_SEE], " "))
+    let parts: Vec<str> = []
+    let shown = false
+    for line in lines {
+        // Several of them in a row are one thing to look at.
+        if line == TO_SEE { if !shown { let words = shown_words(lang); if !words.is_empty() { parts.push(words) } }; shown = true; continue }
+        shown = false
+        cut_part(line, mut parts)
+    }
+    Aloud { id: turn.id.clone(), parts, lang }
+}
+
+/// Stands for code, a drawing or a large table until the language is known.
+priv const TO_SEE: str = "\u{1}"
+
+priv fn say_passage(passage: Passage, mut lines: Vec<str>) {
+    match passage.shape {
+        .Rule => {},
+        .Code => lines.push(TO_SEE.clone()),
+        .Letter => for line in "${passage.mark}\n${passage.text}".split("\n") { push_line(line, mut lines) },
+        .Table => {
+            if passage.lines.len() > ROWS_ALOUD || passage.lines.is_empty() || passage.lines[0].len() > COLUMNS_ALOUD { lines.push(TO_SEE.clone()); return }
+            // The first row names the columns.
+            for i in 1..passage.lines.len() { push_line(std.text.join([said_spans([cell.clone()]) for cell in passage.lines[i] if !cell.text.trim().is_empty()], ", "), mut lines) }
+        },
+        .Item => {
+            let number = if passage.mark.is_empty() { 0u8 } else { passage.mark.byte(0) }
+            push_line("${if number >= '0' && number <= '9' { "${passage.mark} " } else { "" }}${said_spans(passage.spans)}", mut lines)
+        },
+        _ => for line in said_spans(passage.spans).split("\n") { push_line(line, mut lines) },
+    }
+}
+
+priv fn push_line(line: str, mut lines: Vec<str>) {
+    let clean = speakable(line)
+    if clean.is_empty() { return }
+    // Without an end, a voice runs from one line into the next.
+    let ends = [".", "!", "?", ":", ";", ",", "…", "。", "！", "？"].any({ end => clean.ends_with(end) })
+    lines.push(if ends { clean } else { "$clean." })
+}
+
+/// A source is for the eyes: it opens a page.
+priv fn said_spans(spans: Vec<Span>) -> str { std.text.join([span.text.clone() for span in spans if span.kind != "source"], "") }
+
+/// Leaves out pictures between the words, and says only the site of an address.
+priv fn speakable(text: str) -> str {
+    let words: Vec<str> = []
+    for word in plain(text).replace("\t", " ").split(" ") {
+        let kept = ""
+        for letter in word.chars() { if !is_picture(letter) { std.text.push_char(mut kept, letter) } }
+        let at = kept.find("https://") ?? kept.find("http://") ?? kept.len()
+        if at < kept.len() {
+            let rest = kept[at..kept.len()].clone().replace("https://", "").replace("http://", "").replace("www.", "")
+            kept = "${kept[0..at]}${rest.split("/")[0]}"
+        }
+        if !kept.is_empty() { words.push(kept) }
+    }
+    std.text.join(words, " ").replace(" .", ".").replace(" ,", ",").replace("()", "").trim().clone()
+}
+
+priv fn is_picture(letter: u32) -> bool { letter >= 0x1F000 || (letter >= 0x2190 && letter <= 0x21FF) || (letter >= 0x2500 && letter <= 0x27BF) || (letter >= 0x2B00 && letter <= 0x2BFF) || letter == 0xFE0F || letter == 0x200D }
+
+/// Cuts a long line behind a sentence, or else between two words.
+priv fn cut_part(line: str, mut parts: Vec<str>) {
+    let left = line.clone()
+    while left.len() > BREATH {
+        let most = left.floor_char_boundary(BREATH)
+        let at: u64 = 0
+        for i in 1..most { if left.byte(i) == ' ' && (left.byte(i - 1) == '.' || left.byte(i - 1) == '!' || left.byte(i - 1) == '?') { at = i } }
+        if at == 0 { for i in 1..most { if left.byte(i) == ' ' { at = i } } }
+        if at == 0 { at = most }
+        parts.push(left[0..at].trim().clone())
+        left = left[at..left.len()].trim().clone()
+    }
+    if !left.is_empty() { parts.push(left) }
+}
+
+/// Small words that stand in nearly every text of a language, without accents.
+priv fn small_words(lang: str) -> Vec<str> {
+    match lang {
+        "en" => ["the", "and", "is", "are", "of", "to", "that", "it", "you", "for", "with", "this", "not", "was", "have", "your"],
+        "de" => ["der", "die", "das", "und", "ist", "nicht", "ein", "eine", "ich", "du", "sie", "mit", "auf", "fur", "von", "den", "wird", "auch"],
+        "fr" => ["le", "la", "les", "et", "est", "des", "une", "un", "pas", "vous", "je", "dans", "pour", "que", "qui", "sur", "avec"],
+        "es" => ["el", "la", "los", "las", "y", "es", "una", "un", "que", "por", "para", "con", "del", "no", "esta", "como"],
+        "it" => ["il", "la", "gli", "e", "che", "una", "un", "di", "per", "con", "del", "non", "sono", "della", "questo"],
+        "pt" => ["o", "os", "as", "e", "uma", "um", "que", "para", "com", "nao", "do", "da", "voce", "isso", "esta"],
+        "nl" => ["de", "het", "een", "en", "van", "niet", "dat", "je", "ik", "op", "voor", "met", "zijn", "ook", "wordt"],
+        _ => [],
+    }
+}
+
+/// The language of a text, or "" if it could be more than one.
+fn tongue_of(text: str) -> str {
+    let words: Vec<str> = []
+    let word = ""
+    let (kana, han, hangul, greek, cyrillic, arabic, hebrew, letters) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    for letter in fold(text).chars() {
+        if (letter >= 0x61 && letter <= 0x7A) || (letter >= 0xC0 && letter < 0x250) { letters += 1; std.text.push_char(mut word, letter); continue }
+        if !word.is_empty() { words.push(word); word = "" }
+        if letter >= 0x3040 && letter < 0x3100 { kana += 1 } else if letter >= 0x4E00 && letter < 0xA000 { han += 1 }
+        else if letter >= 0xAC00 && letter < 0xD7B0 || letter >= 0x1100 && letter < 0x1200 { hangul += 1 }
+        else if letter >= 0x370 && letter < 0x400 { greek += 1 } else if letter >= 0x400 && letter < 0x530 { cyrillic += 1 }
+        else if letter >= 0x590 && letter < 0x600 { hebrew += 1 } else if letter >= 0x600 && letter < 0x700 { arabic += 1 }
+    }
+    if !word.is_empty() { words.push(word) }
+    // Names of files and programs have our letters in every language. A character of Chinese is a whole word.
+    if (kana + han + hangul) * 4 > letters { return if kana > 0 { "ja" } else if hangul > han { "ko" } else { "zh" } }
+    for (lang, count) in [("ru", cyrillic), ("el", greek), ("he", hebrew), ("ar", arabic)] { if count > 0 && count > letters / 2 { return lang.clone() } }
+    let best = ""
+    let (most, second) = (0u64, 0u64)
+    for lang in ["en", "de", "fr", "es", "it", "pt", "nl"] {
+        let known = small_words(lang)
+        let count = [1u64 for one in words if known.contains(one)].len()
+        if count > most { second = most; most = count; best = lang.clone() } else if count > second { second = count }
+    }
+    if most > second { best } else { "" }
+}
+
+/// What it says in the place of something that only makes sense to the eyes. Without a language it says nothing.
+priv fn shown_words(lang: str) -> str {
+    match lang {
+        "en" => "That part is on the screen.", "de" => "Dieser Teil steht auf dem Bildschirm.", "fr" => "Cette partie est à l'écran.", "es" => "Esa parte está en la pantalla.",
+        "it" => "Quella parte è sullo schermo.", "pt" => "Essa parte está no ecrã.", "nl" => "Dat deel staat op het scherm.", _ => "",
+    }
+}
+
+/// The name of a language in a sentence.
+pub fn language_name(lang: str) -> str {
+    match lang {
+        "en" => "English", "de" => "German", "fr" => "French", "es" => "Spanish", "it" => "Italian", "pt" => "Portuguese", "nl" => "Dutch", "ru" => "Russian", "el" => "Greek",
+        "he" => "Hebrew", "ar" => "Arabic", "ja" => "Japanese", "ko" => "Korean", "zh" => "Chinese", _ => "this language",
+    }
+}
+
+/// It reads the language and the parts from its input, all of them before it begins. While one part sounds, the next is
+/// made. To end the process is to end the voice.
+priv const MOUTH: str = r#"$ErrorActionPreference = 'Stop'
+$out = [IO.StreamWriter]::new([Console]::OpenStandardOutput(), [Text.ASCIIEncoding]::new()); $out.AutoFlush = $true
+try {
+  $lines = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.ASCIIEncoding]::new()).ReadToEnd().Trim().Split("`n")
+  $null = [Reflection.Assembly]::LoadWithPartialName('System.Runtime.WindowsRuntime')
+  $null = [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media, ContentType = WindowsRuntime]
+  $null = [Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+  foreach ($one in [System.WindowsRuntimeSystemExtensions].GetMethods()) {
+    if ($one.Name -eq 'AsTask' -and $one.IsGenericMethod -and $one.GetParameters().Count -eq 1 -and $one.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1') { $get = $one }
+  }
+  $get = $get.MakeGenericMethod([Windows.Media.SpeechSynthesis.SpeechSynthesisStream])
+  $mouth = [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::new()
+  if ($hush) { $mouth.Options.AudioVolume = 0 }
+  $wants = $lines[0].Trim()
+  if ($wants -ne '-' -and !$mouth.Voice.Language.StartsWith($wants)) {
+    $fits = $null
+    foreach ($one in [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices) { if (!$fits -and $one.Language.StartsWith($wants)) { $fits = $one } }
+    if ($fits) { $mouth.Voice = $fits } else { $out.WriteLine('other') }
+  }
+  function Make($line) { $get.Invoke($null, @($mouth.SynthesizeTextToStreamAsync([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line.Trim()))))) }
+  $made = Make $lines[1]
+  for ($i = 2; $made; $i++) {
+    $stream = [IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($made.Result)
+    $next = $null; if ($i -lt $lines.Count) { $next = Make $lines[$i] }
+    $player = [Media.SoundPlayer]::new($stream); $player.PlaySync(); $player.Dispose(); $stream.Dispose(); $made = $next
+  }
+  $out.WriteLine('over')
+} catch { $out.WriteLine('failed') }
+"#
+
+/// The program that reads it out, and what it reads from its input. With `hush`, all goes on as always, only without a sound.
+priv fn mouth_for(aloud: Aloud, hush: bool) -> (std.sys.Command, str) {
+    if std.os.target() is .Windows {
+        let command = std.sys.command("powershell.exe")
+        command.args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "$$hush = $$${if hush { "true" } else { "false" }}\n$MOUTH"]
+        let lines: Vec<str> = [if aloud.lang.is_empty() { "-" } else { aloud.lang.clone() }]
+        for part in aloud.parts { lines.push(std.enc.base64_str(std.bytes.of_str(part), .Standard)) }
+        return (command, std.text.join(lines, "\n"))
+    }
+    let command = std.sys.command("/usr/bin/say")
+    command.args = if hush { ["-o", "/dev/null", "--file-format=AIFF", "-f", "-"] } else { ["-f", "-"] }
+    (command, std.text.join(aloud.parts, "\n"))
+}
+
+/// Reads out what comes, one after the other. The next one ends the one before, and one without parts only ends it.
+pub fn read_aloud(asks: std.sync.Channel<Aloud>, told: std.sync.Channel<AloudTold>) needs { std.sys.Env, std.sys.Process } {
+    let hush = (std.sys.Env.var("BLOODY_ALOUD") ?? "") == "hush"
+    let next: Option<Aloud> = .None
+    while true {
+        let one = if next is .Some(waits) { waits.clone() } else { asks.recv() catch { std.sync.ChannelClosed { .. } => return } }
+        next = .None
+        if one.parts.is_empty() || !can_speak() { continue }
+        let (command, input) = mouth_for(one, hush)
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, ..std.sys.SpawnOptions.piped() }) catch { std.sys.IoError { .. } => { let _ = told.try_send(AloudTold { id: one.id.clone(), what: "failed" }); continue } }
+        let _ = try child.write_all(std.bytes.of_str(input))
+        child.close_stdin()
+        let said = std.bytes.Bytes.new()
+        let other = false
+        let ends = false
+        while !ends {
+            let quiet = false
+            let got = child.read_stdout_within(mut said, 60000000) catch { std.sys.IoError { kind, .. } => { quiet = kind == .TimedOut; 0 } }
+            if got == 0 && !quiet { ends = true }
+            if !other && (said.to_str() ?? "").contains("other") { other = true; let _ = told.try_send(AloudTold { id: one.id.clone(), what: "other" }) }
+            next = asks.try_recv().ok()
+            if next is .Some(_) || asks.is_closed() { ends = true }
+        }
+        // `say` writes nothing, so its end is what counts.
+        let well = if std.os.target() is .Windows { (said.to_str() ?? "").contains("over") } else { !(next is .Some(_)) }
+        child.abort()
+        if next is .None { let _ = told.try_send(AloudTold { id: one.id.clone(), what: if well { "over" } else { "failed" } }) }
+    }
+}

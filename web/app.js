@@ -1,4 +1,5 @@
 // What the page knows, how it talks to Bloody, and what a person can do. The other files only draw.
+import { stopReading } from "/aloud.js";
 import { ALT, draw, folderName } from "/kit.js";
 import { editJob, page } from "/pages.js";
 import { tendHub } from "/hub.js";
@@ -24,6 +25,8 @@ export const S = {
   looks: new Map(), shown: undefined,
   route: { page: "talk", bot: "", id: "" },
   /** The open session, its turns from `from` on. */
+  /** The turn that is read out. */
+  reads: "",
   talk: undefined, sent: undefined, follow: true, atEnd: true, unfolded: new Set(),
   text: "", files: [], folder: "", instead: "",
   /** What was written about lines of the changes, and the one that is being written. */
@@ -262,6 +265,7 @@ const nothing = { text: "", files: [], folder: "", remarks: [], instead: "" };
 export const hasDraft = (bot, id) => Boolean(draftOf(`${bot}/${id}`));
 
 function arrive() {
+  stopReading();
   const [path, asked] = location.hash.slice(1).split("?job="), parts = path.split("/").filter(Boolean), was = S.route;
   // A computer that is connected with this server can bring a job along. It only fills in the form.
   if (asked) { history.replaceState(null, "", `#${path}`); brought = asked; }
@@ -672,6 +676,7 @@ export const askAgentFolder = () => askFolder(S.folder || S.home.workspace.repla
 /** `now` tells it to the bot in the middle of its work. */
 export async function send(text = S.text.trim(), files = S.files, again = false, folder = S.folder, now = false) {
   if (files.some((file) => file.loading)) { tell("A file is still on its way"); return false; }
+  stopReading();
   keepRemark(false);
   if (text === S.text.trim() && wantsBlank(files.length > 0)) return false;
   // A question about a change takes the remarks.
@@ -1435,6 +1440,7 @@ function closeTop() {
 export function back() {
   const menu = S.menu?.from;
   if (closeTop()) { /* one thing at a time */ }
+  else if (S.reads) { stopReading(); return true; }
   else if (S.account?.change || S.account?.another) Object.assign(S.account, { change: false, another: false, key: "", problem: "" });
   else if (S.route.tab === "connections" && S.seek?.open) S.seek = undefined;
   else if (S.route.tab === "connections" && S.hub?.open) Object.assign(S.hub, { open: "", token: "", problem: "", go: "", until: 0 });
