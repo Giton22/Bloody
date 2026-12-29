@@ -2,15 +2,16 @@
 import { ALT, CTRL, ago, face, focused, folderName, h, icon, small } from "/kit.js";
 import { agentOf, setAgentFolder, capOf, goMemory, dropGoal, goalOf, writeGoal, S, act, pauseAll, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, dropPlace, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, openSource, phone, readAs, remind, render, sameChoice, serviceName, saveBot, saveRules, search, setPlace, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
 import { settleSearch } from "/plugins.js";
+import { codeModel } from "/coding.js";
 import { whoItems } from "/adding.js";
 import { keepItems, madeItems } from "/making.js";
 import { toolItems, whoseItems } from "/servers.js";
 import { approvalsName, approvalsNote, name, request } from "/talk.js";
 
 /** The pages of the settings, and the heading that each one stands under, like `tabs` and `tab_group` in the window. */
-export const TABS = [["models", "cpu", "Models", "Bots"], ["permissions", "shield", "Permissions", "Bots"], ["memory", "note", "Shared memory", "Bots"], ["skills", "skill", "Skills", "Bots"], ["connections", "link", "Connections", "Bots"], ["general", "gear", "General", "App"], ["look", "sun", "Look", "App"], ["web", "globe", "Web access", "Devices"], ["server", "home", "Home server", "Devices"], ["copies", "copy", "Backups", "Data"], ["deleted", "bin", "Recently deleted", "Data"]];
+export const TABS = [["models", "cpu", "Models", "Bots"], ["permissions", "shield", "Permissions", "Bots"], ["memory", "note", "Shared memory", "Bots"], ["skills", "skill", "Skills", "Bots"], ["connections", "link", "Connections", "Bots"], ["projects", "fork", "Projects", "Coding"], ["general", "gear", "General", "App"], ["look", "sun", "Look", "App"], ["web", "globe", "Web access", "Devices"], ["server", "home", "Home server", "Devices"], ["copies", "copy", "Backups", "Data"], ["deleted", "bin", "Recently deleted", "Data"]];
 /** A home server has no other home server. */
-export const tabs = () => TABS.filter(([id]) => id !== "server" || !S.home?.server);
+export const tabs = () => TABS.filter(([id]) => !["server", "projects"].includes(id) || !S.home?.server);
 /** What a bot may do on GitHub, like `hub_choices` in the core. */
 export const HUB = { off: ["Off", "Does nothing there"], look: ["Look", "Searches and reads, and never writes"], write: ["Look and write", "Shows you every text before it goes out"] };
 /** What a bot does on GitHub, with what it writes there after an event. */
@@ -67,6 +68,7 @@ export const countModels = () => ready().reduce((all, one) => all + one.models.l
 /** The model that somebody uses: [where from, its ID]. */
 export function chosen(whose) {
   const every = S.home.config;
+  if (whose === "coder" || whose === "reader") return codeModel(whose);
   if (whose === "small") return [{ provider: every.small_provider, base_url: every.small_provider === "compatible" ? every.base_url : "" }, every.small_model];
   const own = whose === "bot" ? openBot() : whose === "draft" ? S.draft : every;
   return [{ provider: own.provider, base_url: own.base_url }, own.model];
@@ -90,6 +92,7 @@ function modelItems({ whose, search: text }) {
   const [choice, model] = chosen(whose), query = text.trim(), list = [], every = S.home.config;
   if (!query && every.model) {
     if (whose === "bot" || whose === "draft") list.push({ title: "The same as new bots", side: modelName(every, every.model), on: !model, act: () => chooseModel(whose, {}, "") });
+    if (whose === "coder" || whose === "reader") list.push({ title: "The bot’s own model", side: "Of the bot that you talk to", on: !model, act: () => chooseModel(whose, {}, "") });
     if (whose === "small") {
       list.push({ title: "None", side: "Titles are the first line", on: !model, act: () => chooseModel(whose, {}, "") });
       for (const from of ready()) { const { small, name } = serviceName(from.choice), one = from.models.find((other) => other.id === small); if (one) list.push({ group: "Small and quick", title: one.name, side: name, on: one.id === model && sameChoice(from.choice, choice), act: () => chooseModel(whose, from.choice, one.id) }); }

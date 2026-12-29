@@ -6,6 +6,7 @@ import { loadEvents } from "/events.js";
 import { askFolder, menuShut } from "/menus.js";
 import { step as showNext } from "/shown.js";
 import { openCopies } from "/copies.js";
+import { chooseCodeModel, openProjects, ownJob } from "/coding.js";
 import { saveAction } from "/making.js";
 import { lookAround } from "/servers.js";
 import { onlyFirst } from "/slide.js";
@@ -296,7 +297,7 @@ function arrive() {
   }
   if (next.page !== "bot" || next.part !== "events") S.events = undefined;
   if (next.page === "bot") loadBot();
-  if (next.page === "settings") { loadSettings(); S.seek = undefined; if (S.account) S.account.chosen = false; if (next.tab === "copies") openCopies(); if (next.tab === "skills" && next.part) openSkill(next.part); if (next.tab === "connections") { S.hub = undefined; tendHub("check"); lookAround(); } }
+  if (next.page === "settings") { loadSettings(); S.seek = undefined; if (S.account) S.account.chosen = false; if (next.tab === "copies") openCopies(); if (next.tab === "projects") openProjects(); if (next.tab === "skills" && next.part) openSkill(next.part); if (next.tab === "connections") { S.hub = undefined; tendHub("check"); lookAround(); } }
   if (S.home && !bots().some((row) => row.bot.id === next.bot)) { go("/bloody", true); return; }
   render();
   // Only after the drawing is there a field to type in.
@@ -516,7 +517,7 @@ export async function loadTalk(from) {
     if (S.openedChanges && !next.busy) S.openedChanges = S.showChanges = false;
     if (S.showChanges) loadChanges();
     seePage(next.page);
-    if (!next.changed.length && !ask) S.showChanges = false;
+    if (!next.changed.length && !ask && !ownJob()) S.showChanges = false;
     offerBack();
     takeUntold();
     render();
@@ -1338,6 +1339,7 @@ export async function disconnect() {
 /** Does something about the connection to GitHub: "gh" or "token" connects, "drop" ends it, "check" looks whether it works. */
 export async function chooseModel(whose, choice, model) {
   S.menu = undefined;
+  if (whose === "coder" || whose === "reader") return chooseCodeModel(whose, choice, model);
   if (whose === "bot") return saveBot(S.route.bot, { provider: model ? choice.provider : "", base_url: model ? choice.base_url : "", model });
   if (whose === "draft") { Object.assign(S.draft, { provider: model ? choice.provider : "", base_url: model ? choice.base_url : "", model }); render(); return; }
   const first = !hasModel(), was = S.home.config;

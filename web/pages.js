@@ -7,6 +7,7 @@ import { inbox, inboxRow } from "/inbox.js";
 import { DAYS, HUB, hubNote, TABS, tabs, askFolder, browserOf, chosen, countModels, dayAfter, folderDialog, callsOf, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { goTools, serverCards, sourceCard, toolsLine } from "/servers.js";
 import { copiesPage, moverLine } from "/copies.js";
+import { projectsPage } from "/coding.js";
 import { actionCards, actionDialog } from "/making.js";
 import { OFF, isOff, offRow, partCards, searches } from "/plugins.js";
 import { addedCards } from "/adding.js";
@@ -362,7 +363,7 @@ function connections() {
     searches(label, row, picker), h("p.hint.ask", {}, "Ask a bot for something new, such as “Add Kagi as a search” or “Make me a look in dark green”")];
 }
 
-const PAGES = { models, permissions, connections, memory, skills, general, look, web, server: () => serverPage(title, label, row, toggle), copies: () => copiesPage(title, label, row, word), deleted };
+const PAGES = { models, permissions, connections, memory, skills, general, look, web, server: () => serverPage(title, label, row, toggle), copies: () => copiesPage(title, label, row, word), projects: () => projectsPage(title, label, row, word), deleted };
 /** The pages under their headings: [heading, its pages]. */
 const tabGroups = () => [...new Set(tabs().map(([, , , group]) => group))].map((name) => [name, tabs().filter(([, , , group]) => group === name)]);
 function settings() {

@@ -8,6 +8,7 @@ import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu, pickHere } from "/menus.js";
 import { isShown, shot, shots } from "/shown.js";
 import { madeCard } from "/making.js";
+import { codeCard, ownJob } from "/coding.js";
 
 // ---------- The field for messages
 
@@ -500,7 +501,7 @@ function turnView(turn, last) {
       h("div.said", {}, passages(turn.answer, true, done)),
       // It stays from the first moment to the first words of the answer, whatever the bot does in between.
       live && !writes && h("div.thinks", { key: "thinks" }, bleeding("Working", `${S.route.id} ${turn.id}`), h("span", {}, S.talk?.waits || lasts(S.talk?.began_ms || turn.at_ms))),
-      done && sites(turn.sites), done && shots(turn.pictures, turn.ended_ms), done && proof(turn, last), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.made.map((one) => madeCard(one, turn)), done && turn.plans.map(planned), done && last && !busy() && S.talk?.page?.ready && readyCard(), done && want?.goal.state === "offered" && want.goal.turn === turn.at_ms && !(S.edit?.kind === "goal") && wanted(want), done && S.talk?.cheap?.turn === turn.at_ms && S.talk.cheap.state !== "no" && cheaper(S.talk.cheap), done && ending(turn, last)));
+      done && sites(turn.sites), done && turn.codes.map(codeCard), done && shots(turn.pictures, turn.ended_ms), done && proof(turn, last), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.made.map((one) => madeCard(one, turn)), done && turn.plans.map(planned), done && last && !busy() && S.talk?.page?.ready && readyCard(), done && want?.goal.state === "offered" && want.goal.turn === turn.at_ms && !(S.edit?.kind === "goal") && wanted(want), done && S.talk?.cheap?.turn === turn.at_ms && S.talk.cheap.state !== "no" && cheaper(S.talk.cheap), done && ending(turn, last)));
 }
 
 // ---------- A question that waits for the person
@@ -587,10 +588,12 @@ function pagePanel() {
 // ---------- A session
 
 function head() {
-  const bot = openBot(), turn = S.talk, title = turn?.title || info(S.route.id)?.title || S.sent?.text || "", files = turn?.changed ?? [];
+  const bot = openBot(), turn = S.talk, title = turn?.title || info(S.route.id)?.title || S.sent?.text || "", files = [...(turn?.changed ?? [])];
   const mood = turn?.asks.length ? "asks" : busy() ? "live" : turn?.turns.at(-1)?.state === "failed" && turn.turns.at(-1).halt?.kind !== "limit" ? "stuck" : "idle";
   const sum = (key) => files.reduce((all, file) => all + file[key], 0);
-  const changes = files.length > 0 && !(S.showChanges && roomy()) && button({ class: "changed", onclick: () => { S.showChanges = true; S.openedChanges = false; loadChanges(); render(); } }, countOf(files), sum("added") > 0 && h("small.add", {}, `+${sum("added")}`), sum("removed") > 0 && h("small.del", {}, `−${sum("removed")}`));
+  const job = ownJob();
+  if (job && !files.length && (job.files || job.busy)) files.push({ added: job.added, removed: job.removed, state: "" });
+  const changes = files.length > 0 && !(S.showChanges && roomy()) && button({ class: "changed", onclick: () => { S.showChanges = true; S.openedChanges = false; loadChanges(); render(); } }, job ? (job.files ? `${job.files} ${job.files === 1 ? "file" : "files"}` : "Changes") : countOf(files), sum("added") > 0 && h("small.add", {}, `+${sum("added")}`), sum("removed") > 0 && h("small.del", {}, `−${sum("removed")}`));
   const page = turn?.page?.whose && !(pageShows() && roomy()) && !(phone() && changes) && button({ class: "changed", title: "Show the page in its browser", onclick: openPage }, icon("globe", 14), !phone() && h("span.cut", {}, turn.page.site || "Its browser"));
   if (phone()) return h("header.head", {}, iconButton("menu", "Bots and sessions", () => { S.drawer = true; render(); }, 20), button({ class: "whose", onclick: () => goPage(bot.id) }, h("b.cut", {}, bot.name), h("span.cut", {}, title)), page, changes, !turn?.trial && iconButton("dots", "More", (event) => openMenu(event, { kind: "session", id: S.route.id, bot: bot.id }), 20));
   return h("header.head", {}, !docked() && iconButton("side", `Show the sidebar, ${CTRL} B`, showSide), button({ class: "bot", title: `Manage ${bot.name}`, onclick: () => goPage(bot.id) }, face(bot.shape, 24, mood), bot.name), h("span.title.cut", {}, title), h("span.grow"), page, changes);
