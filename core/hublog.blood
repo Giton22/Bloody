@@ -1,0 +1,211 @@
+/// Reads at GitHub what happened there. GitHub tries to send each event to the address of the bot, which is a name that
+/// no computer can have, and keeps it in a log for three days. About once a minute Bloody reads that log with the key of
+/// the bot, so nothing on this computer has to be open for the internet. No model is asked for any of it.
+namespace bloody
+
+/// GitHub keeps for three days what it sent.
+priv const KEPT_BY_HUB: i64 = 259200000
+/// Something can stand in the log some minutes late, so each look goes back a little further than the last one ended.
+priv const LOG_LATE: i64 = 600000
+/// The time between two looks, and after looks that did not work.
+priv const LOOK_EVERY: i64 = 60000
+priv const LOOK_AGAIN: [i64; 3] = [15000, 60000, 300000]
+/// Pages of a hundred that Bloody reads at most after it was away.
+priv const LOG_PAGES: u64 = 30
+/// How often the time of the last look is written down while nothing happens.
+priv const MARK_EVERY: i64 = 300000
+
+/// How far Bloody has read, and how that goes.
+@derive(std.Json, Eq)
+pub struct HubWatch {
+    /// Everything until then was looked after.
+    pub caught_ms: i64 = 0,
+    /// When something happened there last.
+    pub heard_ms: i64 = 0,
+    /// Why the last looks did not work.
+    pub problem: str = "",
+    /// What the person has to know once, such as events that are lost for good.
+    pub lost: str = "",
+}
+
+/// Says something once. What the person has not read yet stays in front of it.
+fn HubWatch.tell(mut one: HubWatch, text: str) { if !text.is_empty() && !one.lost.contains(text) { one.lost = if one.lost.is_empty() { text.clone() } else { "${one.lost}. $text" } } }
+
+/// The address on the internet that an older Bloody told GitHub about. It is taken back once, and never comes again.
+@derive(std.Json, Eq)
+pub struct OldDoor { pub on: bool = false, pub address: str = "", pub made: bool = false, pub told_ms: i64 = 0, pub caught_ms: i64 = 0 }
+
+/// What stands on the page about events.
+@derive(std.Json, Eq)
+pub struct HubLook {
+    /// "" without a GitHub bot, "rests" while no rule waits for GitHub, "asks", or "trouble".
+    pub state: str = "",
+    pub heard_ms: i64 = 0, pub problem: str = "", pub lost: str = ""
+}
+
+pub fn hub_look(home: Home) -> HubLook needs { std.sys.Fs } {
+    let book = load_events(home)
+    let one = book.watch
+    HubLook { state: if load_connections(home).github.way != "bot" { "" } else if book.hub_rules().is_empty() { "rests" } else if one.problem.is_empty() { "asks" } else { "trouble" }, heard_ms: one.heard_ms, problem: one.problem.clone(), lost: one.lost.clone() }
+}
+
+/// The rules that wait for something on GitHub.
+fn EventBook.hub_rules(book: EventBook) -> Vec<EventRule> { [rule.clone() for rule in book.rules if rule.on && !rule.chat.on()] }
+
+/// Whether one of these rules can want this, as far as the list of the log says. Only then the rest of it is fetched.
+priv fn may_want(rules: Vec<EventRule>, event: str, action: str, repo: u64) -> bool {
+    let kinds = kinds_of(event, action)
+    rules.any({ rule => rule.repo_id == repo && (closes(event, action) || kinds.contains(rule.kind)) })
+}
+
+/// One line in the log.
+priv struct LogLine { id: u64, guid: str, event: str, action: str, repo: u64, at_ms: i64 }
+
+priv fn time_at(value: std.json.Value, path: str) -> i64 { (std.time.parse_rfc3339(word_at(value, path)) ?? std.time.Timestamp { ns: 0 }).ns / 1000000 }
+
+/// Reads what is new in the log and makes arrivals of it. `seen` has what was read before. True if something changed.
+priv fn read_log(root: Home, mut seen: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Clock, Front, Runner, Vault } fails { HubTrouble } {
+    let book = load_events(root)
+    let rules = book.hub_rules()
+    let hub = event_hub(root, "")
+    if rules.is_empty() || hub.way != "bot" { return false }
+    let now_ms = std.sys.Clock.wall().ns / 1000000
+    // Nothing from before the first rule counts, however long nobody looked.
+    let first = rules[0].since_ms
+    for rule in rules { first = std.num.min(first, rule.since_ms) }
+    let since = std.num.max(book.watch.caught_ms, first)
+    if since == 0 { since = now_ms }
+    let long = now_ms - since > LOG_LATE
+    let lines: Vec<LogLine> = []
+    let cursor = ""
+    let older = false
+    for _ in 0..LOG_PAGES {
+        let reply = send_as(root, hub, HubCall { path: "/app/hook/deliveries?per_page=${if long { "100" } else { "30" }}${if cursor.is_empty() { "" } else { "&cursor=${escaped(cursor)}" }}" })?
+        if reply.status != 200 { fail reply_trouble(reply, now_ms) }
+        let page = std.json.Value.parse(reply.body) catch { std.json.Bad { .. } => fail HubTrouble { why: "GitHub sent something that cannot be read" } }
+        for one in all_of(page, 100) {
+            let at = time_at(one, "delivered_at")
+            if at < since - LOG_LATE { older = true; continue }
+            let line = LogLine { id: count_at(one, "id"), guid: word_at(one, "guid"), event: word_at(one, "event"), action: word_at(one, "action"), repo: count_at(one, "repository_id"), at_ms: at }
+            if line.id != 0 && !line.guid.is_empty() && !seen.contains(line.guid) { lines.push(line) }
+        }
+        cursor = reply.next.clone()
+        if older || cursor.is_empty() { break }
+    }
+    let lost = if !older && !cursor.is_empty() { "So much happened on GitHub while Bloody was away that it could not read all of it" } else { "" }
+    lines.sort_by { a, b => a.at_ms.cmp(b.at_ms) }
+    // The person may have chosen other repositories, which counts for what comes after that.
+    if lines.any({ one => one.event.starts_with("installation") }) { refresh_installs(root, now_ms) }
+    let heard = book.watch.heard_ms
+    let changed = false
+    let stuck = false
+    for one in lines {
+        heard = std.num.max(heard, one.at_ms)
+        if seen.contains(one.guid) { continue }
+        if may_want(rules, one.event, one.action, one.repo) {
+            // One that GitHub cannot show right now holds up no other. It is asked for again with the next look.
+            let .Some(said) = fetch_news(root, hub, one.id, now_ms)? else { stuck = true; continue }
+            if (try note_news(root, one.event, one.guid, said, one.at_ms)) is .Err(_) { fail HubTrouble { why: "Could not write down what happened on GitHub" } }
+            changed = true
+        }
+        seen.push(one.guid.clone())
+    }
+    if stuck { fail HubTrouble { why: "GitHub has a problem and does not show everything that happened" } }
+    while seen.len() > 4000 { seen = seen.slice(2000, seen.len()) }
+    if now_ms - since > KEPT_BY_HUB && look_back(root, hub, since, now_ms) { changed = true; lost = "Bloody was away for longer than GitHub keeps events. What is still open from then is in the list, and calls from then are lost" }
+    if changed || !lost.is_empty() || !book.watch.problem.is_empty() || heard != book.watch.heard_ms || now_ms - book.watch.caught_ms > MARK_EVERY {
+        let _ = try change_events(root) { mut now => now.watch.caught_ms = now_ms; now.watch.heard_ms = heard; now.watch.problem = ""; now.watch.tell(lost) }
+        changed = true
+    }
+    changed
+}
+
+/// What GitHub wanted to send. `.Null` for what it has forgotten, or what is too large to take, and `.None` if it has a problem.
+priv fn fetch_news(root: Home, hub: Hub, id: u64, now_ms: i64) -> Option<std.json.Value> needs { std.sys.Clock, Front, Runner } fails { HubTrouble } {
+    let reply = send_as(root, hub, HubCall { path: "/app/hook/deliveries/$id" }) catch { HubTrouble { why, out } => if why == HUB_TOO_MUCH { return .Some(.Null) } else { fail HubTrouble { why, out } } }
+    if reply.status == 404 || reply.status == 410 { return .Some(.Null) }
+    if reply.status >= 500 { return .None }
+    if reply.status != 200 { fail reply_trouble(reply, now_ms) }
+    .Some(deep(std.json.Value.parse(reply.body) ?? .Null, "request.payload"))
+}
+
+/// GitHub has forgotten what it sent by now, so what is still open there tells of it. The person decides about each.
+priv fn look_back(root: Home, hub: Hub, since: i64, now_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock, Front, Runner } {
+    let old = [rule.clone() for rule in load_events(root).hub_rules() if rule.since_ms < now_ms - KEPT_BY_HUB]
+    for rule in old {
+        if !one_of(["opened", "updated", "issue"][..], rule.kind) { continue }
+        let pulls = rule.kind != "issue"
+        let reply = send_as(root, hub, HubCall { path: "/repos/${rule.repo}/${if pulls { "pulls" } else { "issues" }}?state=open&sort=created&direction=desc&per_page=30" }) catch { HubTrouble { .. } => continue }
+        if reply.status != 200 { continue }
+        for one in all_of(std.json.Value.parse(reply.body) ?? .Null, 30) {
+            let at = time_at(one, "created_at")
+            if at < std.num.max(since, rule.since_ms) || at > now_ms - KEPT_BY_HUB || (!pulls && !(deep(one, "pull_request") is .Null)) { continue }
+            let next = HubEvent { id: hash_key("${rule.id} back ${count_at(one, "number")}")[0..20].clone(), delivery: "back-${count_at(one, "number")}", rule: rule.clone(), repo: rule.repo.clone(), open: is_true(one, "base.repo.private") == false, number: count_at(one, "number"), pull: pulls, title: one_line(word_at(one, "title"), 200), sha: word_at(one, "head.sha"), who: person_at(one, "user"), at_ms: at, state: "held", why: "It came while Bloody was away" }
+            let _ = try change_arrivals(root) { mut all => if !all.any({ other => other.rule.id == rule.id && other.number == next.number }) { all.push(next.clone()) } }
+        }
+    }
+    !old.is_empty()
+}
+
+/// Looks once and says when to look again. `fails` counts the looks in a row that did not work.
+priv fn mind_log(root: Home, mut seen: Vec<str>, mut fails: u64) -> (bool, i64) needs { std.sys.Fs, std.sys.Clock, Front, Runner, Vault } {
+    let changed = read_log(root, mut seen) catch { HubTrouble { why, .. } => {
+        let wait = LOOK_AGAIN[std.num.min(fails, 2)]
+        fails += 1
+        // One look can fail for no reason, for example right after the computer slept.
+        let says = why.split(". Do something else")[0].clone()
+        if fails < 2 || load_events(root).watch.problem == says { return (false, wait) }
+        let _ = try change_events(root) { mut book => book.watch.problem = says.clone() }
+        return (true, wait)
+    } }
+    fails = 0
+    (changed, LOOK_EVERY)
+}
+
+/// Begins to read from now on, for a bot that is new or gone. What still waits is the person's to decide.
+priv fn restart_log(root: Home, now_ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    change_events(root) { mut book => book.watch = HubWatch { caught_ms: now_ms, lost: book.watch.lost.clone() } }?
+    change_arrivals(root) { mut all => for i in 0..all.len() { if one_of(["new", "waits"][..], all[i].state) && !all[i].trial && !all[i].chat.on() { all[i].state = "held"; all[i].why = "Your GitHub bot is another one now" } } }?
+}
+
+// ---------- The address of an older Bloody
+
+/// Takes away again what an older Bloody opened, so that nothing leads to this computer from outside.
+priv fn leave_door(root: Home) -> bool needs { std.sys.Fs, std.sys.Clock, Front, Runner, Vault } {
+    let .Some(door) = load_events(root).door else { return false }
+    let says: Vec<str> = []
+    let rests = !door.on && !load_events(root).hub_rules().is_empty()
+    // The person had not turned events on, and an update is no reason to start something.
+    if rests { says.push("Events from GitHub were off, so your rules for it are off as well. Turn on the ones you want") }
+    if door.made { if !drop_funnel() { says.push("An older Bloody opened an address on the internet that nobody needs now. To close it, type this in a terminal: tailscale funnel --https=8443 off") } }
+    else if !door.address.is_empty() { says.push("Bloody asks GitHub itself now, so nothing has to be open for it. You can close ${door.address}") }
+    let left = [file.name.clone() for file in std.sys.Fs.list("${root.root}/arrivals") ?? []]
+    for name in left { let _ = try std.sys.Fs.remove("${root.root}/arrivals/$name") }
+    let _ = try drop_key(root, HOOK_KEY)
+    let told = door.told_ms != 0 && !forget_address(root)
+    let kept = try change_events(root) { mut book =>
+        if rests { for i in 0..book.rules.len() { if !book.rules[i].chat.on() { book.rules[i].on = false } } }
+        book.watch.tell(std.text.join(says, ". "))
+        if book.watch.caught_ms == 0 { book.watch.caught_ms = door.caught_ms }
+        // GitHub did not hear it yet, so that is tried again.
+        book.door = if told { .Some(OldDoor { on: true, told_ms: door.told_ms }) } else { .None }
+    }
+    kept is .Ok(_)
+}
+
+/// Tells GitHub to send events nowhere from now on. They still are in its log.
+priv fn forget_address(root: Home) -> bool needs { std.sys.Clock, std.sys.Fs, Front, Runner, Vault } {
+    let hub = event_hub(root, "")
+    if hub.way != "bot" { return true }
+    let body = std.json.object()
+    body.push("url", text_value(NO_HOOK))
+    let reply = send_as(root, hub, HubCall { method: "PATCH", path: "/app/hook/config", body: std.json.encode(body.finish()) }) catch { HubTrouble { out, .. } => return out }
+    reply.status == 200 || reply.status == 404
+}
+
+priv fn drop_funnel() -> bool needs { Runner } {
+    let cmd = std.sys.command("tailscale")
+    cmd.args = ["funnel", "--https=8443", "off"]
+    let ran = Runner.run(cmd, "") catch { std.sys.IoError { .. } => return false }
+    ran.code == .Some(0)
+}

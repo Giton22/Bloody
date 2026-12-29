@@ -92,6 +92,8 @@ pub fn leave_session(home: Home, id: str) -> bool needs { std.sys.Fs, Board } fa
     // A new file has a new time, and that is when the few minutes begin.
     std.sys.Fs.write_atomic(left_path(home, id), std.text.join(["${std.json.encode(entry)}\n" for entry in entries], ""))?
     std.sys.Fs.remove(session_path(home, id)?)?
+    // The list on the disk still has its title.
+    let _ = try every_session(home)
     drop_ended(home, id)
     true
 }
@@ -99,6 +101,57 @@ pub fn leave_session(home: Home, id: str) -> bool needs { std.sys.Fs, Board } fa
 pub fn return_session(home: Home, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = session_path(home, id)?
     std.sys.Fs.rename(left_path(home, id), path)?
+}
+
+/// What sessions that keep nothing left in the homes of the bots: the text of documents and pages that no other session
+/// points to, and copies of files that a browser sent. `texts` are those sessions as they lie on the disk, with their IDs.
+priv fn traces_of(home: Home, texts: Vec<(str, str)>) -> Vec<str> needs { std.sys.Fs } {
+    if texts.is_empty() { return [] }
+    let sent: Vec<str> = []
+    for (_, text) in texts { for line in text.lines() { if (try std.json.decode<Entry>(line)) is .Ok(entry) { for one in entry.files { sent.push(one.path.clone()) } } } }
+    let sheets = [paper_id(path) for path in sent]
+    let found: Vec<str> = []
+    // The names of these files stand in every link to them.
+    let papers: Vec<(str, str)> = []
+    for bot in list_bots(home) {
+        let own = home.of(bot.id)
+        // Never the person's own files.
+        for path in sent { if inside(own.files_dir(), path) { found.push(path.clone()) } }
+        for file in std.sys.Fs.list(own.papers_dir()) ?? [] {
+            if !file.name.ends_with(".json") { continue }
+            let id = file.name[0..file.name.len() - 5].clone()
+            if sheets.contains(id) || texts.any({ one => one.1.contains(id) }) { papers.push((id, "${own.papers_dir()}/${file.name}")) }
+        }
+    }
+    let folders = [home.of(bot.id).sessions_dir() for bot in list_bots(home)]
+    folders.push(home.trash_dir())
+    for folder in folders { for file in std.sys.Fs.list(folder) ?? [] {
+        if papers.is_empty() { return found }
+        if !file.name.ends_with(".jsonl") || texts.any({ one => "${one.0}.jsonl" == file.name }) { continue }
+        let text = read_or_empty("$folder/${file.name}") ?? ""
+        papers = [one.clone() for one in papers if !text.contains(one.0)]
+    } }
+    for (_, path) in papers { found.push(path.clone()) }
+    found
+}
+
+/// The paths of all that is there only for sessions that keep nothing, with those sessions. No copy may have it.
+priv fn brief_paths(home: Home) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let texts: Vec<(str, str)> = []
+    for bot in list_bots(home) {
+        let own = home.of(bot.id)
+        for info in every_session(own) ?? [] {
+            if !info.terms.brief { continue }
+            let path = "${own.sessions_dir()}/${info.id}.jsonl"
+            texts.push((info.id.clone(), read_or_empty(path) ?? ""))
+            found.push(path)
+        }
+    }
+    // One that was left can still come back for a few minutes.
+    for file in std.sys.Fs.list("${home.trash_dir()}/brief") ?? [] { if file.name.ends_with(".jsonl") { texts.push((file.name[0..file.name.len() - 6].clone(), read_or_empty("${home.trash_dir()}/brief/${file.name}") ?? "")) } }
+    for path in traces_of(home, texts) { found.push(path.clone()) }
+    found
 }
 
 /// Removes for good what nobody wanted to keep.
@@ -111,11 +164,12 @@ pub fn sweep(home: Home, now_ms: i64) needs { std.sys.Fs, Board } {
         let path = "${home.trash_dir()}/brief/${file.name}"
         let stat = std.sys.Fs.stat(path) catch { _ => continue }
         if now_ms - stat.modified.ns / 1000000 < BRIEF_BACK { continue }
-        let sent: Vec<str> = []
-        for line in (read_or_empty(path) ?? "").lines() { if (try std.json.decode<Entry>(line)) is .Ok(entry) { for one in entry.files { sent.push(one.path.clone()) } } }
+        if file.name.ends_with(".jsonl") {
+            let id = file.name[0..file.name.len() - 6].clone()
+            for one in traces_of(home, [(id.clone(), read_or_empty(path) ?? "")]) { let _ = try std.sys.Fs.remove(one) }
+            drop_queue(home, id)
+        }
         let _ = try std.sys.Fs.remove(path)
-        // Copies that a browser sent go too, but never the person's own files.
-        for bot in list_bots(home) { for one in sent { if inside(home.of(bot.id).files_dir(), one) { let _ = try std.sys.Fs.remove(one) } } }
         if file.name.ends_with(".jsonl") { for bot in list_bots(home) { let _ = try std.sys.Fs.remove("${home.of(bot.id).changes_dir()}/${file.name[0..file.name.len() - 6]}.json") } }
     }
 }

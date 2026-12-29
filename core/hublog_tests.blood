@@ -1,0 +1,166 @@
+/// Tests of the log at GitHub: what is read there, how often, and what an older Bloody left behind.
+namespace bloody
+
+/// Noon of a day, and a clock that stands still at some minute after it.
+priv const NOON: i64 = 1798545600000
+priv layer Minute(after: i64): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: (NOON + after * 60000) * 1000000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+/// GitHub with a log. The delivery with the number `broken` cannot be shown, and with "down" nothing answers.
+/// "pages" puts the lines on two pages.
+priv layer LogHub(lines: Vec<str>, way: str, broken: u64): Runner, Wire {
+    let past: std.sync.Mutex<Vec<Sent>> = std.sync.Mutex.new([])
+    fn sent() -> Vec<Sent> { past.with { s => s.clone() } }
+    fn rename(_who: str) {}
+    fn run(command: std.sys.Command, input: str) -> Ran fails { std.sys.IoError } {
+        let ran = Ran { code: .Some(0), stdout: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new() }
+        if command.program == "sh" { ran.stdout.push_str("signed"); return ran }
+        past.with { mut s => s.push(Sent { command: command.args.clone(), input: input.clone() }) }
+        if command.program == "tailscale" { if way == "funnel stays" { ran.code = .Some(1) }; return ran }
+        if way == "down" { ran.code = .Some(6); return ran }
+        let path = command.args[command.args.len() - 1].replace("https://api.github.com", "")
+        let whole = "[${std.text.join(lines, ",")}]"
+        ran.stdout.push_str(if path.ends_with("/access_tokens") { hub_answer(201, r#"{"token":"a-pass"}"#) }
+            else if path.starts_with("/app/hook/deliveries?") {
+                if way != "pages" { hub_answer(200, whole) } else if path.contains("&cursor=v1_2") { hub_answer(200, "[${lines[1]}]") }
+                else { "HTTP/2 200\r\nlink: <https://api.github.com/app/hook/deliveries?per_page=30&cursor=v1_2>; rel=\"next\"\r\n\r\n[${lines[0]}]" }
+            }
+            else if path.starts_with("/app/hook/deliveries/") {
+                let id = std.num.parse_u64(path.split("/")[4]) ?? 0
+                if id == broken { hub_answer(502, "{}") } else { hub_answer(200, "{\"request\":{\"payload\":${pull_news(id, "sha$id", "lisa", 7).encode()}}}") }
+            }
+            else if path == "/app/hook/config" { hub_answer(200, "{}") }
+            else if path.contains("/pulls?") { hub_answer(200, "[{\"number\":5,\"title\":\"Late\",\"created_at\":\"2026-12-29T13:00:00Z\",\"user\":{\"login\":\"lisa\",\"id\":7},\"head\":{\"sha\":\"s\"},\"base\":{\"repo\":{\"private\":false}}}]") }
+            else { hub_answer(404, "{}") })
+        ran
+    }
+}
+
+/// One line of the log, so many minutes after noon.
+priv fn log_line(id: u64, after: i64, event: str = "pull_request", action: str = "opened", repo: u64 = 1) -> str {
+    let at = std.time.Timestamp { ns: (NOON + after * 60000) * 1000000 }
+    "{\"id\":$id,\"guid\":\"g-$id\",\"delivered_at\":\"${std.time.format_rfc3339(at)}\",\"status\":\"failed to connect to host\",\"status_code\":0,\"event\":\"$event\",\"action\":\"$action\",\"installation_id\":9,\"repository_id\":$repo}"
+}
+
+/// The deliveries that were fetched, by their numbers.
+priv fn fetched() -> str needs { Wire } {
+    let all: Vec<str> = []
+    for one in Wire.sent() { let path = one.command[one.command.len() - 1].clone(); if path.contains("/deliveries/") { all.push(path.split("/deliveries/")[1].clone()) } }
+    std.text.join(all, " ")
+}
+
+/// A home whose rule was turned on at noon.
+priv fn noon_home() -> Home needs { std.sys.Fs, Vault } fails { std.sys.IoError, BotError } { event_home(EventRule { since_ms: NOON })? }
+
+test "once a minute the log of GitHub is read, and each thing counts once" {
+    let lines: Vec<str> = [log_line(3, 2), log_line(4, 1, "pull_request", "edited"), log_line(5, 1, "pull_request", "opened", 2), log_line(6, 1, "issue_comment", "created"), log_line(2, 1), log_line(1, -1)]
+    provide { std.sys.MemFs, Vault.File, PassFront, LogHub(lines, "", 0) } {
+        let home = noon_home()?
+        let seen: Vec<str> = []
+        let fails = 0u64
+        provide { Minute(3) } {
+            assert mind_log(home, mut seen, mut fails) == (true, 60000)
+            // The first one is from before the rule was turned on. The older one of the others goes first.
+            assert states(home) == "2 new, 3 new"
+            // What no rule waits for is not even fetched.
+            assert fetched() == "1 2 3"
+            let look = hub_look(home)
+            assert look.state == "asks" && look.heard_ms == NOON + 120000 && load_events(home).watch.caught_ms == NOON + 180000
+        }
+        provide { Minute(4) } {
+            assert mind_log(home, mut seen, mut fails) == (false, 60000) && fetched() == "1 2 3"
+            // After a new start it is read once more, and nothing begins twice.
+            let again: Vec<str> = []
+            let _ = mind_log(home, mut again, mut fails)
+            assert states(home) == "2 new, 3 new"
+        }
+    }
+}
+
+test "all pages of the log are read after a while away" {
+    provide { std.sys.MemFs, Vault.File, PassFront, Minute(120), LogHub([log_line(2, 60), log_line(1, 50)], "pages", 0) } {
+        let home = noon_home()?
+        let seen: Vec<str> = []
+        assert read_log(home, mut seen) ?? false
+        assert states(home) == "1 new, 2 new" && load_events(home).watch.lost.is_empty()
+        assert Wire.sent().any({ one => one.command[one.command.len() - 1].contains("per_page=100") })
+    }
+}
+
+test "without a rule for GitHub nobody is asked" {
+    provide { std.sys.MemFs, Vault.File, PassFront, Minute(1), LogHub([log_line(1, 1)], "", 0) } {
+        let home = noon_home()?
+        switch_event_rule(home, "r1", false, 0)?
+        let seen: Vec<str> = []
+        assert !(read_log(home, mut seen) ?? true) && Wire.sent().is_empty() && hub_look(home).state == "rests"
+        // What happened while it was off does not start it.
+        switch_event_rule(home, "r1", true, NOON + 120000)?
+        let _ = read_log(home, mut seen) ?? false
+        assert load_arrivals(home).is_empty() && !Wire.sent().is_empty()
+        // Another repository begins anew, and other words do not.
+        let _ = save_event_rule(home, EventRule { task: "Read it.", since_ms: 0, ..load_events(home).rules[0].clone() }, "x", NOON + 240000)?
+        assert load_events(home).rules[0].since_ms == NOON + 120000
+    }
+}
+
+test "what GitHub cannot show holds up nothing else, and is asked for again" {
+    provide { std.sys.MemFs, Vault.File, PassFront, Minute(3) } {
+        let home = noon_home()?
+        let lines: Vec<str> = [log_line(1, 1), log_line(2, 2)]
+        let seen: Vec<str> = []
+        let fails = 0u64
+        provide { LogHub(lines, "", 1) } {
+            assert mind_log(home, mut seen, mut fails) == (false, 15000) && states(home) == "2 new" && hub_look(home).state == "asks"
+            assert mind_log(home, mut seen, mut fails) == (true, 60000) && hub_look(home).state == "trouble" && fetched() == "1 2 1"
+        }
+        provide { LogHub(lines, "down", 0) } {
+            assert mind_log(home, mut seen, mut fails) == (true, 300000) && hub_look(home).problem.contains("offline")
+            assert load_events(home).watch.caught_ms == 0
+        }
+        provide { LogHub(lines, "", 0) } { assert mind_log(home, mut seen, mut fails) == (true, 60000) && fails == 0 && hub_look(home).state == "asks" && states(home) == "2 new, 1 new" }
+    }
+}
+
+test "after four days the person hears that something is lost, and decides about the rest" {
+    provide { std.sys.MemFs, Vault.File, PassFront, Minute(5760), LogHub([], "", 0) } {
+        let home = noon_home()?
+        let seen: Vec<str> = []
+        change_events(home) { mut book => book.watch.lost = "Not read yet" }?
+        assert read_log(home, mut seen) ?? false
+        assert states(home) == "5 held" && hub_look(home).lost.starts_with("Not read yet. Bloody was away for longer than GitHub keeps")
+    }
+}
+
+test "the address of an older Bloody is taken back once" {
+    provide { std.sys.MemFs, Vault.File, PassFront, Minute(1) } {
+        let home = noon_home()?
+        let old = r#"{"rules":[{"id":"r1","bot":"patch","repo_id":1,"repo":"mona/pump","task":"Review it."},{"id":"r2","bot":"patch","kind":"message","chat":{"channel":"55"},"task":"Answer."}],"door":{"on":ON,"id":"abc","address":"https://pc.example:8443","made":MADE,"told_ms":TOLD,"heard_ms":4,"problem":"","shut":"","caught_ms":1798545000000,"lost":""}}"#
+        put_key(home, HOOK_KEY, "hush")?
+        std.sys.Fs.make_dir_all("${home.root}/arrivals")?
+        std.sys.write_text("${home.root}/arrivals/1-a.json", "{}")?
+        std.sys.write_text("${home.root}/events.json", old.replace("ON", "true").replace("MADE", "true").replace("TOLD", "3"))?
+        provide { LogHub([], "down", 0) } {
+            // GitHub does not answer, so only its part is left.
+            assert leave_door(home) && load_events(home).door is .Some(left) && left.told_ms == 3 && left.address.is_empty()
+            assert get_key(home, HOOK_KEY)?.is_empty() && !(std.sys.Fs.exists("${home.root}/arrivals/1-a.json")?)
+        }
+        provide { LogHub([], "", 0) } {
+            assert leave_door(home) && load_events(home).door is .None && !leave_door(home)
+            let last = Wire.sent()[Wire.sent().len() - 1].clone()
+            assert last.command.contains("PATCH") && last.input.contains("nowhere.invalid")
+            let book = load_events(home)
+            assert book.rules[0].on && book.watch.caught_ms == 1798545000000 && book.watch.lost.is_empty()
+        }
+        // Events were off, so an update starts nothing on GitHub. Discord goes on.
+        std.sys.write_text("${home.root}/events.json", old.replace("ON", "false").replace("MADE", "true").replace("TOLD", "0"))?
+        provide { LogHub([], "funnel stays", 0) } {
+            assert leave_door(home) && !Wire.sent().any({ one => one.command.contains("PATCH") })
+            let book = load_events(home)
+            assert !book.rules[0].on && book.rules[1].on && book.watch.lost.contains("are off as well") && book.watch.lost.contains("tailscale funnel")
+        }
+    }
+}

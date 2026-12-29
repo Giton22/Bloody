@@ -39,6 +39,8 @@ pub struct EventRule {
     pub plans: Vec<str> = [],
     pub a_day: u64 = 10,
     pub on: bool = true,
+    /// When it was turned on. What happened on GitHub before that does not count.
+    pub since_ms: i64 = 0,
 }
 
 /// What a bot wants to write there, and what became of it.
@@ -116,29 +118,8 @@ pub struct HubEvent {
     pub left_why: str = "",
 }
 
-/// Where GitHub sends events to, and how that goes.
 @derive(std.Json, Eq)
-pub struct EventDoor {
-    pub on: bool = false,
-    /// The last part of the address. It is no secret, only hard to guess.
-    pub id: str = "",
-    pub address: str = "",
-    /// Bloody made the address with Tailscale, so it also takes it away.
-    pub made: bool = false,
-    /// When GitHub knew the address, and when something with the right signature came in.
-    pub told_ms: i64 = 0,
-    pub heard_ms: i64 = 0,
-    pub problem: str = "",
-    /// Why the door on this computer is closed, although it should be open.
-    pub shut: str = "",
-    /// Everything until then was looked after.
-    pub caught_ms: i64 = 0,
-    /// Something from before that is lost for good.
-    pub lost: str = "",
-}
-
-@derive(std.Json, Eq)
-pub struct EventBook { pub rules: Vec<EventRule> = [], pub door: EventDoor = EventDoor {} }
+pub struct EventBook { pub rules: Vec<EventRule> = [], pub watch: HubWatch = HubWatch {}, pub door: Option<OldDoor> = .None }
 
 /// How many arrivals stay, and how many of them on the page of a bot.
 priv const ARRIVALS_KEPT: u64 = 300
@@ -146,8 +127,6 @@ priv const ARRIVALS_SHOWN: u64 = 20
 
 priv fn events_path(home: Home) -> str { "${home.root}/events.json" }
 priv fn arrivals_path(home: Home) -> str { "${home.root}/arrivals.json" }
-/// Where the door puts what came in.
-pub fn Home.mailroom(home: Home) -> str { "${home.root}/arrivals" }
 
 pub fn load_events(home: Home) -> EventBook needs { std.sys.Fs } { std.json.decode<EventBook>(read_or_empty(events_path(home)) ?? "") ?? EventBook {} }
 
@@ -312,7 +291,7 @@ pub fn rule_payer(home: Home, rule: EventRule) -> Payer needs { std.sys.Fs } {
 }
 
 /// Keeps a rule, and with it the word of the person that this plan may pay. They were just told.
-pub fn save_event_rule(home: Home, rule: EventRule, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn save_event_rule(home: Home, rule: EventRule, id: str, now_ms: i64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let all = load_connections(home)
     // One that waits for its connection keeps its place.
     let waits = !rule_off(rule, all).is_empty() && load_events(home).rules.any({ one => one.id == rule.id && one.kind == rule.kind && one.repo_id == rule.repo_id && one.chat.channel == rule.chat.channel })
@@ -323,20 +302,28 @@ pub fn save_event_rule(home: Home, rule: EventRule, id: str) -> str needs { std.
     if next.chat.on() { next.repo = ""; next.repo_id = 0; next.labels = []; if !waits { next.chat = all.discord.spot(next.chat.channel) } } else { for repo in all.github.bot.repos() { if repo.id == next.repo_id { next.repo = repo.name.clone() } } }
     change_events(home) { mut book =>
         let known = false
-        for i in 0..book.rules.len() { if book.rules[i].id == next.id { book.rules[i] = next.clone(); known = true } }
+        for i in 0..book.rules.len() {
+            if book.rules[i].id != next.id { continue }
+            let old = book.rules[i].clone()
+            // Only the same thing goes on from where it was.
+            next.since_ms = if old.on && old.kind == next.kind && old.repo_id == next.repo_id && old.label == next.label { old.since_ms } else { now_ms }
+            book.rules[i] = next.clone()
+            known = true
+        }
+        if !known { next.since_ms = now_ms }
         if !known { book.rules.push(next.clone()) }
     }?
     ""
 }
 
 /// Holds a rule or lets it go on. What waits for it is dropped with a hold, so that nothing old begins later.
-pub fn switch_event_rule(home: Home, id: str, on: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
-    change_events(home) { mut book => for i in 0..book.rules.len() { if book.rules[i].id == id { book.rules[i].on = on } } }?
+pub fn switch_event_rule(home: Home, id: str, on: bool, now_ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    change_events(home) { mut book => for i in 0..book.rules.len() { if book.rules[i].id == id { if on && !book.rules[i].on { book.rules[i].since_ms = now_ms }; book.rules[i].on = on } } }?
     if !on { change_arrivals(home) { mut all => for i in 0..all.len() { if all[i].rule.id == id && one_of(["new", "waits"][..], all[i].state) { all[i].state = "left"; all[i].why = "You paused this" } } }? }
 }
 
 pub fn delete_event_rule(home: Home, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    switch_event_rule(home, id, false)?
+    switch_event_rule(home, id, false, 0)?
     change_events(home) { mut book => book.rules = [one.clone() for one in book.rules if one.id != id] }?
 }
 
@@ -355,6 +342,20 @@ priv struct HubNews {
 
 priv fn person_at(value: std.json.Value, path: str) -> HubPerson { HubPerson { id: count_at(value, "$path.id"), name: word_at(value, "$path.login") } }
 
+/// What rules can wait for in an event of this name.
+priv fn kinds_of(event: str, action: str) -> Vec<str> {
+    match event {
+        "pull_request" => match action { "opened" | "reopened" | "ready_for_review" => ["opened", "updated"], "synchronize" => ["updated"], "labeled" => ["label"], _ => [] },
+        "issues" => match action { "opened" => ["issue"], "labeled" => ["label"], _ => [] },
+        "check_suite" => if action == "completed" { ["checks"] } else { [] },
+        "issue_comment" | "pull_request_review_comment" => if action == "created" { ["call"] } else { [] },
+        "pull_request_review" => if action == "submitted" { ["call"] } else { [] },
+        _ => [],
+    }
+}
+/// Whether nothing about it has to wait any more after this.
+priv fn closes(event: str, action: str) -> bool { (event == "pull_request" && action == "closed") || (event == "issues" && one_of(["closed", "deleted", "transferred"][..], action)) }
+
 /// Reads what GitHub sent. `.None` for everything that no rule can wait for.
 priv fn read_news(event: str, said: std.json.Value) -> Option<HubNews> {
     let action = word_at(said, "action")
@@ -369,32 +370,24 @@ priv fn read_news(event: str, said: std.json.Value) -> Option<HubNews> {
     one.pull = about == "pull_request" || !(deep(said, "issue.pull_request") is .Null)
     one.sha = word_at(said, "pull_request.head.sha")
     one.fork = about == "pull_request" && count_at(said, "pull_request.head.repo.id") != one.repo_id
+    one.kinds = kinds_of(event, action)
+    one.closed = closes(event, action)
     match event {
-        "pull_request" => {
-            let draft = is_true(said, "pull_request.draft")
-            one.kinds = match action {
-                "opened" | "reopened" => if draft { [] } else { ["opened", "updated"] },
-                "ready_for_review" => ["opened", "updated"],
-                "synchronize" => if draft { [] } else { ["updated"] },
-                "labeled" => ["label"],
-                _ => [],
-            }
-            one.closed = action == "closed"
-        },
-        "issues" => { one.kinds = match action { "opened" => ["issue"], "labeled" => ["label"], _ => [] }; one.closed = one_of(["closed", "deleted", "transferred"][..], action) },
+        // Nobody asks for a look at a draft, but somebody can put a label on it.
+        "pull_request" => if is_true(said, "pull_request.draft") && one_of(["opened", "reopened", "synchronize"][..], action) { one.kinds = [] },
+        "issues" => {},
         "check_suite" => {
-            if action != "completed" || !one_of(["failure", "timed_out"][..], word_at(said, "check_suite.conclusion")) { return .None }
+            if one.kinds.is_empty() || !one_of(["failure", "timed_out"][..], word_at(said, "check_suite.conclusion")) { return .None }
             // A change in the repository of somebody else has no pull request here, so it starts nothing.
             let pulls = all_of(deep(said, "check_suite.pull_requests"), 1)
             if pulls.is_empty() { return .None }
             one.number = count_at(pulls[0], "number")
             one.sha = word_at(said, "check_suite.head_sha")
             one.fork = count_at(pulls[0], "head.repo.id") != one.repo_id
-            one.kinds = ["checks"]
             one.ask_author = true
         },
-        "issue_comment" | "pull_request_review_comment" => { if action != "created" { return .None }; one.kinds = ["call"]; one.text = word_at(said, "comment.body"); one.comment = count_at(said, "comment.id"); one.line = event == "pull_request_review_comment" },
-        "pull_request_review" => { if action != "submitted" { return .None }; one.kinds = ["call"]; one.text = word_at(said, "review.body") },
+        "issue_comment" | "pull_request_review_comment" => { one.text = word_at(said, "comment.body"); one.comment = count_at(said, "comment.id"); one.line = event == "pull_request_review_comment" },
+        "pull_request_review" => one.text = word_at(said, "review.body"),
         _ => return .None,
     }
     one.label = word_at(said, "label.name")

@@ -129,17 +129,14 @@ Without this container: take the part `agents` and the lines with `meet` out of 
 
 ## GitHub starts a bot
 
-A bot on your server can review a pull request as soon as somebody opens it, also while your PC is off. GitHub tells it over one address on the internet that leads to port 7718, a small process beside Bloody that takes only what GitHub signed. Never lead that address to port 7717, which is Bloody itself.
+A bot on your server can review a pull request a minute or two after somebody opens it, also while your PC is off. The server asks GitHub about once a minute, so it needs no address on the internet and no open port.
 
-1. In Settings, Connections, make your GitHub bot. Then choose Set it up at Events.
-2. Make the address:
-   - **Docker and Tailscale on the server:** `sudo tailscale funnel --bg --https=8443 http://127.0.0.1:7718`. The first time, Tailscale may show a page where you allow it. Your private address on 443 stays private.
-   - **`compose.tailscale.yml`, as on TrueNAS:** open the shell of `bloody-tailscale` and run `tailscale funnel --https=8443 http://127.0.0.1:7718` once. It shows that page if you have to allow it first. Stop it with Ctrl C, take the longer `serve` part at the end of the file, and start the app again.
-   - **A proxy or a tunnel of your own:** a name that leads to port 7718 and nowhere else. Whoever runs a tunnel that ends its https, such as Cloudflare, can read what GitHub sends.
-3. Paste the address in the same place, such as `https://server.tail1234.ts.net:8443`. Bloody tries it and tells GitHub. A new name can take ten minutes until everybody knows it.
-4. Open the page of a bot, "Event triggers", and say what it waits for.
+1. In Settings, Connections, make your GitHub bot and choose its repositories.
+2. Open the page of a bot, "Event triggers", and say what it waits for.
 
-GitHub keeps what it could not deliver for three days. Bloody asks for it after a restart, then compares the lists, and says so if something is lost.
+GitHub keeps for three days what happened. Bloody reads that after a restart, then compares the lists, and says so if something is lost.
+
+**From an older version.** Bloody tells GitHub to forget the address that you made for events. Close it yourself: `sudo tailscale funnel --https=8443 off`, or the part with port 8443 in `compose.tailscale.yml`, or the name in your proxy. The line with port 7718 in your compose file can go as well.
 
 ## Discord starts a bot
 

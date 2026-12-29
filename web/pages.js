@@ -3,7 +3,7 @@ import { ALT, CTRL, ago, agoWords, area, button, count, dayName, drips, face, fo
 import { yours, shadesOf, skinFor, capOf, mayUse, checkPlans, tendPlan, pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, settleCheaper, disconnect, farTime, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, loadSettings, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, shutToast, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock, thatPlace } from "/app.js";
 import { chatCard } from "/discord.js";
 import { hubCard } from "/hub.js";
-import { doorCard, eventsPage, openRule, ruleLines } from "/events.js";
+import { eventsPage, lookCard, openRule, ruleLines } from "/events.js";
 import { inbox, inboxRow } from "/inbox.js";
 import { DAYS, HUB, hubNote, TABS, tabs, askFolder, browserOf, chosen, countModels, dayAfter, folderDialog, callsOf, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { goTools, serverCards, sourceCard, toolsLine } from "/servers.js";
@@ -88,7 +88,7 @@ function jobForm(cheap) {
   const e = S.edit, { payer } = S.bot, pays = payer.id && payer.alone, cap = pays ? capOf(e) : 0, allows = pays && cap > 0 && !mayUse(e.job), hourly = e.job.days === "hourly", other = e.job.id && e.job.text.trim() !== JSON.parse(e.was).text.trim(), put = () => {
     if (!e.job.text.trim()) { e.problem = "Say what it should do."; render(); return; }
     const job = jobOf(e), plan = S.bot.payer.id;
-    // This button says so, and leaving the page does not.
+    // Only this button says so.
     saveJob(allows ? { ...job, plans: [...(job.plans ?? []), plan], a_day: cap } : job);
   };
   return h("div.job-form", { key: "edit" }, area({ class: "field", value: e.job.text, placeholder: `What should it do? For example: ${S.home.server ? "Read what is new in this folder and tell me what needs an answer" : "Run the tests and tell me only if one fails"}`, "aria-label": "What should it do", ref: focused, oninput: (event) => { e.job.text = event.target.value; render(); } }),
@@ -350,7 +350,7 @@ const deleted = () => [title("Recently deleted", "Bots, sessions and skills stay
 
 /** What the bots can reach outside of that computer, and when they last could. */
 function connections() {
-  return [title("Connections", "What your bots can reach, and when they last could."), asleep(row), sourceCard(), hubCard(label, row, picker, word, [doorCard(), chatCard()]), serverCards(), h("div.known-links", { key: "known-links" }, word(S.known ? "Close" : "What each one can do", undefined, () => { S.known = !S.known; render(); }),
+  return [title("Connections", "What your bots can reach, and when they last could."), asleep(row), sourceCard(), hubCard(label, row, picker, word, [lookCard(), chatCard()]), serverCards(), h("div.known-links", { key: "known-links" }, word(S.known ? "Close" : "What each one can do", undefined, () => { S.known = !S.known; render(); }),
     S.known && h("div.card", {}, S.settings.known.map((one) => h("div.setting.known-link", { key: one.name }, h("b", {}, one.name), h("dl", {}, [["Reads", one.reads], ["Changes", one.changes], ["Events", one.events], ["Sign-in", one.signs]].map(([what, text]) => [h("dt", {}, what), h("dd", {}, text)]))))))];
 }
 
