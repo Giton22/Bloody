@@ -13,6 +13,7 @@ COPY core core
 COPY gateway gateway
 COPY cli cli
 COPY desktop desktop
+COPY draw draw
 COPY phone phone
 # "generic" runs on every processor of its kind, also on an old one without AVX2.
 ENV PATH="/opt/blood:$PATH" BLOOD_TOOLCHAIN=local BLOOD_CC=clang BLOOD_CPU=generic NO_COLOR=1
