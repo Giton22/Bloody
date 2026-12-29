@@ -14,8 +14,10 @@ struct Marks {
     held: Map<str, HeldFile> = Map.new(),
     /// How long each file of the index was.
     sizes: Map<str, u64> = Map.new(),
-    /// There was more than it could keep.
+    /// There was more than it could keep, so what it does not know may have been different.
     full: bool = false,
+    /// The index names every file, so one that it does not name was not there for Git.
+    counted: bool = false,
     /// How many changes the session had by then.
     known: u64 = 0,
 }
@@ -57,38 +59,44 @@ priv fn look_around(top: str) -> Option<(str, Vec<str>)> needs { std.sys.Process
 priv fn be32(bytes: [u8], at: u64) -> u64 { bytes[at].to_u64() * 16777216 + bytes[at + 1].to_u64() * 65536 + bytes[at + 2].to_u64() * 256 + bytes[at + 3].to_u64() }
 
 /// The length of each file, from the index of a repository. Git writes it down to see quickly what changed, and here it says
-/// which ends of lines a file had. `id` is the length of its hashes in bytes. What it cannot read is left out.
-priv fn index_sizes(bytes: [u8], id: u64) -> Map<str, u64> {
+/// which ends of lines a file had. `id` is the length of its hashes in bytes. What it cannot read is left out, and then the second
+/// part is false.
+priv fn index_sizes(bytes: [u8], id: u64) -> (Map<str, u64>, bool) {
     let sizes: Map<str, u64> = Map.new()
-    if bytes.len() < 12 || bytes[0] != 'D' || bytes[1] != 'I' || bytes[2] != 'R' || bytes[3] != 'C' { return sizes }
+    if bytes.len() < 12 || bytes[0] != 'D' || bytes[1] != 'I' || bytes[2] != 'R' || bytes[3] != 'C' { return (sizes, false) }
     let version = be32(bytes, 4)
-    if version < 2 || version > 4 { return sizes }
+    if version < 2 || version > 4 { return (sizes, false) }
     let count = be32(bytes, 8)
     let at: u64 = 12
     let last: Vec<u8> = []
     for _ in 0..count {
         let flags = at + 40 + id
-        if flags + 4 > bytes.len() { return sizes }
+        if flags + 4 > bytes.len() { return (sizes, false) }
         let name = flags + 2 + (if bytes[flags] / 64 % 2 == 1 { 2 } else { 0 })
         if version == 4 {
             // It only says how much of the name before goes, and what comes instead.
             let drop = (bytes[name] % 128).to_u64()
             while bytes[name] >= 128 {
                 name += 1
-                if name + 1 >= bytes.len() || drop > 100000 { return sizes }
+                if name + 1 >= bytes.len() || drop > 100000 { return (sizes, false) }
                 drop = (drop + 1) * 128 + (bytes[name] % 128).to_u64()
             }
             name += 1
-            if drop > last.len() { return sizes }
+            if drop > last.len() { return (sizes, false) }
             last = last.slice(0, last.len() - drop)
         } else { last = [] }
         let end = name
         while end < bytes.len() && bytes[end] != 0 { last.push(bytes[end]); end += 1 }
-        if end >= bytes.len() { return sizes }
+        if end >= bytes.len() { return (sizes, false) }
         sizes.insert(std.text.from_utf8_lossy(last), be32(bytes, at + 36))
         at = if version == 4 { end + 1 } else { at + (end - at + 8) / 8 * 8 }
     }
-    sizes
+    // A part whose name begins with a small letter changes what the rest means: files that stand elsewhere, or whole folders.
+    while at + 8 + id <= bytes.len() {
+        if bytes[at] >= 'a' && bytes[at] <= 'z' { return (sizes, false) }
+        at += 8 + be32(bytes, at + 4)
+    }
+    (sizes, true)
 }
 
 /// Where the index is. In a worktree `.git` is a file that names the folder.
@@ -124,7 +132,11 @@ fn take_marks(home: Home, session: str, folder: str) -> Marks needs { std.sys.Fs
             marks.held.insert(path.clone(), one)
         }
         let index = git_index(top)
-        if (std.sys.Fs.stat(index) catch { std.sys.IoError { .. } => return marks }).len < MARK_ALL { marks.sizes = index_sizes(std.sys.Fs.read(index) ?? [], std.num.max(head.len() / 2, 20)) }
+        match try std.sys.Fs.stat(index) {
+            .Ok(stat) => if stat.len < MARK_ALL { let (sizes, whole) = index_sizes(std.sys.Fs.read(index) ?? [], std.num.max(head.len() / 2, 20)); marks.sizes = sizes; marks.counted = whole },
+            // A repository where nothing was added yet has none.
+            .Err(std.sys.IoError { kind, .. }) => marks.counted = kind == .NotFound && head.is_empty(),
+        }
         // Git leaves out the length of a file that changed in the same moment as the index.
         let looked: u64 = 0
         let empty = [path.clone() for path in marks.sizes.keys_view() if marks.sizes.lookup(path) == .Some(0)]
@@ -220,7 +232,7 @@ fn Marks.seen(marks: Marks) -> Vec<Differs> needs { std.sys.Fs, std.sys.Process,
             }
             let .Some(size) = marks.sizes.lookup(path) else {
                 // It was not there, unless Git only did not say so. What is older than the command is nothing that it made.
-                if one.there { all.push(Differs { path: full, after, sure: one.kept && !marks.full && touched_since(full, marks.began_ns), made: marks.new_folder(folders, path) }) }
+                if one.there { all.push(Differs { path: full, after, sure: one.kept && marks.counted && !marks.full && touched_since(full, marks.began_ns), made: marks.new_folder(folders, path) }) }
                 continue
             }
             let before: Option<Vec<u8>> = .None
@@ -229,7 +241,7 @@ fn Marks.seen(marks: Marks) -> Vec<Differs> needs { std.sys.Fs, std.sys.Process,
                 if blob.len() == size { before = .Some(blob.to_owned()) } else { let other = with_returns(blob); if other.len() == size { before = .Some(other) } }
             }
             if before is .Some(bytes) { if one.kept && one.there && bytes == one.bytes { continue } }
-            all.push(Differs { path: full, sure: before is .Some(_) && one.kept && !is_touchy(full), before: if before is .Some(bytes) { .Some(bytes.clone()) } else { .Some([]) }, after })
+            all.push(Differs { path: full, sure: before is .Some(_) && one.kept && !marks.full && !is_touchy(full), before: if before is .Some(bytes) { .Some(bytes.clone()) } else { .Some([]) }, after })
         }
     }
     all
@@ -288,6 +300,10 @@ fn note_marks(home: Home, session: str, turn: i64, marks: Marks, command: str, b
 /// The same for what is known to be different. `known` is how many changes the session had before.
 priv fn note_differs(home: Home, session: str, turn: i64, known: u64, found: Vec<Differs>, command: str, by: str = "") -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     if found.is_empty() { return [] }
+    std.sys.Fs.with_lock(list_lock(home)?, .Exclusive) { put_differs(home, session, turn, known, found, command, by)? }?
+}
+
+priv fn put_differs(home: Home, session: str, turn: i64, known: u64, found: Vec<Differs>, command: str, by: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let list = load_changes(home, session)?
     let base = Change { path: "", turn, command: one_line(command, 200), by: by.clone() }
     let back: Vec<str> = []

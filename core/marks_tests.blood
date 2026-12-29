@@ -167,3 +167,56 @@ test "a command of a bot shows what it changed" {
         assert rows.len() == 1 && rows[0].label == "made.txt" && rows[0].state == "new" && rows[0].command.starts_with("echo hello")
     } }
 }
+
+test "a file is only new if git names every other one, and what is not known stays" {
+    provide { std.sys.Host } { provide { NoFront } {
+        let root = forward(real_path(std.test.TempDir.new()?.keep()))
+        let home = Home { root: "$root/home" }
+        home.prepare()?
+        let top = small_repo(root)?
+        // The names stand in another file now, and this one only points there.
+        let _ = git(top, ["update-index", "--split-index"])?
+        assert !take_marks(home, "s-1", top).counted
+        let _ = as_command(home, top, 1, "one") { std.sys.write_text("$top/a.txt", "changed\n")? }?
+        assert undo_changes(home, "s-1", "", 0, false, true)?.len() == 1 && lies_there("$top/a.txt") == "changed\n"
+        let _ = git(top, ["update-index", "--no-split-index"])?
+        assert take_marks(home, "s-1", top).counted && !Marks { full: true, ..take_marks(home, "s-1", top) }.seen().any({ one => one.sure })
+        // What was more than it could keep is not made up from the commit.
+        std.sys.write_text("$top/b.txt", "mine\n")?
+        let marks = take_marks(home, "s-1", top)
+        let _ = marks.held.remove("b.txt")
+        marks.full = true
+        std.sys.write_text("$top/b.txt", "by a command\n")?
+        assert marks.seen().all({ one => !one.sure })
+    } }
+}
+
+test "undo leaves an empty file that somebody put there" {
+    provide { std.sys.Host } { provide { NoFront } {
+        let root = forward(real_path(std.test.TempDir.new()?.keep()))
+        let home = Home { root: "$root/home" }
+        home.prepare()?
+        let top = small_repo(root)?
+        let _ = as_command(home, top, 1, "one") { std.sys.write_text("$top/n.txt", "new\n")? }?
+        std.sys.write_text("$top/n.txt", "")?
+        assert undo_changes(home, "s-1", "", 0, false, true)?.len() == 1 && lies_there("$top/n.txt") == ""
+    } }
+}
+
+test "undo never goes through a link that took the place of a folder" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        home.prepare()?
+        for folder in ["/work/sub", "/else"] { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.write_text("/work/sub/a.txt", "new")?
+        note_change(home, "s-1", 1, "/work/sub/a.txt", .Some("old"), "new")?
+        std.sys.Fs.rename("/work/sub", "/work/was")?
+        std.sys.Fs.symlink("/else", "/work/sub")?
+        std.sys.write_text("/else/a.txt", "new")?
+        assert undo_changes(home, "s-1", "")? == ["/work/sub/a.txt"] && std.sys.Fs.read_text("/else/a.txt")? == "new"
+        // Everything is as it was, so now it goes.
+        std.sys.Fs.remove("/work/sub")?
+        std.sys.Fs.rename("/work/was", "/work/sub")?
+        assert undo_changes(home, "s-1", "")?.is_empty() && std.sys.Fs.read_text("/work/sub/a.txt")? == "old"
+    }
+}
