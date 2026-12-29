@@ -53,41 +53,93 @@ priv fn may_leave_here(home: Home, path: str) -> str needs { std.sys.Fs } fails 
     real
 }
 
-priv fn extra_of(home: Home, session: str, path: str, words: str) -> Extra needs { std.sys.Fs } {
-    let name = name_of(path)
+priv fn extra_of(home: Home, session: str, one: Offered) -> Extra needs { std.sys.Fs } {
+    let name = name_of(one.path)
     let size: u64 = 0
-    let trouble = try { let real = may_leave_here(home, path)?; size = (std.sys.Fs.stat(real) catch { _ => fail Refused { why: "Not there any more" } }).len; "" } catch { Refused { why } => why }
-    Extra { id: extra_id(session, path), session: session.clone(), words: if words == name { "" } else { words.clone() }, picture: !shown_type(path).is_empty(), kind: kind_words(name), name, size, trouble }
+    let trouble = one.trouble.clone()
+    if trouble.is_empty() { trouble = try { let real = may_leave_here(home, one.path)?; size = (std.sys.Fs.stat(real) catch { _ => fail Refused { why: "Not there any more" } }).len; "" } catch { Refused { why } => why } }
+    Extra { id: extra_id(session, one.path), session: session.clone(), words: if one.words == name { "" } else { one.words.clone() }, picture: !shown_type(one.path).is_empty(), kind: kind_words(name), name, size, trouble }
 }
+
+/// Something that stands below an answer. `made` says that the session wrote it itself. `trouble` is why it cannot be had, if that is known before anybody looks.
+priv struct Offered { path: str, words: str = "", made: bool = false, trouble: str = "" }
+
+/// Whether this put a new Excel file at its place, which is written down as a move out of the folder that keeps it.
+priv fn Change.is_book(change: Change) -> bool { !change.moved.is_empty() && !change.binned && !change.after.is_empty() }
 
 /// The files of a turn that are worth a line below its answer: the ones that it made, and an older one that it changed and
 /// the answer names. Each stands with the name that it has now.
-priv fn made_in(turn: TurnView, changes: Vec<Change>) -> Vec<str> {
+priv fn made_in(home: Home, turn: TurnView, changes: Vec<Change>) -> Vec<str> {
     let found: Vec<str> = []
     for i in 0..changes.len() {
+        if changes[i].turn != turn.at_ms { continue }
         let one = changes[i]
-        if one.turn != turn.at_ms || !one.moved.is_empty() || one.gone { continue }
-        if one.existed && !turn.answer_text.contains(name_of(one.path)) { continue }
-        let path = one.path.clone()
-        for later in changes.slice(i + 1, changes.len()) { if fold_path(later.path) == fold_path(path) { if later.binned || later.gone { path = ""; break }; if !later.moved.is_empty() { path = later.moved.clone() } } }
-        if !path.is_empty() && !found.any({ other => fold_path(other) == fold_path(path) }) { found.push(path) }
+        if one.gone || (!one.moved.is_empty() && !one.is_book()) { continue }
+        if one.moved.is_empty() && one.existed && !turn.answer_text.contains(name_of(one.path)) { continue }
+        let path = if !one.moved.is_empty() { one.moved.clone() } else { one.path.clone() }
+        for k in i + 1..changes.len() {
+            let later = changes[k]
+            if !later.moved.is_empty() { if relocated(path, later.path, later.moved) is .Some(place) { path = if later.binned { "" } else { place.clone() } } } else if later.gone && later.path == path { path = "" }
+            if path.is_empty() { break }
+        }
+        // The older one of a file that was written again lies where Bloody keeps things.
+        if path.is_empty() || inside(made_dir(home), path) || found.any({ other => fold_path(other) == fold_path(path) }) { continue }
+        found.push(path)
+        if found.len() == EXTRAS { break }
     }
     found
 }
 
-/// What stands below the answer of a turn that is over, with the path of each. Pictures come first.
-priv fn extras_with_paths(home: Home, session: str, turn: TurnView, changes: Vec<Change>) -> Vec<(Extra, str)> needs { std.sys.Fs } {
+/// What stands below the answer of a turn that is over. Pictures come first.
+priv fn offered_in(home: Home, turn: TurnView, changes: Vec<Change>) -> Vec<Offered> {
     if turn.state == "live" || turn.state == "asks" { return [] }
-    let all: Vec<(Extra, str)> = []
-    for one in turn.pictures { all.push((extra_of(home, session, one.path, one.name), one.path.clone())) }
-    for path in made_in(turn, changes) {
-        let id = extra_id(session, path)
-        if !all.any({ other => other.0.id == id }) && all.len() < EXTRAS { all.push((extra_of(home, session, path, ""), path.clone())) }
+    let made = made_in(home, turn, changes)
+    let all: Vec<Offered> = []
+    // An answer may name any file as a picture. One that is none is no reason to hand it out.
+    for one in turn.pictures {
+        let (is_made, path) = (false, one.path.clone())
+        // The list of changes has it in the way that this computer writes it.
+        for other in made { if fold_path(other) == fold_path(path) { is_made = true; path = other.clone() } }
+        if one.state == "gone" && is_made && shown_type(one.path).is_empty() { continue }
+        all.push(Offered { path, words: one.name.clone(), made: is_made, trouble: if one.state == "gone" { one.about.clone() } else if shown_type(one.path).is_empty() { "Cannot be shown" } else { "" } })
     }
+    for path in made { if all.len() < EXTRAS && !all.any({ other => fold_path(other.path) == fold_path(path) }) { all.push(Offered { path: path.clone(), made: true }) } }
     all
 }
 
-pub fn extras_in(home: Home, session: str, turn: TurnView, changes: Vec<Change>) -> Vec<Extra> needs { std.sys.Fs } { [one.0.clone() for one in extras_with_paths(home, session, turn, changes)] }
+pub fn extras_in(home: Home, session: str, turn: TurnView, changes: Vec<Change>) -> Vec<Extra> needs { std.sys.Fs } { [extra_of(home, session, one) for one in offered_in(home, turn, changes)] }
+
+/// Whether a file is still what this session wrote last. Another session, a program or the person may have put something else
+/// into its place, and that is not what the line below the answer promised.
+priv fn as_we_left(path: str, data: Vec<u8>, changes: Vec<Change>) -> bool needs { std.sys.Fs } {
+    let at = path.clone()
+    let i = changes.len()
+    while i > 0 {
+        i -= 1
+        let one = changes[i]
+        if !one.moved.is_empty() {
+            if one.is_book() { if fold_path(one.moved) == fold_path(at) { return mark_of(data) == one.after } }
+            else if relocated(at, one.moved, one.path) is .Some(before) { at = before.clone() }
+            continue
+        }
+        if fold_path(one.path) != fold_path(at) { continue }
+        if one.loose || one.gone { return false }
+        if one.charset == RAW { return mark_of(data) == one.after }
+        if one.charset.is_empty() { return (try std.text.from_utf8(data.clone())) is .Ok(text) && text == one.after }
+        return (try { exact_words(path, one.charset)? } catch { _ => return false }) == one.after
+    }
+    false
+}
+
+/// What is in a file right now. It is looked at once more after reading, because a bot may change the folder in between.
+priv fn taken_out(home: Home, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Refused } {
+    let real = may_leave_here(home, path)?
+    let before = std.sys.Fs.stat(real) catch { _ => fail Refused { why: "Not there any more" } }
+    let data = std.sys.Fs.read(real) catch { _ => fail Refused { why: "${name_of(path)} cannot be opened" } }
+    let after = std.sys.Fs.stat(real) catch { _ => fail Refused { why: "Not there any more" } }
+    if may_leave_here(home, path)? != real || before.len != after.len || before.modified.ns != after.modified.ns || data.len() != after.len { fail Refused { why: "${name_of(path)} changes right now. Try again" } }
+    data
+}
 
 /// One of them for a phone: its type and what is in it. The type of a whole file is never one that a browser would open as a page.
 pub fn extra_for(home: Home, now: ChatNow, ask: ExtraAsk) -> Sight needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
@@ -95,17 +147,23 @@ pub fn extra_for(home: Home, now: ChatNow, ask: ExtraAsk) -> Sight needs { std.s
     if ask.id.len() != 32 || !now.parts.contains(ask.session) || !valid_session_id(ask.session) { fail Refused { why: gone } }
     let own = home.of(now.bot)
     let changes = load_changes(own, ask.session) ?? []
-    let path = ""
+    let found: Option<Offered> = .None
     for turn in turn_views(load_entries(own, ask.session) ?? [], LiveView {}) {
         let seen = TurnView { pictures: seen_pictures(turn), ..turn.clone() }
-        for (one, at) in extras_with_paths(own, ask.session, seen, changes) { if one.id == ask.id { path = at.clone() } }
-        if !path.is_empty() { break }
+        for one in offered_in(own, seen, changes) { if extra_id(ask.session, one.path) == ask.id { found = .Some(one.clone()) } }
+        if found is .Some(_) { break }
     }
-    if path.is_empty() { fail Refused { why: gone } }
-    let real = may_leave_here(own, path)?
-    if ask.size != "whole" {
-        if shown_type(real) == SVG { return drawing_in(real) catch { Unread { why } => fail Refused { why } } }
-        return picture_for(own, real, if ask.size == "large" { LARGE } else { TILE }) catch { Unread { why } => fail Refused { why } }
+    let .Some(one) = found else { fail Refused { why: gone } }
+    if !one.trouble.is_empty() { fail Refused { why: one.trouble.clone() } }
+    let kind = shown_type(one.path)
+    if kind.is_empty() && ask.size != "whole" { fail Refused { why: "Cannot be shown" } }
+    let data = taken_out(own, one.path)?
+    if one.made && !as_we_left(one.path, data, changes) { fail Refused { why: "${name_of(one.path)} was changed outside of this session" } }
+    if !kind.is_empty() {
+        // What only calls itself a picture does not go out as a whole either.
+        let real = may_leave_here(own, one.path)?
+        let seen = try { if kind == SVG { drawing_in(real)? } else { picture_for(own, real, if ask.size == "large" { LARGE } else { TILE })? } } catch { Unread { why } => fail Refused { why } }
+        if ask.size != "whole" { return seen }
     }
-    Sight { media_type: "application/octet-stream", data: std.sys.Fs.read(real) catch { _ => fail Refused { why: "${name_of(path)} cannot be opened" } } }
+    Sight { media_type: "application/octet-stream", data }
 }

@@ -17,7 +17,7 @@ test "a phone gets what a session made, by an ID and never by a path" {
             Entry { speaker: .Agent, at_ms: 6000, text: "Gladly" }
         ])?
         save_changes(home, id, [
-            Change { path: "/work/draft.html", existed: false, turn: 1000 }, Change { path: "/work/notes.md", turn: 1000 }, Change { path: "/work/quiet.md", turn: 1000 }, Change { path: "/work/.env", existed: false, turn: 1000 }
+            Change { path: "/work/draft.html", existed: false, after: "<script>1</script>", turn: 1000 }, Change { path: "/work/notes.md", turn: 1000 }, Change { path: "/work/quiet.md", turn: 1000 }, Change { path: "/work/.env", existed: false, turn: 1000 }
             Change { path: "/work/draft.html", moved: "/work/page.html", turn: 5000 }
         ])?
         let now = ChatNow { bot: FIRST_BOT.clone(), session: id.clone(), parts: [id.clone()] }
@@ -42,6 +42,38 @@ test "a phone gets what a session made, by an ID and never by a path" {
     }
 }
 
+test "only what is a picture, and what is still as the session left it, goes out" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Board.Memory } {
+        std.sys.Fs.make_dir_all("/work/out")?
+        let home = test_home().serve(["/work"])
+        home.prepare()?
+        let own = home.of(FIRST_BOT)
+        let id = "20261228-080000-aaaaaaaa"
+        for (name, text) in [("payroll.csv", "a,b"), ("fake.png", "a,b"), ("page.html", "mine"), ("out/list.csv", "1,2"), ("sums.xlsx", "book two")] { std.sys.write_text("/work/$name", text)? }
+        append_entries(home, id, [
+            Entry { speaker: .User, at_ms: 1000, text: "Go", folder: "/work" }
+            Entry { speaker: .Agent, at_ms: 2000, text: "![Pay](payroll.csv)\n![Fake](fake.png)\n![List](out/list.csv)" }
+        ])?
+        // An Excel file is written down as a move out of the folder that keeps it, and it was written twice.
+        let kept = made_dir(own)
+        let book = std.bytes.of_str("book two")
+        save_changes(home, id, [
+            Change { path: "/work/page.html", existed: false, after: "mine", turn: 1000 }, Change { path: "/work/new/list.csv", existed: false, after: "1,2", turn: 1000 }, Change { path: "/work/new", moved: "/work/out", turn: 1000 }
+            Change { path: "$kept/1-0/sums.xlsx", moved: "/work/sums.xlsx", after: "old", size: 4, words: "x", turn: 1000 }, Change { path: "/work/sums.xlsx", moved: "$kept/2-3-old/sums.xlsx", turn: 1000 }
+            Change { path: "$kept/2-3/sums.xlsx", moved: "/work/sums.xlsx", after: mark_of(book), size: 8, words: "x", turn: 1000 }
+        ])?
+        let now = ChatNow { bot: FIRST_BOT.clone(), session: id.clone(), parts: [id.clone()] }
+        let all = talk_for(home, now, ChatAsk {}).turns[0].extras.clone()
+        assert [one.name.clone() for one in all] == ["payroll.csv", "fake.png", "page.html", "list.csv", "sums.xlsx"]
+        assert all[0].trouble == "Cannot be shown" && !all[0].picture && all[4].kind == "Excel" && all[4].trouble.is_empty()
+        let whole = [try extra_for(home, now, ExtraAsk { session: id.clone(), id: one.id.clone(), size: "whole" }) for one in all]
+        assert whole[0] is .Err(_) && whole[1] is .Err(_) && whole[2] is .Ok(_) && whole[3] is .Ok(_) && whole[4] is .Ok(_)
+        // Somebody else puts another file there.
+        for name in ["page.html", "sums.xlsx", "out/list.csv"] { std.sys.write_text("/work/$name", "of another session")? }
+        for i in 2..5u64 { assert (try extra_for(home, now, ExtraAsk { session: id.clone(), id: all[i].id.clone(), size: "whole" })) is .Err(refused) && refused.why.contains("changed outside") }
+    }
+}
+
 test "a bot hears once where the person writes from" {
     let from_phone = Entry { speaker: .User, text: "Hi", from: PHONE.clone() }
     let entries: Vec<Entry> = [from_phone.clone()]
@@ -60,6 +92,7 @@ test "a bot hears once where the person writes from" {
     assert back.place == .Some("") && fresh_words(back, []).contains("not write from their phone")
     // An app that shows only words is not promised more.
     assert place_words(PHONE_WORDS).contains("in the browser") && !place_words(PHONE_WORDS).contains("share")
+    assert last_place([entries[1].clone(), Entry { speaker: .Note, fresh: .Some(Fresh { day: "Friday" }) }]) == PHONE && last_place([]) == ""
     // Whoever never used a phone hears nothing of it.
     assert freshen([Entry { speaker: .User, text: "Hi" }], [], "", "Tuesday", "") is .Some(plain_one) && plain_one.place is .None
 }

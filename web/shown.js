@@ -27,7 +27,11 @@ async function drawn(blob, most) {
     await image.decode();
     const wide = image.naturalWidth || 1200, high = image.naturalHeight || 900, scale = most / Math.max(wide, high);
     const sheet = Object.assign(document.createElement("canvas"), { width: Math.max(1, Math.round(wide * scale)), height: Math.max(1, Math.round(high * scale)) });
-    sheet.getContext("2d").drawImage(image, 0, 0, sheet.width, sheet.height);
+    // A chart without a ground of its own has dark words, and nobody could read them in the dark look.
+    const pen = sheet.getContext("2d");
+    pen.fillStyle = "#fff";
+    pen.fillRect(0, 0, sheet.width, sheet.height);
+    pen.drawImage(image, 0, 0, sheet.width, sheet.height);
     return await new Promise((done, fail) => sheet.toBlob((made) => (made ? done(made) : fail(new Error("empty"))), "image/png"));
   } finally { URL.revokeObjectURL(url); }
 }

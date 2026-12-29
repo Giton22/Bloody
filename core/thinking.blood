@@ -12,34 +12,92 @@ priv const THOUGHT_ROOM: u64 = 40000
 priv const THOUGHT_LIVE: u64 = 6000
 priv const THOUGHT_CUT: str = "… The beginning is left out …\n"
 
-/// A thought as it comes. `rest` is the last line, which may end in half a key, so only the core has it.
-priv struct Musing { done: str = "", rest: str = "", cut: bool = false }
+/// A line may be this long before a part of it is looked at for good.
+priv const THOUGHT_LINE: u64 = 6000
 
-/// How much of a text can show already. What could still become a key waits for its end.
-priv fn settled_words(text: str) -> str {
+/// A thought as it comes. `rest` is the last line, which may end in half a key, so only the core has it. `until` is where what
+/// was too long to look at ends, and nothing of that shows.
+priv struct Musing { done: str = "", rest: str = "", cut: bool = false, until: str = "" }
+
+priv const SENTENCE_ENDS: [str; 5] = ["。", "，", "！", "？", "、"]
+priv fn is_gap(b: u8) -> bool { b <= 32 }
+
+/// How much of a text can show already. What could still become a key waits for its end: only a space ends every kind of them,
+/// and in writing without spaces a full stop does, unless an address with a password began.
+priv fn settled_end(text: str, own: Vec<str>) -> u64 {
     let end = text.len()
-    while end > 0 && text.byte(end - 1) > 32 && text.byte(end - 1) < 128 { end -= 1 }
-    text[0..end].clone()
+    while end > 0 && !is_gap(text.byte(end - 1)) { end -= 1 }
+    let word = text[end..text.len()]
+    if !word.contains("://") {
+        let stop: u64 = 0
+        for mark in SENTENCE_ENDS { let from: u64 = 0; while (try word.find_from(mark, from)) is .Ok(at) { from = at + mark.len(); stop = std.num.max(stop, from) } }
+        end += stop
+    }
+    // A key of Bloody's own can be anything, also words with spaces between them.
+    for key in own {
+        if key.len() < 8 { continue }
+        let n = std.num.min(key.len() - 1, end)
+        while n >= 3 {
+            if key.is_char_boundary(n) && text.is_char_boundary(end - n) && text[end - n..end] == key[0..n] { end -= n; break }
+            n -= 1
+        }
+    }
+    end
 }
 
 priv fn Musing.words(m: Musing, own: Vec<str>, over: bool) -> str {
-    "${if m.cut { THOUGHT_CUT } else { "" }}${m.done}${cover(if over { m.rest } else { settled_words(m.rest) }, own)}"
+    "${if m.cut { THOUGHT_CUT } else { "" }}${m.done}${if !m.until.is_empty() { "" } else { cover(if over { m.rest.clone() } else { m.rest[0..settled_end(m.rest, own)].clone() }, own) }}"
 }
 
 priv fn Musing.add(mut m: Musing, delta: str, own: Vec<str>) {
     m.rest.push(plain(delta))
+    if !m.until.is_empty() {
+        let at = m.rest.find(m.until) ?? m.rest.len()
+        if at == m.rest.len() {
+            // The end of it may come in two pieces.
+            m.rest = m.rest[m.rest.floor_char_boundary(m.rest.len() - std.num.min(m.rest.len(), m.until.len() - 1))..m.rest.len()].clone()
+            return
+        }
+        m.rest = m.rest[at..m.rest.len()].clone()
+        m.until = ""
+    }
     let end = m.rest.len()
     while end > 0 && m.rest.byte(end - 1) != '\n' { end -= 1 }
     // A private key has many lines, and only its end says that it is over.
     if (try m.rest.find("-----BEGIN ")) is .Ok(at) { if !m.rest[at..m.rest.len()].contains("-----END ") { end = std.num.min(end, at) } }
-    if end == 0 { return }
-    let lines = m.rest[0..end].clone()
-    m.done.push(cover(lines, own))
-    m.rest = m.rest[end..m.rest.len()].clone()
+    if end > 0 { m.settle(end, own) }
+    if m.rest.len() > THOUGHT_LINE { m.shorten(own) }
     if m.done.len() > THOUGHT_ROOM {
         m.done = m.done[m.done.floor_char_boundary(m.done.len() - THOUGHT_ROOM * 3 / 4)..m.done.len()].clone()
         m.cut = true
     }
+}
+
+priv fn Musing.settle(mut m: Musing, end: u64, own: Vec<str>) {
+    m.done.push(cover(m.rest[0..end].clone(), own))
+    m.rest = m.rest[end..m.rest.len()].clone()
+}
+
+/// A line without an end would be looked through again with every word that comes. So its beginning is settled at the end of a
+/// sentence, where no name stands apart from its value. What has no such place does not show.
+priv fn Musing.shorten(mut m: Musing, own: Vec<str>) {
+    if (try m.rest.find("-----BEGIN ")) is .Ok(at) {
+        m.settle(at, own)
+        m.done.push("…\n")
+        m.rest = ""
+        m.until = "-----END "
+        return
+    }
+    let at = settled_end(m.rest, own)
+    while at > 0 && !ends_sentence(m.rest, at) { at -= 1 }
+    for leak in find_keys(m.rest, own) { if leak.start < at && at < leak.end { at = leak.start } }
+    if at > 0 { m.settle(at, own) }
+    if m.rest.len() > THOUGHT_LINE / 2 { m.done.push("…"); m.rest = ""; m.until = "\n" }
+}
+
+priv fn ends_sentence(text: str, at: u64) -> bool {
+    if at >= 2 && is_gap(text.byte(at - 1)) { let b = text.byte(at - 2); return b == '.' || b == ',' || b >= 128 }
+    text.is_char_boundary(at) && SENTENCE_ENDS[..].any({ mark => text[0..at].ends_with(mark) })
 }
 
 /// Adds to what a bot thinks right now. `sums` says that the provider gives a summary, and not the words themselves.
@@ -97,26 +155,6 @@ priv fn thought_line(step: Step, live: bool) -> Option<Did> {
         label: if running { newest_line(text) } else if text.is_empty() { "The provider does not show it" } else if step.by == "summary" { "A summary from the provider" } else { "" }
         output: shown, state: if running { "live" } else { "done" }, at_ms: step.at_ms
     })
-}
-
-/// Adds what the session itself kept of the thoughts to the steps of a turn from before Bloody showed any.
-priv fn with_thoughts(steps: Vec<Step>, entries: Vec<Entry>) -> Vec<Step> {
-    if steps.any({ step => step.name == THOUGHT }) || !entries.any({ entry => entry.speaker is .Agent && !entry.thought.trim().is_empty() }) { return steps.clone() }
-    let out: Vec<Step> = []
-    let at: u64 = 0
-    for entry in entries {
-        if !(entry.speaker is .Agent) { continue }
-        // What the person said in between stands before the next thought.
-        while at < steps.len() && is_aside(steps[at].name) { out.push(steps[at].clone()); at += 1 }
-        if !entry.thought.trim().is_empty() { out.push(Step { id: "m-${out.len()}", name: THOUGHT.clone(), text: cover(entry.thought.trim(), []), over: true, at_ms: entry.at_ms }) }
-        // Its words and its calls come behind it.
-        let end = at
-        if !entry.text.trim().is_empty() && end < steps.len() && steps[end].name.is_empty() { end += 1 }
-        for i in at..steps.len() { if entry.calls.any({ call => call.id == steps[i].id }) { end = i + 1 } }
-        while at < end { out.push(steps[at].clone()); at += 1 }
-    }
-    while at < steps.len() { out.push(steps[at].clone()); at += 1 }
-    out
 }
 
 /// Whether a piece shows although the work is folded away: what the person said in between belongs to the talk, and a thought

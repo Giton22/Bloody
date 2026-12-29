@@ -1,16 +1,18 @@
 namespace bloody.gateway
 
-priv shareable service Sent { fn texts() -> Vec<str>; fn keys() -> Vec<str>; fn places() -> Vec<str> }
+priv shareable service Sent { fn texts() -> Vec<str>; fn keys() -> Vec<str>; fn places() -> Vec<str>; fn folders() -> Vec<str> }
 
 /// Keeps what would go to the workers.
 priv layer Kept(full: bool): Turns, Sent {
     let sent: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
     let tried: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
     let from: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let where: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
     fn send(turn: bloody.Turn) -> str {
         if full { return "Too much is waiting already." }
         sent.with { mut t => t.push("${turn.bot}: ${turn.text}") }
         from.with { mut f => f.push(turn.from.clone()) }
+        where.with { mut w => w.push(turn.workspace.clone()) }
         ""
     }
     fn look(choice: bloody.Choice) {}
@@ -18,6 +20,7 @@ priv layer Kept(full: bool): Turns, Sent {
     fn look_at_plans(_shown: bool) {}
     fn search(query: str) {}
     fn places() -> Vec<str> { from.with { f => f.clone() } }
+    fn folders() -> Vec<str> { where.with { w => w.clone() } }
     fn texts() -> Vec<str> { sent.with { t => t.clone() } }
     fn keys() -> Vec<str> { tried.with { k => k.clone() } }
 }
@@ -480,6 +483,27 @@ test "a drawing or a page that a bot made never opens as a page of this server" 
         assert http.call(.Post, "/api/link/talk", mine, "{\"what\":\"send\",\"text\":\"from the app\",\"key\":\"k1\",\"sees\":true,\"bot\":\"${bloody.FIRST_BOT}\",\"session\":\"$id\"}").status == 200
         assert http.call(.Post, "/api/link/talk", mine, "{\"what\":\"send\",\"text\":\"from an old app\",\"key\":\"k2\",\"bot\":\"${bloody.FIRST_BOT}\",\"session\":\"$id\"}").status == 200
         assert Sent.places() == ["", bloody.PHONE.clone(), bloody.PHONE_WORDS.clone()]
+    }
+}
+
+test "a phone goes on in the folder of a session, and its second message is no copy of the first" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed, Drawn, bloody.Board.Memory, bloody.Vault.File, Kept(false), Client.Memory(Map.new()), std.sys.Dns.Memory, Api(served()) } {
+        set_up()
+        let phone = http.call(.Post, "/api/pair", HERE, "{\"code\":\"${bloody.invite_device(served().home, 0)?}\",\"name\":\"Pixel\"}")
+        let cookie = ""
+        for line in phone.headers.split("\r\n") { if line.starts_with("Set-Cookie: ") { cookie = line[12..line.find(";") ?? line.len()].clone() } }
+        let mine = "${HERE}Cookie: $cookie\r\n"
+        let own = served().home.of(bloody.FIRST_BOT)
+        let id = "20261228-080000-aaaaaaaa"
+        std.sys.Fs.make_dir_all("/elsewhere")?
+        let said = "{\"what\":\"send\",\"sees\":true,\"bot\":\"${bloody.FIRST_BOT}\",\"session\":\"$id\","
+        assert http.call(.Post, "/api/link/talk", mine, "$said\"choice\":\"new\",\"folder\":\"/elsewhere\",\"text\":\"First\",\"key\":\"k1\"}").status == 200
+        bloody.append_entries(own, id, [bloody.Entry { speaker: .User, at_ms: 5, text: "First", folder: "/elsewhere" }])?
+        // The server started again in between, so only the words tell that this one is here already.
+        for (key, text) in [("k1", "First"), ("k9", "First"), ("k2", "Second")] { assert http.call(.Post, "/api/link/talk", mine, "$said\"choice\":\"new\",\"folder\":\"/elsewhere\",\"text\":\"$text\",\"key\":\"$key\"}").status == 200 }
+        assert http.call(.Post, "/api/link/talk", mine, "$said\"text\":\"Third\",\"key\":\"k3\"}").status == 200
+        assert Sent.texts() == ["${bloody.FIRST_BOT}: First", "${bloody.FIRST_BOT}: Second", "${bloody.FIRST_BOT}: Third"]
+        assert Sent.folders() == ["/elsewhere", "/elsewhere", "/elsewhere"]
     }
 }
 
