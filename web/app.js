@@ -1132,7 +1132,13 @@ export async function attach(list) {
 function arrived({ chip, key, older, quiet }) {
   // The words of a change that somebody left out or sent are gone, and its files with them.
   if (older) return;
-  if (!writes() || draftKey() !== key) { const draft = draftOf(key) ?? nothing; saveDraft(key, { ...draft, files: [...draft.files, chip], passes: Boolean(quiet || draft.brief) }); return; }
+  if (!writes() || draftKey() !== key) {
+    // A change that waits for them to come back has the draft from before below it.
+    const waits = redos.get(key.slice(key.indexOf("/") + 1));
+    if (waits && !waits.files.includes(chip) && !waits.redo.files.includes(chip)) waits.redo.files = [...waits.redo.files, chip];
+    const draft = draftOf(key) ?? nothing; saveDraft(key, { ...draft, files: [...draft.files, chip], passes: Boolean(quiet || draft.brief) });
+    return;
+  }
   if (S.files.includes(chip) || S.redo?.files.includes(chip)) return;
   if (S.redo) S.redo.files = [...S.redo.files, chip]; else S.files = [...S.files, chip];
   if (quiet && !S.route.id) S.terms = { ...S.terms, brief: true };
