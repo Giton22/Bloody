@@ -73,10 +73,17 @@ priv fn take(mut phone: bloody.phone.Phone, handle: u64, ev: ui.engine.HostEvent
     let handled = false
     if ev.kind == ui.android.EV_EXTERNAL {
         handled = true
-        if phone.app.hear(ev.a, std.text.from_utf8_slice(text) ?? "", (ev.t_ns / 1000000).to_i64()) { color_fields(mut phone.app); phone.surface.inner.window.invalidate() }
+        if ev.a == bloody.phone.THUMB { take_thumb(mut phone, text) }
+        else if phone.app.hear(ev.a, std.text.from_utf8_slice(text) ?? "", (ev.t_ns / 1000000).to_i64()) { color_fields(mut phone.app); phone.surface.inner.window.invalidate() }
     } else if ev.kind == ui.android.EV_EDGES {
         handled = true
-        if ui.android.Edges.decode(text) is .Some(edges) { phone.app.edges = edges; phone.surface.inner.window.invalidate() }
+        if ui.android.Edges.decode(text) is .Some(edges) {
+            // Whoever puts the keyboard away has finished writing for now, and the panel may become one line.
+            let away = phone.app.edges.ime.bottom > 0.0 && edges.ime.bottom == 0.0
+            phone.app.edges = edges
+            if away && phone.app.writing { phone.surface.inner.window.input(mut phone.app, .Focus { id: ui.Id.none() }) }
+            phone.surface.inner.window.invalidate()
+        }
     } else if ev.kind == ui.android.EV_TEXT_SCALE {
         handled = true
         phone.app.curve = text.to_vec()
@@ -111,18 +118,29 @@ priv fn take(mut phone: bloody.phone.Phone, handle: u64, ev: ui.engine.HostEvent
     } else if ev.kind == ui.android.EV_IME || ev.kind == ui.android.EV_PINCH { handled = true }
     else if ev.kind == ui.android.EV_EDIT || ev.kind == ui.android.EV_EDITOR_HEIGHT {
         handled = true
+        let was = phone.app.entry.value.clone()
         let one = phone.app.entry.receive(bloody.phone.entry_id(), ev, text)
+        if one && ev.kind == ui.android.EV_EDIT { phone.app.wrote(was) }
+        if ev.kind == ui.android.EV_EDITOR_HEIGHT && text.len() >= 16 && std.bytes.load_u64_le(text, 0) == bloody.phone.entry_id().bits { phone.app.high_for = bloody.phone.Told { revision: std.bytes.load_u64_le(text, 8), len: phone.app.entry.value.len() } }
         let two = phone.app.where.receive(bloody.phone.where_id(), ev, text)
         let three = phone.app.code.receive(bloody.phone.code_id(), ev, text)
         let four = phone.app.words.receive(bloody.phone.words_id(), ev, text)
         let five = phone.app.title.receive(bloody.phone.title_id(), ev, text)
         if one || two || three || four || five { phone.app.mind_typing(); phone.surface.inner.window.invalidate() }
     }
-    if !handled { ui.android.route(mut phone.surface.inner.window, mut phone.app, ev) }
+    if !handled {
+        ui.android.route(mut phone.surface.inner.window, mut phone.app, ev)
+        // The buttons of the panel belong to the keyboard, so a press on one does not close it. A tap on the chat does.
+        let at = phone.surface.inner.window.focused()
+        if phone.app.writing && (ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP) && !at.is_none() && !is_field(at) && !phone.app.deep() && on_float(phone, ev) { phone.surface.inner.window.input(mut phone.app, .Focus { id: bloody.phone.entry_id() }) }
+    }
     let writing = false
     if ev.kind == ui.engine.EV_TICK {
         phone.surface.step(phone.app, handle)
-        follow(mut phone)
+        // What depends on how high something became is right before anybody sees it.
+        if measure(mut phone) { phone.surface.step(phone.app, handle) }
+        if follow(mut phone) { phone.surface.step(phone.app, handle) }
+        if mind_shots(mut phone) { phone.surface.step(phone.app, handle) }
         let at = phone.surface.inner.window.focused()
         if is_field(at) { let _ = phone.surface.overlay(at) }
         phone.surface.show(handle)
@@ -130,33 +148,82 @@ priv fn take(mut phone: bloody.phone.Phone, handle: u64, ev: ui.engine.HostEvent
     }
     let at = phone.surface.inner.window.focused()
     writing = is_field(at)
+    if phone.app.writing != (at == bloody.phone.entry_id()) { phone.app.writing = !phone.app.writing; phone.surface.inner.window.invalidate() }
     let asks = phone.surface.view_requests(handle, if writing { 1 } else { 0 }, ev.kind == ui.android.EV_EDIT)
     // Back closes a page of ours first. From the chat it leaves the app.
-    if phone.app.paired() && phone.app.deep() { asks | ui.android.REQ_BACK } else { asks }
+    if phone.app.paired() && phone.app.closes() { asks | ui.android.REQ_BACK } else { asks }
 }
 
+priv fn on_float(phone: bloody.phone.Phone, ev: ui.engine.HostEvent) -> bool {
+    let .Some(float) = phone.surface.inner.window.rect_of(bloody.phone.float_id()) else { return false }
+    ev.b.to_f32() / 16.0 > float.y
+}
 priv fn is_field(at: ui.Id) -> bool { at == bloody.phone.entry_id() || at == bloody.phone.where_id() || at == bloody.phone.code_id() || at == bloody.phone.words_id() || at == bloody.phone.title_id() }
 
-/// Keeps the end of the chat in view while it grows, unless the person has scrolled up.
-priv fn follow(mut phone: bloody.phone.Phone) {
+/// How high everything is that floats over the end of the chat. The chat keeps that room below its last message, so the panel
+/// may become one line and open again without moving a word of it.
+priv fn measure(mut phone: bloody.phone.Phone) -> bool {
+    let folded = phone.app.folded()
+    if folded != phone.app.was_folded { phone.app.was_folded = folded; phone.app.folds_ms = phone.app.now_ms }
+    let .Some(float) = phone.surface.inner.window.rect_of(bloody.phone.float_id()) else { return false }
+    let high = float.h - phone.app.edges.combined().bottom
+    if folded || std.f32.abs(high - phone.app.float) < 0.5 || high < phone.app.float && phone.app.now_ms - phone.app.folds_ms < 500 { return false }
+    phone.app.float = high
+    phone.surface.inner.window.invalidate()
+    true
+}
+
+/// Keeps the end of the chat in view while it grows, unless the person has scrolled up. Returns true if it moved.
+priv fn follow(mut phone: bloody.phone.Phone) -> bool {
     let log = bloody.phone.log_id()
-    let .Some(box) = phone.surface.inner.window.rect_of(log) else { return }
-    let .Some(range) = phone.surface.inner.window.scroll_range(box.x + box.w / 2.0, box.y + box.h / 2.0) else { return }
-    if range.key != log.bits { return }
+    let .Some(box) = phone.surface.inner.window.rect_of(log) else { return false }
+    // Near its top, because the lists above the field lie over the rest of it.
+    let .Some(range) = phone.surface.inner.window.scroll_range(box.x + box.w / 2.0, box.y + 2.0) else { return false }
+    if range.key != log.bits { return false }
     let at = phone.surface.inner.window.scroll_of(log)
     // Only a finger goes up while nothing below gets shorter.
     let up = at < phone.app.last_at - 0.5 && range.most >= phone.app.last_most - 0.5
     if up { phone.app.follow = false } else if at >= range.most - 1.0 { phone.app.follow = true }
-    if phone.app.follow && at < range.most - 0.5 && phone.surface.inner.window.eph.scroll_by(log, range.most - at, range.most, phone.surface.inner.window.now_ns) { phone.surface.inner.window.invalidate() }
+    let moved = phone.app.follow && at < range.most - 0.5 && phone.surface.inner.window.eph.scroll_by(log, range.most - at, range.most, phone.surface.inner.window.now_ns)
     phone.app.last_at = phone.surface.inner.window.scroll_of(log)
     phone.app.last_most = range.most
+    // It has to go a little further to fold than to open again, so that it does neither twice.
+    let left = range.most - phone.app.last_at
+    let far = if phone.app.far { left > 8.0 } else { left > 72.0 && !phone.app.follow }
+    if moved || far != phone.app.far { phone.app.far = far; phone.surface.inner.window.invalidate(); return true }
+    false
+}
+
+/// A small picture of a file next to the field: its ID, then the pixels.
+priv fn take_thumb(mut phone: bloody.phone.Phone, data: [u8]) {
+    let side = bloody.phone.TILE
+    if data.len() != 36 + side * side * 4 { return }
+    let path = bloody.phone.here_path(std.text.from_utf8_slice(data[0..36]) ?? "")
+    phone.thumbs.push((path, data[36..data.len()].to_vec()))
+    phone.surface.inner.window.invalidate()
+}
+
+/// Gives the pictures to the screen, and takes back those of files that are not there any more.
+priv fn mind_shots(mut phone: bloody.phone.Phone) -> bool needs { ui.WindowHost } {
+    if phone.thumbs.is_empty() && !phone.app.shots.any({ one => !phone.app.view.files.any({ file => file.path == one.path }) }) { return false }
+    let some = std.mem.take(mut phone.thumbs)
+    let shots: Vec<bloody.phone.Shot> = []
+    for one in phone.app.shots {
+        let image = one.image
+        if !phone.app.view.files.any({ file => file.path == one.path }) { if !image.is_none() { phone.surface.inner.shell.release_image(image) }; continue }
+        for (path, pixels) in some { if path == one.path && image.is_none() { image = phone.surface.inner.shell.upload_image(pixels, bloody.phone.TILE, bloody.phone.TILE) } }
+        shots.push(bloody.phone.Shot { path: one.path.clone(), image })
+    }
+    phone.app.shots = move shots
+    phone.surface.inner.window.invalidate()
+    true
 }
 
 /// The native fields follow the size that the person chose for text in Android.
 priv fn size_fields(mut app: bloody.phone.App) {
     let size = if app.curve.is_empty() { 16.5 } else { ui.android.scaled_size(app.curve, 16.5) }
     app.entry.size = size
-    app.entry.line_height = size * 1.4
+    app.entry.line_height = size * bloody.phone.PITCH
     app.entry.face = draw.PROSE
     app.where.size = size
     app.where.face = draw.REGULAR

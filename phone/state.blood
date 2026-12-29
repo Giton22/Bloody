@@ -18,13 +18,15 @@ pub const EAR: i32 = 15
 /// about a coding job, "changes" asks for the changes of one, "web" opens a page in the browser, "copy" puts words on the clipboard, "leave" forgets the server.
 /// "settings", "list" and "home" are for the page with the models, "choose" takes one, and "retry" asks for an answer once more.
 /// "calls" is about notifications, with "on", "off", "sleep" to let the line stay open while the phone sleeps, or "settings"
-/// for the page of Android, and "ear" turns the microphone "on" or "off".
+/// for the page of Android, and "ear" turns the microphone "on" or "off". "pick" lets the person choose "photos" or "files", or take a picture with
+/// the "camera", "thumb" makes a small picture of a file, "know" asks for what the lists above the field need, "save" keeps a bot
+/// with another model, and "draft" writes down what was typed.
 @derive(std.Json)
 pub struct Ask { pub what: str, pub address: str = "", pub code: str = "", pub body: str = "", pub wait_ms: u64 = 0 }
 
-/// The first thing that Java says, and again whenever the app comes back.
+/// The first thing that Java says, and again whenever the app comes back. `draft` is what was typed before the app closed.
 @derive(std.Json)
-pub struct Hello { pub address: str = "", pub now_ms: i64 = 0, pub zone_ms: i64 = 0, pub dark: bool = true, pub calls: bool = false, pub held: bool = false, pub denied: bool = false, pub hears: bool = false }
+pub struct Hello { pub address: str = "", pub now_ms: i64 = 0, pub zone_ms: i64 = 0, pub dark: bool = true, pub calls: bool = false, pub held: bool = false, pub denied: bool = false, pub hears: bool = false, pub draft: str = "" }
 
 /// Whether the app stays connected to tell of news, and what Android does about it: `held` means that it may cut the line
 /// while the phone sleeps, `denied` that it shows nothing. `hears` is whether the phone can write down speech by itself.
@@ -37,6 +39,11 @@ pub struct Heard { pub on: bool = false, pub said: str = "", pub why: str = "" }
 
 pub enum Msg {
     Pair, Send, Stop, More
+    /// A message for the work that runs, and one that ends it first.
+    TellNow, StopSend, TakeAfter
+    /// What lies above the field, a press that does nothing, and one that begins to write.
+    Show { over: Over }, Stay, Write
+    Fetch { from: str }, Action { id: str }, Name { name: str }
     Open { id: str }
     /// A page on the web, words for the clipboard, and what only the pages of the server can show.
     Visit { page: str }
@@ -80,6 +87,8 @@ pub enum Msg {
 pub struct Phone {
     pub surface: ui.android.Surface<Msg>,
     pub app: App,
+    /// Small pictures that the screen does not have yet.
+    pub thumbs: Vec<(str, Vec<u8>)> = [],
 }
 
 pub struct App {
@@ -123,6 +132,28 @@ pub struct App {
     pub curve: Vec<u8> = [],
     pub dark: bool = true,
     pub follow: bool = true,
+    /// The end of the chat is out of sight. `float` is how high everything is that floats over it, without what the panel
+    /// loses while it is one line, and `folds_ms` when it last became that or the other way round.
+    pub far: bool = false,
+    pub float: f32 = 126.0,
+    pub folds_ms: i64 = 0,
+    pub was_folded: bool = false,
+    /// The field for messages has the keyboard, and the text for which Android said how high it is.
+    pub writing: bool = false,
+    pub high_for: Told = Told {},
+    pub over: Over = .None,
+    pub knows: ServerKnows = ServerKnows {},
+    /// A message that goes once the bot has stopped, and that it was told to.
+    pub after: Option<bloody.ChatAsk> = .None,
+    pub after_ms: i64 = 0,
+    pub stops: bool = false,
+    pub loud: f32 = 0.0,
+    pub shots: Vec<Shot> = [],
+    /// The second that stands on the card of the work, and whether Java had what was typed before the app closed.
+    pub second: i64 = 0,
+    pub drafted: bool = false,
+    /// What Java wrote down last.
+    pub draft: str = "",
     /// Where the chat stood at the last look, and how far it could go.
     pub last_at: f32 = 0.0,
     pub last_most: f32 = 0.0,
@@ -160,7 +191,7 @@ pub fn App.new() -> App {
     app.entry.placeholder = "Message"
     app.entry.keyboard = .Message
     app.entry.action = .Newline
-    app.entry.max_height = 150.0
+    app.entry.max_height = 400.0
     app.words.placeholder = "Write here"
     app.words.keyboard = .Message
     app.words.action = .Newline
@@ -191,6 +222,7 @@ pub fn App.order(mut app: App, ask: bloody.ChatAsk) {
 priv fn App.missed(mut app: App, refused: bool) {
     let .Some(ask) = app.answered() else { return }
     app.stale = true
+    if ask.what == "stop" { app.stops = false; app.strand("") }
     if ask.what == "send" && app.view.sent == ask.text { app.view.sent = "" }
     if has_words(ask) { app.adrift.push(Adrift { ask: ask.clone(), no: refused }); app.mind_room() }
 }
@@ -219,11 +251,18 @@ pub fn App.mind_sight(mut app: App) {
 /// Whether there is something new to draw.
 pub fn App.hear(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
     let new = app.take_in(code, data, at_ms)
-    app.mind_files()
-    app.mind_sight()
+    app.mind_all()
     let was = app.crowded
     app.mind_typing()
     new || app.crowded != was
+}
+/// What Java has to hear after anything happened, and what the field says.
+priv fn App.mind_all(mut app: App) {
+    app.mind_files()
+    app.mind_shots()
+    app.mind_sight()
+    let hint = app.hint()
+    if app.entry.placeholder != hint { app.entry.placeholder = move hint }
 }
 priv fn App.take_in(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
     match code {
@@ -236,7 +275,11 @@ priv fn App.take_in(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
             app.now_ms = hello.now_ms
             app.dark = hello.dark
             app.allowed = Allowed { calls: hello.calls, held: hello.held, denied: hello.denied, hears: hello.hears }
-            if app.paired() { app.look(0) }
+            // Android itself brings back what was typed, unless the person closed the app.
+            if !app.drafted { app.drafted = true; if !hello.draft.is_empty() && app.paired() && !app.has_draft() { app.bring_back(hello.draft) } }
+            // Java has nothing written down from here on.
+            app.draft = ""
+            if app.paired() { app.look(0); app.ask_known() }
             true
         },
         2 | 9 => {
@@ -248,8 +291,14 @@ priv fn App.take_in(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
             if !says.problem.is_empty() { app.trouble = says.problem.clone(); if code == HEARD { app.missed(true) } } else if back || !says.same { app.trouble = "" }
             if code == HEARD && says.problem.is_empty() { let _ = app.answered() }
             if !says.same { app.view.take(says); app.stale = false; app.mind_rests() }
+            app.mind_after()
             app.mind_desk()
             app.mind_models()
+            if back && app.knows.bots.is_empty() { app.ask_known() }
+            let second = app.now_ms / 1000
+            if app.view.live().busy && second != app.second { new = true }
+            app.second = second
+            app.keep_draft()
             app.look(if app.view.live().busy { 600 } else { 2500 })
             new
         },
@@ -259,7 +308,7 @@ priv fn App.take_in(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
             app.address = data.clone()
             app.trouble = ""
             app.code.set("", 0, 0)
-            app.look(0)
+            if app.paired() { app.look(0); app.ask_known() }
             true
         },
         4 | 10 => {
@@ -290,6 +339,7 @@ priv fn App.take_in(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
                 app.mind_room()
                 now.said = ""
             }
+            if !now.on { app.loud = 0.0 }
             app.ear = move now
             true
         },
@@ -301,6 +351,9 @@ priv fn App.take_in(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
         18 => app.took_model(),
         19 => { app.look(0); false },
         20 => app.untook_model(data),
+        21 => app.take_known(data),
+        23 => { let now = (std.num.parse_u64(data) ?? 0).to_f32() / 10.0; let new = app.ear.on && now != app.loud; app.loud = now; new },
+        24 => { app.keep_draft(); false },
         // It only stands in the field. Sending is up to the person.
         7 => {
             let had = app.entry.value.trim().clone()
@@ -319,8 +372,7 @@ priv fn App.take_in(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
 /// A message is not typed twice because the line broke: it goes back into the field.
 pub fn App.act(mut app: App, msg: Msg) {
     app.do_press(msg)
-    app.mind_files()
-    app.mind_sight()
+    app.mind_all()
     app.mind_room()
 }
 priv fn App.do_press(mut app: App, msg: Msg) {
@@ -334,26 +386,16 @@ priv fn App.do_press(mut app: App, msg: Msg) {
             app.busy = true
             app.out.push(Ask { what: "pair", address, code })
         },
-        .Send => {
-            let typed = app.entry.value.trim().clone()
-            if typed.is_empty() && app.view.files.is_empty() { return }
-            let text = if typed.is_empty() { "Look at ${if app.view.files.len() == 1 { "this file" } else { "these files" }}." } else { typed.clone() }
-            // A question that holds up the work is what these words are for.
-            let asks = app.view.says.live.asks.clone()
-            if !typed.is_empty() && !asks.is_empty() && asks[0].question.kind == "ask" && !asks[0].question.later {
-                app.tell_points(asks[0], text)
-                app.entry.set("", 0, 0)
-                app.entry.height = 44.0
-                app.follow = true
-                return
-            }
-            let ask = app.view.say(text, false, app.now_ms)
-            app.order(ask)
-            app.entry.set("", 0, 0)
-            app.entry.height = 44.0
-            app.follow = true
-        },
-        .Stop => app.order(app.view.stop()),
+        .Send => app.tell(.Later),
+        .TellNow => app.tell(.Now),
+        .StopSend => app.tell(.Instead),
+        .TakeAfter => app.take_after(),
+        .Show { over } => app.over = over,
+        .Stay | .Write => {},
+        .Fetch { from } => { app.over = .None; app.out.push(Ask { what: "pick", body: from.clone() }) },
+        .Action { id } => app.take_action(id),
+        .Name { name } => app.take_name(name),
+        .Stop => { app.stops = true; app.order(app.view.stop()) },
         .Visit { page } => if page.starts_with("https://") { app.out.push(Ask { what: "web", body: page.clone() }) } else { app.trouble = "The app opens only pages with https" },
         .Copy { text } => app.out.push(Ask { what: "copy", body: text.clone() }),
         .Elsewhere => app.trouble = "Open the page of your server for this",
@@ -411,8 +453,8 @@ priv fn App.do_press(mut app: App, msg: Msg) {
             app.into_entry(ask.text)
         },
         .Drop { at } => if at < app.adrift.len() { app.drop_adrift(at) },
-        .Leave => { app.setup = false; app.close_models(); app.sure = ""; app.desk = Desk {}; app.kept = []; app.doing = Doing {}; app.rests = []; app.adrift = []; app.picks = []; app.pending = []; app.busy = false; app.looks = 0; app.out.push(Ask { what: "leave" }); app.address = ""; app.view = bloody.ChatView {}; app.trouble = "" },
-        .Down => app.follow = true,
+        .Leave => { app.setup = false; app.close_models(); app.sure = ""; app.desk = Desk {}; app.kept = []; app.doing = Doing {}; app.rests = []; app.adrift = []; app.after = .None; app.stops = false; app.over = .None; app.knows = ServerKnows {}; app.shots = []; app.picks = []; app.pending = []; app.busy = false; app.looks = 0; app.out.push(Ask { what: "leave" }); app.address = ""; app.view = bloody.ChatView {}; app.trouble = "" },
+        .Down => { app.follow = true; app.far = false },
         .Setup => { app.setup = true; app.sure = "" },
         .Models => app.open_models(),
         .Choose { choice, model } => app.choose_model(choice, model),
@@ -425,7 +467,7 @@ priv fn App.do_press(mut app: App, msg: Msg) {
 pub fn App.picks_of(app: App, ask: bloody.Approval) -> Vec<str> { [if app.picks_for == bloody.ask_mark(ask) && i < app.picks.len() { app.picks[i].clone() } else { "" } for i in 0..ask.question.points.len()] }
 pub fn App.picks_words(app: App, ask: bloody.Approval, own: str) -> str { bloody.picked_words(ask.question.points, app.picks_of(ask), own) }
 /// Sends the answer. It goes as words and never as a yes.
-priv fn App.tell_points(mut app: App, ask: bloody.Approval, own: str) {
+pub fn App.tell_points(mut app: App, ask: bloody.Approval, own: str) {
     let words = app.picks_words(ask, own)
     app.picks = []
     let order = app.view.answer(ask.id, "no", words)

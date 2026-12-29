@@ -23,13 +23,13 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-/** Files that another app shared, as copies in the folder of this app. They stay until Blood says that nobody needs them any more. */
+/** Files that another app shared or that the person chose here, as copies in the folder of this app. They stay until Blood says that nobody needs them any more. */
 final class Clips {
     /** How Blood marks a file that still lies here. */
     static final String HERE = "here:";
     /** What the server takes in at once. */
     private static final long MOST = 25L << 20;
-    private static final int MANY = 10;
+    static final int MANY = 10;
 
     static final class Refused extends IOException { Refused(String why) { super(why); } }
 
@@ -75,6 +75,44 @@ final class Clips {
             to.delete();
             say(id, "problem", e instanceof Refused ? e.getMessage() : "“" + name + "” could not be read");
         }
+    }
+
+    /** A picture that the person just took. It lies in our own folder, so it comes in here and not as an address. */
+    static void took(File shot, String name) {
+        String id = UUID.randomUUID().toString();
+        synchronized (Clips.class) { coming.add(id); }
+        hands.execute(() -> {
+            folder.mkdirs();
+            if (shot.length() == 0) say(id, "problem", "The camera gave no picture");
+            else if (shot.length() > MOST) say(id, "problem", "This picture is larger than 25 MB, so it did not come along");
+            else if (shot.renameTo(new File(folder, id))) { say(id, "name", name); return; }
+            else say(id, "problem", "The picture could not be kept");
+            shot.delete();
+        });
+    }
+
+    /** How many pixels a small picture has on each side, as Blood knows it. */
+    private static final int TILE = 192;
+    /** The middle of a picture, small, for next to the field. If it cannot be drawn, the field shows an icon. */
+    static void thumb(String id) {
+        hands.execute(() -> {
+            try {
+                android.graphics.Bitmap small = android.graphics.ImageDecoder.decodeBitmap(android.graphics.ImageDecoder.createSource(file(id)), (from, about, source) -> {
+                    int w = about.getSize().getWidth(), h = about.getSize().getHeight(), less = Math.min(w, h);
+                    int wide = Math.max(TILE, Math.round((float) w * TILE / less)), high = Math.max(TILE, Math.round((float) h * TILE / less));
+                    from.setAllocator(android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE);
+                    // One that is very long would still be large here, and its middle says nothing.
+                    if (Math.max(wide, high) > 20 * TILE) throw new IllegalArgumentException("too long");
+                    from.setTargetSize(wide, high);
+                    int x = (wide - TILE) / 2, y = (high - TILE) / 2;
+                    from.setCrop(new android.graphics.Rect(x, y, x + TILE, y + TILE));
+                }).copy(android.graphics.Bitmap.Config.ARGB_8888, false);
+                java.nio.ByteBuffer out = java.nio.ByteBuffer.allocate(36 + TILE * TILE * 4);
+                out.put(id.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                small.copyPixelsToBuffer(out);
+                if (id.length() == 36 && out.position() == out.capacity()) Wire.thumb(out.array());
+            } catch (Exception | OutOfMemoryError e) { /* It stays an icon. */ }
+        });
     }
 
     private static String name(ContentResolver from, Uri one) {

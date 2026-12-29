@@ -29,7 +29,7 @@ import org.json.JSONObject;
 /** The line to the server, and the key for it. What to ask and what the answers mean is up to Blood. */
 final class Wire {
     // The codes that phone/state.blood knows.
-    private static final int HELLO = 1, SAID = 2, PAIRED = 3, TROUBLE = 4, TENDED = 5, UNTENDED = 6, SHARED = 7, UNSEEN = 8, HEARD = 9, MISSED = 10, SEEN = 11, NOTICE = 12, FILED = 13, PHONE = 14, EAR = 15, SETTINGS = 16, HOME = 17, CHOSEN = 18, RETRIED = 19, UNCHOSEN = 20;
+    private static final int HELLO = 1, SAID = 2, PAIRED = 3, TROUBLE = 4, TENDED = 5, UNTENDED = 6, SHARED = 7, UNSEEN = 8, HEARD = 9, MISSED = 10, SEEN = 11, NOTICE = 12, FILED = 13, PHONE = 14, EAR = 15, SETTINGS = 16, HOME = 17, CHOSEN = 18, RETRIED = 19, UNCHOSEN = 20, KNOWN = 21, THUMB = 22, LOUD = 23, RESTS = 24;
     private static final String COOKIE = "__Host-bloody";
     private static final int MOST = 8 << 20;
 
@@ -115,6 +115,29 @@ final class Wire {
         try { tell(EAR, new JSONObject().put("on", on).put("said", said).put("why", why).toString()); } catch (org.json.JSONException e) { throw new IllegalStateException(e); }
     }
 
+    /** How loud it is, from 0 to 10. */
+    static void loud(int now) { tell(LOUD, String.valueOf(now)); }
+
+    static void notice(String why) { tell(NOTICE, why); }
+
+    /** A small picture of a file, as its ID and its pixels. */
+    static synchronized void thumb(byte[] what) { if (view != null) view.postEvent(THUMB, what); }
+
+    // ---------- What was typed and not sent, for when the app is closed. Android itself forgets it then.
+
+    private static java.io.File draft() { return new java.io.File(app.getFilesDir(), "draft"); }
+    private static void keep(String text) {
+        java.io.File to = draft(), fresh = new java.io.File(app.getFilesDir(), "draft.new");
+        if (text.isEmpty()) { to.delete(); return; }
+        try (java.io.OutputStream out = new java.io.FileOutputStream(fresh)) { out.write(text.getBytes(StandardCharsets.UTF_8)); } catch (IOException e) { return; }
+        fresh.renameTo(to);
+    }
+    private static String kept() {
+        java.io.File from = draft();
+        if (!from.isFile()) return "";
+        try (InputStream in = new java.io.FileInputStream(from)) { return new String(read(in), StandardCharsets.UTF_8); } catch (IOException e) { return ""; }
+    }
+
     static synchronized void close(Main main) {
         if (owner != main) return;
         owner = null;
@@ -133,7 +156,7 @@ final class Wire {
         shown = now;
         if (look != null) look.cancel(false);
         look = null;
-        if (!now) { Ear.leave(); line.execute(() -> Calls.again(app)); return; }
+        if (!now) { Ear.leave(); if (view != null) view.postEvent(RESTS, new byte[0]); line.execute(() -> Calls.again(app)); return; }
         view.post(Wire::hello);
         // The page to connect says itself that this phone is not connected any more.
         line.execute(() -> { if (!paired(app)) Calls.seen(app); });
@@ -145,9 +168,11 @@ final class Wire {
         long now = System.currentTimeMillis();
         try {
             JSONObject say = phone(new JSONObject()).put("address", key().isEmpty() ? "" : kept.getString("address", "")).put("now_ms", now)
-                .put("zone_ms", TimeZone.getDefault().getOffset(now)).put("dark", dark);
+                .put("zone_ms", TimeZone.getDefault().getOffset(now)).put("dark", dark).put("draft", kept());
             // A view that is not on the screen yet takes no event.
             if (!view.postEvent(HELLO, say.toString().getBytes(StandardCharsets.UTF_8))) { view.postDelayed(Wire::hello, 30); return; }
+            // It is in the app again. From here on an older one would only bring back what went out since.
+            draft().delete();
             if (!shared.isEmpty() && view.postEvent(SHARED, shared.getBytes(StandardCharsets.UTF_8))) shared = "";
             Clips.tell(one -> view.postEvent(FILED, one.getBytes(StandardCharsets.UTF_8)));
         } catch (Exception e) { throw new IllegalStateException(e); }
@@ -183,9 +208,11 @@ final class Wire {
             if (ask.optString("what").equals("took")) { Clips.took(ask.optString("body")); return; }
             // At once, because Blood says which files it still needs, and a later one is not in that list.
             if (ask.optString("what").equals("keep")) { Clips.keep(new org.json.JSONArray(ask.optString("body"))); return; }
+            if (ask.optString("what").equals("thumb")) { Clips.thumb(ask.optString("body")); return; }
+            if (ask.optString("what").equals("draft")) { keep(ask.optString("body")); return; }
             if (ask.optString("what").equals("sight")) { sight(ask.optString("body").equals("on")); return; }
             // These need the page, and Android wants them on its thread.
-            if (ask.optString("what").equals("calls") || ask.optString("what").equals("ear")) { Main at = owner; if (at != null) at.runOnUiThread(() -> at.press(ask.optString("what"), ask.optString("body"))); return; }
+            if (List.of("calls", "ear", "pick").contains(ask.optString("what"))) { Main at = owner; if (at != null) at.runOnUiThread(() -> at.press(ask.optString("what"), ask.optString("body"))); return; }
             long wait = ask.optLong("wait_ms");
             BloodView from;
             synchronized (Wire.class) {
@@ -201,7 +228,7 @@ final class Wire {
         } catch (Exception e) { tell(TROUBLE, "Something went wrong in the app"); }
     }
 
-    private static final List<String> MODELS = java.util.Arrays.asList("settings", "home", "list", "choose", "retry");
+    private static final List<String> MODELS = java.util.Arrays.asList("settings", "home", "list", "choose", "retry", "save");
 
     /** `from` is the view that asks. One that took its place knows nothing of the order, and would take the answer for its own. */
     private static void carry(JSONObject ask, BloodView from) {
@@ -217,6 +244,9 @@ final class Wire {
                 case "code": order(from, "/api/do/code", ask.optString("body"), TENDED, bad); break;
                 case "settings": order(from, "/api/settings", null, SETTINGS, bad); break;
                 case "home": order(from, "/api/home", null, HOME, bad); break;
+                // Nobody waits for it, so nothing is said if it does not come.
+                case "know": order(from, "/api/home", null, KNOWN, 0); break;
+                case "save": order(from, "/api/do/save-bot", ask.optString("body"), CHOSEN, bad); break;
                 // Its list shows up on the page, also why there is none.
                 case "list": order(from, "/api/do/look", ask.optString("body"), 0, 0); break;
                 case "choose": order(from, "/api/do/choose-model", ask.optString("body"), CHOSEN, bad); break;
@@ -235,7 +265,7 @@ final class Wire {
         Main at;
         synchronized (Wire.class) { at = owner; }
         if (at != null) Calls.want(at, false);
-        synchronized (Wire.class) { kept.edit().clear().commit(); }
+        synchronized (Wire.class) { kept.edit().clear().commit(); draft().delete(); }
         phone();
     }
 
@@ -268,7 +298,7 @@ final class Wire {
         if (status == 200) {
             String said = new String(read(to.getInputStream()), StandardCharsets.UTF_8);
             if (good == HEARD && !new JSONObject(said).optString("problem").isEmpty()) Clips.again();
-            answer(from, good, said);
+            answer(from, good, good == HOME || good == KNOWN ? some(said) : said);
             boolean here;
             synchronized (Wire.class) { here = from == view && shown && chat; }
             if (here && (good == SAID || good == HEARD)) Calls.saw(app, since);
@@ -277,6 +307,15 @@ final class Wire {
         // A server that does not know this phone any more is one to connect with again.
         if (status == 401) forgotten(app, with);
         answer(from, bad, problem(to));
+    }
+
+    /** What the app needs of the page of the server. The rest has every session of every bot, and would only hold up the screen. */
+    private static String some(String page) throws org.json.JSONException {
+        JSONObject all = new JSONObject(page), out = new JSONObject();
+        for (String key : List.of("config", "services", "catalogs", "actions", "chat")) if (all.has(key)) out.put(key, all.get(key));
+        org.json.JSONArray bots = all.optJSONArray("bots"), rows = new org.json.JSONArray();
+        for (int i = 0; bots != null && i < bots.length(); i++) rows.put(new JSONObject().put("bot", bots.getJSONObject(i).get("bot")));
+        return out.put("bots", rows).toString();
     }
 
     /** Brings the files of a message to the server first, and puts the names that they have there into the message. */

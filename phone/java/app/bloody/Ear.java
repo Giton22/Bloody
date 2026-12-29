@@ -30,6 +30,8 @@ final class Ear implements RecognitionListener {
     private String said = "";
     private String last = "";
     private boolean enough;
+    private int told;
+    private long toldAt;
 
     private Ear(Context at) {
         from = SpeechRecognizer.createOnDeviceSpeechRecognizer(at);
@@ -127,7 +129,15 @@ final class Ear implements RecognitionListener {
 
     @Override public void onReadyForSpeech(Bundle params) {}
     @Override public void onBeginningOfSpeech() {}
-    @Override public void onRmsChanged(float loud) {}
+    /** Android says it many times a second. The ring around the button needs less, and only what changed. */
+    @Override public void onRmsChanged(float loud) {
+        int level = Math.max(0, Math.min(10, Math.round(loud)));
+        long at = android.os.SystemClock.uptimeMillis();
+        if (now != this || level == told || at - toldAt < 60) return;
+        told = level;
+        toldAt = at;
+        Wire.loud(level);
+    }
     @Override public void onBufferReceived(byte[] sound) {}
     @Override public void onEndOfSpeech() {}
     @Override public void onEvent(int kind, Bundle params) {}

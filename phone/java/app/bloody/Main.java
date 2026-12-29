@@ -18,16 +18,19 @@ import org.bloodlang.ui.BloodView;
 /** The one page of the app. Blood draws all of it. */
 public final class Main extends Activity {
     static final String NO_MIC = "Android does not let Bloody use the microphone. You can change that in its settings";
-    private static final int CALLS = 1, EAR = 2;
+    private static final int CALLS = 1, EAR = 2, PICK = 3, SHOT = 4;
     /** The person wanted notifications, and Android said no. */
     static boolean refused;
     private BloodView view;
+    /** The file for the picture that the camera takes right now. */
+    private String shot = "";
 
     static { System.loadLibrary("bloody"); }
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        if (state != null) shot = state.getString("shot", "");
         getWindow().setDecorFitsSystemWindows(false);
         getWindow().setStatusBarColor(Color.TRANSPARENT);
         getWindow().setNavigationBarColor(Color.TRANSPARENT);
@@ -81,6 +84,7 @@ public final class Main extends Activity {
             else requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, EAR);
             return;
         }
+        if (what.equals("pick")) { pick(how); return; }
         try {
             switch (how) {
                 case "on":
@@ -93,6 +97,42 @@ public final class Main extends Activity {
             }
         } catch (ActivityNotFoundException e) { /* This Android has no such page. */ }
         Wire.phone();
+    }
+
+    /** Photos, files or the camera. Each is an app of Android, so Bloody sees only what the person chooses there. */
+    private void pick(String from) {
+        try {
+            if (from.equals("camera")) {
+                shot = java.util.UUID.randomUUID().toString();
+                Uri to = Shots.at(shot);
+                Intent take = new Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE).putExtra(android.provider.MediaStore.EXTRA_OUTPUT, to).addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                take.setClipData(android.content.ClipData.newRawUri("", to));
+                startActivityForResult(take, SHOT);
+            } else if (from.equals("photos") && Build.VERSION.SDK_INT >= 33) {
+                startActivityForResult(new Intent(android.provider.MediaStore.ACTION_PICK_IMAGES).setType("image/*").putExtra(android.provider.MediaStore.EXTRA_PICK_IMAGES_MAX, Clips.MANY), PICK);
+            } else {
+                startActivityForResult(new Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType(from.equals("photos") ? "image/*" : "*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), PICK);
+            }
+        } catch (ActivityNotFoundException | SecurityException e) { Wire.notice(from.equals("camera") ? "There is no camera app on this phone" : "This phone has nothing to choose files with"); }
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) { super.onSaveInstanceState(state); state.putString("shot", shot); }
+
+    @Override
+    protected void onActivityResult(int which, int how, Intent data) {
+        super.onActivityResult(which, how, data);
+        if (which == SHOT) {
+            java.io.File taken = shot.isEmpty() ? null : Shots.file(this, shot);
+            shot = "";
+            if (taken == null) return;
+            if (how == RESULT_OK) Clips.took(taken, "Photo " + new java.text.SimpleDateFormat("yyyy-MM-dd HH.mm.ss", java.util.Locale.ROOT).format(new java.util.Date()) + ".jpg"); else taken.delete();
+        } else if (which == PICK && how == RESULT_OK && data != null) {
+            ArrayList<Uri> all = new ArrayList<>();
+            android.content.ClipData some = data.getClipData();
+            for (int i = 0; some != null && i < some.getItemCount(); i++) if (some.getItemAt(i).getUri() != null) all.add(some.getItemAt(i).getUri());
+            if (all.isEmpty() && data.getData() != null) all.add(data.getData());
+            Clips.bring(this, all);
+        }
     }
 
     private void turnOn() {
