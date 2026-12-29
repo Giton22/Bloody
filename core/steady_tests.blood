@@ -192,3 +192,42 @@ test "what a step gave is told to the next turn without keys" {
         assert !to_messages(kept, false)[1].text.contains(key) && to_messages(kept, false)[1].text.contains(LEFT_OUT)
     }
 }
+
+priv const CODE_LINE: str = r#"call write_file {"path":"a.js","content":"let a = 1"}"#
+
+test "a bot that says it is done hears once what is still open" {
+    // Nothing ran, and it hears that once, also if it changes nothing about it.
+    let all: Vec<(Vec<str>, u64, str)> = [
+        ([CODE_LINE.clone(), "say Done.", "say Done. I could not run it."], 3u64, "Done. I could not run it.")
+        ([CODE_LINE.clone(), "say Done.", CODE_LINE.replace("= 1", "= 2"), "say Changed once more."], 4, "Changed once more.")
+        // Something ran, or there is no code: nobody says anything.
+        ([CODE_LINE.clone(), r#"call run_command {"command":"node a.js"}"#, "say Done."], 3, "Done.")
+        ([write_line(1), "say Done."], 2, "Done.")
+        (["say Hello."], 1, "Hello.")
+    ]
+    for (script, times, said) in all {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+            let home = test_home()
+            home.prepare()?
+            assert whole_turn(home, script) == said && asked_times() == times
+            let entries = load_entries(home, "s-1")?
+            let hints = [1u64 for entry in entries if entry.hint].len()
+            assert hints == (if said == "Done." || said == "Hello." { 0 } else { 1 })
+            let turn = turn_views(entries, LiveView {})[0]
+            assert turn.state == "done" && turn.answer_text == said
+            if hints == 1 { assert got(3).contains("Nothing ran the code after the last change") && turn.work.any({ piece => if piece is .Do(did) { did.tool == HINT && did.label == "what is still open" } else { false } }) }
+        }
+    }
+}
+
+test "nobody asks a bot for a run that the person did not want or that it cannot do" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let home = test_home()
+        let steps: Vec<Step> = [wrote("/work/a.ts")]
+        assert left_open(home, steps, true) == ["Nothing ran the code after the last change"] && left_open(home, steps, false).is_empty()
+        assert left_open(home, [wrote("/work/a.ts"), ran("npm test", true)], true) == ["`npm test` ended with an error"]
+        assert left_open(home, [wrote("/work/a.ts"), Step { id: "q", name: "ask_lead", over: true }], true).is_empty()
+        // What the bot is not sure about it knows itself.
+        assert left_open(home, [Step { id: "c", name: "check_work", over: true, unsure: ["One amount"] }], true).is_empty()
+    }
+}
