@@ -26,6 +26,7 @@
 //   show: FILE & FILE       shows pictures in its answer
 //   Look ...                says which pictures came along, and how large they are
 //   where: FILE & FILE      asks for the time and the place of photos
+//   code: PROJECT TITLE => TASK  starts a coding job, whose task is one of these lines, too
 //   endless                 looks around until it has no steps left
 //   stuck                   tries to read a file that is not there until somebody says something
 //   clumsy                  asks for a file in the wrong way until somebody says something
@@ -254,7 +255,9 @@ const onGitHub = (messages, text) => {
 const plan = (messages) => {
   const at = messages.findLastIndex((m) => m.role === "user");
   const content = messages[at]?.content;
-  const text = (typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join(" ")).trim().replace(/^\((?:‹)?(?:Asked|Answer)[^\n]*\)\n\n‹([\s\S]*)›$/, "$1").replace(/^\[The older part[\s\S]*?\]\n\n/, "").replace(/^It is \d\d:\d\d, and [\s\S]*?\n\n/, "").replace(/^\(This happened: [^\n]*\)\n\n/, "");
+  const text = (typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join(" ")).trim().replace(/^\((?:‹)?(?:Asked|Answer|Your task)[^\n]*\)\n\n‹([\s\S]*)›$/, "$1").replace(/^\[The older part[\s\S]*?\]\n\n/, "").replace(/^It is \d\d:\d\d, and [\s\S]*?\n\n/, "").replace(/^\(This happened: [^\n]*\)\n\n/, "");
+  // What a coding job sends back is long, and an answer to it is short.
+  if (/^\(‹Coding job/.test(text)) return { say: /had to change/.test(text) ? "There was nothing to do." : /‹(Question|Asks)|asks:/.test(text) ? "It has a question for you." : "I looked at it. It does what you asked for, and the checks went well. Look at the new file once before you bring it in." };
   const done = messages.slice(at + 1).filter((m) => m.role === "assistant").length;
   const results = messages.slice(at + 1).filter((m) => m.role === "tool").map((m) => String(m.content));
   if (text.startsWith("Here is the older part")) return /ask: fail/.test(text) ? { say: "" } : { say: `The person asked about ${(text.match(/^Person: /gm) ?? []).length} things.\n\n- The first was: ${/Person: (.*)/.exec(text)?.[1] ?? "nothing"}\n- Nothing is open` };
@@ -295,6 +298,7 @@ const plan = (messages) => {
     if ((found = /^github: (\S+) ?(.*)/s.exec(text))) return { calls: [call("github_read", { what: found[1], ...(found[2] ? { view: found[2] } : {}) })] };
     if ((found = /^github\? (.+)/s.exec(text))) return { calls: [call("github_search", { kind: "issues", query: found[1] })] };
     if ((found = /^github! ([^#\s]+)#(\d+) (.+)/s.exec(text))) return { calls: [call("github_write", { action: "comment", repo: found[1], number: Number(found[2]), text: found[3], why: "You asked me to answer there." })] };
+    if ((found = /^code: (\S+) (.+?) => (.+)/s.exec(text))) return { calls: [call("start_coding", { project: found[1], title: found[2], task: found[3], asked: found[3] })] };
     if ((found = /^use: (\S+) ?(.*)/s.exec(text))) return { calls: [call(found[1], JSON.parse(found[2] || "{}"))] };
     if ((found = /^look for a tool: (.+)/s.exec(text))) return { calls: [call("tool_search", { query: found[1] })] };
     if ((found = /^book: (\S+)/.exec(text))) return { calls: [call("write_spreadsheet", { path: found[1], sheets: [{ name: "Receipts", rows: [["Day", "Shop", "Amount", "Phone"], ["2026-12-03", "Penny", 41.9, "0036 30 123 45 67"], ["2026-12-04", "Lidl, the one near the station", 1284, null], ["2026-12-05", "=1+1", 3, null]] }, { name: "Sum", rows: [["What", "Amount"], ["All of December", 1328.9]] }], why: "You asked for a workbook that you can go on working in." })] };
