@@ -1,0 +1,252 @@
+/// The chat with the assistant on the home server, in the window of a computer. The server keeps it, and the computer only
+/// shows it and says what the person typed. Nothing of it is written down here.
+namespace bloody
+
+/// What the window wants from the server.
+@derive(std.Json, Eq)
+pub struct ChatAsk {
+    /// "look", "send", "stop", "decide", "unqueue" or "code".
+    pub what: str = "look",
+    pub text: str = "",
+    /// The question or the message that waits.
+    pub number: u64 = 0,
+    /// "once", "no" or a way that counts once. With "code" what to do, and `id` is the job.
+    pub choice: str = "",
+    pub id: str = "",
+    pub now: bool = false,
+    /// So many messages to show, and the state that is on the screen already.
+    pub count: u64 = 30,
+    pub mark: str = "",
+}
+
+/// The chat as the server shows it. With an empty `bot` nobody is the assistant there. If `same` is true, nothing changed.
+@derive(std.Json, Eq)
+pub struct ChatSays {
+    pub mark: str = "",
+    pub same: bool = false,
+    pub bot: str = "",
+    pub name: str = "",
+    pub shape: str = "drop",
+    pub turns: Vec<TurnView> = [],
+    /// There is more before these.
+    pub more: bool = false,
+    pub live: LiveView = LiveView {},
+    /// What can only be decided in the browser, or on the phone.
+    pub rest: u64 = 0,
+    /// Why the order did not work, as a sentence.
+    pub problem: str = "",
+}
+
+/// What the window and the one who asks the server know together.
+pub struct FarChat {
+    /// How the server says that something changed, and what of that was looked at.
+    pub news: str = "",
+    pub seen: str = "",
+    pub says: ChatSays = ChatSays {},
+    /// Until then somebody looks at it.
+    pub shown_ms: i64 = 0,
+    pub count: u64 = 30,
+    pub orders: Vec<ChatAsk> = [],
+    /// An order that the server did not take, and why. The window takes it from here.
+    pub failed: Option<(ChatAsk, str)> = .None,
+}
+
+/// A look at the chat has to fit into what a computer takes in at once.
+priv const CHAT_ROOM: u64 = 1500000
+
+// ---------- For whoever shows it
+
+/// The chat as a program shows it that is not the server: what came from there, and what the person did since. It is only data,
+/// so a window and a phone can use the same. What it returns as a `ChatAsk` has to go to the server.
+pub struct ChatView {
+    pub says: ChatSays = ChatSays {},
+    /// A message on its way.
+    pub sent: str = "",
+    pub sent_ms: i64 = 0,
+    pub count: u64 = 30,
+    /// How far the person has read.
+    pub seen_ms: i64 = 0,
+}
+
+pub fn ChatView.there(view: ChatView) -> bool { !view.says.bot.is_empty() }
+
+/// Takes in what the server said. What stood there when the program began is no news.
+pub fn ChatView.take(mut view: ChatView, says: ChatSays) {
+    let first = view.says.mark.is_empty()
+    view.says = says.clone()
+    if first { view.see() }
+    if view.sent.is_empty() { return }
+    let all = says.turns.len()
+    let there = says.live.queue.any({ one => one.text == view.sent })
+    for i in 0..all { if i + 3 >= all && says.turns[i].text == view.sent { there = true } }
+    if there { view.sent = "" }
+}
+
+/// The messages to draw, with the one that is still on its way.
+pub fn ChatView.turns(view: ChatView) -> Vec<TurnView> {
+    let turns = view.says.turns.clone()
+    if !view.sent.is_empty() { turns.push(TurnView { id: "sent", text: view.sent.clone(), at_ms: view.sent_ms, state: "live" }) }
+    turns
+}
+
+pub fn ChatView.live(view: ChatView) -> LiveView {
+    let live = view.says.live.clone()
+    if !view.sent.is_empty() { live.busy = true; if live.began_ms == 0 { live.began_ms = view.sent_ms } }
+    live
+}
+
+pub fn ChatView.last_ms(view: ChatView) -> i64 { if view.says.turns.is_empty() { 0 } else { let last = view.says.turns[view.says.turns.len() - 1]; std.num.max(last.ended_ms, last.at_ms) } }
+pub fn ChatView.see(mut view: ChatView) { view.seen_ms = view.last_ms() }
+pub fn ChatView.unseen(view: ChatView) -> bool { !view.says.live.busy && view.last_ms() > view.seen_ms }
+
+/// The last words, for one line in a list.
+pub fn ChatView.line(view: ChatView) -> str {
+    if view.says.turns.is_empty() { return CHAT_BEGINS.clone() }
+    let last = view.says.turns[view.says.turns.len() - 1]
+    one_line(if last.answer_text.is_empty() { last.text } else { last.answer_text }, 80)
+}
+pub const CHAT_BEGINS: str = "Ask it anything, or give it work"
+
+/// What waits there for a decision that needs the files of the server, as a sentence, or "".
+pub fn ChatView.elsewhere(view: ChatView) -> str {
+    if view.says.rest == 0 { "" } else { "${if view.says.rest == 1 { "One thing" } else { "${view.says.rest} things" }} here can only be decided in the browser or on your phone" }
+}
+
+pub fn ChatView.say(mut view: ChatView, text: str, now: bool, now_ms: i64) -> ChatAsk {
+    // While the bot works a message waits its turn, and the server shows it there.
+    if !view.says.live.busy { view.sent = text.clone(); view.sent_ms = now_ms }
+    ChatAsk { what: "send", text: text.clone(), now }
+}
+/// The question goes away at once, so that nobody answers it twice.
+pub fn ChatView.answer(mut view: ChatView, id: u64, choice: str, text: str) -> ChatAsk {
+    view.says.live.asks = [ask.clone() for ask in view.says.live.asks if ask.id != id]
+    ChatAsk { what: "decide", number: id, choice: choice.clone(), text: text.clone() }
+}
+/// Takes back a message that waits.
+pub fn ChatView.unqueue(mut view: ChatView, id: u64) -> (ChatAsk, str) {
+    let text = ""
+    for one in view.says.live.queue { if one.id == id { text = one.text.clone() } }
+    view.says.live.queue = [one.clone() for one in view.says.live.queue if one.id != id]
+    (ChatAsk { what: "unqueue", number: id }, text)
+}
+pub fn ChatView.more(mut view: ChatView) { view.count += 30 }
+
+// ---------- On the server
+
+/// Another one whenever the chat looks different. It is cheap, because the server says it every few seconds.
+pub fn chat_mark(home: Home) -> str needs { std.sys.Fs, Board } {
+    let chat = load_chat(home)
+    if chat.bot.is_empty() || chat.sessions.is_empty() { return "" }
+    let last = chat.sessions[chat.sessions.len() - 1].clone()
+    let (len, at) = session_stamp(home.of(chat.bot), last)
+    let bot = load_bot(home.of(chat.bot)) ?? Bot {}
+    let code = [job.view("") for job in load_code(home) if chat.sessions.contains(job.session)]
+    mark_said("$last\n$len $at\n${bot.name} ${bot.shape}\n${std.json.encode(Board.view(last))}\n${std.json.encode(code)}")
+}
+
+/// Whether a computer may ask for this. Whatever counts for longer than once is for the browser.
+pub fn chat_allows(ask: ChatAsk) -> bool {
+    match ask.what {
+        "look" | "send" | "stop" | "unqueue" => true,
+        "decide" => one_of(["once", "no", "one", "another"][..], ask.choice),
+        "code" => ask.choice == "stop" || ask.choice == "back",
+        _ => false,
+    }
+}
+
+/// The answer as the question here knows it. A yes to the plan of a job counts for this time only.
+pub fn chat_choice(session: str, ask: ChatAsk) -> str needs { Board } {
+    for one in Board.view(session).asks { if one.id == ask.number && one.question.kind == "plan" && ask.choice == "once" { return "time" } }
+    ask.choice.clone()
+}
+
+/// The chat for a computer, without what works only where the files are.
+pub fn chat_for(home: Home, ask: ChatAsk) -> ChatSays needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Board } {
+    let now = chat_now(home)
+    if now.session.is_empty() { return ChatSays { mark: "none" } }
+    let mark = "${chat_mark(home)}-${ask.count}"
+    if ask.mark == mark { return ChatSays { mark, same: true } }
+    let own = home.of(now.bot)
+    let bot = load_bot(own) ?? Bot {}
+    let live = Board.view(now.session)
+    let turns: Vec<TurnView> = []
+    let more = false
+    let want = std.num.clamp(ask.count, 1, 300)
+    // From the newest part back, until there are enough.
+    for i in 0..now.parts.len() {
+        let part = now.parts[now.parts.len() - 1 - i].clone()
+        let entries = load_entries(own, part) ?? []
+        let there = count_turns(entries)
+        let left = want - turns.len()
+        let from = if there > left { there - left } else { 0 }
+        let next = dress_turns(own, part, turn_views(entries, if i == 0 { live.clone() } else { LiveView {} }, from))
+        if i == 0 { live = with_late(live, next) } else { for n in 0..next.len() { next[n].id = "$part-${next[n].id}" } }
+        next.append_cloned(turns)
+        turns = move next
+        if from > 0 || turns.len() >= want { more = from > 0 || i + 1 < now.parts.len(); break }
+    }
+    let rest: u64 = 0
+    for i in 0..turns.len() { rest += without_files(mut turns[i]) }
+    let asks = [Approval { question: far_question(one.question), ..one.clone() } for one in live.asks]
+    let says = ChatSays { mark, bot: bot.id.clone(), name: bot.name.clone(), shape: bot.shape.clone(), turns, more, rest, live: LiveView { busy: live.busy, began_ms: live.began_ms, asks, queue: live.queue.clone(), waits: live.waits.clone() } }
+    while says.turns.len() > 1 && std.json.encode(says).len() > CHAT_ROOM { says.turns = [says.turns[i].clone() for i in says.turns.len() / 2..says.turns.len()]; says.more = true }
+    says
+}
+
+/// Takes out what leads to a file of the server or to its notes. Returns how many things wait there for a decision.
+priv fn without_files(mut turn: TurnView) -> u64 {
+    let rest = turn.offers.len() + turn.made.len() + turn.plans.len()
+    turn.offers = []
+    turn.made = []
+    turn.plans = []
+    turn.learned = []
+    turn.pictures = []
+    turn.unclear = []
+    turn.halt = .None
+    turn.unfinished = false
+    turn.next_ask = ""
+    turn.fold = .None
+    for i in 0..turn.files.len() { turn.files[i].path = "" }
+    for i in 0..turn.proofs.len() { turn.proofs[i].path = ""; turn.proofs[i].check = .None }
+    rest
+}
+
+// ---------- On the computer
+
+/// Says something to the chat. The answer comes with the next look.
+pub fn tell_chat(ask: ChatAsk) needs { Board } { Board.chat_order(ask) }
+
+/// Keeps the window in touch with the chat until the board closes. Start one.
+pub fn keep_far_chat(home: Home) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Board, Vault } {
+    if home.server { return }
+    provide { NoFront } { provide { Runner.Real("") } { while !Board.closing() { let _ = step_chat(home); std.sys.Clock.sleep(std.time.millis(120)) } } }
+}
+
+/// One look if it is time for one. Returns whether it asked the server.
+priv fn step_chat(home: Home) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Board, Vault, Runner } {
+    let now = Board.far_chat()
+    let link = Board.link_now()
+    if !link.up {
+        // Without a server there is no chat of it either. A server that sleeps keeps its last words on the screen.
+        if (link.lost || (link == LinkNow {})) && !now.says.bot.is_empty() && load_link(home).address.is_empty() { Board.chat_gone() }
+        return false
+    }
+    let now_ms = std.sys.Clock.wall().ns / 1000000
+    let shown = now_ms < now.shown_ms
+    let order: Option<ChatAsk> = .None
+    if !now.orders.is_empty() { order = .Some(now.orders[0].clone()) }
+    let grew = now.count != 30 && !now.says.mark.ends_with("-${now.count}")
+    if order is .None && now.news == now.seen && !grew && !(shown && now.says.live.busy) { return false }
+    if now.news.is_empty() && order is .None { return false }
+    let address = load_link(home).address
+    let key = if address.is_empty() { "" } else { get_key(home, LINK_KEY) ?? "" }
+    if key.is_empty() { return false }
+    let sent = order ?? ChatAsk {}
+    let ask = ChatAsk { count: now.count, mark: now.says.mark.clone(), ..sent.clone() }
+    let (status, said) = post_link(address, "/api/link/chat", "Authorization: Bearer $key", std.json.encode(ask))
+    let says = if status == 200 { std.json.decode<ChatSays>(said) ?? ChatSays { problem: "The server has another version of Bloody. Update both." } } else { ChatSays { same: true, problem: "${link_problem(server_name(address), status, said)}." } }
+    Board.chat_heard(now.news, order, says)
+    // Between two looks at work that goes on there is a moment for everything else.
+    if order is .None { std.sys.Clock.sleep(std.time.millis(if shown { 500 } else { 3000 })) }
+    true
+}
