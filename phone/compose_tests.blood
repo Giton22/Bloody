@@ -1,0 +1,193 @@
+namespace bloody.phone
+
+/// The chat of a bot, and whether it works on something.
+fn a_room(busy: bool) -> App {
+    let app = App.new()
+    let _ = app.hear(HELLO, "{\"address\":\"home.example.ts.net\",\"now_ms\":5000}", 1000)
+    let _ = app.hear(SAID, says_of("a", "bloody", busy), 0)
+    app.out = []
+    app
+}
+fn says_of(mark: str, bot: str, busy: bool) -> str { std.json.encode(bloody.ChatSays { mark: mark.clone(), bot: bot.clone(), name: "Bloody", live: bloody.LiveView { busy } }) }
+fn sends(app: App) -> u64 { let n: u64 = 0; for ask in app.out { if ask.what == "chat" && ask.body.contains("\"what\":\"send\"") { n += 1 } }; n }
+fn a_file(id: str) -> str { "{\"id\":\"$id\",\"name\":\"$id.pdf\"}" }
+
+test "a message to a bot that works goes after it, into it or in its place" {
+    let app = a_room(true)
+    assert !app.has_ways() && app.hint() == "Add something"
+    app.entry.set("After this", 0, 0)
+    assert app.has_ways()
+    app.act(.Send)
+    assert sends(app) == 1 && !app.pending[0].now && app.entry.value.is_empty()
+    app.entry.set("Into it", 0, 0)
+    app.act(.TellNow)
+    assert sends(app) == 2 && app.pending[1].now
+    let calm = a_room(false)
+    calm.entry.set("Hello", 0, 0)
+    assert !calm.has_ways() && calm.hint() == "Message Bloody"
+    // The work ended a moment before the tap, so there is nothing to stop.
+    calm.act(.StopSend)
+    assert sends(calm) == 1 && calm.after is .None && !calm.out.any({ ask => ask.body.contains("\"what\":\"stop\"") })
+}
+
+test "a message in the place of the work waits until it has stopped, with its files" {
+    let app = a_room(true)
+    let _ = app.hear(FILED, a_file("a1"), 0)
+    app.entry.set("Do this instead", 0, 0)
+    app.out = []
+    app.act(.StopSend)
+    assert app.out.any({ ask => ask.what == "chat" && ask.body.contains("\"what\":\"stop\"") }) && sends(app) == 0 && app.stops && app.view.files.is_empty()
+    // Java keeps the file as long as the message waits.
+    assert app.after is .Some(_) && !app.out.any({ ask => ask.what == "keep" })
+    // A second one does not take its place, and its words stay in the field.
+    app.entry.set("And this", 0, 0)
+    app.act(.StopSend)
+    app.act(.Send)
+    assert app.entry.value == "And this" && sends(app) == 0
+    // The server heard it, but the work still ends.
+    let _ = app.hear(HEARD, says_of("b", "bloody", true), 0)
+    assert sends(app) == 0 && app.after is .Some(_)
+    let _ = app.hear(SAID, says_of("c", "bloody", false), 0)
+    assert sends(app) == 1 && app.after is .None && !app.stops && app.pending[0].files[0].path == "here:a1"
+    let _ = app.hear(SAID, says_of("d", "bloody", false), 0)
+    assert sends(app) == 1
+}
+
+test "nothing gets lost if the work does not stop, the line breaks or the app ends" {
+    // It goes on and on. The message then waits for the person, also if the work ends later.
+    let app = a_room(true)
+    let _ = app.hear(FILED, a_file("a1"), 0)
+    app.entry.set("Do this instead", 0, 0)
+    app.act(.StopSend)
+    let _ = app.hear(HEARD, says_of("b", "bloody", true), 0)
+    app.now_ms += STOPS_MS + 1
+    let _ = app.hear(SAID, says_of("c", "bloody", true), 0)
+    assert app.after is .None && !app.stops && app.adrift.len() == 1 && app.adrift[0].ask.text == "Do this instead" && app.trouble.contains("did not stop")
+    app.out = []
+    let _ = app.hear(SAID, says_of("d", "bloody", false), 0)
+    assert sends(app) == 0
+    app.act(.Edit { at: 0 })
+    assert app.entry.value == "Do this instead" && app.view.files.len() == 1 && app.adrift.is_empty()
+    // The line breaks on the way to the stop.
+    app.view.says.live.busy = true
+    app.act(.StopSend)
+    let _ = app.hear(MISSED, "No connection to your server", 0)
+    assert app.after is .None && !app.stops && app.adrift.len() == 1 && app.adrift[0].ask.files.len() == 1
+    // Another bot is the assistant by now, and the message was not for that one.
+    let other = a_room(true)
+    other.entry.set("Do this instead", 0, 0)
+    other.act(.StopSend)
+    let _ = other.hear(HEARD, says_of("b", "scout", false), 0)
+    assert sends(other) == 0 && other.adrift.len() == 1 && other.adrift[0].ask.bot == "bloody"
+    // Android ends the app while the message waits.
+    let one = a_room(true)
+    let _ = one.hear(FILED, a_file("b2"), 0)
+    one.entry.set("Do this instead", 0, 0)
+    one.act(.StopSend)
+    let next = App.new()
+    next.bring_back(one.save())
+    let _ = next.hear(HELLO, "{\"address\":\"home.example.ts.net\",\"now_ms\":5000}", 1000)
+    let _ = next.hear(SAID, says_of("e", "bloody", false), 0)
+    assert sends(next) == 0 && next.adrift.len() == 1 && next.adrift[0].ask.text == "Do this instead" && next.out.any({ ask => ask.what == "keep" && ask.body == "[\"b2\"]" })
+}
+
+test "a message that waits for the stop can be taken back" {
+    let app = a_room(true)
+    let _ = app.hear(FILED, a_file("a1"), 0)
+    app.entry.set("Do this instead", 0, 0)
+    app.act(.StopSend)
+    app.act(.TakeAfter)
+    assert app.after is .None && app.entry.value == "Do this instead" && app.view.files.len() == 1
+    let _ = app.hear(HEARD, says_of("b", "bloody", false), 0)
+    assert sends(app) == 0 && !app.stops
+}
+
+test "words are the answer to a question, and an answer has one way to go" {
+    let app = a_room(true)
+    app.view.says.live.asks = [bloody.Approval { id: 3, question: bloody.Question { tool: "ask", kind: "ask", title: "Which one?", points: [bloody.Point { ask: "Which one?" }] } }]
+    app.entry.set("The blue one", 0, 0)
+    assert app.answers() && !app.has_ways() && app.hint() == "Your answer"
+    app.act(.Send)
+    assert sends(app) == 0 && app.out.any({ ask => ask.what == "chat" && ask.body.contains("The blue one") }) && app.entry.value.is_empty()
+}
+
+test "what was typed is with Java before Android ends the app, and comes back once" {
+    let app = a_room(false)
+    app.entry.set("Half a thought", 0, 0)
+    let _ = app.hear(RESTS, "", 0)
+    let _ = app.hear(RESTS, "", 0)
+    let drafts = [ask.body.clone() for ask in app.out if ask.what == "draft"]
+    assert drafts.len() == 1 && drafts[0].contains("Half a thought")
+    let hello = std.json.object()
+    hello.push("address", .Str { value: "home.example.ts.net" })
+    hello.push("draft", .Str { value: drafts[0].clone() })
+    let text = std.json.encode(hello.finish())
+    let next = App.new()
+    let _ = next.hear(HELLO, text, 0)
+    assert next.entry.value == "Half a thought"
+    // Coming back to the app says hello again, and by then other words may stand there.
+    next.entry.set("", 0, 0)
+    let _ = next.hear(HELLO, text, 0)
+    assert next.entry.value.is_empty()
+    app.entry.set("", 0, 0)
+    let _ = app.hear(RESTS, "", 0)
+    assert app.out[app.out.len() - 1].what == "draft" && app.out[app.out.len() - 1].body.is_empty()
+}
+
+test "a slash shows the quick actions and an at sign the other bots" {
+    let app = a_room(false)
+    let _ = app.hear(KNOWN, "{\"bots\":[{\"bot\":{\"id\":\"bloody\",\"name\":\"Bloody\"}},{\"bot\":{\"id\":\"scout\",\"name\":\"Scout\"}}],\"actions\":[{\"id\":\"mine-a\",\"name\":\"Answer kindly\",\"before\":\"Answer this: \",\"blank\":\"[message]\"}]}", 0)
+    app.entry.set("/an", 3, 3)
+    assert app.offers().over == .None
+    app.writing = true
+    assert app.offers().over == .Actions && app.offers().actions.len() == 1
+    app.act(.Action { id: "mine-a" })
+    assert app.entry.value.starts_with("Answer this: ") && app.offers().over == .None
+    // Bloody itself is not one to ask for help.
+    app.entry.set("Hello @", 7, 7)
+    assert app.offers().over == .Bots && app.offers().bots.len() == 1
+    app.act(.Name { name: "Scout" })
+    assert app.entry.value == "Hello @Scout " && app.offers().over == .None
+    // From the menu it stands behind what is there.
+    app.act(.Show { over: .Bots })
+    app.act(.Name { name: "Scout" })
+    assert app.entry.value == "Hello @Scout @Scout " && app.over == .None
+    app.entry.set("a@b", 3, 3)
+    assert app.offers().over == .None
+}
+
+test "while somebody reads the panel is one line, unless something waits in it" {
+    let app = a_room(false)
+    assert !app.folded()
+    app.far = true
+    assert app.folded()
+    app.act(.Show { over: .Add })
+    assert !app.folded() && app.closes()
+    app.act(.Back)
+    assert app.folded() && !app.closes()
+    app.entry.set("Words", 0, 0)
+    app.writing = true
+    assert !app.folded()
+    app.writing = false
+    let _ = app.hear(FILED, a_file("a1"), 0)
+    assert !app.folded()
+}
+
+test "another model changes this bot and nothing else of it" {
+    let app = a_room(false)
+    let page = "{\"bots\":[{\"bot\":{\"id\":\"bloody\",\"name\":\"Bloody\",\"model\":\"\",\"rules\":[{\"kind\":\"never\"}],\"new_one\":7}}],\"config\":{\"provider\":\"glm\",\"model\":\"glm-5\"},\"catalogs\":[{\"choice\":{\"provider\":\"glm\"},\"models\":[{\"id\":\"glm-5\",\"name\":\"GLM 5\"},{\"id\":\"glm-6\",\"name\":\"GLM 6\"}]}]}"
+    let _ = app.hear(KNOWN, page, 0)
+    assert app.model_now() is .Some(now) && now.1 == "glm-5" && !now.2
+    app.act(.Models)
+    assert app.models.own
+    let _ = app.hear(HOME, page, 0)
+    app.out = []
+    app.act(.Choose { choice: bloody.Choice { provider: "glm" }, model: "glm-6" })
+    // The bot may have changed on the server since, so it is read once more before that.
+    assert !app.out.any({ ask => ask.what == "save" || ask.what == "choose" }) && app.out.any({ ask => ask.what == "home" })
+    let _ = app.hear(HOME, page, 0)
+    let saved = [ask.body.clone() for ask in app.out if ask.what == "save"]
+    assert saved.len() == 1
+    let bot = (std.json.Value.parse(saved[0]) ?? .Null).get("made") ?? .Null
+    assert std.json.encode(bot) == "{\"id\":\"bloody\",\"name\":\"Bloody\",\"rules\":[{\"kind\":\"never\"}],\"new_one\":7,\"provider\":\"glm\",\"base_url\":\"\",\"model\":\"glm-6\"}"
+}
