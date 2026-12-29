@@ -287,7 +287,7 @@ try {
   assert.match(did.answer_text, /I did mcp: search_notes/);
   assert(!existsSync(join(work, "lent.txt")), "it has only the tools that it was given");
   const gave = readFileSync(join(makers, "log.txt"), "utf8");
-  assert.match(gave, /has list_files search_files search_notes read_file read_document search_sessions/);
+  assert.match(gave, /has list_files search_files search_notes read_file read_document read_skill search_sessions/);
   assert.match(gave, /third day/);
   // Without a turn that waits nothing is done.
   const late = spawnSync(program, ["carry-tools", box], { input: `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "search_notes", arguments: { query: "rent" } } })}\n`, encoding: "utf8", timeout: 20000 });

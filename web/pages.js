@@ -326,10 +326,10 @@ function skillPage() {
   if (!v?.read) return [back, title(S.route.part)];
   if (!v.text) return [back, title(v.skill || S.route.part), h("div.card", {}, h("p.none", {}, "This skill is gone"))];
   const edit = () => { S.skill = { offer: { name: v.skill, session: "", turn: 0 }, saved: true, name: v.skill, description: v.description, body: v.text }; render(); };
-  return [back, title(v.skill, v.description), label("What it says", word("Delete", undefined, () => deleteSkill(v.skill)), word("Edit", "pen", edit)), h("div.card.told.work", {}, h("div.said", {}, passages(v.body)))];
+  return [back, title(v.ours ? "About Bloody" : v.skill, v.description), v.ours ? label("What it says") : label("What it says", word("Delete", undefined, () => deleteSkill(v.skill)), word("Edit", "pen", edit)), h("div.card.told.work", {}, h("div.said", {}, passages(v.body)))];
 }
 const skills = () => S.route.part ? skillPage() : [title("Skills", "Ways to do something that worked before. A bot reads one when a task fits, and saves new ones itself."),
-  h("div.card", {}, S.settings.skills.length ? S.settings.skills.map((skill) => button({ class: "setting open", key: skill.name, onclick: () => go(`/settings/skills/${skill.name}`) }, h("span.about", {}, h("b", {}, skill.name), h("span", {}, skill.description)), icon("right", 15))) : h("p.none", {}, "None yet. Ask a bot to save how it did something")), h("p.hint", {}, `A folder with a SKILL.md in ${S.settings.home}/skills is a skill`), moverLine(word, () => goSettings("copies")), actionCards(label, word)];
+  h("div.card", {}, S.settings.skills.length ? S.settings.skills.map((skill) => button({ class: "setting open", key: skill.name, onclick: () => go(`/settings/skills/${skill.name}`) }, h("span.about", {}, h("b", {}, skill.title), h("span", {}, skill.description)), icon("right", 15))) : h("p.none", {}, "None yet. Ask a bot to save how it did something")), h("p.hint", {}, `A folder with a SKILL.md in ${S.settings.home}/skills is a skill`), moverLine(word, () => goSettings("copies")), actionCards(label, word)];
 
 /** Puts a look on, with what it sets besides the colours. While Bloody follows the system it is the one for its half of the day. */
 export function wear(one) {
@@ -384,7 +384,7 @@ const tabGroups = () => [...new Set(tabs().map(([, , , group]) => group))].map((
 function settings() {
   const { tab } = S.route, ready = S.settings && S.account, inner = ready && tab ? (PAGES[tab] ?? models)() : undefined;
   if (phone()) {
-    if (tab === "skills" && S.route.part) return subPage(S.route.part, undefined, h("div.settings-inner", { key: S.route.part }, inner));
+    if (tab === "skills" && S.route.part) return subPage(S.shelf?.ours ? "About Bloody" : S.route.part, undefined, h("div.settings-inner", { key: S.route.part }, inner));
     if (tab) return subPage(TABS.find(([id]) => id === tab)?.[2] ?? "Settings", undefined, h("div.settings-inner", { key: tab }, inner));
     return h("div.sub", { key: "settings" }, h("header.head", {}, iconButton("left", "Back", () => go("/"), 20), h("b", {}, "Settings")), h("div.scroll", {}, tabGroups().map(([name, all]) => [h("h2.tab-group", { key: `group-${name}` }, name), h("div.card", { key: name }, all.map(([id, sign, text]) => button({ class: "choice", onclick: () => goSettings(id) }, icon(sign, 18), h("b.grow", {}, text), icon("right", 15))))])));
   }
