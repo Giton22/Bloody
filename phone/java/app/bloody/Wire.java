@@ -103,35 +103,38 @@ final class Wire {
         try {
             JSONObject ask = new JSONObject(new String(text, StandardCharsets.UTF_8));
             long wait = ask.optLong("wait_ms");
+            BloodView from;
             synchronized (Wire.class) {
+                from = view;
                 // Of the looks only the last one counts. An order is never dropped.
                 if (wait > 0) {
                     if (look != null) look.cancel(false);
-                    look = shown ? line.schedule(() -> carry(ask), wait, TimeUnit.MILLISECONDS) : null;
+                    look = shown ? line.schedule(() -> carry(ask, from), wait, TimeUnit.MILLISECONDS) : null;
                     return;
                 }
             }
-            line.execute(() -> carry(ask));
+            line.execute(() -> carry(ask, from));
         } catch (Exception e) { tell(TROUBLE, "Something went wrong in the app"); }
     }
 
-    private static void carry(JSONObject ask) {
+    /** `from` is the view that asks. One that took its place knows nothing of the order, and would take the answer for its own. */
+    private static void carry(JSONObject ask, BloodView from) {
         // Each order has an answer of its own, so that a look in between does not count as one.
         String what = ask.optString("what");
         int bad = what.equals("code") ? UNTENDED : what.equals("changes") ? UNSEEN : what.equals("chat") ? MISSED : what.equals("web") ? NOTICE : TROUBLE;
         try {
             switch (what) {
                 case "pair": pair(ask.optString("address"), ask.optString("code")); break;
-                case "look": order("/api/link/chat", ask.optString("body"), SAID, bad); break;
-                case "chat": order("/api/link/chat", ask.optString("body"), HEARD, bad); break;
-                case "changes": order("/api/do/code", ask.optString("body"), SEEN, bad); break;
-                case "code": order("/api/do/code", ask.optString("body"), TENDED, bad); break;
+                case "look": order(from, "/api/link/chat", ask.optString("body"), SAID, bad); break;
+                case "chat": order(from, "/api/link/chat", ask.optString("body"), HEARD, bad); break;
+                case "changes": order(from, "/api/do/code", ask.optString("body"), SEEN, bad); break;
+                case "code": order(from, "/api/do/code", ask.optString("body"), TENDED, bad); break;
                 case "web": browse(ask.optString("body")); break;
                 case "leave": kept.edit().clear().commit(); break;
             }
-        } catch (java.net.SocketTimeoutException e) { tell(bad, bad == UNTENDED ? "Your server did not answer. Look whether it got through before you try again" : "No connection to your server"); }
-        catch (IOException e) { tell(bad, "No connection to your server"); }
-        catch (Exception e) { tell(bad, "Something went wrong in the app"); }
+        } catch (java.net.SocketTimeoutException e) { answer(from, bad, bad == UNTENDED ? "Your server did not answer. Look whether it got through before you try again" : "No connection to your server"); }
+        catch (IOException e) { answer(from, bad, "No connection to your server"); }
+        catch (Exception e) { answer(from, bad, "Something went wrong in the app"); }
     }
 
     private static void pair(String address, String code) throws Exception {
@@ -148,15 +151,15 @@ final class Wire {
         } finally { to.disconnect(); }
     }
 
-    private static void order(String path, String body, int good, int bad) throws Exception {
+    private static void order(BloodView from, String path, String body, int good, int bad) throws Exception {
         String address = kept.getString("address", ""), key = key();
-        if (address.isEmpty() || key.isEmpty()) { tell(bad, "This phone is not connected to a server"); return; }
+        if (address.isEmpty() || key.isEmpty()) { answer(from, bad, "This phone is not connected to a server"); return; }
         HttpURLConnection to = post(address, path, key, body);
         int status = to.getResponseCode();
-        if (status == 200) { tell(good, new String(read(to.getInputStream()), StandardCharsets.UTF_8)); return; }
+        if (status == 200) { answer(from, good, new String(read(to.getInputStream()), StandardCharsets.UTF_8)); return; }
         // A server that does not know this phone any more is one to connect with again.
         if (status == 401) { kept.edit().remove("key").commit(); tell(PAIRED, ""); }
-        tell(bad, problem(to));
+        answer(from, bad, problem(to));
     }
 
     private static HttpURLConnection post(String address, String path, String key, String body) throws IOException {
@@ -195,6 +198,8 @@ final class Wire {
         from.close();
         return all.toByteArray();
     }
+
+    private static synchronized void answer(BloodView from, int code, String text) { if (from == view) tell(code, text); }
 
     private static synchronized void tell(int code, String text) {
         if (view != null) view.postEvent(code, text.getBytes(StandardCharsets.UTF_8));

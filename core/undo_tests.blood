@@ -102,3 +102,43 @@ test "whatever a session did to its files can be taken back, and done again" (se
         assert list_changes(home, "s-1", "/work")?.is_empty()
     }
 }
+
+/// The bot and the person write into the same file in turns, with so few different texts that the same one comes back often.
+/// Taking back what the bot did never puts anything over the last words of the person that is older than these.
+test "undo never puts older words over what the person wrote last" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, TestFront(true) } {
+        let home = test_home()
+        let d = Dice { state: seed * 7919 + 88172645463325252 }
+        fill([("/work/a", "text 0\n")])?
+        let now = "text 0\n"
+        // What the bot wrote last, and everything since the last words of the person.
+        let bot = ""
+        let since: Vec<str> = [now.clone()]
+        let story = "text 0"
+        for turn in 1i64..4 + d.roll(4).to_i64() {
+            append_entries(home, "s-1", [Entry { speaker: .User, text: "go", at_ms: turn }, Entry { speaker: .Agent, text: "Done.", at_ms: turn }])?
+            for _ in 0..1 + d.roll(2) {
+                let text = "text ${d.roll(5)}\n"
+                if d.roll(2) == 0 {
+                    // Nobody can tell the words of the bot from the same ones written by the person.
+                    if text == bot || text == now { continue }
+                    std.sys.write_text("/work/a", text)?
+                    since = []
+                    story.push("\nthe person: $text")
+                } else {
+                    provide { NoOthers } { let _ = run_tool(Desk { turn, ..file_desk() }, genai.ToolCall { id: "c", name: "write_file", arguments: "{\"path\":\"a\",\"content\":\"${text.trim()}\\n\"}" })? }
+                    // The same text again is no change.
+                    if text == now { continue }
+                    bot = text.clone()
+                    story.push("\n$turn the bot: $text")
+                }
+                now = text.clone()
+                since.push(text)
+            }
+        }
+        let only = d.roll(3).to_i64()
+        let _ = undo_changes(home, "s-1", "", only, d.roll(2) == 0, true)?
+        let left = std.sys.Fs.read_text("/work/a")?
+        std.test.assert_eq("undo of $only leaves $left\n$story", since.contains(left), true)
+    }
+}

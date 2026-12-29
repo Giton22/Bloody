@@ -1,13 +1,13 @@
 namespace bloody
 
-priv struct HubTale { calls: Vec<str> = [], state: str = "open", runs: str = "[]", made: bool = false, lost: bool = false, body: str = "", sha: str = "" }
+priv struct HubTale { calls: Vec<str> = [], state: str = "open", runs: str = "[]", made: bool = false, lost: bool = false, blind: bool = false, body: str = "", sha: str = "" }
 
 priv shareable service HubPlay {
     fn now() -> HubTale
     fn play(next: HubTale)
 }
 
-/// GitHub with one pull request. With `lost` it opens, and nobody hears that.
+/// GitHub with one pull request. With `lost` it opens, and nobody hears that. With `blind` it says nothing at all afterwards.
 priv layer PlayHub: Runner, HubPlay {
     let kept: std.sync.Mutex<HubTale> = std.sync.Mutex.new(HubTale {})
     fn now() -> HubTale { kept.with { p => p.clone() } }
@@ -17,10 +17,10 @@ priv layer PlayHub: Runner, HubPlay {
         let write = !input.is_empty()
         let p = kept.with { mut p => { p.calls.push("${if write { "POST" } else { "GET" }} $path"); if write { p.made = true; p.body = input.clone() }; p.clone() } }
         let ran = Ran { code: .Some(0), stdout: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new() }
-        if write && p.lost { ran.code = .Some(1); return ran }
+        if write && p.lost || p.blind && p.made { ran.code = .Some(1); return ran }
         let one = "{\"number\":12,\"html_url\":\"https://github.com/mona/pump/pull/12\",\"state\":\"${if p.state == "merged" { "closed" } else { p.state }}\",\"merged\":${p.state == "merged"},\"mergeable_state\":\"clean\",\"head\":{\"ref\":\"bloody/take-two-out\",\"sha\":\"${p.sha}\"}}"
         let text = if write { hub_answer(201, one) }
-            else if path.contains("/pulls?") { hub_answer(200, if p.made { "[$one]" } else { "[]" }) }
+            else if path.contains("/pulls?") { hub_answer(200, if p.made && (p.state == "open") == path.contains("state=open") { "[$one]" } else { "[]" }) }
             else if path.ends_with("/pulls/12") { hub_answer(200, one) }
             else if path.contains("/check-runs") { hub_answer(200, "{\"check_runs\":${p.runs}}") }
             else if path.contains("/status") { hub_answer(200, r#"{"statuses":[{"context":"preview","state":"success","target_url":"javascript:alert(1)"}]}"#) }
@@ -112,6 +112,20 @@ test "a branch goes to GitHub after a press, and a check that fails goes back" {
             assert job.wrong == "" && job.pull.number == 0 && job.pull.link.contains("/mona/pump/compare/main...bloody/take-two-out?expand=1&title=Take%20two%20out&body=Two%20is%20gone") && git_line(hub, ["rev-parse", "refs/heads/bloody/take-two-out"]) == job.tip && HubPlay.now().calls.is_empty()
             // With a login the pull request opens, also if the answer of GitHub gets lost.
             keep_link(home, HubLink { way: "gh", account: "mona" })?
+            HubPlay.play(HubTale { lost: true, sha: job.tip.clone() })
+            // Nobody hears whether it opened, also a moment later, and then somebody closes it. No second one comes.
+            let rested = (find_code(home, "j1") ?? job).pull.clone()
+            HubPlay.play(HubTale { lost: true, blind: true, sha: job.tip.clone() })
+            for _ in 0..2 {
+                let _ = order_pull(home, "j1", PullText { title: "Take two out", body: "Gone", tip: job.tip.clone(), mark: draft_pull(home, job)?.mark }, false)
+                tend_pull(home, find_code(home, "j1") ?? job)
+                if HubPlay.now().blind { assert (find_code(home, "j1") ?? job).wrong.contains("did not open") && (find_code(home, "j1") ?? job).pull.tried }
+                HubPlay.play(HubTale { made: true, state: "closed", sha: job.tip.clone() })
+                job = find_code(home, "j1") ?? job
+            }
+            assert job.pull.state == "" || job.pull.state == "closed"
+            change_code(home, "j1") { mut one => { one.pull = rested.clone(); one.wrong = "" } }
+            job = find_code(home, "j1") ?? job
             HubPlay.play(HubTale { lost: true, sha: job.tip.clone() })
             // They saw a page that said something else, so nothing happens before they look again.
             let _ = order_pull(home, "j1", PullText { title: "x", tip: job.tip.clone(), mark: seen.mark.clone() }, false)
@@ -220,6 +234,13 @@ test "what should not go out is said before, and a phone cannot let it through" 
         for one in std.bytes.of_str("id = AKIA${"1B2C3D4E5F6G7H8J"}\n") { wide.push(one); wide.push(0) }
         std.sys.Fs.write("$top/wide.txt", wide)?
         assert keys_going(top, gone, commit_all(top, "Wide")?)?.contains("wide.txt")
+        // Neither does a program or a picture with a key between other bytes, and one that is only a picture goes.
+        let program: Vec<u8> = [0x7f, 0, 1, 0]
+        let last = commit_all(top, "Before a program")?
+        for one in std.bytes.of_str("id = AKIA${"1B2C3D4E5F6G7H8J"}") { program.push(one) }
+        program.push(0)
+        std.sys.Fs.write("$top/tool.bin", program)?
+        assert keys_going(top, last, commit_all(top, "A program")?)?.contains("tool.bin")
         // Bloody was closed right after GitHub opened one, and somebody closed that. No second one comes.
         let side = HubSide { address: "x", repo: "mona/pump", base: "main", base_at: base.clone(), branch_at: tip.clone() }
         let asked = CodeJob { branch: "bloody/take-two-out", pull: CodePull { repo: "mona/pump", title: "X", tried: true }, ..job.clone() }

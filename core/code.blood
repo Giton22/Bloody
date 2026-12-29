@@ -405,17 +405,23 @@ priv fn pays_in(home: Home, project: Project) -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// Something new for a job that rests. `person` is true if the person wrote that in this turn. `wish` is its number if the
-/// server wants it, which is kept in the same step, so that it never happens twice.
-priv fn steer_code(home: Home, id: str, say: str, person: bool, wish: u64 = 0) -> str needs { std.sys.Fs, std.sys.Clock, Board } {
+/// server wants it, which is kept in the same step, so that it never happens twice. `seen` is the commit that these words are
+/// about, if somebody said that: words about older work are not for the newer one.
+priv fn steer_code(home: Home, id: str, say: str, person: bool, wish: u64 = 0, seen: Option<str> = .None) -> str needs { std.sys.Fs, std.sys.Clock, Board } {
     let done = false
     let long = false
+    let other = ""
     let was = find_code(home, id)
     if was is .Some(job) && !person && job.all_used() { return "It used all that one coding job may use. Only the person can let it go on." }
     let there = if was is .Some(job) { std.sys.Fs.exists(std.path.join(job.folder, ".git")) ?? false } else { false }
     let now = std.sys.Clock.wall().ns / 1000000
     let kept = kept_code(home, id) { mut one =>
         // What a computer would cut off is not sent at all.
-        if !one.at.is_empty() && plain(said_there(one, say)).len() > FAR_WORDS { long = true } else if !code_moves(one.state) && one.state != "in" {
+        if !one.at.is_empty() && plain(said_there(one, say)).len() > FAR_WORDS { long = true }
+        else if (seen ?? one.tip.clone()) != one.tip { other = OLD_LOOK.clone() }
+        // It goes into the checkout or out of it right now, and that would say in a moment that it is done.
+        else if one.half_in() { other = "It is on its way into your checkout. Try again in a moment.".clone() }
+        else if !code_moves(one.state) && one.state != "in" {
             // An answer is no new round.
             if one.asks.is_empty() { one.round = if person { 1 } else { one.round + 1 } }
             // Only a job that came to the end gets as much again, and only from the person.
@@ -435,12 +441,13 @@ priv fn steer_code(home: Home, id: str, say: str, person: bool, wish: u64 = 0) -
             one.was = ""
             one.now = ""
             // What the computer has to hear is written down in the same step.
-            if !one.at.is_empty() { steer_there(mut one, say, person, now) }
+            if !one.at.is_empty() { steer_there(mut one, say, person, now, seen) }
             done = true
         }
     }
     if !kept { return "Could not write ${home.code_path()}." }
     if long { return if (was ?? CodeJob { id: "", project: "" }).child.is_empty() { "Together with the task this is too long to send. Shorten it, or start a new job." } else { "This is too long to send at once. Shorten it, or send it in two parts." } }
+    if !other.is_empty() { return other }
     if done { Board.halt_code(id, false); "" } else { "It is not waiting for anything right now." }
 }
 
@@ -798,12 +805,12 @@ pub fn stop_code(home: Home, id: str) needs { std.sys.Fs, std.sys.Clock, Board }
 }
 
 /// Sends the work back with the words of the person. Returns why not, or "".
-pub fn send_code_back(home: Home, id: str, words: str) -> str needs { std.sys.Fs, std.sys.Clock, Board } {
+pub fn send_code_back(home: Home, id: str, words: str, seen: Option<str> = .None) -> str needs { std.sys.Fs, std.sys.Clock, Board } {
     let .Some(job) = find_code(home, id) else { return "This coding job is not there any more." }
     if words.trim().is_empty() { return "Say what should be different." }
     if job.state == "in" { return "It is in your checkout already. Start a new one, or take it out first." }
     if job.pull.state == "merged" { return "It is merged already. Start a new one." }
-    let wrong = steer_code(home, id, words.trim(), true)
+    let wrong = steer_code(home, id, words.trim(), true, 0, seen)
     if wrong.is_empty() && job.at.is_empty() { change_code(home, id) { mut one => one.by_person = true; one.begin_anew() } }
     wrong
 }
@@ -814,6 +821,8 @@ pub fn fix_code(home: Home, id: str) -> str needs { std.sys.Fs, std.sys.Clock, B
     if job.state != "done" || !job.fails_there() { return "No check fails right now." }
     steer_code(home, id, "A check on GitHub fails with your work. Find out why and put it right. If it failed before your work too, say so.", true)
 }
+
+priv const OLD_LOOK: str = "The work changed since you looked at it. Look once more."
 
 /// Bloody was closed while the work went into the checkout, or came out of it.
 fn CodeJob.half_in(job: CodeJob) -> bool { job.at.is_empty() && (job.state == "done" && !job.now.is_empty() || job.state == "in" && job.leaves) }
@@ -859,7 +868,7 @@ pub fn bring_in(home: Home, id: str, seen: str = "") -> str needs { std.sys.Fs, 
     defer { free_checkout(known, who) }
     let job = find_code(home, id) ?? known.clone()
     if job.state != "done" || job.tip.is_empty() || job.files == 0 { return "There is nothing to bring in yet." }
-    if !seen.is_empty() && seen != job.tip { return "The work changed since you looked at it. Look once more." }
+    if !seen.is_empty() && seen != job.tip { return OLD_LOOK.clone() }
     if one_of(["open", "merged"][..], job.pull.state) || !job.pull.order.is_empty() { return "It is on its way over GitHub. Merge it there and pull." }
     provide { NoFront } {
         try {
@@ -867,8 +876,11 @@ pub fn bring_in(home: Home, id: str, seen: str = "") -> str needs { std.sys.Fs, 
             let bot = (load_bot(home.of(job.bot)) ?? Bot { name: "Bloody" }).name
             let brought = fit_tree(project.folder, job.onto, job.tip, "${job.title}\n\nBy $bot in Bloody")?
             // Written down first, so that nobody loses the way back if Bloody closes in the middle of it.
-            let kept = kept_code(home, id) { mut one => one.was = brought.was.clone(); one.now = brought.now.clone() }
+            // Somebody may have sent it back in the meantime, and then this is no longer what they want.
+            let same = false
+            let kept = kept_code(home, id) { mut one => same = one.state == "done" && one.tip == job.tip; if same { one.was = brought.was.clone(); one.now = brought.now.clone() } }
             if !kept { fail GitFailed { why: "Could not write ${home.code_path()}. Nothing was changed." } }
+            if !same { fail GitFailed { why: OLD_LOOK.clone() } }
             put_tree(project.folder, brought) catch { GitFailed { why } => { change_code(home, id) { mut one => one.was = ""; one.now = "" }; fail GitFailed { why } } }
             end_in(home, project.folder, job, brought)
             ""
@@ -884,7 +896,7 @@ pub fn bring_out(home: Home, id: str, seen: str = "") -> str needs { std.sys.Fs,
     defer { free_checkout(known, who) }
     let job = find_code(home, id) ?? known.clone()
     if job.state != "in" { return "It is not in your checkout." }
-    if !seen.is_empty() && seen != job.tip { return "The work changed since you looked at it. Look once more." }
+    if !seen.is_empty() && seen != job.tip { return OLD_LOOK.clone() }
     provide { NoFront } {
         try {
             let project = project_of(home, job)?

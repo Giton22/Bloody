@@ -710,6 +710,8 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
     const both = (since) => ({ text: joinWords(written, since.text), files: [...files, ...since.files.filter((file) => !files.includes(file))], folder, remarks: (since.remarks ?? []).reduce(put, remarks) });
     if (S.route.page !== where.page || S.route.id !== where.id || S.route.bot !== where.bot) { if (own) saveDraft(key, both(draftOf(key) ?? nothing)); complain(problem.message); render(); return false; }
     if (again && talk) S.talk = talk;
+    // A session that is gone takes nothing with it that stood in its field.
+    let kept = { text: joinWords(text, S.text), files: [...files, ...S.files.filter((file) => !files.includes(file))], folder };
     if (own) {
       const { text: words, files: some, remarks: said, redo: other } = S;
       // An older message that was being changed comes back to its field, and the draft from before goes back below it.
@@ -717,8 +719,11 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
       else if (other) { S.redo = { ...other, ...both({ text: other.text, files: other.files }), remarks: undefined }; S.remarks = said.reduce(put, remarks); }
       else Object.assign(S, both({ text: words, files: some, remarks: said }));
       keepDraft();
+      // The lines of the remarks go with the session, so what was said about them comes along as words.
+      const since = other ? both({ text: other.text, files: other.files }) : both({ text: words, files: some, remarks: said });
+      kept = { text: withRemarks(since.text, since.remarks), files: since.files, folder };
     }
-    if (problem.status === 410) gone(bot, id, { text, files, folder }); else complain(problem.message);
+    if (problem.status === 410) gone(bot, id, kept); else complain(problem.message);
     render();
     return false;
   }
