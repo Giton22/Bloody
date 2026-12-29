@@ -87,7 +87,7 @@ A bot on your PC asks before it runs a command, and you may be on the sofa. Conn
 2. In Bloody on the PC, open Settings, Home server, and paste it.
 3. Choose there which phones may answer for this computer. Until then the server hears nothing of what is asked on it.
 
-The question then stands under "Waiting on you" on the phone, with the whole command or change, the folder and the name of the PC. So does what a bot wrote for GitHub or Discord, word for word, and somebody there whom it does not listen to by itself. A yes counts once. "Always allow" is only on the PC, and so are questions that are too long for a phone or need a hand in the browser. If you answer on the PC first, the question goes away on the phone, and the PC lists every answer that came from a phone. While the PC sleeps or Bloody is closed there, the phone says so.
+The question then stands under "Waiting on you" on the phone, with the whole command or change, the folder and the name of the PC. So does what a bot wrote for GitHub, word for word, and somebody there whom it does not listen to by itself. A yes counts once. "Always allow" is only on the PC, and so are questions that are too long for a phone or need a hand in the browser. If you answer on the PC first, the question goes away on the phone, and the PC lists every answer that came from a phone. While the PC sleeps or Bloody is closed there, the phone says so.
 
 The PC calls the server over https, so no port is open on it. It has a key of its own that opens nothing else on the server, and the PC itself checks each answer: that it is for exactly the question that it asks right now, and from a phone that you chose. It cannot check whether the server tells the truth about the phone, so whoever controls your server could then also allow things on your PC.
 
@@ -137,10 +137,6 @@ A bot on your server can review a pull request a minute or two after somebody op
 GitHub keeps for three days what happened. Bloody reads that after a restart, then compares the lists, and says so if something is lost.
 
 **From an older version.** Bloody tells GitHub to forget the address that you made for events. Close it yourself: `sudo tailscale funnel --https=8443 off`, or the part with port 8443 in `compose.tailscale.yml`, or the name in your proxy. The line with port 7718 in your compose file can go as well.
-
-## Discord starts a bot
-
-Discord needs no address. In Settings, Connections, choose Connect a bot at Discord and follow the three steps. The server then holds the line, so people get an answer while your PC is off. Connect the same Discord bot only in one Bloody, or both answer.
 
 ## Later
 

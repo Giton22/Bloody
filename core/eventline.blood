@@ -1,5 +1,5 @@
 /// Moves events along: makes arrivals of what `hublog.blood` reads at GitHub, asks who it was, and starts one run after
-/// another. What comes from Discord is taken in by `chatline.blood` and goes the same way from there.
+/// another.
 namespace bloody
 
 /// What GitHub said about somebody counts for this long.
@@ -123,7 +123,7 @@ priv fn weigh_arrival(root: Home, hub: Hub, was: HubEvent) -> HubEvent needs { s
 /// The arrival with what becomes of it now.
 priv fn settled(root: Home, was: HubEvent, every: u64, theirs: u64) -> HubEvent needs { std.sys.Fs } {
     let one = was.clone()
-    match fate_of(one, payer_for(root, one.rule), one.chat.on() && plan_for(root, one.rule), every, theirs, pays_as_it_is(root, one.rule)) {
+    match fate_of(one, payer_for(root, one.rule), every, theirs, pays_as_it_is(root, one.rule)) {
         .Runs => { one.state = "waits"; one.why = "" },
         .Asks { why } => { one.state = "asks"; one.why = why.clone() },
         .Ignored { why } => { one.state = "ignored"; one.why = why.clone() },
@@ -141,9 +141,7 @@ priv fn started_today(all: Vec<HubEvent>, one: HubEvent, day: str) -> (u64, u64)
 
 /// Shows whoever called that the bot has seen it.
 priv fn show_seen(root: Home, hub: Hub, one: HubEvent) needs { std.sys.Clock, Front, Runner } {
-    if one.rule.kind != "call" { return }
-    if one.chat.on() { let _ = try send_chat(root, hub.key, HubCall { method: "PUT", path: "/channels/${one.chat.room()}/messages/${one.chat.message}/reactions/%F0%9F%91%80/@me" }); return }
-    if one.comment == 0 { return }
+    if one.rule.kind != "call" || one.comment == 0 { return }
     let _ = try send_as(root, hub, HubCall { method: "POST", path: "/repos/${one.repo}/${if one.line { "pulls" } else { "issues" }}/comments/${one.comment}/reactions", body: "{\"content\":\"eyes\"}" })
 }
 
@@ -163,12 +161,8 @@ priv fn weigh_new(root: Home) -> bool needs { std.sys.Fs, std.sys.Clock, Front, 
     let changed = false
     for one in load_arrivals(root) {
         if one.state != "new" || one.after_ms > now_ms { continue }
-        let hub = hub_of(root, one)
-        let next = if hub.way.is_empty() || (hub.way != "bot" && !one.chat.on()) { HubEvent { state: "ignored", why: "${one.site()} is not connected any more", ..one.clone() } } else if one.chat.on() {
-            // Discord says with each message who wrote it, so there is nothing to ask.
-            let (every, theirs) = started_today(load_arrivals(root), one, today())
-            settled(root, HubEvent { asked_ms: now_ms, ..one.clone() }, every, theirs)
-        } else {
+        let hub = event_hub(root, one.rule.bot)
+        let next = if hub.way != "bot" { HubEvent { state: "ignored", why: "GitHub is not connected any more", ..one.clone() } } else {
             weigh_arrival(root, hub, one) catch { HubTrouble { why, out } => if one.tries >= 8 || out { HubEvent { state: "asks", why: "$why, so nobody knows who this is", tries: 0, ..one.clone() } } else { HubEvent { tries: one.tries + 1, after_ms: now_ms + 15000 * (one.tries.to_i64() + 1) * (one.tries.to_i64() + 1), why, ..one.clone() } } }
         }
         if next.state != "new" { next.tries = 0; next.after_ms = 0 }
@@ -183,13 +177,12 @@ priv fn weigh_new(root: Home) -> bool needs { std.sys.Fs, std.sys.Clock, Front, 
 /// What a bot reads as its task: the words of the person, and as a quote what somebody asked for.
 fn HubEvent.words(one: HubEvent) -> str {
     let task = one.rule.task.trim()
-    if one.chat.on() && !one.many.is_empty() { return "$task\n\nThese messages came at once in ${one.chat.name}, so sum them up in one answer:\n${std.text.join(["> $line" for line in one.said.split("\n")], "\n")}" }
     if !one.many.is_empty() { return "$task\n\nThese came at once, so look at all of them and sum them up in one answer: ${std.text.join(["${one.repo}#$n" for n in one.many], ", ")}" }
     if one.said.is_empty() { task } else { "$task\n\n${one.who.name} wrote:\n${std.text.join(["> $line" for line in one.said.split("\n")], "\n")}" }
 }
 
 fn HubEvent.scope(one: HubEvent) -> EventScope {
-    EventScope { chat: one.chat.clone(), id: one.id.clone(), repo: one.repo.clone(), number: if one.many.is_empty() { one.number } else { 0 }, pull: one.pull, sha: one.sha.clone(), posts: one.rule.posts && !one.trial && (if one.chat.on() { one.may_start() } else { one.writes || one.mine }), labels: one.rule.labels.clone(), many: one.many.clone(), caller: if one.said.is_empty() { "" } else { one.who.name.clone() } }
+    EventScope { id: one.id.clone(), repo: one.repo.clone(), number: if one.many.is_empty() { one.number } else { 0 }, pull: one.pull, sha: one.sha.clone(), posts: one.rule.posts && !one.trial && (one.writes || one.mine), labels: one.rule.labels.clone(), many: one.many.clone(), caller: if one.said.is_empty() { "" } else { one.who.name.clone() } }
 }
 
 /// Starts the next one, if nothing runs. True if something changed.
@@ -211,7 +204,7 @@ priv fn start_next(queue: std.sync.Channel<Turn>, root: Home, workspace: str) ->
         if !one.trial { for rule in load_events(root).rules { if rule.id == one.rule.id { one.rule = rule.clone() } } }
         let own = root.of(one.rule.bot)
         let .Some(bot) = load_bot(own) else { let _ = try change_arrival(root, one.id) { mut now => now.state = "ignored"; now.why = "Its bot is gone" }; return true }
-        let hub = hub_of(root, one)
+        let hub = event_hub(root, one.rule.bot)
         // Somebody may have lost their rights while it waited, and the pull request may be another one by now.
         if hub.way == "bot" && !one.tapped && one.many.is_empty() && now_ms - one.asked_ms > RIGHTS_LAST {
             let next = weigh_arrival(root, hub, one) catch { HubTrouble { why, .. } => HubEvent { after_ms: now_ms + 60000, why, ..one.clone() } }
@@ -226,13 +219,12 @@ priv fn start_next(queue: std.sync.Channel<Turn>, root: Home, workspace: str) ->
         }
         let session = if has_session(own, one.session) { one.session.clone() } else { new_session_id() }
         let again = session == one.session && (load_entries(own, session) ?? []).any({ entry => entry.speaker is .User })
-        let label = if !one.many.is_empty() || (one.chat.on() && !one.trial) { one.name() } else { one.question().0 }
+        let label = if !one.many.is_empty() { one.name() } else { one.question().0 }
         if !again {
-            let made = try { set_terms(own, session, Terms { no_notes: true, event: one.scope() })?; rename_session(own, session, one.title())? }
+            let made = try { set_terms(own, session, Terms { no_notes: true, event: one.scope() })?; rename_session(own, session, one.name())? }
             if made is .Err(_) { return false }
         }
-        // What the person writes on Discord counts as if they wrote it here.
-        let cause = if one.tapped || one.trial || (one.chat.on() && one.mine) { Cause.Person } else { Cause.Guest { guest: guest_of(one), rule: guest_rule(one), today: every, theirs: if one.mine { 0 } else { theirs } } }
+        let cause = if one.tapped || one.trial { Cause.Person } else { Cause.Guest { guest: guest_of(one), rule: guest_rule(one), today: every, theirs: if one.mine { 0 } else { theirs } } }
         let turn = Turn { bot: one.rule.bot.clone(), session: session.clone(), text: one.words(), workspace: work_folder(root, bot, workspace), by_itself: true, again, once: one.rule.model.clone(), event: .Some(EventTurn { id: one.id.clone(), label, cause }) }
         // More may have been written since, or the person said no.
         let same = false
@@ -275,7 +267,7 @@ fn event_over(root: Home, turn: Turn, state: str, error: str, halt: Halt, quiet:
 fn event_news(root: Home, turn: Turn, said: str) -> str needs { std.sys.Fs } {
     let .Some(event) = turn.event else { return said.clone() }
     let .Some(one) = find_arrival(root, event.id) else { return said.clone() }
-    match one.state { "draft" => "Wrote something for ${one.name()}. Post it?", "posted" => if one.chat.on() { "Answered ${one.name()}" } else { "Posted on ${one.name()}" }, _ => said.clone() }
+    match one.state { "draft" => "Wrote something for ${one.name()}. Post it?", "posted" => "Posted on ${one.name()}", _ => said.clone() }
 }
 
 /// Starts it, because the person says so. Then it is their own doing, whoever opened it.
@@ -288,14 +280,13 @@ pub fn sum_up_events(root: Home, rule: str, id: str, now_ms: i64) needs { std.sy
     change_arrivals(root) { mut all =>
         let numbers: Vec<u64> = []
         let last: Option<HubEvent> = .None
-        let said: Vec<str> = []
         for i in 0..all.len() {
             if all[i].rule.id != rule || !one_of(["waits", "asks", "held"][..], all[i].state) || !all[i].many.is_empty() { continue }
-            if all[i].chat.on() { numbers.push(numbers.len() + 1); said.push("${all[i].who.name}: ${all[i].said}") } else if !numbers.contains(all[i].number) { numbers.push(all[i].number) }
+            if !numbers.contains(all[i].number) { numbers.push(all[i].number) }
             all[i].state = "replaced"
             last = .Some(all[i].clone())
         }
-        if last is .Some(one) { all.push(HubEvent { id: id.clone(), delivery: "sum-$id", state: "waits", why: "", many: numbers, number: 0, title: "", tapped: true, at_ms: now_ms, session: "", posts: [], tries: 0, after_ms: 0, day: "", said: clip(std.text.join(said, "\n"), 12000), ..one.clone() }) }
+        if last is .Some(one) { all.push(HubEvent { id: id.clone(), delivery: "sum-$id", state: "waits", why: "", many: numbers, number: 0, title: "", tapped: true, at_ms: now_ms, session: "", posts: [], tries: 0, after_ms: 0, day: "", said: "", ..one.clone() }) }
     }?
 }
 
@@ -303,7 +294,6 @@ pub fn sum_up_events(root: Home, rule: str, id: str, now_ms: i64) needs { std.sy
 priv fn try_with(root: Home, rule: EventRule, id: str) -> str needs { std.sys.Fs, std.sys.Clock, Front, Runner, Vault } {
     let wrong = rule_problem(root, rule)
     if !wrong.is_empty() { return wrong }
-    if rule.chat.on() { return try_chat(root, rule, id) }
     let hub = event_hub(root, rule.bot)
     let repo = rule.repo.clone()
     let hidden = false
@@ -325,15 +315,16 @@ priv fn try_with(root: Home, rule: EventRule, id: str) -> str needs { std.sys.Fs
 
 /// Looks on GitHub for what went out when Bloody closed.
 priv fn settle_posts(root: Home) needs { std.sys.Fs, std.sys.Clock, Front, Runner, Vault } {
-    for one in load_arrivals(root) { for post in one.posts { if post.state == "sends" { keep_post(root, one.id, find_post(root, one, post, hub_of(root, one))) } } }
+    for one in load_arrivals(root) { for post in one.posts { if post.state == "sends" { keep_post(root, one.id, find_post(root, one, post, event_hub(root, one.rule.bot))) } } }
 }
 
-/// Looks after the events until the board closes. Start one, and `keep_chat` beside it.
+/// Looks after the events until the board closes. Start one.
 pub fn keep_events(queue: std.sync.Channel<Turn>, home: Home, workspace: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, Board, Vault } {
     provide { LineFront } { provide { Runner.Real("") } {
         let look: i64 = 0
         let fails: u64 = 0
         let seen: Vec<str> = []
+        leave_discord(home)
         settle_posts(home)
         while !Board.closing() {
             let now_ms = std.sys.Clock.wall().ns / 1000000
