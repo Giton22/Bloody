@@ -226,6 +226,9 @@ export const inChat = (id = S.route.id) => Boolean(id && chat()?.parts.includes(
 export const sessionsOf = (row) => row.sessions.filter((one) => !inChat(one.id));
 export const goChat = () => goSession(chat().bot, chat().session);
 export async function chooseAssistant(bot) { if (await act("assistant", { bot })) { await loadHome(); tell(bot ? `${mate(bot).bot.name} is your assistant. The chat is at the top` : "Nobody is your assistant now. What you said stays in the sessions"); } }
+/** The morning brief as the person wants it from now on. */
+export async function saveBrief(brief) { await act("brief", { brief }); await loadBot(); }
+export async function briefNow() { if (await act("brief", { choice: "now" })) goChat(); }
 export const goSession = (bot, id) => go(`/${bot}/s/${id}`);
 export const goPage = (id, part = "") => go(`/${id}/page${part ? `/${part}` : ""}`);
 export const goSettings = (tab = phone() ? "" : "models") => go(`/settings${tab ? `/${tab}` : ""}`);

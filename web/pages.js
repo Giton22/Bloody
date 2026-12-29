@@ -1,6 +1,6 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ALT, CTRL, ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { yours, shadesOf, skinFor, capOf, mayUse, checkPlans, tendPlan, pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, chat, inChat, chooseAssistant, sessionsOf, configOf, connect, copyText, deleteJob, deleteSkill, settleCheaper, disconnect, farTime, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, loadSettings, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, shutToast, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock, thatPlace } from "/app.js";
+import { yours, shadesOf, skinFor, capOf, mayUse, checkPlans, tendPlan, pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, chat, inChat, chooseAssistant, saveBrief, briefNow, sessionsOf, configOf, connect, copyText, deleteJob, deleteSkill, settleCheaper, disconnect, farTime, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, loadSettings, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, shutToast, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock, thatPlace } from "/app.js";
 import { hubCard } from "/hub.js";
 import { eventsPage, lookCard, openRule, ruleLines } from "/events.js";
 import { inbox, inboxRow } from "/inbox.js";
@@ -105,6 +105,18 @@ const addPlace = () => askFolder(S.folder, (path) => setPlace(path, "look"), `Wh
 const places = (none = "Only the folder of its session. It asks before it looks anywhere else", reach = S.home.server ? "Your server opens no other folders than those you named when you started it" : "Commands can reach anything your account can reach. Allowed commands and “Never asks” can run without asking") => [h("div.card", { key: "places" }, S.bot.places.length ? S.bot.places.map((one) => h("div.setting.place", { key: one.folder }, icon("folder", 16), h("div.about", {}, h("b.cut", {}, folderName(one.folder)), h("span", { class: one.note ? "" : "cut" }, `${one.far && S.bot.far_side ? "Open for errands · " : ""}${one.note || one.folder}`)), picker(one.change ? "Look and change" : "Look", (event) => openMenu(event, { kind: "place", place: one })))) : h("p.none", {}, none)),
   h("p.hint.open", { key: "places-hint" }, icon("shield", 14), h("span", {}, reach))];
 
+/** The morning brief, on the page of the assistant. */
+function brief() {
+  const now = S.bot.brief;
+  if (!now) return undefined;
+  const put = (more) => saveBrief({ on: now.on, at: now.at, days: now.days, mail: now.mail.on, dates: now.dates.on, ...more }), ran = now.ran;
+  const part = (name, one, key) => row(name, one.note, one.ready ? toggle(name, one.on, () => put({ [key]: !one.on })) : small("Connections", () => goSettings("connections")));
+  return h("div.card.brief", { key: "brief" }, row("Morning brief", now.on ? `Comes into the chat${now.pays}` : `In the chat every morning: what needs you, your dates, your mail and what moved${now.pays}`, toggle("Morning brief", now.on, () => put({ on: !now.on }))),
+    now.on && [row("When", now.stall || "While nobody talks in the chat", h("div.quiet-hours", {}, segments("On which days", [["daily", "Every day"], ["weekdays", "Weekdays"]], now.days, (days) => put({ days })), field({ class: "clock", type: "time", value: clock(now.at), "aria-label": "At what time", onchange: (event) => { const [hour, minute] = event.target.value.split(":").map(Number); if (event.target.value) put({ at: hour * 60 + minute }); } }))),
+      part("Reads your calendar", now.dates, "dates"), part("Reads your mail", now.mail, "mail"),
+      h("div.brief-foot", {}, h("span.grow.cut", {}, ran ? `${agoWords(ran.at_ms)}: ${ran.text}` : "It reads only, and has no other tools while it writes"), button({ class: "word", onclick: briefNow }, "Send one now"))]);
+}
+
 function jobs() {
   const list = S.bot.jobs, edit = S.edit?.kind === "job" ? S.edit.job.id ?? "" : undefined;
   return [h("div.card", {}, !list.length && edit === undefined && h("p.none", {}, "Nothing. Give it something to do every day"),
@@ -172,7 +184,7 @@ function botPage() {
   if (phone()) return phoneBotPage(all, text, own);
   return h("div.bot-page", { key: `bot-${bot.id}` }, h("section.who-is", {}, h("div.big-face", {}, face(bot.shape, S.high < 640 ? 96 : 132, moodOf(all))), name(bot), whatFor(bot), stateOf(all), shapes(bot.shape, (shape) => saveBot(bot.id, { shape })), h("span.grow"), h("div.acts", {}, small("New session", fresh, true), moreAbout(bot))),
     h("div.scroll", {}, h("div.room", {}, label("Instructions", text.acts), text.card,
-      h("div.card.choices", {}, choiceRows(choices(bot))),
+      h("div.card.choices", {}, choiceRows(choices(bot))), brief(),
       label("Places", word("Add", "plus", addPlace)), places(), label("Its own memory", word("Add", "plus", () => own.open())), own.card, label("Scheduled jobs", word("Add", "plus", () => editJob())), jobs(), label("Event triggers", word("Add", "plus", () => openRule())), events())));
 }
 
@@ -202,7 +214,7 @@ function phoneBotPage(all, text, own) {
   return h("div.phone-bot", { key: `bot-${bot.id}` }, h("header.head", {}, iconButton("left", "Back", () => goBot(bot.id), 20), h("span.grow"), iconButton("dots", `Copy or delete ${bot.name}`, (event) => openMenu(event, { kind: "bot", id: bot.id }), 20)),
     h("div.scroll", {}, button({ class: "looks", "aria-label": "Change its name and shape", onclick: () => goPage(bot.id, "look") }, face(bot.shape, 108, moodOf(all)), h("h1", {}, h("span.cut", {}, bot.name), icon("pen", 16))), h("p.job", {}, bot.job || "Does anything you ask"),
       h("div.card", {}, line("Instructions", S.bot.soul || "None yet", () => goPage(bot.id, "soul")), line("Places", S.bot.places.length ? S.bot.places.map((one) => folderName(one.folder)).join(", ") : "Only the folder of its session", () => goPage(bot.id, "places")), line("Its own memory", S.bot.notes.length ? count(S.bot.notes.length, "thing") : "Nothing yet", () => goPage(bot.id, "notes")), line("Scheduled jobs", list.length ? `${list[0].job.text}, ${list[0].when.toLowerCase()}` : "Nothing yet", () => goPage(bot.id, "jobs")), line("Event triggers", S.bot.events.length ? S.bot.events[0].title : "Nothing yet", () => goPage(bot.id, "events"))),
-      h("div.card", {}, choiceLines(choices(bot)))),
+      h("div.card", {}, choiceLines(choices(bot))), brief()),
     h("div.foot", {}, button({ class: "huge", onclick: fresh }, "New session")));
 }
 

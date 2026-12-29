@@ -108,6 +108,10 @@ Then write "In pump, make the tests faster". The PC makes a worktree and does th
 
 If the chat uses your plan at Claude, it draws on the same limits as your PC.
 
+### Morning brief
+
+Open the page of the assistant and switch on "Morning brief". It comes into the chat at the time that you choose, once nobody is talking there. It says what needs you, what happened while you were away, and, if you leave the two switches on, your dates and the mail that counts. While it writes, the bot has no tool but the ones that read there. "Send one now" shows you what it looks like.
+
 ### Mail and calendar
 
 Under Settings, Connections, press Connect next to Gmail or Google Calendar, from a browser that is at `https://YOUR-SERVER.YOUR-TAILNET.ts.net`. Google lets in only programs that somebody announced there, so you do this once:

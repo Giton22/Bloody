@@ -14,6 +14,7 @@
 //   fix ...                 works for a while in the project of tools/seed.mjs, and changes two files there
 //   read: FILE & FILE        reads documents and says how each begins, with links to the pages
 //   open: FILE & FILE        reads text files, and find: TEXT looks for a text everywhere
+//   Morning brief           what the job of that name asks for: looks at the calendar and the mail of tools/fake-google.mjs
 //   ... by when ...         reads the two papers of tools/seed.mjs, with sources, a table, dates and a letter
 //   github: WHAT            reads something on GitHub, github? WORDS searches there, github! REPO#N TEXT comments, and
 //   what waits on GitHub    lists that
@@ -264,6 +265,12 @@ const plan = (messages) => {
   if (text.startsWith("Name this conversation")) {
     const asked = /Person: (.*)/.exec(text)?.[1] ?? "A session";
     return { say: asked.replace(/^(\w+): /, "$1 ").split(/\s+/).slice(0, 5).join(" ").slice(0, 40).replace(/[.,:]$/, "") };
+  }
+  // The morning brief looks at what it may, and says what Bloody told it.
+  if (/^Morning brief\n/.test(text)) {
+    if (!done) { const looks = [["google-calendar__list_events", {}], ["gmail__search_threads", { query: "is:unread newer_than:1d" }]].filter(([name]) => new RegExp(`${name.startsWith("g") && name.includes("calendar") ? "Look up the dates" : "Look for unread mail"}`).test(text)); if (looks.length) return { calls: looks.map(([name, input]) => call(name, input)) }; }
+    const waits = [...text.matchAll(/^- (.+)$/gm)].map(([, one]) => one.replace(/[‹›]/g, "")), titles = results.flatMap((one) => [...one.matchAll(/\\"(?:summary|subject)\\":\\"([^"\\]+)/g)].map(([, title]) => title));
+    return { say: `Good morning.\n\n${waits.length ? `**Needs you**\n${waits.map((one) => `- ${one}`).join("\n")}` : "Nothing waits for you."}${titles.length ? `\n\n**Today**\n${titles.map((one) => `- ${one}`).join("\n")}` : ""}` };
   }
   const script = /^fix /i.test(text) ? fixing : /^free up/i.test(text) ? freeing : /^name my receipts/i.test(text) ? naming : /^put the December receipts/i.test(text) ? tabling : /^compare the prices/i.test(text) ? (/Bloody looked by itself/.test(text) ? [{ say: `One price changed since last week.\n\n${/- (.+)/.exec(text)?.[1]}\n\nThe others are the same.` }] : comparing) : /^@Scout find out/.test(text) ? together : /read the release notes/.test(text) ? notes : /make the app build$/.test(text) ? building : null;
   if (/\(This happened: /.test(JSON.stringify(content)) && /^(Review it|Look into it|Help with what)/.test(text)) { const steps = onGitHub(messages, text); return steps[Math.min(done, steps.length - 1)]; }
