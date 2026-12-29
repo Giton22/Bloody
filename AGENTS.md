@@ -151,6 +151,7 @@ node tools/smoke.mjs dist/bloody-gateway.exe
 - `node tools/fake-server.mjs` is a small MCP server to connect. Its first lines say what makes it change, fail or stop.
 - `node tools/fake-service.mjs` is an MCP server on the web with a sign-in. Its first lines say how to make it lie, forget or break. Never try the sign-in with a real service in a test.
 - `node tools/browser.mjs` does the same for the browser, wide or as a phone.
+- `node tools/evals.mjs OUT --build new=dist/bloody-gateway.exe` gives made-up tasks to one or more builds and compares what comes of them, by the files and never by the words. It uses the fake model, which solves none of them. With `--real` it costs somebody money, so only do that if they asked for it.
 - `node tools/seed.mjs FOLDER` fills a folder with bots and sessions. Never try things out in `~/.bloody`.
 
 ## Traps
