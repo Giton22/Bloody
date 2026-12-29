@@ -106,25 +106,116 @@ fn find_program(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
     ""
 }
 
+/// Where a maker's program lies: first on `PATH`, then in the usual places where its app, extension or installer puts it.
+fn Maker.program(maker: Maker) -> str needs { std.sys.Fs, std.sys.Env } {
+    let direct = find_program(maker.file)
+    if !direct.is_empty() { return direct }
+    let person = person_root()
+    if !(std.os.target() is .Windows) && !person.is_empty() {
+        let places: Vec<str> = [
+            "$person/.local/bin", "$person/.bun/bin", "$person/.npm-global/bin"
+            if std.os.target() is .MacOs { "$person/Library/pnpm" } else { "$person/.local/share/pnpm" }
+            "$person/.volta/bin", "$person/.cargo/bin", "$person/bin"
+        ]
+        if maker.engine is .Acp { places.push("$person/.gemini/antigravity-cli/bin") }
+        for folder in places {
+            let path = std.path.join(folder, maker.file)
+            if std.sys.Fs.exists(path) ?? false { return path }
+        }
+        let nvm = "$person/.nvm/versions/node"
+        let (best_name, best_path) = ("", "")
+        for entry in std.sys.Fs.list(nvm) ?? [] {
+            let path = "$nvm/${entry.name}/bin/${maker.file}"
+            if (std.sys.Fs.exists(path) ?? false) && newer_version(entry.name, best_name) { best_name = entry.name.clone(); best_path = path }
+        }
+        if !best_path.is_empty() { return best_path }
+    }
+    if maker.engine is .Codex { return codex_program(person) }
+    ""
+}
+
+/// Where Codex lies when it came with its desktop app or an editor extension instead of on `PATH`.
+priv fn codex_program(person: str) -> str needs { std.sys.Fs } {
+    if std.os.target() is .MacOs {
+        let apps: Vec<str> = ["/Applications/Codex.app/Contents/Resources/codex"]
+        if !person.is_empty() { apps.push("$person/Applications/Codex.app/Contents/Resources/codex") }
+        for path in apps { if std.sys.Fs.exists(path) ?? false { return path.clone() } }
+    }
+    if person.is_empty() { return "" }
+    let file = if std.os.target() is .Windows { "codex.exe" } else { "codex" }
+    let targets: Vec<str> = match std.os.target() {
+        .MacOs => ["macos-aarch64", "macos-x86_64"],
+        .Windows => ["windows-x86_64", "windows-aarch64"],
+        _ => ["linux-x86_64", "linux-aarch64"],
+    }
+    let (best_name, best_path) = ("", "")
+    for root in ["$person/.vscode/extensions", "$person/.vscode-insiders/extensions", "$person/.cursor/extensions", "$person/.windsurf/extensions", "$person/.antigravity/extensions"] {
+        for entry in std.sys.Fs.list(root) ?? [] {
+            if !entry.name.starts_with("openai.chatgpt-") { continue }
+            for target in targets {
+                let path = "$root/${entry.name}/bin/$target/$file"
+                if (std.sys.Fs.exists(path) ?? false) && newer_version(entry.name, best_name) { best_name = entry.name.clone(); best_path = path; break }
+            }
+        }
+    }
+    best_path
+}
+
+/// Compares folder names such as "v22.22.2" or "openai.chatgpt-26.1218.102019-darwin-arm64" by their numbers.
+priv fn newer_version(a: str, b: str) -> bool {
+    if b.is_empty() { return true }
+    let (left, right) = (version_parts(a), version_parts(b))
+    let n = std.num.min(left.len(), right.len())
+    for i in 0..n {
+        if left[i] != right[i] {
+            let x: Option<u64> = try std.num.parse_u64(left[i])
+            let y: Option<u64> = try std.num.parse_u64(right[i])
+            return match (x, y) { (.Some(l), .Some(r)) => l > r, _ => left[i].cmp(right[i]) == .Greater }
+        }
+    }
+    left.len() > right.len()
+}
+
+priv fn version_parts(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let cur = ""
+    let digits = false
+    for b in std.bytes.of_str(text) {
+        if b == '.' || b == '-' || b == '_' {
+            if !cur.is_empty() { parts.push(cur.clone()); cur = "" }
+            continue
+        }
+        let is_d = b >= '0' && b <= '9'
+        if !cur.is_empty() && is_d != digits { parts.push(cur.clone()); cur = "" }
+        digits = is_d
+        cur.push(std.text.from_utf8_lossy([b]))
+    }
+    if !cur.is_empty() { parts.push(cur) }
+    parts
+}
+
 /// What a program of a maker sees around it. With the plan, nothing that could make it pay in another way.
 fn Maker.surroundings(maker: Maker, as_it_is: bool) -> Option<Vec<str>> needs { std.sys.Env } {
-    if as_it_is && maker.says.is_empty() { return .None }
+    let safe = as_it_is && maker.engine is .Claude
+    if as_it_is && maker.says.is_empty() && !safe { return .None }
     let env: Vec<str> = []
     for line in if as_it_is { ["${one.0}=${one.1}" for one in std.sys.Env.vars()] } else { quiet_env([]) } {
         let name = std.text.ascii_upper_str(line.split("=")[0])
         // Bloody may run inside of such a program, which has left its own name there.
-        if maker.says.any({ one => one.0 == name }) { continue }
+        if maker.says.any({ one => one.0 == name }) || safe && name == "CLAUDE_CODE_SAFE_MODE" { continue }
         if as_it_is || name == maker.keeps || !maker.ours.any({ word => name.starts_with(word) }) { env.push(line.clone()) }
     }
     for one in maker.says { env.push("${one.0}=${one.1}") }
+    if safe { env.push("CLAUDE_CODE_SAFE_MODE=1") }
     .Some(env)
 }
 
 /// Asks a program how it is signed in. That reaches nobody and costs nothing.
 pub fn look_at_maker(home: Home, maker: Maker, as_it_is: bool) -> SignedIn needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if home.server { return if home.has_annex() && !maker.itself { ask_annex(home, maker.id, "look") } else { SignedIn { id: maker.id.clone(), state: "missing" } } }
-    if find_program(maker.file).is_empty() { return SignedIn { id: maker.id.clone(), state: "missing" } }
-    let cmd = started(maker.file, maker.check) catch { Refused { .. } => return SignedIn { id: maker.id.clone(), state: "wrong" } }
+    let path = maker.program()
+    if path.is_empty() { return SignedIn { id: maker.id.clone(), state: "missing" } }
+    let cmd = started(path, maker.check) catch { Refused { .. } => return SignedIn { id: maker.id.clone(), state: "wrong" } }
     cmd.cwd = home.root.clone()
     cmd.env = maker.surroundings(as_it_is)
     cmd.timeout_ns = 20000000000
@@ -155,7 +246,10 @@ priv fn claude_says(text: str) -> (str, str) {
 /// Codex answers with a sentence. Behind an API key stands a piece of it, so nothing of the sentence is kept.
 priv fn codex_says(text: str) -> (str, str) {
     let low = std.text.ascii_lower_str(text)
-    if low.contains("not logged in") { ("out", "") } else if low.contains("logged in using chatgpt") { ("ready", "") } else if low.contains("logged in") { ("other", "") } else { ("wrong", "") }
+    if low.contains("not logged in") { ("out", "") }
+    else if low.contains("logged in using chatgpt") { ("ready", "") }
+    else if low.contains("logged in") || low.contains("api key configured") { ("other", "") }
+    else { ("wrong", "") }
 }
 
 /// The name of a service with how it is paid, for lists of models.
@@ -226,7 +320,7 @@ pub fn plan_rows(home: Home, config: Config, bots: Vec<Bot>) -> Vec<PlanRow> nee
         if used && !as_it_is && !config.told_more.contains(maker.id) { row.more = maker.more.clone(); row.more_page = maker.more_page.clone() }
         row.note = if known.asking { "$runs. Checking again" } else { note }; row.act = act; row.button = button
         if home.server && !row.asking { row = annex_row(row, maker, known) }
-        if used { if Board.catalog(row.choice) is .Some(catalog) { row.usage = catalog.usage.clone(); if catalog.loading && catalog.models.is_empty() { row.note = "$runs. Asking for its models" }; if !catalog.problem.is_empty() && known.state == "ready" && !known.asking { row.note = catalog.problem.clone() } } }
+        if used { if Board.catalog(row.choice) is .Some(catalog) { row.usage = catalog.usage.clone(); if catalog.loading && catalog.models.is_empty() { row.note = "$runs. Asking for its models" }; if !catalog.problem.is_empty() && (known.state == "ready" || known.state == "other" && as_it_is) && !known.asking { row.note = catalog.problem.clone() } } }
         rows.push(row)
     }
     // The ones that come with a key.
@@ -268,9 +362,12 @@ pub fn know_more(home: Home, id: str) needs { std.sys.Fs } fails { ConfigError, 
 /// Returns one sentence if that does not work.
 pub fn open_sign_in(home: Home, id: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let .Some(maker) = find_maker(id) else { return "There is no such plan" }
-    let path = find_program(maker.file)
+    let path = maker.program()
     if path.is_empty() { return "${maker.runs} is not on this computer" }
-    if !(std.os.target() is .Windows) { return "Type this in a terminal: ${maker.file} ${std.text.join(maker.sign_in, " ")}" }
+    if !(std.os.target() is .Windows) {
+        let shown = if find_program(maker.file).is_empty() { "\"$path\"" } else { maker.file.clone() }
+        return "Type this in a terminal: $shown ${std.text.join(maker.sign_in, " ")}"
+    }
     let cmd = std.sys.command("cmd.exe")
     cmd.cwd = home.root.clone()
     cmd.env = maker.surroundings(false)

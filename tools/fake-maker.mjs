@@ -43,7 +43,7 @@ const note = (what) => appendFileSync(join(folder, "log.txt"), `${who} ${process
 const say = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const again = () => Math.floor(Date.now() / 1000) + Number(/^limit (\d+)/.exec(mode())?.[1] ?? 5400);
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
-const named = ["CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_DISABLE_ARTIFACT"];
+const named = ["CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_DISABLE_ARTIFACT", "CLAUDE_CODE_SAFE_MODE"];
 const paid = Object.keys(process.env).filter((name) => /^(ANTHROPIC|OPENAI|CODEX_API|CLAUDE_CODE|GEMINI|GOOGLE)/.test(name) && !named.includes(name));
 note(`starts ${who === "claude" ? `for ${process.env.CLAUDE_CODE_ENTRYPOINT ?? "nobody"} ` : ""}${args.join(" ").slice(0, 60)}${paid.length ? ` with ${paid.join(" ")}` : ""}`);
 
