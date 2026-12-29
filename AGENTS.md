@@ -126,6 +126,13 @@
 - Under 720 wide it is a phone: menus come from below, Enter makes a new line, and `hold` gives the back button something to close. A question with `Question.ends` gets a slide there instead of the yes button (`web/slide.js`): only core sets it, only where nobody can take the yes back, and never from a bot's words. A tap or a key press turns the slide into a button that asks for a second press.
 - Under 960 the sidebar of the browser lies over the page and closes again (`docked`). Every page needs a button that shows it. Rules in `@container` stand after the rules they change, because both count the same.
 
+## The app for Android
+
+- A trial until the person says that they like it: only the chat with the assistant, a question and the way to the server. `phone/` is the app, drawn by Blood, and its tests run anywhere. `phone/shell/` is what Android calls. `phone/java/` has the page and the line to the server, with the key sealed by the phone.
+- `phone/state.blood` takes in what the server said and puts what to ask into `App.out`. Java only carries it, and never looks at what is in it. The chat is `ChatView` from the core, the same as in the window. `phone/look.blood` is a copy of what the window has in `theme.blood`, `parts.blood` and `flow.blood`.
+- `node tools/phone.mjs` builds `dist/bloody.apk` without Gradle. It copies the parts of Blood in C from the source of the same version, so nothing of them is in Git. It runs on arm64 only, or on an emulator that lists `arm64-v8a`.
+- For a trial `adb reverse tcp:PORT tcp:PORT` and the address `localhost:PORT`: only there the app goes without https.
+
 ## Look
 
 - Red is for the drips, for a bot that works or waits, and for the button that says yes. Everything else is grey.

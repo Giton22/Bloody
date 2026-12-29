@@ -1,0 +1,184 @@
+/// What the app knows, and what a tap does. It only shows the chat and says what the person typed: the server keeps
+/// everything, and Java has the line to it and the key.
+namespace bloody.phone
+
+/// Codes of the events from Java.
+pub const HELLO: i32 = 1
+pub const SAID: i32 = 2
+pub const PAIRED: i32 = 3
+pub const TROUBLE: i32 = 4
+
+/// What Java does for us. "pair" sends a code to an address, "chat" an order to the chat, "leave" forgets the server.
+@derive(std.Json)
+pub struct Ask { pub what: str, pub address: str = "", pub code: str = "", pub body: str = "", pub wait_ms: u64 = 0 }
+
+/// The first thing that Java says, and again whenever the app comes back.
+@derive(std.Json)
+pub struct Hello { pub address: str = "", pub now_ms: i64 = 0, pub zone_ms: i64 = 0, pub dark: bool = true }
+
+pub enum Msg {
+    Pair, Send, Stop, More
+    Open { id: str }
+    Decide { id: u64, choice: str }
+    /// A yes that nobody can take back asks for a second tap.
+    Sure { id: u64 }
+    Unqueue { id: u64 }
+    Leave, Down
+}
+
+pub struct Phone {
+    pub surface: ui.android.Surface<Msg>,
+    pub app: App,
+}
+
+pub struct App {
+    pub view: bloody.ChatView = bloody.ChatView {},
+    /// The server, or "" before the first one.
+    pub address: str = "",
+    /// Java has said what it knows.
+    pub ready: bool = false,
+    pub busy: bool = false,
+    pub trouble: str = "",
+    /// The server did not answer the last time.
+    pub lost: bool = false,
+    pub where: ui.android.Editor = ui.android.Editor {},
+    pub code: ui.android.Editor = ui.android.Editor {},
+    pub entry: ui.android.Editor = ui.android.Editor {},
+    /// Turns whose work is open.
+    pub open: Vec<str> = [],
+    pub sure: u64 = 0,
+    pub now_ms: i64 = 0,
+    pub zone_ms: i64 = 0,
+    /// The clock of the wall when that of the view stood at 0.
+    pub since_ms: i64 = 0,
+    pub edges: ui.android.Edges = no_edges(),
+    pub curve: Vec<u8> = [],
+    pub dark: bool = true,
+    pub follow: bool = true,
+    /// Where the chat stood at the last look, and how far it could go.
+    pub last_at: f32 = 0.0,
+    pub last_most: f32 = 0.0,
+    /// Orders for Java that nobody sent yet.
+    pub out: Vec<Ask> = [],
+    pub fonts: bool = false,
+    pub reader: Vec<u8> = [],
+    pub reading: bool = false,
+    pub reader_rests: bool = false,
+}
+
+priv fn no_edges() -> ui.android.Edges { let none = ui.android.Insets.zero(); ui.android.Edges { status: none, navigation: none, cutout: none, ime: none } }
+
+pub fn App.new() -> App {
+    let app = App {}
+    app.where.placeholder = "home.your-tailnet.ts.net"
+    app.where.keyboard = .Link
+    app.where.action = .Next
+    app.code.placeholder = "The code from “Add a device”"
+    app.code.keyboard = .Plain
+    app.code.action = .Go
+    app.entry.placeholder = "Message"
+    app.entry.keyboard = .Message
+    app.entry.action = .Newline
+    app.entry.max_height = 150.0
+    app
+}
+
+pub fn App.paired(app: App) -> bool { !app.address.is_empty() }
+pub fn App.ink(app: App) -> Ink { if app.dark { DARK } else { LIGHT } }
+
+/// Asks the server for the chat. A look waits a little, and an order goes at once.
+pub fn App.look(mut app: App, wait_ms: u64) {
+    let ask = bloody.ChatAsk { count: app.view.count, mark: app.view.says.mark.clone() }
+    app.out.push(Ask { what: "chat", body: std.json.encode(ask), wait_ms })
+}
+priv fn App.order(mut app: App, ask: bloody.ChatAsk) {
+    let whole = bloody.ChatAsk { count: app.view.count, mark: app.view.says.mark.clone(), ..ask.clone() }
+    app.out.push(Ask { what: "chat", body: std.json.encode(whole) })
+    app.busy = true
+}
+
+/// Whether there is something new to draw.
+pub fn App.hear(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
+    match code {
+        1 => {
+            let hello = std.json.decode<Hello>(data) catch { _ => return false }
+            app.ready = true
+            app.address = hello.address.clone()
+            app.zone_ms = hello.zone_ms
+            app.since_ms = hello.now_ms - at_ms
+            app.now_ms = hello.now_ms
+            app.dark = hello.dark
+            if app.paired() { app.look(0) }
+            true
+        },
+        2 => {
+            app.lost = false
+            let says = std.json.decode<bloody.ChatSays>(data) catch { _ => { app.trouble = "Your server has another version of Bloody"; app.look(8000); return true } }
+            let new = !says.same || !says.problem.is_empty() || app.busy
+            if !says.problem.is_empty() { app.trouble = says.problem.clone(); app.view.sent = "" } else if !says.same { app.trouble = "" }
+            app.busy = false
+            if !says.same { app.view.take(says) }
+            app.look(if app.view.live().busy { 600 } else { 2500 })
+            new
+        },
+        3 => {
+            app.busy = false
+            app.address = data.clone()
+            app.trouble = ""
+            app.code.set("", 0, 0)
+            app.look(0)
+            true
+        },
+        4 => {
+            let had = app.busy || app.trouble != data
+            app.busy = false
+            app.trouble = data.clone()
+            if app.paired() { app.lost = true; app.look(4000) }
+            had
+        },
+        _ => false,
+    }
+}
+
+/// A message is not typed twice because the line broke: it goes back into the field.
+pub fn App.act(mut app: App, msg: Msg) {
+    match msg {
+        .Pair => {
+            if app.busy { return }
+            let address = clean_address(app.where.value)
+            let code = app.code.value.trim().clone()
+            if address.is_empty() || code.is_empty() { app.trouble = "Both are on the page “Devices” of your server"; return }
+            app.trouble = ""
+            app.busy = true
+            app.out.push(Ask { what: "pair", address, code })
+        },
+        .Send => {
+            let text = app.entry.value.trim().clone()
+            if text.is_empty() { return }
+            let ask = app.view.say(text, false, app.now_ms)
+            app.order(ask)
+            app.entry.set("", 0, 0)
+            app.entry.height = 44.0
+            app.follow = true
+        },
+        .Stop => app.order(bloody.ChatAsk { what: "stop" }),
+        .More => { app.view.more(); app.look(0) },
+        .Open { id } => app.open = if app.open.contains(id) { [one.clone() for one in app.open if one != id] } else { let more = app.open.clone(); more.push(id.clone()); more },
+        .Decide { id, choice } => { app.sure = 0; let ask = app.view.answer(id, choice, ""); app.order(ask) },
+        .Sure { id } => app.sure = id,
+        .Unqueue { id } => {
+            let (ask, text) = app.view.unqueue(id)
+            app.order(ask)
+            if app.entry.value.trim().is_empty() { let end = text.len(); app.entry.set(move text, end, end) }
+        },
+        .Leave => { app.out.push(Ask { what: "leave" }); app.address = ""; app.view = bloody.ChatView {}; app.trouble = "" },
+        .Down => app.follow = true,
+    }
+}
+
+/// "https://Home.example.ts.net/ " as "home.example.ts.net". Java puts "https://" in front, so nothing goes out in the clear.
+pub fn clean_address(typed: str) -> str {
+    let text = std.text.ascii_lower_str(typed.trim())
+    if text.starts_with("https://") { text = text[8..text.len()].clone() }
+    text[0..text.find("/") ?? text.len()].clone()
+}

@@ -1,0 +1,176 @@
+/// What Android calls: a view opens, gets events and closes. The state lies in a box between two calls, and each view
+/// talks to it from one thread only.
+namespace bloody.phone.shell
+
+
+extern service Bridge {
+    fn ready(vm: u64) -> i32 = "bloody_phone_ready"
+    fn ask(text: [u8]) = "bloody_phone_ask"
+}
+
+@export("JNI_OnLoad")
+pub fn load(vm: u64, reserved: u64) -> i32 needs { Bridge } {
+    let _ = reserved
+    Bridge.ready(vm)
+}
+
+@export("blood_android_open")
+pub fn open(snapshot: [u8]) -> u64 {
+    let app = bloody.phone.App.new()
+    // What was typed and not sent survives a turn of the phone.
+    let draft = std.text.from_utf8_slice(snapshot) ?? ""
+    let end = draft.len()
+    app.entry.set(move draft, end, end)
+    std.hot.try_box_new<bloody.phone.Phone>(bloody.phone.Phone { surface: ui.android.Surface.new<bloody.phone.Msg>(4096, .Dark), app: move app }).unwrap_or(0)
+}
+
+@export("blood_android_close")
+pub fn close(handle: u64) -> bool { std.hot.try_box_drop<bloody.phone.Phone>(handle) }
+
+@export("blood_android_snapshot")
+pub fn snapshot(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(phone) = std.hot.try_box_take<bloody.phone.Phone>(handle) else { return 0 }
+    let bytes = std.bytes.of_str(phone.app.entry.value)
+    if out.len() >= bytes.len() { let _ = std.slice.copy_bytes(mut out, bytes) }
+    let _ = std.hot.try_box_put<bloody.phone.Phone>(handle, move phone)
+    bytes.len()
+}
+
+@export("blood_android_editor")
+pub fn editor(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(phone) = std.hot.try_box_take<bloody.phone.Phone>(handle) else { return 0 }
+    let at = phone.surface.inner.window.focused()
+    let size = if at == bloody.phone.entry_id() { phone.app.entry.write(phone.surface, at, mut out) } else if at == bloody.phone.where_id() { phone.app.where.write(phone.surface, at, mut out) } else if at == bloody.phone.code_id() { phone.app.code.write(phone.surface, at, mut out) } else { 0 }
+    let _ = std.hot.try_box_put<bloody.phone.Phone>(handle, move phone)
+    size
+}
+
+@export("blood_android_reader")
+pub fn reader(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(phone) = std.hot.try_box_take<bloody.phone.Phone>(handle) else { return 0 }
+    let size = phone.app.reader.len()
+    if out.len() >= size { let _ = std.slice.copy_bytes(mut out, phone.app.reader) }
+    let _ = std.hot.try_box_put<bloody.phone.Phone>(handle, move phone)
+    size
+}
+
+@export("blood_android_event")
+pub fn event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, still: bool, text: [u8]) -> u32 needs { Bridge, ui.WindowHost, ui.AndroidViewHost } {
+    let .Some(phone) = std.hot.try_box_take<bloody.phone.Phone>(handle) else { return 0 }
+    let _ = still
+    if !phone.app.fonts {
+        phone.app.fonts = true
+        for (face, file, weight) in bloody.phone.FACES { let _ = weight; let _ = ui.android.font(handle, face, "$file.ttf", 0, false) }
+        size_fields(mut phone.app)
+    }
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
+    phone.app.now_ms = phone.app.since_ms + (now_ns / 1000000).to_i64()
+    let asked = take(mut phone, handle, ev, text)
+    for ask in std.mem.take(mut phone.app.out) { Bridge.ask(std.bytes.of_str(std.json.encode(ask))) }
+    let _ = std.hot.try_box_put<bloody.phone.Phone>(handle, move phone)
+    asked
+}
+
+priv fn take(mut phone: bloody.phone.Phone, handle: u64, ev: ui.engine.HostEvent, text: [u8]) -> u32 needs { ui.WindowHost, ui.AndroidViewHost } {
+    let handled = false
+    if ev.kind == ui.android.EV_EXTERNAL {
+        handled = true
+        if phone.app.hear(ev.a, std.text.from_utf8_slice(text) ?? "", (ev.t_ns / 1000000).to_i64()) { color_fields(mut phone.app); phone.surface.inner.window.invalidate() }
+    } else if ev.kind == ui.android.EV_EDGES {
+        handled = true
+        if ui.android.Edges.decode(text) is .Some(edges) { phone.app.edges = edges; phone.surface.inner.window.invalidate() }
+    } else if ev.kind == ui.android.EV_TEXT_SCALE {
+        handled = true
+        phone.app.curve = text.to_vec()
+        size_fields(mut phone.app)
+        phone.surface.inner.window.invalidate()
+    } else if ev.kind == ui.android.EV_ACCESS {
+        handled = true
+        phone.app.reading = phone.surface.reader_enabled(ev)
+        phone.app.reader_rests = ev.b != 0
+        // The View asks for what stands there right after this, without another tick.
+        phone.app.reader = if phone.app.reading && ev.b == 0 { phone.surface.project_reader([]) } else { [] }
+    } else if ev.kind == ui.android.EV_ACCESS_ACTION {
+        handled = true
+        if ev.mods == ui.android.SCROLL_FORWARD || ev.mods == ui.android.SCROLL_BACKWARD { let _ = phone.surface.scroll_page(ev) }
+        if ev.mods == ui.android.SET_TEXT {
+            let at = ui.engine.a11y_event_id(ev)
+            let words = std.text.from_utf8_slice(text) ?? ""
+            let end = words.len()
+            if at == bloody.phone.entry_id() { phone.app.entry.set(move words, end, end) } else if at == bloody.phone.where_id() { phone.app.where.set(move words, end, end) } else if at == bloody.phone.code_id() { phone.app.code.set(move words, end, end) }
+            phone.surface.inner.window.invalidate()
+        }
+    } else if ev.kind == ui.android.EV_SUBMIT {
+        handled = true
+        if text.len() >= 8 {
+            let field = std.bytes.load_u64_le(text, 0)
+            if field == bloody.phone.where_id().bits { phone.surface.inner.window.input(mut phone.app, .Focus { id: bloody.phone.code_id() }) }
+            if field == bloody.phone.code_id().bits { phone.app.act(.Pair) }
+            if field == bloody.phone.entry_id().bits && ev.a == 3 { phone.app.act(.Send) }
+            phone.surface.inner.window.invalidate()
+        }
+    } else if ev.kind == ui.android.EV_IME || ev.kind == ui.android.EV_PINCH { handled = true }
+    else if ev.kind == ui.android.EV_EDIT || ev.kind == ui.android.EV_EDITOR_HEIGHT {
+        handled = true
+        let one = phone.app.entry.receive(bloody.phone.entry_id(), ev, text)
+        let two = phone.app.where.receive(bloody.phone.where_id(), ev, text)
+        let three = phone.app.code.receive(bloody.phone.code_id(), ev, text)
+        if one || two || three { phone.surface.inner.window.invalidate() }
+    }
+    if !handled { ui.android.route(mut phone.surface.inner.window, mut phone.app, ev) }
+    let writing = false
+    if ev.kind == ui.engine.EV_TICK {
+        phone.surface.step(phone.app, handle)
+        follow(mut phone)
+        let at = phone.surface.inner.window.focused()
+        if at == bloody.phone.entry_id() || at == bloody.phone.where_id() || at == bloody.phone.code_id() { let _ = phone.surface.overlay(at) }
+        phone.surface.show(handle)
+        if phone.app.reading && !phone.app.reader_rests { phone.app.reader = phone.surface.project_reader([]) }
+    }
+    let at = phone.surface.inner.window.focused()
+    writing = at == bloody.phone.entry_id() || at == bloody.phone.where_id() || at == bloody.phone.code_id()
+    phone.surface.view_requests(handle, if writing { 1 } else { 0 }, ev.kind == ui.android.EV_EDIT)
+}
+
+/// Keeps the end of the chat in view while it grows, unless the person has scrolled up.
+priv fn follow(mut phone: bloody.phone.Phone) {
+    let log = bloody.phone.log_id()
+    let .Some(box) = phone.surface.inner.window.rect_of(log) else { return }
+    let .Some(range) = phone.surface.inner.window.scroll_range(box.x + box.w / 2.0, box.y + box.h / 2.0) else { return }
+    if range.key != log.bits { return }
+    let at = phone.surface.inner.window.scroll_of(log)
+    // Only a finger goes up while nothing below gets shorter.
+    let up = at < phone.app.last_at - 0.5 && range.most >= phone.app.last_most - 0.5
+    if up { phone.app.follow = false } else if at >= range.most - 1.0 { phone.app.follow = true }
+    if phone.app.follow && at < range.most - 0.5 && phone.surface.inner.window.eph.scroll_by(log, range.most - at, range.most, phone.surface.inner.window.now_ns) { phone.surface.inner.window.invalidate() }
+    phone.app.last_at = phone.surface.inner.window.scroll_of(log)
+    phone.app.last_most = range.most
+}
+
+/// The native fields follow the size that the person chose for text in Android.
+priv fn size_fields(mut app: bloody.phone.App) {
+    let size = if app.curve.is_empty() { 16.5 } else { ui.android.scaled_size(app.curve, 16.5) }
+    app.entry.size = size
+    app.entry.line_height = size * 1.4
+    app.entry.face = bloody.phone.PROSE
+    app.where.size = size
+    app.where.face = bloody.phone.REGULAR
+    app.code.size = size
+    app.code.face = bloody.phone.REGULAR
+    app.where.height = 50.0
+    app.code.height = 50.0
+    color_fields(mut app)
+}
+
+priv fn color_fields(mut app: bloody.phone.App) {
+    let t = app.ink()
+    app.entry.rgb = t.ink
+    app.where.rgb = t.ink
+    app.code.rgb = t.ink
+    app.entry.hint_rgb = t.muted
+    app.where.hint_rgb = t.muted
+    app.code.hint_rgb = t.muted
+    app.entry.caret_rgb = .Some(t.red)
+    app.where.caret_rgb = .Some(t.red)
+    app.code.caret_rgb = .Some(t.red)
+}
