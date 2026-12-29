@@ -1,0 +1,106 @@
+/// What the app of a phone shows besides the chat: the bots with their sessions, and what waits for the person. It is a short
+/// form of the pages for a browser, so that a phone reads little and asks often. The sessions themselves are in farchat.blood.
+namespace bloody
+
+@derive(std.Json, Eq)
+pub struct PocketAsk { pub mark: str = "" }
+
+/// `state` is "asks", "live", "new" for an end that nobody saw yet, "stuck", or "".
+@derive(std.Json, Eq)
+pub struct PocketSession { pub id: str = "", pub title: str = "", pub at_ms: i64 = 0, pub state: str = "", pub folder: str = "" }
+
+/// `more` is how many older sessions are left out, and `whole` that a program of its own runs it, which chooses its own model.
+@derive(std.Json, Eq)
+pub struct PocketBot { pub id: str = "", pub name: str = "", pub shape: str = "drop", pub job: str = "", pub folder: str = "", pub whole: bool = false, pub sessions: Vec<PocketSession> = [], pub more: u64 = 0 }
+
+/// Something that waits. `line` is what happened in a few words that begin with the name of the bot. `quick` is a question that
+/// stands here as a whole, so it can be answered without opening the session. `there` waits where only a browser gets to.
+@derive(std.Json, Eq)
+pub struct PocketMatter {
+    pub kind: str = "", pub bot: str = "", pub shape: str = "drop", pub line: str = "", pub owner: str = "", pub session: str = "", pub title: str = ""
+    pub text: str = "", pub at_ms: i64 = 0, pub ask: Option<Approval> = .None, pub about: str = "", pub quick: bool = false, pub chat: bool = false, pub there: bool = false
+}
+
+@derive(std.Json, Eq)
+pub struct PocketSays {
+    pub mark: str = "",
+    pub same: bool = false,
+    /// The assistant, the last words of the chat with it, and what it does there.
+    pub chat: str = "",
+    pub line: str = "",
+    pub state: str = "",
+    pub bots: Vec<PocketBot> = [],
+    pub matters: Vec<PocketMatter> = [],
+    /// Where a session can work, the usual folder first.
+    pub folders: Vec<str> = [],
+    pub paused: bool = false,
+}
+
+/// So many sessions of each bot go to the phone. Older ones turn up in the search.
+priv const POCKET_MOST: u64 = 60
+
+/// `began` is another one after each start of the server, and `workspace` where a session works that nobody chose a folder for.
+pub fn pocket_for(home: Home, device: str, began: str, workspace: str, ask: PocketAsk) -> PocketSays needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Board } {
+    let now_ms = std.sys.Clock.wall().ns / 1000000
+    let news = Board.news(0)
+    // Whatever changes something here touches the board, runs, or is news. Jobs become late with time alone.
+    let mark = mark_said("$began ${Board.touches()} ${std.json.encode(Board.running())} ${if news.is_empty() { 0 } else { news[news.len() - 1].id }} ${std.json.encode(Board.waiting())} ${now_ms / 60000} ${far_matters(device, 0).len()}")
+    if ask.mark == mark { return PocketSays { mark, same: true } }
+    mind_chat(home)
+    let chat = chat_now(home)
+    let bots = list_bots(home)
+    let ends = list_ended(home)
+    let running = Board.running()
+    let says = PocketSays { mark, chat: chat.bot.clone(), folders: [workspace.replace("\\", "/")], paused: paused_since(home) != 0 }
+    for one in home.folders { let folder = one.replace("\\", "/"); if !says.folders.contains(folder) { says.folders.push(folder) } }
+    for bot in bots {
+        let row = PocketBot { id: bot.id.clone(), name: bot.name.clone(), shape: bot.shape.clone(), job: bot.job.clone(), folder: bot.folder.replace("\\", "/"), whole: bot.itself() is .Some(_) }
+        for info in list_sessions(home.of(bot.id)) ?? [] {
+            let state = ""
+            for end in ends { if end.session == info.id { state = if end.kind == "done" { "new" } else if end.asks || end.kind == "question" { "asks" } else { "stuck" } } }
+            for turn in running { if turn.session == info.id && !turn.helps { state = if turn.asks.is_empty() { "live" } else { "asks" } } }
+            if chat.bot == bot.id && chat.parts.contains(info.id) { if info.id == chat.session { says.line = one_line(info.last, 90); says.state = state }; continue }
+            // Such a one goes away once the person leaves it, and a phone cannot say when that is.
+            if info.terms.brief { continue }
+            if row.sessions.len() >= POCKET_MOST { row.more += 1; continue }
+            row.sessions.push(PocketSession { id: info.id.clone(), title: one_line(info.title, 120), at_ms: info.updated_ms, state, folder: info.folder.replace("\\", "/") })
+        }
+        says.bots.push(row)
+    }
+    let all = far_matters(device, now_ms)
+    all.append_cloned(list_matters(home))
+    for one in all { if one.needs_you() { says.matters.push(pocket_matter(one, bots, chat)) } }
+    says
+}
+
+priv fn pocket_matter(one: Matter, bots: Vec<Bot>, chat: ChatNow) -> PocketMatter {
+    let (name, shape) = ("A bot".clone(), "drop".clone())
+    for bot in bots { if bot.id == one.bot { name = bot.name.clone(); shape = bot.shape.clone() } }
+    if one.far is .Some(far) { name = far.bot.clone(); shape = far.shape.clone() }
+    let there = one.far is .Some(_) || one.event is .Some(_) || one.session.is_empty()
+    let row = PocketMatter { kind: one.kind.clone(), bot: one.bot.clone(), shape, owner: one.owner.clone(), session: one.session.clone(), title: one_line(one.title, 120), text: one_line(one.text, 400), at_ms: one.at_ms, there, chat: chat.bot == one.owner && chat.parts.contains(one.session) }
+    row.line = match one.kind {
+        "approval" => "$name asks", "question" => "$name asks you", "held" => "A message to $name was not sent", "missed" => "$name missed a job", "cut" => "$name was cut short", "paused" => "$name stopped halfway"
+        "failed" => if one.is_limit() { "$name reached a usage limit" } else if one.halt is .Some(_) { "$name needs you to sign in" } else { "$name could not finish" },
+        "event" => "Something on GitHub waits",
+        _ => "$name waits for you",
+    }
+    if there { return row }
+    if one.ask is .Some(ask) {
+        let question = far_question(ask.question)
+        row.about = ask_mark(ask)
+        row.quick = stands_alone(question)
+        if row.quick { row.ask = .Some(Approval { question, ..ask.clone() }) }
+    }
+    row
+}
+/// Nothing about this question has to be read before a yes, except what stands in a few lines.
+priv fn stands_alone(q: Question) -> bool { q.kind != "ask" && q.ends.is_empty() && q.ways.is_empty() && q.diff.lines.is_empty() && q.items.is_empty() && q.spared.is_empty() && !q.detail.contains("\n") && q.detail.len() <= 160 && q.why.len() <= 300 }
+
+/// An ID for a session that begins on another device. IDs sort by the time that they were made.
+pub fn session_id_at(now_ms: i64, words: str) -> str {
+    let at = std.time.format_rfc3339(std.time.Timestamp { ns: now_ms * 1000000 })
+    let id = ""
+    for i in 0..std.num.min(at.len(), 19) { let b = at.byte(i); if b >= '0' && b <= '9' { id.push(at[i..i + 1]) }; if b == 'T' { id.push("-") } }
+    "$id-${hash_key("$now_ms $words")[0..8]}"
+}

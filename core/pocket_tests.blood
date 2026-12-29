@@ -1,0 +1,56 @@
+namespace bloody
+
+test "a phone gets the bots with their sessions, and what waits, but no part of the chat twice" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        choose_assistant(home, FIRST_BOT)?
+        let chat = chat_session(home)
+        append_entries(home, chat, [Entry { speaker: .User, at_ms: 5, text: "Sort my mail" }, Entry { speaker: .Agent, at_ms: 6, text: "It is sorted" }])?
+        for (id, brief) in [("20261228-080000-aaaaaaaa", false), ("20261228-090000-bbbbbbbb", true)] {
+            append_entries(home, id, [Entry { speaker: .Note, terms: .Some(Terms { brief }) }, Entry { speaker: .User, at_ms: 7, text: "Letter to the landlord" }, Entry { speaker: .Agent, at_ms: 8, text: "Here it is" }])?
+        }
+        let says = pocket_for(home, "", "1", "C:\\Work", PocketAsk {})
+        assert says.chat == FIRST_BOT && says.line == "It is sorted" && says.folders[0] == "C:/Work" && says.matters.is_empty()
+        assert says.bots.len() == 1 && says.bots[0].sessions.len() == 1 && says.bots[0].sessions[0].title == "Letter to the landlord" && says.bots[0].sessions[0].state.is_empty()
+        assert pocket_for(home, "", "1", "C:\\Work", PocketAsk { mark: says.mark.clone() }).same
+        // After a new start of the server, or when something changed, it is said again.
+        assert !pocket_for(home, "", "2", "C:\\Work", PocketAsk { mark: says.mark.clone() }).same
+        keep_ended(home, Ended { bot: FIRST_BOT.clone(), session: "20261228-080000-aaaaaaaa", at_ms: 9, kind: "failed", text: "No key", by_itself: false })
+        Board.touch()
+        let now = pocket_for(home, "", "1", "C:\\Work", PocketAsk { mark: says.mark.clone() })
+        assert !now.same && now.bots[0].sessions[0].state == "stuck" && now.matters.len() == 1
+        assert now.matters[0].line.ends_with("could not finish") && now.matters[0].text == "No key" && !now.matters[0].chat && !now.matters[0].there
+    }
+}
+
+priv fn runs(detail: str, ends: str) -> Question { Question { tool: "run_command", kind: "run", title: "Run this command?", detail: detail.clone(), ends: ends.clone() } }
+test "only a question that stands there as a whole can be answered without its session" {
+    assert stands_alone(runs("git status", "")) && !stands_alone(runs("git status\ngit push", "")) && !stands_alone(runs("git push", "send it"))
+    assert !stands_alone(Question { tool: "ask", kind: "ask", title: "Which one?" })
+    assert !stands_alone(Question { tool: "edit_file", kind: "change", title: "Change a file?", diff: Diff { lines: [DiffLine { mark: "+", line: 1, text: "x" }] } })
+}
+
+test "any session is there for a phone, and it cannot name one that is none" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        choose_assistant(home, FIRST_BOT)?
+        let chat = chat_session(home)
+        let id = session_id_at(1798531200000, "Hello")
+        assert valid_session_id(id) && id == session_id_at(1798531200000, "Hello") && id != session_id_at(1798531200000, "Hello again")
+        let ask = ChatAsk { bot: FIRST_BOT.clone(), session: id.clone() }
+        let now = talk_now(home, ask)
+        assert now.session == id && !has_talk(home, now) && talk_for(home, now, ask).mark == NO_TALK && talk_for(home, now, ChatAsk { mark: NO_TALK.clone(), ..ask.clone() }).same
+        append_entries(home, id, [Entry { speaker: .User, at_ms: 5, text: "Hello", folder: "C:\\Work" }, Entry { speaker: .Agent, at_ms: 6, text: "Hi" }])?
+        let says = talk_for(home, now, ask)
+        assert has_talk(home, now) && says.turns.len() == 1 && says.session == id && says.title == "Hello" && says.folder == "C:/Work" && says.bot == FIRST_BOT && !says.brief
+        assert talk_for(home, now, ChatAsk { mark: says.mark.clone(), ..ask.clone() }).same
+        // A part of the chat means the chat, and nobody gets out of the folder of the bot.
+        assert talk_now(home, ChatAsk { bot: FIRST_BOT.clone(), session: chat.clone() }).session == chat && talk_now(home, ChatAsk {}).session == chat
+        assert talk_now(home, ChatAsk { bot: FIRST_BOT.clone(), session: "../x" }).session.is_empty() && talk_now(home, ChatAsk { bot: "nobody", session: id.clone() }).session.is_empty()
+        // What the app sends names the session that it shows.
+        let view = ChatView { says, session: id.clone() }
+        assert view.say("More", false, 7).session == id && view.stop().session == id && ChatView {}.stop().session.is_empty()
+    }
+}

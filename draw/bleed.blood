@@ -1,0 +1,248 @@
+/// The word that bleeds while a bot works, in the window and on a phone. web/bleed.js does the same in the browser, with the
+/// same numbers. Lengths are points for a word of 20, times are seconds. Whoever shows it says where the word and its floor are.
+namespace draw
+
+priv const WORD: str = "Working"
+pub const BLEED_SIZE: f32 = 20.0
+/// The left edges of its letters, and the right one of the last.
+priv const EDGES: [f32; 8] = [0.0, 20.24, 31.76, 39.38, 49.98, 54.22, 65.6, 78.0]
+/// Where blood can hang: the letter, how far across it, how fast it gathers there, and how far below the line that is.
+priv const FEET: [(u64, f32, f32, f32); 10] = [(0, 0.285, 1.0, 0.0), (0, 0.715, 0.6, 0.0), (1, 0.5, 0.75, 0.2), (2, 0.27, 0.5, 0.0), (3, 0.195, 0.9, 0.0), (3, 0.85, 0.45, 0.0), (4, 0.5, 0.7, 0.0), (5, 0.185, 0.8, 0.0), (5, 0.815, 0.5, 0.0), (6, 0.5, 0.95, 4.5)]
+/// Half the width of a stem.
+priv const STEM: f32 = 1.1
+priv const FALL: f32 = 900.0
+/// How long the red takes to run down through the letters.
+priv const COAT: f32 = 1.1
+/// From the top of the letters to the end of the lowest one.
+priv const DEEP: f32 = 21.0
+
+/// A foot has a drop with a radius that grows, and hangs `long` below the letter with the speed `v`.
+@derive(Copy, Eq)
+pub struct Foot { x: f32, low: f32, flow: f32, r: f32 = 0.0, most: f32 = 2.0, long: f32 = 0.0, v: f32 = 0.0, back: bool = false, rest: f32 = 0.0 }
+@derive(Copy, Eq)
+pub struct Drop { x: f32, y: f32, v: f32, r: f32, side: f32 = 0.0, age: f32 = 0.0, tail: f32 = 0.0, gone: bool = false }
+@derive(Copy, Eq)
+pub struct Stain { x: f32, r: f32, age: f32 = 0.0 }
+
+@derive(Eq)
+pub struct Blood {
+    /// The left end of the line that the feet stand on, in points of the page.
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    /// How far below the feet the message field is, where it begins, and how round it is.
+    pub floor: f32 = 60.0,
+    pub field: f32 = 0.0,
+    pub corner: f32 = 18.0,
+    pub shows: bool = false,
+    /// The turn that it belongs to. Between two steps and after a question it does not begin again.
+    pub turn: str = "",
+    pub at_ms: i64 = 0,
+    seed: u64 = 7,
+    age: f32 = 0.0,
+    feet: Vec<Foot> = [],
+    drops: Vec<Drop> = [],
+    stains: Vec<Stain> = [],
+}
+
+/// A number between 0 and 1 that is the same in both clients.
+priv fn Blood.chance(mut b: Blood) -> f32 { b.seed = (b.seed * 16807) % 2147483647; b.seed.to_f32() / 2147483647.0 }
+
+priv fn curve(x: f32) -> f32 { let y = std.num.clamp(x, 0.0, 1.0); y * y * (3.0 - 2.0 * y) }
+
+/// How far below the feet something stops the fall at `x`. The message field has a round corner at the left.
+priv fn Blood.ground(b: Blood, x: f32) -> f32 {
+    let inside = b.corner - (x - b.field)
+    if inside <= 0.0 { return b.floor }
+    b.floor + b.corner - std.num.max(b.corner * b.corner - inside * inside, 0.0).sqrt()
+}
+
+/// Half the width of the thread, which has the same blood in it however long it gets.
+priv fn neck(foot: Foot) -> f32 {
+    let free = foot.long - foot.r * 0.5
+    if free <= 0.0 { STEM } else { STEM * (3.6 / (3.6 + free)).pow(0.95) }
+}
+
+pub fn Blood.go(mut b: Blood, now_ms: i64) {
+    let left = std.num.clamp((now_ms - b.at_ms).to_f32() / 1000.0, 0.0, 0.1)
+    b.at_ms = now_ms
+    if b.feet.is_empty() {
+        for i in 0..FEET.len() {
+            let (letter, part, flow, low) = FEET[i]
+            let rest = if i == 0 { COAT * 0.6 } else { COAT * 0.75 + b.chance() * 3.2 }
+            b.feet.push(Foot { x: EDGES[letter] + (EDGES[letter + 1] - EDGES[letter]) * part, low, flow, rest })
+        }
+        for i in 0..b.feet.len() { b.feet[i].most = 1.25 + b.chance() * 0.55 }
+    }
+    let steps = std.num.max((left * 240.0).ceil(), 1.0)
+    for _ in 0..steps.to_u64() { b.step(left / steps) }
+}
+
+priv fn Blood.step(mut b: Blood, dt: f32) {
+    b.age += dt
+    for i in 0..b.feet.len() {
+        let foot = b.feet[i]
+        let sag = foot.r * 0.5
+        if foot.back {
+            // What stays behind springs back into the letter, and swings a little.
+            foot.v += (-1500.0 * (foot.long - sag) - 26.0 * foot.v) * dt
+            foot.long = std.num.max(foot.long + foot.v * dt, 0.0)
+            if foot.v.abs() < 3.0 && (foot.long - sag).abs() < 0.2 { foot.back = false }
+            b.feet[i] = foot
+            continue
+        }
+        if foot.rest > 0.0 { foot.rest -= dt; b.feet[i] = foot; continue }
+        // More flows in all the time, slower the fuller it is.
+        foot.r = std.num.min(foot.r + foot.flow * 1.7 * dt * (1.25 - foot.r / foot.most * 0.75), foot.most * 1.15)
+        let full = foot.r / foot.most
+        if full < 1.0 {
+            foot.v += (420.0 * (foot.r * 0.5 - foot.long) - 30.0 * foot.v) * dt
+            foot.long += foot.v * dt
+            b.feet[i] = foot
+            continue
+        }
+        // Too heavy: the thread carries less the thinner it gets, so the fall begins slowly and then runs away.
+        let thin = neck(foot) / STEM
+        foot.v += (FALL * (1.0 - thin * 0.94 / (full * full)) - 46.0 * thin * foot.v) * dt
+        foot.long += foot.v * dt
+        b.feet[i] = foot
+        if thin < 0.2 { b.snap(i) }
+    }
+    for i in 0..b.drops.len() {
+        let drop = b.drops[i]
+        drop.v += FALL * dt
+        drop.y += drop.v * dt
+        drop.x += drop.side * dt
+        drop.age += dt
+        if drop.v > 0.0 && drop.y + drop.r >= b.ground(drop.x) { drop.gone = true; b.land(drop) }
+        b.drops[i] = drop
+    }
+    b.drops = [drop for drop in b.drops if !drop.gone]
+    for i in 0..b.stains.len() { b.stains[i].age += dt }
+    b.stains = [stain for stain in b.stains if stain.age < 1.6]
+}
+
+priv fn Blood.snap(mut b: Blood, i: u64) {
+    let foot = b.feet[i]
+    b.drops.push(Drop { x: foot.x, y: foot.low + foot.long, v: foot.v, r: foot.r, tail: 1.0 })
+    // The thread itself leaves a tiny one that follows.
+    if b.chance() < 0.6 { b.drops.push(Drop { x: foot.x, y: foot.low + foot.long - foot.r * 2.6, v: foot.v * 0.35, r: foot.r * 0.3 }) }
+    foot.long *= 0.55
+    foot.v = -90.0
+    foot.r = 0.6
+    foot.back = true
+    foot.rest = 0.2 + b.chance() * 2.6
+    foot.most = 1.25 + b.chance() * 0.55
+    foot.flow = std.num.clamp(foot.flow * (0.8 + b.chance() * 0.45), 0.4, 1.1)
+    b.feet[i] = foot
+}
+
+priv fn Blood.land(mut b: Blood, drop: Drop) {
+    if drop.r < 0.9 { return }
+    b.stains.push(Stain { x: drop.x, r: drop.r })
+    // The faster it was, the further it splashes.
+    if drop.v <= 160.0 { return }
+    let push = std.num.min(drop.v, 700.0)
+    for _ in 0..2 + (b.chance() * 3.0).to_u64() {
+        let up = 0.0 - push * (0.16 + b.chance() * 0.16)
+        let r = 0.35 + b.chance() * 0.3
+        b.drops.push(Drop { x: drop.x, y: b.ground(drop.x) - 1.4, v: up, r, side: (b.chance() - 0.5) * push * 0.22 })
+    }
+}
+
+/// The word is somewhere else. What falls already does not mind.
+pub fn Blood.lift(mut b: Blood, by: f32) { for i in 0..b.drops.len() { b.drops[i].y -= by } }
+/// Nobody sees it, so nothing falls or dries there.
+pub fn Blood.wipe(mut b: Blood) { b.drops = []; b.stains = [] }
+
+/// How far down the letters are red at `x`: it runs faster in some places than in others.
+priv fn Blood.front(b: Blood, x: f32) -> f32 {
+    let u = b.age / COAT
+    let own = 0.5 + 0.5 * (x * 0.55 + 1.3).sin() * (x * 0.21 + 0.4).sin()
+    std.num.clamp((u * u * (0.55 + own * 0.75) + u * 0.18) * DEEP * 1.35, 0.0, DEEP)
+}
+
+/// Half the width of what hangs from a foot, `y` below it.
+priv fn hangs(foot: Foot, thread: f32, y: f32) -> f32 {
+    let up = foot.long - y
+    if up < 0.0 { return std.num.max(foot.r * foot.r - up * up, 0.0).sqrt() }
+    let body = thread + (foot.r - thread) * curve(1.0 - up / std.num.max(foot.r * 2.3, 0.1))
+    let near = (0.0 - y / 1.5).exp()
+    // It leaves the letter as wide as the letter is.
+    STEM + (std.num.max(body, STEM * near + thread * (1.0 - near)) - STEM) * curve(y / 1.8 + 0.1)
+}
+
+/// The space above its line in a row of `high`.
+pub fn word_drop(high: f32 = 32.0, size: f32 = BLEED_SIZE) -> f32 { (high - size * leading(SEMIBOLD)) / 2.0 }
+
+/// The word, and how far the red has run down through it. Where nothing may move it is simply red.
+pub fn bleeding<M>(mut v: ui.View<M>, b: Blood, t: Ink, size: f32 = BLEED_SIZE, row: f32 = 32.0, still: bool = false) {
+    let face = font(size, SEMIBOLD)
+    let k = size / BLEED_SIZE
+    let wide = v.measure_text(WORD, face)
+    let high = size * leading(SEMIBOLD)
+    let drop = word_drop(row, size)
+    let red = still || b.age > COAT * 1.5
+    v.stack("word", ui.Box { w: .Fixed(wide), h: .Fixed(row) }) { mut v =>
+        let _ = v.paint_text(WORD, ui.PaintText { at: at(0.0, drop, wide + 40.0, high), color: paint(if red { t.red } else { t.muted }), font: face })
+        if red || !b.shows { return }
+        let top = drop + size * ascent(SEMIBOLD) - 16.0 * k
+        for i in 0..(wide / 2.0).ceil().to_u64() {
+            let x = i.to_f32() * 2.0
+            let down = b.front((x + 1.0) / k) * k
+            if down <= 0.0 { continue }
+            v.col("place-$i", ui.Box { pad: around(x, top, 0.0, 0.0) }) { mut v =>
+                v.stack("red", ui.Box { w: .Fixed(2.0), h: .Fixed(down), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                    let _ = v.paint_text(WORD, ui.PaintText { at: at(0.0 - x, drop - top, wide + 40.0, high), color: paint(t.red), font: face })
+                }
+            }
+        }
+    }
+}
+
+/// A brush that stands at the feet of the word. `k` is how large the word is.
+@derive(Copy)
+priv struct Brush { x: f32, y: f32, k: f32, red: ui.Color }
+/// A round piece with its middle at `y`, `long` longer than it is wide. Only round things have smooth edges at any place
+/// between two pixels.
+priv fn bead<M>(mut v: ui.View<M>, p: Brush, x: f32, y: f32, r: f32, long: f32) {
+    if r > 0.05 { let _ = v.paint_rect(ui.PaintRect { at: at(p.x + (x - r) * p.k, p.y + (y - r) * p.k, r * 2.0 * p.k, (r * 2.0 + long) * p.k), fill: p.red, radius: r * p.k }) }
+}
+
+/// What hangs, falls and lands. It lies over what is around the word, because it falls out of there onto the message field.
+/// `x` and `y` are where the feet stand in the box that this is drawn in.
+pub fn drips<M>(mut v: ui.View<M>, b: Blood, t: Ink, x: f32, y: f32, size: f32 = BLEED_SIZE) {
+    if !b.shows { return }
+    let p = Brush { x, y, k: size / BLEED_SIZE, red: paint(t.red) }
+    for foot in b.feet {
+        if foot.r <= 0.0 { continue }
+        let thread = if foot.back { std.num.min(STEM, foot.r) } else { neck(foot) }
+        // Below its middle a drop is round by itself.
+        let down: f32 = 0.0
+        while down < foot.long { bead(mut v, p, foot.x, foot.low + down, hangs(foot, thread, down), 0.5); down += 0.5 }
+        bead(mut v, p, foot.x, foot.low + foot.long, foot.r, 0.0)
+    }
+    for drop in b.drops {
+        let long = 1.0 + std.num.min(drop.v.abs() / 1400.0, 0.5)
+        let half = drop.r / long.sqrt()
+        bead(mut v, p, drop.x, drop.y - drop.r * long + half, half, 2.0 * (drop.r * long - half))
+        let left = drop.tail * (0.0 - drop.age / 0.05).exp()
+        if left > 0.05 {
+            let tail = drop.r * (0.5 + 2.4 * left)
+            let up: f32 = 0.0
+            while up < tail { bead(mut v, p, drop.x, drop.y - drop.r * 0.4 - up, drop.r * 0.88 * curve(1.0 - up / tail), 0.5); up += 0.5 }
+        }
+    }
+    // What landed runs apart and dries, on whatever shape is under it.
+    for stain in b.stains {
+        let dry = stain.age / 1.6
+        let flat = 1.0 - (0.0 - stain.age / 0.05).exp()
+        let wide = stain.r * (1.0 + 2.6 * flat) * (1.0 - dry * 0.3)
+        let high = stain.r * (1.1 * (1.0 - flat) + 0.5) * (1.0 - dry)
+        let from = std.num.max(0.0 - wide, b.field + 0.6 - stain.x)
+        while from < wide {
+            let half = (high * std.num.max(1.0 - (from / wide) * (from / wide), 0.0).sqrt() + 0.8) / 2.0
+            bead(mut v, p, stain.x + from, b.ground(stain.x + from) + 0.8 - half, half, 0.0)
+            from += 0.5
+        }
+    }
+}

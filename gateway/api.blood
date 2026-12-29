@@ -30,6 +30,9 @@ priv const SAY: u32 = 25
 priv const LEAVE: u32 = 26
 priv const GONE: u32 = 27
 priv const CHAT: u32 = 28
+/// Any session, and the pages around it, for the app of a phone.
+priv const ANY_TALK: u32 = 40
+priv const POCKET: u32 = 41
 /// A phone that stays connected, see watch.blood.
 priv const WATCH: u32 = 29
 /// Asset `i` has the route `ASSET + i`.
@@ -98,10 +101,11 @@ priv fn meet(site: Site, req: http.Request) -> Option<http.Response> needs { std
 }
 
 /// The chat with the assistant, for the window of a computer and the app of a phone. It does only what `chat_allows` names, and only in the chat.
-priv fn chat(site: Site, req: http.Request) -> Option<http.Response> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, bloody.Board, Turns, bloody.Vault, std.sys.Dns } {
+/// With `any` it is the session that the app names. A computer that is connected has no business there.
+priv fn chat(site: Site, req: http.Request, any: bool = false) -> Option<http.Response> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, bloody.Board, Turns, bloody.Vault, std.sys.Dns } {
     if !site.token.is_empty() { return .None }
     let asker = match bloody.device_with(site.home, req.bearer() ?? "", std.sys.Clock.wall().ns / 1000000) {
-        .Some(device) => if device.kind == bloody.PC { device.id.clone() } else { "" },
+        .Some(device) => if device.kind == bloody.PC && !any { device.id.clone() } else { "" },
         // The app of a phone has the key of a browser, and comes from this address like one.
         .None => if from_here(req, true) { who_asks(site, req) ?? "" } else { "" },
     }
@@ -109,13 +113,18 @@ priv fn chat(site: Site, req: http.Request) -> Option<http.Response> needs { std
     let ask = std.json.decode<bloody.ChatAsk>(std.bytes.to_str(req.body_bytes()) ?? "") catch { _ => return .Some(problem(400, "Send a JSON object.")) }
     if !bloody.chat_allows(ask) { return .Some(problem(403, "Only the browser can do that.")) }
     let wrong = ""
+    let now = if any { bloody.talk_now(site.home, ask) } else { bloody.chat_now(site.home) }
+    if any && now.session.is_empty() { return .Some(http.Response.json(200, bloody.ChatSays { mark: bloody.NO_TALK, bot: ask.bot.clone(), session: ask.session.clone(), problem: if ask.what == "look" { "" } else { "This bot is not on your server any more." } }).with_header("Cache-Control", "no-store")) }
     if ask.what != "look" {
-        let now = bloody.chat_now(site.home)
         if now.session.is_empty() { return .Some(problem(409, "Nobody is the assistant on the server.")) }
         wrong = bloody.chat_refuses(site.home, now, ask)
-        if !wrong.is_empty() || bloody.Board.chat_took(ask.key, false) { let says = bloody.chat_for(site.home, ask); says.problem = move wrong; return .Some(http.Response.json(200, says).with_header("Cache-Control", "no-store")) }
-        let order = Order { bot: now.bot.clone(), session: now.session.clone(), text: ask.text.clone(), number: ask.number, now: ask.now, choice: if ask.what == "decide" { bloody.chat_choice(now.session, ask) } else { "" } }
-        if ask.what == "send" && !ask.files.is_empty() { order.files = bloody.chat_files(site.home.of(now.bot), ask.files) catch { bloody.Refused { why } => { let says = bloody.chat_for(site.home, ask); says.problem = "$why."; return .Some(http.Response.json(200, says).with_header("Cache-Control", "no-store")) } } }
+        let begins = any && ask.what == "send" && ask.choice == bloody.BEGINS
+        let there = bloody.has_talk(site.home, now)
+        if any && !there && !begins { wrong = "This session is not there any more." }
+        // It began already, and only the answer got lost on the way.
+        if !wrong.is_empty() || bloody.Board.chat_took(ask.key, false) || (begins && there) { let says = bloody.talk_for(site.home, now, ask); says.problem = move wrong; return .Some(http.Response.json(200, says).with_header("Cache-Control", "no-store")) }
+        let order = Order { bot: now.bot.clone(), session: now.session.clone(), text: ask.text.clone(), number: ask.number, now: ask.now, choice: if ask.what == "decide" { bloody.chat_choice(now.session, ask) } else { "" }, folder: if begins { ask.folder.clone() } else { "" }, fresh: begins && !there }
+        if ask.what == "send" && !ask.files.is_empty() { order.files = bloody.chat_files(site.home.of(now.bot), ask.files) catch { bloody.Refused { why } => { let says = bloody.talk_for(site.home, now, ask); says.problem = "$why."; return .Some(http.Response.json(200, says).with_header("Cache-Control", "no-store")) } } }
         if ask.what == "code" { order.code = bloody.CodeOrder { what: ask.choice.clone(), id: ask.id.clone(), text: ask.text.clone(), tip: ask.about.clone() } }
         let done = carry_out(Site { device: asker.clone(), ..site.clone() }, ask.what, order) catch {
             Refused { why, .. } => { wrong = why.clone(); Outcome {} },
@@ -125,9 +134,17 @@ priv fn chat(site: Site, req: http.Request) -> Option<http.Response> needs { std
         if wrong.is_empty() { let _ = bloody.Board.chat_took(ask.key, true) }
     }
     // With a problem it says that nothing changed only if that is so.
-    let says = bloody.chat_for(site.home, ask)
+    let says = bloody.talk_for(site.home, now, ask)
     says.problem = move wrong
     .Some(http.Response.json(200, says).with_header("Cache-Control", "no-store"))
+}
+
+/// What the app of a phone shows besides the chat, see pocket.blood in the core.
+priv fn pocket(site: Site, req: http.Request) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
+    if !site.token.is_empty() || !from_here(req, true) { return .None }
+    let .Some(device) = who_asks(site, req) else { return .None }
+    let ask = std.json.decode<bloody.PocketAsk>(std.bytes.to_str(req.body_bytes()) ?? "") catch { _ => return .Some(problem(400, "Send a JSON object.")) }
+    .Some(http.Response.json(200, bloody.pocket_for(site.home, device, "${site.began}", site.workspace, ask)).with_header("Cache-Control", "no-store"))
 }
 
 /// Whose phone it is that wants to stay connected. `Held` makes a line of it that stays open.
@@ -246,6 +263,8 @@ pub layer Api(site: Site): http.App needs { std.sys.Fs, std.sys.Process, std.sys
         b.add(.Post, "/api/link/leave", LEAVE)?
         b.add(.Post, "/api/link/chat", CHAT)?
         b.add(.Post, "/api/link/watch", WATCH)?
+        b.add(.Post, "/api/link/talk", ANY_TALK)?
+        b.add(.Post, "/api/link/pocket", POCKET)?
         b.add(.Post, "/api/do/{what}", DO)?
         b.add(.Post, "/api/bots/{bot}/files/{name}", FILE)?
         b.add(.Post, "/api/bots/{bot}/look", LOOK)?
@@ -279,8 +298,8 @@ pub layer Api(site: Site): http.App needs { std.sys.Fs, std.sys.Process, std.sys
                 std.sys.IoError { path, .. } => problem(500, "Could not use $path."),
             }
         }
-        if req.route_id == HEAR || req.route_id == SAY || req.route_id == LEAVE || req.route_id == CHAT || req.route_id == WATCH {
-            if (if req.route_id == CHAT { chat(site, req) } else if req.route_id == WATCH { watcher(site, req) } else { meet(site, req) }) is .Some(said) { return said }
+        if req.route_id == HEAR || req.route_id == SAY || req.route_id == LEAVE || req.route_id == CHAT || req.route_id == WATCH || req.route_id == ANY_TALK || req.route_id == POCKET {
+            if (if req.route_id == CHAT || req.route_id == ANY_TALK { chat(site, req, req.route_id == ANY_TALK) } else if req.route_id == POCKET { pocket(site, req) } else if req.route_id == WATCH { watcher(site, req) } else { meet(site, req) }) is .Some(said) { return said }
             wrong.with { mut now => now = WrongKeys { minute, count: tried + 1 } }
             return if tried >= WRONG_A_MINUTE { late } else { http.Response.error_json(401, "pair", "This address has no key, or an old one.") }
         }

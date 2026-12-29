@@ -17,6 +17,10 @@ pub struct ChatAsk {
     /// The bot that this is for, as it was on the screen, and with "decide" what the question said, see `ask_mark`. The
     /// numbers of questions begin again with every start of the server.
     pub bot: str = "",
+    /// Which session it is for, or "" for the chat with the assistant. Only a phone can name one, see `talk_now`.
+    pub session: str = "",
+    /// Where the bot works, for a session that begins with this message. Then `choice` is `BEGINS`.
+    pub folder: str = "",
     pub about: str = "",
     /// Each message has its own, so one whose answer got lost on the way can go once more without standing there twice.
     pub key: str = "",
@@ -38,6 +42,12 @@ pub struct ChatSays {
     pub bot: str = "",
     pub name: str = "",
     pub shape: str = "drop",
+    /// The session, what it is called and where it works.
+    pub session: str = "",
+    pub title: str = "",
+    pub folder: str = "",
+    /// It goes away once the person leaves it, so nobody may write anything of it down.
+    pub brief: bool = false,
     pub turns: Vec<TurnView> = [],
     /// There is more before these.
     pub more: bool = false,
@@ -87,6 +97,8 @@ pub struct ChatView {
     pub lost_files: Vec<Attached> = [],
     /// What goes along with the next message.
     pub files: Vec<Attached> = [],
+    /// The session that this is, or "" for the chat with the assistant.
+    pub session: str = "",
 }
 
 pub const HERE_FILE: str = "here:"
@@ -142,7 +154,7 @@ pub fn ChatView.say(mut view: ChatView, text: str, now: bool, now_ms: i64) -> Ch
     let key = if text == view.lost && files == view.lost_files && !view.lost_key.is_empty() { view.lost_key.clone() } else { hash_key("$now_ms $text") }
     view.lost = ""
     view.lost_files = []
-    ChatAsk { what: "send", text: text.clone(), now, key, files, bot: view.says.bot.clone() }
+    ChatAsk { what: "send", text: text.clone(), now, key, files, bot: view.says.bot.clone(), session: view.session.clone() }
 }
 /// An order did not get through, or nobody knows. Whoever shows the chat gives the words back to the person.
 pub fn ChatView.missed(mut view: ChatView, ask: ChatAsk) {
@@ -160,20 +172,20 @@ pub fn ChatView.answer(mut view: ChatView, id: u64, choice: str, text: str) -> C
     let about = ""
     for ask in view.says.live.asks { if ask.id == id { about = ask_mark(ask) } }
     view.says.live.asks = [ask.clone() for ask in view.says.live.asks if ask.id != id]
-    ChatAsk { what: "decide", number: id, choice: choice.clone(), text: text.clone(), about, bot: view.says.bot.clone() }
+    ChatAsk { what: "decide", number: id, choice: choice.clone(), text: text.clone(), about, bot: view.says.bot.clone(), session: view.session.clone() }
 }
 /// Takes back a message that waits. Its files go along with the next one.
 pub fn ChatView.unqueue(mut view: ChatView, id: u64) -> (ChatAsk, str) {
     let text = ""
     for one in view.says.live.queue { if one.id == id { text = one.text.clone(); view.take_files(one.files) } }
     view.says.live.queue = [one.clone() for one in view.says.live.queue if one.id != id]
-    (ChatAsk { what: "unqueue", number: id, bot: view.says.bot.clone() }, text)
+    (ChatAsk { what: "unqueue", number: id, bot: view.says.bot.clone(), session: view.session.clone() }, text)
 }
-pub fn ChatView.stop(view: ChatView) -> ChatAsk { ChatAsk { what: "stop", bot: view.says.bot.clone() } }
+pub fn ChatView.stop(view: ChatView) -> ChatAsk { ChatAsk { what: "stop", bot: view.says.bot.clone(), session: view.session.clone() } }
 pub fn ChatView.code(view: ChatView, what: str, id: str, text: str = "", look: str = "") -> ChatAsk {
     let about = look.clone()
     for turn in view.says.turns { for one in turn.codes { if one.id == id && look.is_empty() { about = one.tip.clone() } } }
-    ChatAsk { about, what: "code", choice: what.clone(), id: id.clone(), text: text.clone(), bot: view.says.bot.clone() }
+    ChatAsk { about, what: "code", choice: what.clone(), id: id.clone(), text: text.clone(), bot: view.says.bot.clone(), session: view.session.clone() }
 }
 
 /// What a question says, for both sides. An answer counts only for exactly that one.
@@ -204,10 +216,13 @@ pub const CHAT_FILES: u64 = 10
 pub fn chat_mark(home: Home) -> str needs { std.sys.Fs, Board } {
     let chat = load_chat(home)
     if chat.bot.is_empty() || chat.sessions.is_empty() { return "" }
-    let last = chat.sessions[chat.sessions.len() - 1].clone()
-    let (len, at) = session_stamp(home.of(chat.bot), last)
-    let bot = load_bot(home.of(chat.bot)) ?? Bot {}
-    let code = [job.view("") for job in load_code(home) if chat.sessions.contains(job.session)]
+    state_mark(home, ChatNow { bot: chat.bot.clone(), session: chat.sessions[chat.sessions.len() - 1].clone(), parts: chat.sessions.clone() })
+}
+priv fn state_mark(home: Home, now: ChatNow) -> str needs { std.sys.Fs, Board } {
+    let last = now.session
+    let (len, at) = session_stamp(home.of(now.bot), last)
+    let bot = load_bot(home.of(now.bot)) ?? Bot {}
+    let code = [job.view("") for job in load_code(home) if now.parts.contains(job.session)]
     mark_said("$last\n$len $at\n${bot.name} ${bot.shape}\n${std.json.encode(Board.view(last))}\n${std.json.encode(code)}")
 }
 
@@ -247,11 +262,29 @@ pub fn chat_choice(session: str, ask: ChatAsk) -> str needs { Board } {
     ask.choice.clone()
 }
 
+/// The session that a phone means. Every part of the chat with the assistant means the chat.
+pub fn talk_now(home: Home, ask: ChatAsk) -> ChatNow needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Board } {
+    let chat = load_chat(home)
+    if ask.session.is_empty() || (chat.bot == ask.bot && chat.sessions.contains(ask.session)) { return chat_now(home) }
+    if !valid_session_id(ask.session) || !list_bots(home).any({ one => one.id == ask.bot }) { return ChatNow {} }
+    ChatNow { bot: ask.bot.clone(), session: ask.session.clone(), parts: [ask.session.clone()] }
+}
+/// A session begins with this message. The phone makes its ID, so a message that goes out twice does not begin two.
+pub const BEGINS: str = "new"
+pub fn has_talk(home: Home, now: ChatNow) -> bool needs { std.sys.Fs, Board } {
+    let live = Board.view(now.session)
+    live.busy || !live.queue.is_empty() || has_session(home.of(now.bot), now.session)
+}
+/// What a session that is not there looks like.
+pub const NO_TALK: str = "none"
+
 /// The chat for a computer, without what works only where the files are.
-pub fn chat_for(home: Home, ask: ChatAsk) -> ChatSays needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Board } {
-    let now = chat_now(home)
-    if now.session.is_empty() { return ChatSays { mark: "none" } }
-    let mark = "${chat_mark(home)}-${ask.count}"
+pub fn chat_for(home: Home, ask: ChatAsk) -> ChatSays needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Board } { talk_for(home, chat_now(home), ask) }
+/// The same for any session.
+pub fn talk_for(home: Home, now: ChatNow, ask: ChatAsk) -> ChatSays needs { std.sys.Fs, std.sys.Clock, Board } {
+    if now.session.is_empty() { return ChatSays { mark: NO_TALK } }
+    if !has_talk(home, now) { let bot = load_bot(home.of(now.bot)) ?? Bot {}; return ChatSays { mark: NO_TALK, same: ask.mark == NO_TALK, bot: now.bot.clone(), name: bot.name.clone(), shape: bot.shape.clone(), session: now.session.clone() } }
+    let mark = "${state_mark(home, now)}-${ask.count}"
     if ask.mark == mark {
         // Whoever has it in front of them needs no notification of it, and no line under what waits.
         if ask.seen && look_at_end(home, now.session) { Board.touch() }
@@ -262,11 +295,13 @@ pub fn chat_for(home: Home, ask: ChatAsk) -> ChatSays needs { std.sys.Fs, std.sy
     let live = Board.view(now.session)
     let turns: Vec<TurnView> = []
     let more = false
+    let info = SessionInfo { id: "", title: "", updated_ms: 0 }
     let want = std.num.clamp(ask.count, 1, 300)
     // From the newest part back, until there are enough.
     for i in 0..now.parts.len() {
         let part = now.parts[now.parts.len() - 1 - i].clone()
         let entries = load_entries(own, part) ?? []
+        if i == 0 { info = describe(part, entries) }
         let there = count_turns(entries)
         let left = want - turns.len()
         let from = if there > left { there - left } else { 0 }
@@ -279,7 +314,7 @@ pub fn chat_for(home: Home, ask: ChatAsk) -> ChatSays needs { std.sys.Fs, std.sy
     let rest: u64 = 0
     for i in 0..turns.len() { rest += without_files(mut turns[i]) }
     let asks = [Approval { question: far_question(one.question), ..one.clone() } for one in live.asks]
-    let says = ChatSays { mark, bot: bot.id.clone(), name: bot.name.clone(), shape: bot.shape.clone(), turns, more, rest, live: LiveView { busy: live.busy, began_ms: live.began_ms, asks, queue: [Waiting { files: [Attached { path: name_of(file.path), ..file.clone() } for file in one.files], ..one.clone() } for one in live.queue], waits: live.waits.clone() } }
+    let says = ChatSays { mark, bot: bot.id.clone(), name: bot.name.clone(), shape: bot.shape.clone(), session: now.session.clone(), title: info.title.clone(), folder: info.folder.replace("\\", "/"), brief: info.terms.brief, turns, more, rest, live: LiveView { busy: live.busy, began_ms: live.began_ms, asks, queue: [Waiting { files: [Attached { path: name_of(file.path), ..file.clone() } for file in one.files], ..one.clone() } for one in live.queue], waits: live.waits.clone() } }
     while says.turns.len() > 1 && std.json.encode(says).len() > CHAT_ROOM { says.turns = [says.turns[i].clone() for i in says.turns.len() / 2..says.turns.len()]; says.more = true }
     says
 }
