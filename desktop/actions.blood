@@ -55,6 +55,7 @@ priv const AT_LAST: u64 = std.u64.MAX
 
 /// Reads the open session again.
 pub fn load_session(mut s: State) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
+    if s.is_far() { load_far(mut s); return }
     s.event = bloody.event_in(s.home, s.session)
     if s.session.is_empty() { s.turns = []; s.cheap = .None; s.before = 0; s.changes = []; s.show_changes = false; return }
     let file = bloody.session_stamp(s.own(), s.session)
@@ -95,6 +96,7 @@ priv fn steps_over(live: bloody.LiveView) -> u64 {
 
 /// Draws the open turn as it is now. The turns before it do not change, so nobody reads them again.
 priv fn follow_turn(mut s: State) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
+    if s.is_far() { load_far(mut s); return }
     if s.sent is .None && !s.turns.is_empty() {
         if s.tail.turn(s.own(), s.session, s.live) is .Some(turn) {
             let at = s.turns.len() - 1
@@ -110,7 +112,7 @@ priv fn follow_turn(mut s: State) needs { std.sys.Fs, std.sys.Clock, bloody.Boar
 priv fn asks_change(s: State) -> bool { if s.question() is .Some(open) { !open.question.diff.lines.is_empty() } else { false } }
 
 pub fn look(mut s: State) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
-    s.live = bloody.with_late(bloody.Board.view(s.session), s.turns)
+    s.live = live_now(s)
     let running = bloody.Board.running()
     // Whoever takes this in has to take in what waits too, or an answered question goes on waiting in the list.
     if running != s.running { s.running = move running; load_matters(mut s) }
@@ -136,7 +138,7 @@ priv fn take_untold(mut s: State) needs { bloody.Board } {
             tell(mut s, "${s.open_bot().name} did not hear this, so it is back in the message field")
         }
     }
-    s.live = bloody.with_late(bloody.Board.view(s.session), s.turns)
+    s.live = live_now(s)
 }
 
 /// Words for a question that nobody asks any more become a message.
@@ -457,6 +459,9 @@ pub fn go_talk(mut s: State, bot: str, session: str, mut cmds: ui.Cmds<Msg>) nee
     cmds.focus(composer_id(s))
 }
 
+/// Stops the open session, here or on the server.
+priv fn stop_open(s: State) needs { bloody.Board } { if s.is_far() { bloody.tell_chat(bloody.ChatAsk { what: "stop" }) } else { bloody.Board.stop(s.session) } }
+
 /// `now` tells it to the bot in the middle of its work.
 priv fn send(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>, mut cmds: ui.Cmds<Msg>, now: bool = false) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
     // What was just said is still on its way into the field.
@@ -475,7 +480,7 @@ priv fn send(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
     // A question about a change takes them.
     let remarks: Vec<bloody.Remark> = if s.asks_about_lines() { [] } else { s.remarks.clone() }
     let text = bloody.with_remarks(if s.files.is_empty() { s.composer.text.clone() } else { bloody.about_files(s.composer.text, s.composer.open_blanks(), s.composer.blanks) }, remarks)
-    if (text.is_empty() && s.files.is_empty()) || !s.has_model() { return }
+    if (text.is_empty() && s.files.is_empty()) || !(s.has_model() || s.is_far()) { return }
     if text.is_empty() { text = "Look at ${if s.files.len() == 1 { "this file" } else { "these files" }}." }
     let place: u64 = 0
     let again = false
@@ -500,6 +505,9 @@ priv fn send(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
 
 /// False if the message was not taken, and then the person knows why.
 priv fn send_text(mut s: State, text: str, files: Vec<bloody.Attached>, folder: str, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>, place: u64 = 0, again: bool = false, back_to: i64 = 0, job: str = "", now: bool = false, held: bool = false) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
+    if s.is_far() { return say_far(mut s, text, files.len(), now) }
+    // The chat goes on in its newest part.
+    if s.chat.parts.contains(s.session) && !again { s.chat = bloody.chat_now(s.home); if s.session != s.chat.session { s.session = s.chat.session.clone() } }
     let place_of = if folder.is_empty() { s.folder.clone() } else { folder.clone() }
     let session = if s.session.is_empty() { bloody.new_session_id() } else { s.session.clone() }
     let waits = s.live.busy
@@ -606,6 +614,7 @@ priv fn write_rules(mut s: State, move rules: Vec<bloody.Rule>) needs { std.sys.
 }
 
 priv fn decide(mut s: State, id: u64, choice: str, queue: std.sync.Channel<bloody.Turn>) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
+    if s.is_far() { answer_far(mut s, id, choice); return }
     mind_files(mut s, id, choice)
     end_remark(mut s)
     let takes = choice == "no" && s.asks_about_lines()
@@ -966,7 +975,7 @@ priv fn back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.C
     else if s.page_covers() { shut_page(mut s) }
     else if s.question() is .Some(open) { cmds.send(.Refuse(open.id)) }
     else if s.redo is .Some(_) { drop_redo(mut s, mut cmds) }
-    else if s.live.busy { bloody.Board.stop(s.session) }
+    else if s.live.busy { stop_open(s) }
     else if s.show_changes { s.show_changes = false }
     else if s.page_shows() { shut_page(mut s) }
 }
@@ -1024,7 +1033,7 @@ priv fn read_again(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock,
     if !s.session.is_empty() && s.sent is .None { load_session(mut s) }
 }
 
-priv fn tick(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bloody.Board, bloody.Vault } {
+priv fn tick(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, bloody.Board, bloody.Vault } {
     s.now_ms = std.sys.Clock.wall().ns / 1000000
     rest_quick(mut s)
     if s.toast is .Some(toast) { if s.now_ms > toast.until_ms { s.toast = .None } }
@@ -1042,7 +1051,8 @@ priv fn tick(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
     if s.palette { let found = bloody.Board.found(); s.seeks = found.query == s.search.trim() && (found.loading || found.reading); if !found.loading && found.query == s.search.trim() { s.hits = found.hits.clone(); s.kept = found.memory.clone(); if !found.reading { s.noted = found.notes.clone() } } }
     s.paused = bloody.Board.paused()
     let running = bloody.Board.running()
-    let next = bloody.with_late(bloody.Board.view(s.session), s.turns)
+    if mind_far(mut s) { s.wrote_ms = s.now_ms }
+    let next = live_now(s)
     let fresh = running.len() != s.running.len()
     if running != s.running {
         s.running = move running
@@ -1069,7 +1079,7 @@ priv fn tick(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
         if s.showed_changes && !s.live.busy { s.showed_changes = false; s.show_changes = false }
         if s.sent is .None && s.info(s.session) is .None { fresh = true }
     }
-    if fresh || s.running.any({ turn => s.info(turn.session) is .None }) { load_mates(mut s) }
+    if fresh || s.running.any({ turn => s.info(turn.session) is .None }) { load_mates(mut s); s.chat = bloody.chat_now(s.home); if s.is_far() { load_far(mut s) } }
 }
 
 /// How much text the bot wrote after its last step.
@@ -1097,6 +1107,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
     let sure = std.mem.take(mut s.sure)
     // A new name counts once the person does something else.
     if !s.renames.is_empty() { match msg { .Renamed { .. } | .SaveName | .Back | .Enter | .Yes => {}, _ => save_name(mut s) } }
+    if s.is_far() && s.page == .Talk && on_far(mut s, msg, mut cmds) { return }
     match msg.clone() {
         .Quick => s.wants.push(.Quick),
         .QuickSend => send_quick(mut s, queue),
@@ -1116,6 +1127,13 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .Capture(at) => change_config(mut s) { mut config => config.capture = ["alt-space", "ctrl-alt-space", "off"][at].clone() },
         .GoBot(id) => if id == s.bot && s.page == .Talk && s.session.is_empty() { cmds.focus(composer_id(s)) } else { go_talk(mut s, id, "", mut cmds) },
         .GoSession { bot, id } => go_talk(mut s, bot, id, mut cmds),
+        .GoChat => if s.far.there() { s.far.count = 30; let bot = s.bot.clone(); go_talk(mut s, bot, FAR_CHAT, mut cmds) } else if !s.chat.bot.is_empty() { let (bot, id) = (s.chat.bot.clone(), s.chat.session.clone()); go_talk(mut s, bot, id, mut cmds) },
+        .Assistant(bot) => {
+            bloody.choose_assistant(s.home, bot) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
+            s.chat = bloody.chat_now(s.home)
+            load_mates(mut s)
+            tell(mut s, if bot.is_empty() { "Nobody is your assistant now. What you said stays in the sessions" } else { "${s.mate(bot).bot.name} is your assistant. The chat is at the top" })
+        },
         .GoMemory(hit) => {
             cmds.send(if hit.bot.is_empty() { .GoSettings(.Memory) } else { .EditBot(hit.bot.clone()) })
             cmds.send(.LightNote { text: hit.text.clone() })
@@ -1275,7 +1293,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             for waiting in s.live.queue.clone() { if waiting.id == id && bloody.Board.tell_now(s.session, id) { s.telling.push((s.session.clone(), waiting.text.clone())) } }
             look(mut s)
         },
-        .Stop => { bloody.Board.stop(s.session); look(mut s) },
+        .Stop => { stop_open(s); look(mut s) },
         .Unqueue { id, edit } => {
             if bloody.Board.unqueue(s.session, id) is .Some(message) {
                 if edit { begin_redo(mut s, message.text, message.files, .Some(message.clone()), mut cmds) }
@@ -1831,7 +1849,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
 priv fn changes_something(msg: Msg) -> bool {
     match msg {
         .Unqueue { .. } | .DropEdit | .Rewind { .. } | .Fork { .. } | .GoOnWith { .. } | .UndoFile { .. } | .UndoTurn { .. } | .UndoAll | .PickModel { .. } | .PickMode { .. } | .PickFolder { .. } | .ToggleSkill { .. } => true,
-        .SettleCheaper { .. } | .SaveGoal | .TakeGoal | .TurnGoal { .. } | .DropGoal { .. } | .SaveName | .DeleteSession { .. } | .Create | .Shape { .. } | .SaveSoul | .CopyBot { .. } | .DeleteBot { .. } | .BringGone { .. } | .DeleteSkill { .. } | .DropGone { .. } => true,
+        .Assistant { .. } | .SettleCheaper { .. } | .SaveGoal | .TakeGoal | .TurnGoal { .. } | .DropGoal { .. } | .SaveName | .DeleteSession { .. } | .Create | .Shape { .. } | .SaveSoul | .CopyBot { .. } | .DeleteBot { .. } | .BringGone { .. } | .DeleteSkill { .. } | .DropGone { .. } => true,
         .Reach { .. } | .SetHub { .. } | .Seek { .. } | .SetPlace { .. } | .MarkPlace { .. } | .DropPlace { .. } | .SaveNote | .Forget { .. } | .SaveJob | .AllowJob | .DeleteJob { .. } | .ToggleJob { .. } | .Connect | .Disconnect => true,
         .SaveRule | .RuleAction { .. } | .RuleFolder { .. } | .DeleteRule { .. } | .RestingRules { .. } | .Undo => true,
         .Notify | .Theme { .. } | .Wear { .. } | .Follow | .Density { .. } | .TextSize { .. } | .Steps { .. } | .Motion { .. } => true,

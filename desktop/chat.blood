@@ -1,0 +1,142 @@
+/// The chat with the assistant: its row above the bots, and the one on the home server, which the window only shows.
+namespace bloody.desktop
+
+/// Stands where a session has its ID while the chat on the home server is open.
+pub const FAR_CHAT: str = "@chat"
+
+/// The chat on the home server is open. Nothing on this computer belongs to it.
+pub fn State.is_far(s: State) -> bool { s.session == FAR_CHAT }
+
+/// The sessions of a bot without the chat, which has a row of its own.
+pub fn State.listed(s: State, mate: Mate) -> Vec<bloody.SessionInfo> { [info.clone() for info in mate.sessions if !s.chat.parts.contains(info.id)] }
+
+pub fn State.has_chat(s: State) -> bool { s.far.there() || !s.chat.bot.is_empty() }
+
+/// The part of the chat before or after the open session.
+pub fn State.part_beside(s: State, step: i64) -> Option<str> {
+    for i in 0..s.chat.parts.len() { if s.chat.parts[i] == s.session { let at = i.to_i64() + step; return if at < 0 || at >= s.chat.parts.len().to_i64() { .None } else { .Some(s.chat.parts[at.to_u64()].clone()) } } }
+    .None
+}
+
+/// What the open session shows as live.
+pub fn live_now(s: State) -> bloody.LiveView needs { bloody.Board } { if s.is_far() { s.far.live() } else { bloody.with_late(bloody.Board.view(s.session), s.turns) } }
+
+/// Puts what the server said into the open page.
+pub fn load_far(mut s: State) needs { std.sys.Fs } {
+    s.cheap = .None
+    s.event = .None
+    s.changes = []
+    if !asks_change(s) { s.show_changes = false }
+    s.tail = bloody.Tail {}
+    s.live = s.far.live()
+    s.turns = s.far.turns()
+    s.before = if s.far.says.more { 30 } else { 0 }
+    let rest = s.far.elsewhere()
+    s.far_waits = if rest.is_empty() { [] } else { [move rest] }
+    // A job that runs here is one of ours, so everything about it works like that of any other.
+    for i in 0..s.turns.len() { for n in 0..s.turns[i].codes.len() {
+        let one = s.turns[i].codes[n].clone()
+        if bloody.find_code(s.home, one.id) is .Some(job) { s.turns[i].codes[n] = job.view(one.project) }
+    } }
+    s.far.see()
+}
+
+/// Hears what came from the server. Returns whether the page has to be drawn again.
+pub fn mind_far(mut s: State) -> bool needs { std.sys.Fs, bloody.Board } {
+    if s.is_far() && s.page == .Talk { bloody.Board.chat_shown(s.now_ms + 3000, s.far.count) }
+    let changed = false
+    if bloody.Board.chat_at() != s.far.says.mark { s.far.take(bloody.Board.far_chat().says); changed = true }
+    if bloody.Board.chat_failed() is .Some((ask, why)) {
+        complain(mut s, why)
+        // Words that did not arrive go back into the field.
+        if ask.what == "send" { s.far.sent = ""; if s.is_far() { write_down(mut s, bloody.join_words(ask.text, s.composer.text), s.files.clone()) } }
+        changed = true
+    }
+    if changed && s.is_far() { load_far(mut s) }
+    changed
+}
+
+/// Sends what was typed to the server.
+pub fn say_far(mut s: State, text: str, files: u64, now: bool) -> bool needs { bloody.Board, std.sys.Fs } {
+    if files > 0 { complain(mut s, "Files go to this chat from the browser or your phone"); return false }
+    let ask = s.far.say(text, now, s.now_ms)
+    bloody.tell_chat(ask)
+    load_far(mut s)
+    s.follow = true
+    true
+}
+
+/// Answers a question of the server.
+pub fn answer_far(mut s: State, id: u64, choice: str) needs { bloody.Board, std.sys.Fs } {
+    let said = if choice == "no" { std.mem.take(mut s.instead).trim().clone() } else { "" }
+    let ask = s.far.answer(id, choice, said)
+    bloody.tell_chat(ask)
+    load_far(mut s)
+    s.menu = .None
+    s.follow = true
+}
+
+/// Does what works in the chat on the server in its own way. Returns false for everything else.
+pub fn on_far(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) -> bool needs { bloody.Board, std.sys.Fs } {
+    match msg {
+        .Unqueue { id, edit } => {
+            let (ask, text) = s.far.unqueue(id)
+            bloody.tell_chat(ask)
+            if edit { write_down(mut s, bloody.join_words(text, s.composer.text), s.files.clone()) }
+            load_far(mut s)
+        },
+        .Earlier => { s.hold = "keep"; s.far.more(); s.before = 0 },
+        .Code(.Do { what, id }) if far_card(s, id) => bloody.tell_chat(bloody.ChatAsk { what: "code", choice: what.clone(), id: id.clone() }),
+        .Code(.SendBack) if far_card(s, s.code.back) => {
+            if s.code.words.trim().is_empty() { return true }
+            bloody.tell_chat(bloody.ChatAsk { what: "code", choice: "back", id: s.code.back.clone(), text: s.code.words.clone() })
+            s.code.back = ""
+            s.code.words = ""
+        },
+        // These need the files of the session.
+        .Again | .EditTurn { .. } | .Rewind { .. } | .Fork { .. } | .UndoTurn { .. } | .UndoAll | .SendNow(_) | .TellWaiting(_) | .Attach | .SetTerms { .. } | .GoOnWith { .. } | .StopHelp { .. } | .CheckStep { .. } | .DropStep { .. } | .ProveAgain { .. } | .SettleCheaper { .. } | .FindHere | .Page => {},
+        .Changes if !asks_change(s) => {},
+        _ => return false,
+    }
+    true
+}
+
+/// A coding job of the server that does not run on this computer.
+priv fn far_card(s: State, id: str) -> bool { s.is_far() && s.turns.any({ turn => turn.codes.any({ one => one.id == id && !one.place.is_empty() }) }) }
+
+/// The row above the bots.
+pub fn draw_chat_row(mut v: ui.View<Msg>, s: State, t: Ink, inner: f32) {
+    let far = s.far.there()
+    let on = s.page == .Talk && (if far { s.is_far() } else { s.session == s.chat.session })
+    let mood: Mood = .Idle
+    let note = ""
+    let says = bloody.CHAT_BEGINS.clone()
+    let shape = "drop"
+    let unseen = false
+    if far {
+        shape = s.far.says.shape.clone()
+        says = s.far.line()
+        if s.far.last_ms() > 0 { note = bloody.ago(s.now_ms, s.far.last_ms(), s.zone_ms) }
+        unseen = s.far.unseen() && !on
+        let live = s.far.live()
+        if !live.asks.is_empty() { mood = .Asks; note = "Asks" } else if live.busy { mood = .Live; note = lasts(s.now_ms, live.began_ms) }
+    } else {
+        shape = s.mate(s.chat.bot).bot.shape
+        if s.info(s.chat.session) is .Some(info) { if info.updated_ms > 0 { note = bloody.ago(s.now_ms, info.updated_ms, s.zone_ms) }; if !info.last.is_empty() { says = info.last.clone() } }
+        if s.turn_of(s.chat.session) is .Some(now) { if now.asks.is_empty() { mood = .Live; note = lasts(s.now_ms, now.began_ms) } else { mood = .Asks; note = "Asks" } }
+        unseen = s.has_unseen(s.chat.session)
+    }
+    v.row("chat", ui.Box { h: .Fixed(t.row(48.0)), gap: 12.0, align: .Center, style: v.style(press(t, if on { .Some(t.card) } else { .None }, t.card, 11.0, 10.0)) }) { mut v =>
+        v.on_click(.GoChat)
+        if on { v.describe(ui.SELECTED, "") }
+        face(mut v, "face", t, 30.0, shape, mood)
+        let room = inner - 20.0 - 42.0 - (if note.is_empty() { 12.0 } else { 25.0 + v.measure_text(note, font(12.0, MEDIUM)) }) - (if unseen { 12.0 } else { 0.0 })
+        v.col("about", ui.Box { w: .Fixed(room), pad: around(0.0, 2.0, 0.0, 0.0) }) { mut v =>
+            v.row("name", ui.Box { h: .Fixed(18.0), align: .Center }) { mut v => line(mut v, "text", "Chat", words(14.0, SEMIBOLD, t.ink), room) }
+            v.row("says", ui.Box { h: .Fixed(17.0), align: .Center }) { mut v => line(mut v, "text", says, words(12.5, REGULAR, t.muted), room) }
+        }
+        v.space()
+        if unseen { dot(mut v, "dot", 7.0, t.ink); v.spacer("gap", .Fixed(1.0), .Fixed(1.0)) }
+        if !note.is_empty() { v.text("note", note, v.style(if mood == .Asks { words(12.0, MEDIUM, t.ink) } else { words(12.0, REGULAR, t.muted) })) }
+    }
+}

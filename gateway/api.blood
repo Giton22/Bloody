@@ -24,11 +24,12 @@ priv const FIND: u32 = 21
 priv const SIGHT: u32 = 22
 /// A browser asks for a key of its own. It is the only order that needs none.
 priv const PAIR: u32 = 23
-/// A computer with a Bloody of its own comes by, and says how things are there, or that it goes. These three are all that it can do here.
+/// A computer with a Bloody of its own comes by, and says how things are there, or that it goes. With these and `CHAT` it can do nothing else here.
 priv const HEAR: u32 = 24
 priv const SAY: u32 = 25
 priv const LEAVE: u32 = 26
 priv const GONE: u32 = 27
+priv const CHAT: u32 = 28
 /// Asset `i` has the route `ASSET + i`.
 priv const ASSET: u32 = 100
 
@@ -92,6 +93,31 @@ priv fn meet(site: Site, req: http.Request) -> Option<http.Response> needs { std
     if req.route_id == SAY && text.is_empty() { return .Some(problem(400, "Send a JSON object.")) }
     let says = bloody.hear_pc(site.home, device, text, now) catch { bloody.Refused { why } => return .Some(problem(409, "$why.")) }
     .Some(http.Response.text(200, "${std.json.encode(says)}\n").with_content_type("application/json").with_header("Cache-Control", "no-store"))
+}
+
+/// The chat with the assistant, for the window of a computer. It does only what `chat_allows` names, and only in the chat.
+priv fn chat(site: Site, req: http.Request) -> Option<http.Response> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, bloody.Board, Turns, bloody.Vault, std.sys.Dns } {
+    if !site.token.is_empty() { return .None }
+    let .Some(device) = bloody.device_with(site.home, req.bearer() ?? "", std.sys.Clock.wall().ns / 1000000) else { return .None }
+    if device.kind != bloody.PC { return .None }
+    let ask = std.json.decode<bloody.ChatAsk>(std.bytes.to_str(req.body_bytes()) ?? "") catch { _ => return .Some(problem(400, "Send a JSON object.")) }
+    if !bloody.chat_allows(ask) { return .Some(problem(403, "Only the browser can do that.")) }
+    let wrong = ""
+    if ask.what != "look" {
+        let now = bloody.chat_now(site.home)
+        if now.session.is_empty() { return .Some(problem(409, "Nobody is the assistant on the server.")) }
+        let order = Order { bot: now.bot.clone(), session: now.session.clone(), text: ask.text.clone(), number: ask.number, now: ask.now, choice: if ask.what == "decide" { bloody.chat_choice(now.session, ask) } else { "" } }
+        if ask.what == "code" { order.code = bloody.CodeOrder { what: ask.choice.clone(), id: ask.id.clone(), text: ask.text.clone() } }
+        let done = carry_out(Site { device: device.id.clone(), ..site.clone() }, ask.what, order) catch {
+            Refused { why, .. } => { wrong = why.clone(); Outcome {} },
+            std.sys.IoError { .. } => { wrong = "The server could not save that."; Outcome {} },
+        }
+        if !done.code.problem.is_empty() { wrong = done.code.problem.clone() }
+    }
+    // With a problem it says that nothing changed only if that is so.
+    let says = bloody.chat_for(site.home, ask)
+    says.problem = move wrong
+    .Some(http.Response.json(200, says).with_header("Cache-Control", "no-store"))
 }
 
 priv fn read_order(req: http.Request) -> Option<Order> {
@@ -201,6 +227,7 @@ pub layer Api(site: Site): http.App needs { std.sys.Fs, std.sys.Process, std.sys
         b.add(.Get, "/api/link/hear/{n}", HEAR)?
         b.add(.Post, "/api/link/say", SAY)?
         b.add(.Post, "/api/link/leave", LEAVE)?
+        b.add(.Post, "/api/link/chat", CHAT)?
         b.add(.Post, "/api/do/{what}", DO)?
         b.add(.Post, "/api/bots/{bot}/files/{name}", FILE)?
         b.add(.Post, "/api/bots/{bot}/look", LOOK)?
@@ -234,8 +261,8 @@ pub layer Api(site: Site): http.App needs { std.sys.Fs, std.sys.Process, std.sys
                 std.sys.IoError { path, .. } => problem(500, "Could not use $path."),
             }
         }
-        if req.route_id == HEAR || req.route_id == SAY || req.route_id == LEAVE {
-            if meet(site, req) is .Some(said) { return said }
+        if req.route_id == HEAR || req.route_id == SAY || req.route_id == LEAVE || req.route_id == CHAT {
+            if (if req.route_id == CHAT { chat(site, req) } else { meet(site, req) }) is .Some(said) { return said }
             wrong.with { mut now => now = WrongKeys { minute, count: tried + 1 } }
             return if tried >= WRONG_A_MINUTE { late } else { http.Response.error_json(401, "pair", "This address has no key, or an old one.") }
         }

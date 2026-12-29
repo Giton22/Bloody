@@ -4,7 +4,7 @@ Your bots run on a computer that is always on, and you reach them from your phon
 
 ## What to know before
 
-- The server is a Bloody of its own, with its own bots, memory, sessions, jobs and keys. It shares nothing with the Bloody on your PC.
+- The server is a Bloody of its own, with its own bots, memory, sessions, jobs and keys. It shares nothing with the Bloody on your PC, except for what you switch on under [Your assistant](#your-assistant).
 - The bots read and write only in the folders that you name. They run no commands and start no programs, so MCP servers work only if they are on the web. A model comes over a key, from a server of your own such as Ollama, or with [your plan at Claude or ChatGPT](#claude-code-and-codex).
 - What a bot reads goes to the provider of its model. Name only folders for which that is fine.
 - Bloody never opens a port in your router, and you should not open one for it. Your devices come in through [Tailscale](https://tailscale.com), or through a proxy with https that you run already.
@@ -90,6 +90,23 @@ A bot on your PC asks before it runs a command, and you may be on the sofa. Conn
 The question then stands under "Waiting on you" on the phone, with the whole command or change, the folder and the name of the PC. So does what a bot wrote for GitHub, word for word, and somebody there whom it does not listen to by itself. A yes counts once. "Always allow" is only on the PC, and so are questions that are too long for a phone or need a hand in the browser. If you answer on the PC first, the question goes away on the phone, and the PC lists every answer that came from a phone. While the PC sleeps or Bloody is closed there, the phone says so.
 
 The PC calls the server over https, so no port is open on it. It has a key of its own that opens nothing else on the server, and the PC itself checks each answer: that it is for exactly the question that it asks right now, and from a phone that you chose. It cannot check whether the server tells the truth about the phone, so whoever controls your server could then also allow things on your PC.
+
+## Your assistant
+
+The first bot on the server is your assistant. It has one chat that never ends, and you find it at the top of the page, on every device. Another bot can take over: open the page of that bot and switch on "Your assistant".
+
+1. Connect the PC [as above](#your-phone-answers-for-your-pc). "Chat" then also stands at the top of the window on the PC.
+2. If it should know you, open Settings, Home server on the PC and switch on "Knows your shared memory". It gets the notes about you and your work, nothing else.
+3. If it should work in a project, open Settings, Projects on the PC, choose Change and switch on "Open for your home server".
+
+Then write "In pump, make the tests faster". The PC makes a worktree and does the work there, with the model of the project. The report, the checks and the whole change come back into the chat. "Bring it in" puts the change into your checkout. It works from the PC, and from a phone that may answer for the PC. Nothing is pushed.
+
+- What you ask for starts at once, with a Stop button. If the bot read a web page in that turn or it was its own idea, it asks first.
+- If the PC is off, the job waits and the chat says so. After a day it asks whether you still want it.
+- What it does in the worktree runs without questions, also the commands of the project, with all of your rights on the PC. A worktree is no wall. Whoever controls your server could run commands on your PC through an open project, so open only what you need.
+- Files go into this chat from the browser and the phone, not yet from the window.
+
+If the chat uses your plan at Claude, it draws on the same limits as your PC.
 
 ## A bot asks one on your other machine
 
