@@ -1,0 +1,200 @@
+package app.bloody;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.Build;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import java.util.List;
+import java.util.TimeZone;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+import org.bloodlang.ui.BloodView;
+import org.json.JSONObject;
+
+/** The line to the server, and the key for it. What to ask and what the answers mean is up to Blood. */
+final class Wire {
+    // The codes that phone/state.blood knows.
+    private static final int HELLO = 1, SAID = 2, PAIRED = 3, TROUBLE = 4;
+    private static final String COOKIE = "__Host-bloody";
+    private static final int MOST = 8 << 20;
+
+    private static final ScheduledExecutorService line = Executors.newSingleThreadScheduledExecutor();
+    private static Main owner;
+    private static BloodView view;
+    private static SharedPreferences kept;
+    private static boolean dark, shown;
+    private static ScheduledFuture<?> look;
+
+    private Wire() {}
+
+    static synchronized void open(Main main, BloodView to, boolean isDark) {
+        owner = main;
+        view = to;
+        dark = isDark;
+        kept = main.getApplicationContext().getSharedPreferences("server", Context.MODE_PRIVATE);
+    }
+
+    static synchronized void close(Main main) {
+        if (owner != main) return;
+        owner = null;
+        view = null;
+        if (look != null) look.cancel(false);
+    }
+
+    /** Nothing asks the server while nobody looks at the app. */
+    static synchronized void shown(boolean now) {
+        shown = now;
+        if (look != null) look.cancel(false);
+        look = null;
+        if (now) view.post(Wire::hello);
+    }
+
+    private static synchronized void hello() {
+        if (view == null) return;
+        long now = System.currentTimeMillis();
+        try {
+            JSONObject say = new JSONObject().put("address", key().isEmpty() ? "" : kept.getString("address", "")).put("now_ms", now)
+                .put("zone_ms", TimeZone.getDefault().getOffset(now)).put("dark", dark);
+            // A view that is not on the screen yet takes no event.
+            if (!view.postEvent(HELLO, say.toString().getBytes(StandardCharsets.UTF_8))) view.postDelayed(Wire::hello, 30);
+        } catch (Exception e) { throw new IllegalStateException(e); }
+    }
+
+    /** Called by Blood on the thread of the view. */
+    static void ask(byte[] text) {
+        try {
+            JSONObject ask = new JSONObject(new String(text, StandardCharsets.UTF_8));
+            long wait = ask.optLong("wait_ms");
+            synchronized (Wire.class) {
+                // Of the looks only the last one counts. An order is never dropped.
+                if (wait > 0) {
+                    if (look != null) look.cancel(false);
+                    look = shown ? line.schedule(() -> carry(ask), wait, TimeUnit.MILLISECONDS) : null;
+                    return;
+                }
+            }
+            line.execute(() -> carry(ask));
+        } catch (Exception e) { tell(TROUBLE, "Something went wrong in the app"); }
+    }
+
+    private static void carry(JSONObject ask) {
+        try {
+            switch (ask.optString("what")) {
+                case "pair": pair(ask.optString("address"), ask.optString("code")); break;
+                case "chat": chat(ask.optString("body")); break;
+                case "leave": kept.edit().clear().commit(); break;
+            }
+        } catch (IOException e) { tell(TROUBLE, "No connection to your server"); }
+        catch (Exception e) { tell(TROUBLE, "Something went wrong in the app"); }
+    }
+
+    private static void pair(String address, String code) throws Exception {
+        String name = Build.MODEL;
+        HttpURLConnection to = post(address, "/api/pair", "", new JSONObject().put("code", code).put("name", name).toString());
+        try {
+            if (to.getResponseCode() != 200) { tell(TROUBLE, problem(to)); return; }
+            String found = "";
+            List<String> cookies = to.getHeaderFields().get("Set-Cookie");
+            if (cookies != null) for (String one : cookies) if (one.startsWith(COOKIE + "=")) found = one.substring(COOKIE.length() + 1).split(";")[0];
+            if (found.isEmpty()) { tell(TROUBLE, "This is not a Bloody server"); return; }
+            kept.edit().putString("address", address).putString("key", seal(found)).commit();
+            tell(PAIRED, address);
+        } finally { to.disconnect(); }
+    }
+
+    private static void chat(String body) throws Exception {
+        String address = kept.getString("address", ""), key = key();
+        if (address.isEmpty() || key.isEmpty()) return;
+        HttpURLConnection to = post(address, "/api/link/chat", key, body);
+        int status = to.getResponseCode();
+        if (status == 200) { tell(SAID, new String(read(to.getInputStream()), StandardCharsets.UTF_8)); return; }
+        // A server that does not know this phone any more is one to connect with again.
+        if (status == 401) { kept.edit().remove("key").commit(); tell(PAIRED, ""); }
+        tell(TROUBLE, problem(to));
+    }
+
+    private static HttpURLConnection post(String address, String path, String key, String body) throws IOException {
+        // Without https only this phone itself, which is how a trial reaches a server on the desk.
+        String host = address.split(":")[0], start = (host.equals("localhost") ? "http://" : "https://") + address;
+        HttpURLConnection to = (HttpURLConnection) new URL(start + path).openConnection();
+        to.setInstanceFollowRedirects(false);
+        to.setConnectTimeout(8000);
+        to.setReadTimeout(20000);
+        to.setRequestMethod("POST");
+        to.setDoOutput(true);
+        to.setRequestProperty("Content-Type", "application/json");
+        to.setRequestProperty("Origin", start);
+        if (!key.isEmpty()) to.setRequestProperty("Cookie", COOKIE + "=" + key);
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        to.setFixedLengthStreamingMode(bytes.length);
+        to.getOutputStream().write(bytes);
+        return to;
+    }
+
+    private static String problem(HttpURLConnection to) {
+        try {
+            String text = new String(read(to.getErrorStream()), StandardCharsets.UTF_8);
+            JSONObject said = new JSONObject(text), error = said.optJSONObject("error");
+            String words = error != null ? error.optString("message") : said.optString("message");
+            if (!words.isEmpty() && words.length() < 300) return words;
+        } catch (Exception e) { /* It was no answer of Bloody. */ }
+        return "Your server did not answer like Bloody";
+    }
+
+    private static byte[] read(InputStream from) throws IOException {
+        if (from == null) return new byte[0];
+        ByteArrayOutputStream all = new ByteArrayOutputStream();
+        byte[] some = new byte[16384];
+        for (int n; (n = from.read(some)) > 0;) { all.write(some, 0, n); if (all.size() > MOST) throw new IOException("too much"); }
+        from.close();
+        return all.toByteArray();
+    }
+
+    private static synchronized void tell(int code, String text) {
+        if (view != null) view.postEvent(code, text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    // ---------- The key lies sealed, and what opens it never leaves the chip of the phone.
+
+    private static SecretKey seal() throws Exception {
+        KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+        store.load(null);
+        if (store.getKey("server", null) instanceof SecretKey) return (SecretKey) store.getKey("server", null);
+        KeyGenerator maker = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        maker.init(new KeyGenParameterSpec.Builder("server", KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
+        return maker.generateKey();
+    }
+
+    private static String seal(String key) throws Exception {
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, seal());
+        byte[] text = cipher.doFinal(key.getBytes(StandardCharsets.UTF_8));
+        return Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP) + "." + Base64.encodeToString(text, Base64.NO_WRAP);
+    }
+
+    private static String key() {
+        String[] sealed = kept.getString("key", "").split("\\.");
+        if (sealed.length != 2) return "";
+        try {
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, seal(), new GCMParameterSpec(128, Base64.decode(sealed[0], Base64.NO_WRAP)));
+            return new String(cipher.doFinal(Base64.decode(sealed[1], Base64.NO_WRAP)), StandardCharsets.UTF_8);
+        } catch (Exception e) { return ""; }
+    }
+}
