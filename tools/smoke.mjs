@@ -24,6 +24,8 @@ const makers = join(home, "programs");
 assert.equal(spawnSync(process.execPath, [join(root, "tools/fake-maker.mjs"), "install", makers]).status, 0);
 const paths = Object.keys(process.env).find((name) => /^path$/i.test(name)) ?? "PATH";
 process.env[paths] = `${makers}${delimiter}${process.env[paths] ?? ""}`;
+// Should one of them be missing, the real one must not find anybody signed in.
+for (const name of ["CODEX_HOME", "CLAUDE_CONFIG_DIR"]) process.env[name] = join(home, "nobody");
 let gateway, printed;
 function begin() {
   printed = "";
@@ -283,10 +285,14 @@ try {
   await order("delete-bot", { bot: agent });
   console.log("ok  Antigravity works as a bot of its own in one folder, asks, and Undo covers what is true");
 
-  for (const [id, model] of [["opencode", "openrouter/some/model"], ["pi", "openrouter/some/model:high"]]) {
-    await until(`${id} says that it is there`, async () => (await get("settings")).plans.find((one) => one.id === id).act === "use-as-it-is");
-    assert.equal((await call("/api/do/plan", { text: id, choice: "chat" })).status, 400, "it needs a yes to how it is set up");
-    await order("plan", { text: id, choice: "use-as-it-is" });
+  for (const [id, model] of [["opencode", "openrouter/some/model"], ["pi", "openrouter/some/model:high"], ["codex", "astra:high"], ["claude-code", "opus:high"]]) {
+    const free = id === "opencode" || id === "pi";
+    if (id === "claude-code") writeFileSync(join(makers, "claude.txt"), "ready");
+    await until(`${id} says that it is there`, async () => (await get("settings")).plans.find((one) => one.id === id).act === (free ? "use-as-it-is" : "chat"));
+    if (free) {
+      assert.equal((await call("/api/do/plan", { text: id, choice: "chat" })).status, 400, "it needs a yes to how it is set up");
+      await order("plan", { text: id, choice: "use-as-it-is" });
+    }
     const bot = (await order("plan", { text: id, choice: "chat" })).id;
     await order("agent-folder", { bot, text: work });
     await order("save-bot", { made: { ...(await get("home")).bots.find((one) => one.bot.id === bot).bot, model } });
@@ -302,10 +308,10 @@ try {
     await idle(await send("what do you know", { bot, session: did, folder: work }), bot);
     assert.match(last(await talk(did, bot)).answer_text, /I know 2 messages/);
     const log = readFileSync(join(makers, "log.txt"), "utf8");
-    assert.match(log, id === "pi" ? /pi \d+ thinks high/ : /opencode \d+ model openrouter\/some\/model/);
+    assert.match(log, { pi: /pi \d+ thinks high/, opencode: /opencode \d+ model openrouter\/some\/model/, codex: /codex \d+ thread\/start in \S.* with untrusted workspace-write model astra\n(.*\n)*codex \d+ thinks high/, "claude-code": /claude \d+ whole in \S.* mode default model opus high/ }[id]);
     await order("delete-bot", { bot });
   }
-  console.log("ok  OpenCode and Pi work as they are set up, after a yes, and ask before a command");
+  console.log("ok  OpenCode and Pi work as they are set up, after a yes, and Codex and Claude Code with their plan. All ask before a command");
 
   writeFileSync(join(makers, "codex.txt"), "limit");
   const limited = await send("hi", { provider: "chatgpt-plan", model: "luna" });

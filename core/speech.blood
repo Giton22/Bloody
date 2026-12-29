@@ -93,15 +93,22 @@ fn Speech.offers(s: Speech, tool: str) -> bool { s.tools.any({ one => one.name =
 priv fn hello(mut s: Speech) -> Vec<str> { match s.maker.engine { .Codex => codex_hello(), .Acp => acp_hello(mut s), .Pi => pi_hello(), _ => claude_hello() } }
 priv fn understand(mut s: Speech, line: str) -> Vec<Said> {
     let value = std.json.Value.parse(line) catch { std.json.Bad { .. } => return [] }
-    match s.maker.engine { .Codex => codex_said(mut s, value), .Acp => acp_said(mut s, value), .Pi => pi_said(mut s, value), _ => claude_said(mut s, value) }
+    match s.maker.engine { .Codex => codex_said(mut s, value), .Acp => acp_said(mut s, value), .Pi => pi_said(mut s, value), _ => if s.maker.itself { claude_whole_said(mut s, value) } else { claude_said(mut s, value) } }
 }
-priv fn message_line(mut s: Speech, id: str, blocks: Vec<Block>) -> str { match s.maker.engine { .Codex => codex_message(s, id, blocks), .Acp => acp_message(mut s, blocks), .Pi => pi_message(mut s, blocks), _ => claude_message(mut s, id, blocks) } }
+priv fn message_line(mut s: Speech, id: str, blocks: Vec<Block>) -> str {
+    match s.maker.engine {
+        .Codex => { let all = if s.maker.itself { opening(mut s, blocks) } else { blocks.clone() }; codex_message(s, id, all) },
+        .Acp => acp_message(mut s, blocks),
+        .Pi => pi_message(mut s, blocks),
+        _ => if s.maker.itself { claude_whole_message(mut s, id, blocks) } else { claude_message(mut s, id, blocks) },
+    }
+}
 /// A message in the middle of a turn.
 priv fn aside_line(mut s: Speech, id: str, blocks: Vec<Block>) -> str { match s.maker.engine { .Codex => codex_aside(s, id, blocks), .Acp => acp_aside(mut s, id, blocks), .Pi => pi_aside(id, blocks), _ => claude_aside(id, blocks) } }
 priv fn result_line(s: Speech, ask: str, blocks: Vec<Block>, failed: bool) -> str { match s.maker.engine { .Codex => codex_result(ask, blocks, failed), _ => claude_result(ask, blocks, failed) } }
-priv fn stop_line(mut s: Speech) -> str { match s.maker.engine { .Codex => codex_stop(s), .Acp => acp_stop(mut s), .Pi => pi_stop(mut s), _ => claude_stop() } }
+priv fn stop_line(mut s: Speech) -> str { s.stopped = true; match s.maker.engine { .Codex => codex_stop(s), .Acp => acp_stop(mut s), .Pi => pi_stop(mut s), _ => claude_stop() } }
 /// The answer to one of its questions. Without an offer nothing was chosen, which counts as a no.
-priv fn choice_line(s: Speech, ask: str, offer: str) -> str { match s.maker.engine { .Pi => pi_choice(ask, offer), _ => acp_choice(ask, offer) } }
+priv fn choice_line(s: Speech, ask: str, offer: str) -> str { match s.maker.engine { .Pi => pi_choice(ask, offer), .Codex => codex_choice(ask, offer), .Claude => claude_choice(ask, offer), _ => acp_choice(ask, offer) } }
 /// It says when it took in what comes in between. Others only say that they are done with it.
 priv fn Speech.confirms(s: Speech) -> bool { !(s.maker.engine is .Acp) }
 
@@ -195,7 +202,8 @@ priv fn talks_dir(home: Home) -> str { "${home.root}/makers" }
 /// The folder that a talk knows of. The other container of a server has none for it, so it is the one that nobody can write to.
 priv fn talk_cwd(home: Home, maker: Maker) -> str { if home.server { "/" } else { "${talks_dir(home)}/${maker.id}" } }
 
-priv fn new_start(home: Home, ask: Asking, key: str, id: str) -> TalkStart needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+/// `thread` is a conversation that it had already, for a program that has to know that when it starts.
+priv fn new_start(home: Home, ask: Asking, key: str, id: str, thread: str = "") -> TalkStart needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     if home.server { return annex_start(home, ask, key, id)? }
     let folder = talks_dir(home)
     let cwd = "$folder/${ask.maker.id}"
@@ -210,6 +218,11 @@ priv fn new_start(home: Home, ask: Asking, key: str, id: str) -> TalkStart needs
             std.sys.write_text(gate, pi_gate(id, ask.mode, lay_bridge(home, id, ask.tools)?))?
             files.push(gate.clone())
             pi_args(gate)
+        },
+        .Claude if ask.maker.itself => {
+            let tools = "$folder/claude-tools.json"
+            std.sys.write_text(tools, CLAUDE_TOOLS)?
+            claude_whole_args(ask, native(tools), thread)
         },
         _ => {
             // Windows would read a part of these words as an order if they stood in the command.
@@ -247,22 +260,37 @@ priv fn talk_through(desk: Desk, ask: Asking) -> Talked needs { std.sys.Fs, std.
     let key = "${desk.session}/${desk.branch}"
     let id = Others.talk_again(key, ask.mark(), ask.said)
     let fresh = id.is_empty()
+    let thread = if fresh && ask.maker.itself && desk.branch.is_empty() { kept_thread(desk.base, key, thread_kind(ask.maker, ask.tools), real_path(desk.workspace), ask.said) } else { "" }
     if fresh {
         id = "$key#${std.sys.Clock.wall().ns}"
-        Others.talk_open(new_start(desk.base, ask, key, id)?)
+        Others.talk_open(new_start(desk.base, ask, key, id, thread)?)
     }
-    if ask.maker.itself { return itself_through(desk, ask, move id, fresh)? }
+    if ask.maker.itself {
+        return itself_through(desk, ask, id.clone(), fresh, thread) catch {
+            CallFailed { why, kind, back_ms } => {
+                if kind != LOST_THREAD { fail CallFailed { why, kind, back_ms } }
+                // Nothing was sent. A new conversation hears what was said in the old one.
+                id = "$key#${std.sys.Clock.wall().ns}n"
+                Others.talk_open(new_start(desk.base, ask, key, id)?)
+                itself_through(desk, ask, id, true, "")?
+            },
+            e => fail e,
+        }
+    }
     errdefer Others.talk_end(id)
     let speech = Speech { maker: ask.maker.clone(), model: ask.model.clone(), system: ask.system.clone(), tools: ask.tools.clone(), as_it_is: ask.as_it_is, cwd: talk_cwd(desk.base, ask.maker), before: if fresh { said_before(ask.history) } else { [] }, thread: if fresh { "" } else { Others.talk_memo(id).thread } }
     let messages = provide { Lines.Talk(id.clone()) } { have_turn(desk, ask, mut speech, fresh, id)? }
     Talked { messages, id, thread: speech.thread }
 }
 
+/// What programs with the same sign-in have in common.
+priv fn login_of(maker: Maker) -> str { if maker.engine is .Codex { "chatgpt" } else { maker.id.clone() } }
+
 /// Codex serves one conversation after another with the same login. Whoever waits for a tool or a helper gives way.
 priv fn take_login(desk: Desk, maker: Maker, who: str) needs { std.sys.Clock, Front, Others } fails { genai.Error } {
     if !(maker.engine is .Codex) { return }
     let told = false
-    while !Others.hold_login(maker.id, who, true) {
+    while !Others.hold_login(login_of(maker), who, true) {
         if Front.cancelled(desk.branch) { if told { Front.waits("") }; fail .Cancelled }
         if !told && desk.branch.is_empty() { told = true; Front.waits("Waits for ${maker.name}, another session uses it") }
         std.sys.Clock.sleep(std.time.millis(40))
@@ -295,7 +323,7 @@ fn Sofar.put_due(mut far: Sofar) {
 
 priv fn have_turn(desk: Desk, ask: Asking, mut s: Speech, fresh: bool, who: str) -> Vec<genai.Message> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, Others, Lines, genai.Tools } fails { genai.Error, CallFailed } {
     if ask.pass.maker != s.maker.id { fail CallFailed { why: "Nobody let this use ${s.maker.runs}, so nothing was sent." } }
-    defer { let _ = Others.hold_login(s.maker.id, who, false) }
+    defer { let _ = Others.hold_login(login_of(s.maker), who, false) }
     let mark = "$who ${desk.turn}"
     open_bridge(s, mark)
     defer close_bridge(s)
@@ -335,7 +363,7 @@ priv fn have_turn(desk: Desk, ask: Asking, mut s: Speech, fresh: bool, who: str)
                 .Heard { id, yes } => heard_aside(mut far, id, yes),
                 .Call { ask: which, id, name, arguments } => {
                     if Front.cancelled(desk.branch) { continue }
-                    let _ = Others.hold_login(s.maker.id, who, false)
+                    let _ = Others.hold_login(login_of(s.maker), who, false)
                     let (blocks, failed) = do_call(desk, s, mut far, genai.ToolCall { id: id.clone(), name: name.clone(), arguments: arguments.clone() })?
                     mind_limits(desk.reins, desk.branch)?
                     take_login(desk, s.maker, who)?
@@ -347,7 +375,9 @@ priv fn have_turn(desk: Desk, ask: Asking, mut s: Speech, fresh: bool, who: str)
                 .Does(deed) => show_deed(desk, mut s, mut far, deed),
                 .Wants { ask: which, deed, offers } => {
                     show_deed(desk, mut s, mut far, deed)
+                    let _ = Others.hold_login(login_of(s.maker), who, false)
                     let (choice, instead, refused) = put_question(desk, s, deed, offers)
+                    take_login(desk, s.maker, who)?
                     if !refused.is_empty() { if s.deeds.lookup(deed.id) is .Some(known) { s.deeds.insert(deed.id.clone(), Deed { refused, ..known }) } }
                     Lines.say(choice_line(s, which, choice))
                     if !instead.is_empty() { Lines.say(aside_line(mut s, "instead", [.Words("I did not allow that. Do this instead: $instead")])) }
@@ -357,7 +387,11 @@ priv fn have_turn(desk: Desk, ask: Asking, mut s: Speech, fresh: bool, who: str)
                     if s.maker.itself && kind.is_empty() {
                         let made = end_turn(desk, mut s, mut far)
                         for (_, number, _) in far.asides { Front.heard(number, false) }
-                        if !far.asides.is_empty() { Others.talk_end(who) }
+                        if !far.asides.is_empty() {
+                            Others.talk_end(who)
+                            // It wrote them down there already, and they are said again in a moment.
+                            if s.maker.engine is .Claude { s.thread = "" }
+                        }
                         return made
                     }
                     // Whatever it writes at the end is the answer to all that was said.
@@ -464,8 +498,11 @@ priv fn ask_program(home: Home, cause: Cause, service: Service, model: str, mess
 /// The models of a plan and how much of it is used up, as its program says. That costs nothing, because no message goes there.
 priv fn plan_catalog(home: Home, service: Service) -> Catalog needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let catalog = Catalog { choice: service.choice.clone() }
-    let .Some(maker) = service.maker() else { return catalog }
-    if maker.itself { return agent_catalog(home, service, maker) }
+    let .Some(own) = service.maker() else { return catalog }
+    // Those that are bots of their own, too, have the same models, and need no folder to say so.
+    let twin = [one.clone() for one in makers() if own.itself && !one.itself && one.engine == own.engine]
+    if own.itself && twin.is_empty() { return agent_catalog(home, service, own) }
+    let maker = if twin.is_empty() { own.clone() } else { twin[0].clone() }
     let ask = Asking { maker: maker.clone(), choice: service.choice.clone(), model: "", as_it_is: service.as_it_is, system: "", tools: [], history: [], message: genai.Message { role: .User, text: "" }, said: "" }
     let who = "list-${std.sys.Clock.wall().ns}"
     try {
@@ -475,7 +512,7 @@ priv fn plan_catalog(home: Home, service: Service) -> Catalog needs { std.sys.Fs
         cmd.cwd = start.cwd.clone()
         cmd.env = start.env.clone()
         let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
-        provide { Lines.Child(move child) } { list_plan(maker, service.as_it_is, mut catalog) }
+        provide { Lines.Child(move child) } { list_plan(maker, service.as_it_is, own.itself, mut catalog) }
     } catch {
         Refused { why } => { catalog.problem = "$why" },
         std.sys.IoError { .. } => { catalog.problem = "${maker.runs} did not start" },
@@ -483,20 +520,21 @@ priv fn plan_catalog(home: Home, service: Service) -> Catalog needs { std.sys.Fs
     catalog
 }
 
-priv fn list_plan(maker: Maker, as_it_is: bool, mut catalog: Catalog) needs { std.sys.Clock, Lines } {
+/// `efforts` lists every model once for each way that it can think.
+priv fn list_plan(maker: Maker, as_it_is: bool, efforts: bool, mut catalog: Catalog) needs { std.sys.Clock, Lines } {
     let speech = Speech { maker: maker.clone(), model: "", as_it_is }
     for line in hello(mut speech) { Lines.say(line) }
     let until = std.sys.Clock.wall().ns / 1000000000 + 40
     while std.sys.Clock.wall().ns / 1000000000 < until {
         let .Some(line) = Lines.hear() else { if Lines.over().is_empty() { continue }; break }
         let value = std.json.Value.parse(line) catch { std.json.Bad { .. } => continue }
-        if maker.engine is .Codex && text_of(value, "id") == "models" { catalog.models = codex_models(value.get("result") ?? .Null); Lines.say(codex_ask("limits", "account/rateLimits/read", "{}")); continue }
+        if maker.engine is .Codex && text_of(value, "id") == "models" { catalog.models = codex_models(value.get("result") ?? .Null, efforts); Lines.say(codex_ask("limits", "account/rateLimits/read", "{}")); continue }
         if maker.engine is .Codex && text_of(value, "id") == "limits" { catalog.usage = codex_room(deep(value, "result.rateLimits")); return }
         for said in understand(mut speech, line) {
             match said {
                 .Answer(line) => Lines.say(line),
                 .Wrong { why, .. } => { catalog.problem = why.clone(); return },
-                .Ready => { catalog.models = claude_models(deep(value, "response.response")); return },
+                .Ready => { catalog.models = claude_models(deep(value, "response.response"), efforts); return },
                 _ => {},
             }
         }

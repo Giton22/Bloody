@@ -1,0 +1,264 @@
+/// Codex as a bot of its own: with its commands, its patches and its settings, in the folder that the person chose. The
+/// lines are those of codex.blood. What differs is here: how a thread begins or goes on, what its steps look like, and
+/// what it asks before.
+namespace bloody
+
+/// Something that a program changed in a file, as the difference. The texts come from the disk, see `Patch.edit`.
+@derive(Eq)
+struct Patch {
+    path: str,
+    /// "add", "delete" or "update".
+    kind: str,
+    diff: str,
+}
+
+/// The rights of a thread. Without them it has those that the person set there.
+priv fn codex_rights(mode: str) -> str {
+    match mode {
+        "auto" => "",
+        "plan" => ",\"approvalPolicy\":\"untrusted\",\"sandbox\":\"read-only\"",
+        _ => ",\"approvalPolicy\":\"untrusted\",\"sandbox\":\"workspace-write\"",
+    }
+}
+
+/// Begins a thread, or goes on in the one that this session has there.
+priv fn codex_opens(mut s: Speech) -> str {
+    let (model, effort) = if s.model == OWN_MODEL || s.model.is_empty() { ("", "") } else { split_effort(s.maker, s.model) }
+    s.effort = effort
+    let set = "\"cwd\":${json_str(s.cwd)}${if model.is_empty() { "" } else { ",\"model\":${json_str(model)}" }}${codex_rights(s.mode)}"
+    if !s.thread.is_empty() { return codex_ask("again", "thread/resume", "{\"threadId\":${json_str(s.thread)},\"excludeTurns\":true,$set}") }
+    let tools = ["{\"type\":\"function\",\"name\":${json_str(tool.name)},\"description\":${json_str(tool.description)},\"inputSchema\":${tool.schema}}" for tool in s.tools]
+    codex_ask("thread", "thread/start", "{$set,\"dynamicTools\":[${std.text.join(tools, ",")}]}")
+}
+
+priv fn codex_opened(mut s: Speech, again: bool, result: std.json.Value, trouble: str) -> Vec<Said> {
+    let thread = deep(result, "thread.id").as_str() ?? ""
+    // It does not have that thread any more, so a new one hears what was said there.
+    if again && thread.is_empty() { s.thread = ""; return [.Answer(codex_opens(mut s))] }
+    if thread.is_empty() { return [.Wrong { kind: "failed", why: "Codex could not begin. It says: ${if trouble.is_empty() { "nothing" } else { trouble }}" }] }
+    if again { s.before = []; s.system = "" }
+    s.thread = thread
+    [.Ready]
+}
+
+/// It asks us before it does something, or it wants one of our tools.
+priv fn codex_whole_wants(mut s: Speech, id: str, method: str, params: std.json.Value) -> Vec<Said> {
+    let offers = ["accept", "decline"]
+    match method {
+        "item/tool/call" => {
+            if text_of(params, "threadId") != s.thread { return [.Answer("{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"Unknown thread\"}}")] }
+            s.wrote = false
+            let input = params.get("arguments") ?? .Null
+            [.Call { ask: id.clone(), id: text_of(params, "callId"), name: text_of(params, "tool"), arguments: if input.is_null() { "{}" } else if input.as_str() is .Some(words) { words.clone() } else { input.encode() } }]
+        },
+        "item/commandExecution/requestApproval" => {
+            let known = s.deeds.lookup(text_of(params, "itemId")) ?? Deed { id: text_of(params, "itemId"), name: "run_command" }
+            let deed = codex_command(s, move known, text_of(params, "command"), text_of(params, "cwd"))
+            // What it wants besides the command, such as the net.
+            let why = one_line(plain(text_of(params, "reason")), 300)
+            if !why.is_empty() { deed.detail.push("\n\n$why") }
+            if s.stopped { return [.Answer(codex_choice(id, "decline"))] }
+            let looks = why.is_empty() && s.mode != "auto" && only_looks(deed.label) && fold_path(plain_path(text_of(params, "cwd"))) == fold_path(plain_path(s.cwd))
+            if looks { [.Does { deed }, .Answer(codex_choice(id, "accept"))] } else { [.Wants { ask: id.clone(), deed, offers: plain_offers(offers[0], offers[1]) }] }
+        },
+        "item/fileChange/requestApproval" => {
+            let deed = s.deeds.lookup(text_of(params, "itemId")) ?? Deed { id: text_of(params, "itemId"), name: "edit_file", label: "Files" }
+            // A yes to a whole folder for the rest of the time is nothing that Bloody could show.
+            if s.stopped || !text_of(params, "grantRoot").is_empty() { return [.Answer(codex_choice(id, "decline"))] }
+            [.Wants { ask: id.clone(), deed, offers: plain_offers(offers[0], offers[1]) }]
+        },
+        // One of the programs that the person connected there.
+        "mcpServer/elicitation/request" => {
+            let no = "{\"id\":$id,\"result\":{\"action\":\"decline\",\"content\":null,\"_meta\":null}}"
+            if s.stopped || deep(params, "_meta.codex_approval_kind").as_str() != .Some("mcp_tool_call") { return [.Answer(no)] }
+            let words = plain(text_of(params, "message"))
+            let deed = Deed { id: "asks-${id.replace("\"", "")}", label: one_line(words, 160), detail: clip(words, 4000) }
+            [.Wants { ask: "{\"mcp\":$id}", deed, offers: plain_offers(offers[0], offers[1]) }]
+        },
+        "item/tool/requestUserInput" => [.Answer("{\"id\":$id,\"result\":{\"answers\":{}}}")],
+        "item/permissions/requestApproval" => [.Answer("{\"id\":$id,\"result\":{\"permissions\":{},\"scope\":\"turn\"}}")],
+        _ => [.Answer("{\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Not supported\"}}")],
+    }
+}
+
+priv fn plain_offers(yes: str, no: str) -> Vec<Offer> { [Offer { id: yes.clone(), label: "Allow", kind: "allow_once" }, Offer { id: no.clone(), label: "Deny", kind: "reject_once" }] }
+
+/// The answer to one of its questions. Without an offer it is a no.
+priv fn codex_choice(ask: str, offer: str) -> str {
+    let yes = offer == "accept"
+    let about = std.json.Value.parse(ask) ?? .Null
+    if about.get_view("mcp") is .Some(id) { return "{\"id\":${id.encode()},\"result\":{\"action\":\"${if yes { "accept" } else { "decline" }}\",\"content\":${if yes { "{}" } else { "null" }},\"_meta\":null}}" }
+    "{\"id\":$ask,\"result\":{\"decision\":\"${if yes { "accept" } else { "decline" }}\"}}"
+}
+
+priv fn codex_whole_tells(mut s: Speech, method: str, params: std.json.Value) -> Vec<Said> {
+    let from = text_of(params, "threadId")
+    let ours = from.is_empty() || from == s.thread
+    match method {
+        "item/started" | "item/completed" => {
+            let item = params.get("item") ?? .Null
+            if ours && text_of(item, "type") == "agentMessage" { return if method == "item/started" && s.wrote { [.Text("\n\n")] } else { [] } }
+            let deed = codex_deed(mut s, item, method == "item/completed")
+            if deed.id.is_empty() { return [] }
+            s.told = true
+            s.wrote = false
+            [.Does { deed }]
+        },
+        "item/agentMessage/delta" => if ours { s.told = true; codex_tells(mut s, method, params) } else { [] },
+        // A helper inside of it uses the plan just the same.
+        "thread/tokenUsage/updated" | "account/rateLimits/updated" => codex_tells(mut s, method, params),
+        _ => if ours { codex_tells(mut s, method, params) } else { [] },
+    }
+}
+
+/// One of its steps, or one without an ID for what is no step.
+priv fn codex_deed(mut s: Speech, item: std.json.Value, over: bool) -> Deed {
+    let id = text_of(item, "id")
+    let deed = s.deeds.lookup(id) ?? Deed { id: id.clone() }
+    match text_of(item, "type") {
+        "commandExecution" => { deed.name = "run_command"; deed = codex_command(s, move deed, text_of(item, "command"), text_of(item, "cwd")); deed.output = clip(plain(text_of(item, "aggregatedOutput")), OUTPUT_SHOWN) },
+        "fileChange" => {
+            deed.name = "edit_file"
+            deed.patches = [Patch { path: plain_path(text_of(one, "path")), kind: deep(one, "kind.type").as_str() ?? "", diff: text_of(one, "diff") } for one in rows_of(item, "changes")]
+            if !deed.patches.is_empty() {
+                let more = deed.patches.len() - 1
+                deed.path = deed.patches[0].path.clone()
+                deed.label = "${short_path(s.cwd, deed.path)}${if more > 0 { " and $more more" } else { "" }}"
+                deed.detail = std.text.join([one.path.clone() for one in deed.patches], "\n")
+            }
+        },
+        "mcpToolCall" => {
+            deed.label = "${one_line(plain(text_of(item, "tool")), 80)} of ${one_line(plain(text_of(item, "server")), 60)}"
+            deed.detail = shown_input(item.get("arguments") ?? .Null)
+            let words = [text_of(one, "text") for one in rows_of(item.get("result") ?? .Null, "content")]
+            let wrong = deep(item, "error.message").as_str() ?? ""
+            deed.output = clip(plain(if wrong.is_empty() { std.text.join(words, "\n") } else { wrong }), OUTPUT_SHOWN)
+        },
+        "webSearch" => { deed.name = "read_pages"; let words = text_of(item, "query"); if words.is_empty() { words = first_text(item.get("action") ?? .Null, ["url", "query"]) }; deed.label = one_line(plain(words), 160) },
+        "imageView" => { deed.name = "read_file"; deed.path = plain_path(text_of(item, "path")); deed.label = short_path(s.cwd, deed.path); deed.detail = deed.path.clone() },
+        "imageGeneration" => deed.label = "Draws a picture",
+        "collabAgentToolCall" => { let words = one_line(plain(text_of(item, "prompt")), 160); if words.is_empty() { return Deed {} }; deed.label = words; deed.detail = clip(plain(text_of(item, "prompt")), 4000) },
+        "contextCompaction" => deed.label = "Shortens what was said before",
+        _ => return Deed {},
+    }
+    if over { deed.state = if one_of(["failed", "declined"][..], text_of(item, "status")) { "failed" } else { "done" } }
+    s.deeds.insert(id, deed.clone())
+    deed
+}
+
+/// The command as the person knows it, without the shell around it. In another folder than its own it says so.
+priv fn codex_command(s: Speech, move deed: Deed, command: str, cwd: str) -> Deed {
+    if command.trim().is_empty() { return deed }
+    let words = plain(bare_command(command))
+    deed.label = one_line(words, 160)
+    deed.detail = words
+    let there = plain_path(cwd)
+    if !there.is_empty() && fold_path(there) != fold_path(plain_path(s.cwd)) { deed.detail.push("\n(in $there)") }
+    deed
+}
+
+/// What stands behind "pwsh.exe -Command" or "bash -lc", without the quotes that hold it together.
+priv fn bare_command(command: str) -> str {
+    for word in [" -Command ", " -lc ", " -c "] {
+        let Option.Some(at) = (try command.find(word)).ok() else { continue }
+        // Only what is one word before that is a shell.
+        let shell = command[0..at].trim()
+        if shell.contains(" ") && !(shell.starts_with("\"") && shell.ends_with("\"")) { continue }
+        let rest = command[at + word.len()..command.len()].trim()
+        if rest.len() > 1 && rest.starts_with("'") && rest.ends_with("'") { return rest[1..rest.len() - 1].clone().replace("'\"'\"'", "'").replace("'\\''", "'") }
+        if rest.len() > 1 && rest.starts_with("\"") && rest.ends_with("\"") { return rest[1..rest.len() - 1].clone().replace("\\\"", "\"").replace("\\\\", "\\") }
+        return rest.clone()
+    }
+    command.clone()
+}
+
+/// Commands that only show something, and what may stand behind a "|".
+priv const LOOK_WORDS: [str; 16] = ["get-content", "gc", "cat", "type", "get-childitem", "gci", "ls", "dir", "select-string", "sls", "head", "tail", "wc", "pwd", "get-location", "test-path"]
+priv const SIFT_WORDS: [str; 9] = ["select-object", "select", "sort-object", "sort", "measure-object", "format-table", "select-string", "head", "tail"]
+
+/// Whether a command does nothing but look at files below its folder. Codex reads files with commands, and without a
+/// sandbox, as on most computers with Windows, it asks before each one. Whatever is not plain words is no such command.
+priv fn only_looks(command: str) -> bool {
+    if command.trim().is_empty() || command.contains("..") { return false }
+    for c in std.bytes.of_str(command) {
+        let plain_one = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == ' ' || c == '.' || c == '/' || c == '\\' || c == '-' || c == '_' || c == ',' || c == '\'' || c == '"' || c == '|' || c == '*'
+        if !plain_one { return false }
+    }
+    let first = true
+    for part in command.split("|") {
+        let words = [std.text.ascii_lower_str(word) for word in part.trim().split(" ") if !word.is_empty()]
+        if words.is_empty() || !(if first { one_of(LOOK_WORDS[..], words[0]) } else { one_of(SIFT_WORDS[..], words[0]) }) { return false }
+        for word in words { let bare = word.replace("\"", "").replace("'", ""); if bare.starts_with("/") || bare.starts_with("\\") { return false } }
+        // Sorting can write into a file, too.
+        if words[0] == "sort" && words.len() > 1 { return false }
+        first = false
+    }
+    true
+}
+
+// ---------- Texts from a difference
+
+/// The change with both texts, from what lies on the disk. `made` says that it is done already.
+fn Patch.edit(patch: Patch, made: bool) -> Option<Edit> needs { std.sys.Fs } {
+    if patch.kind == "add" { return .Some(Edit { path: patch.path.clone(), new: patch.diff.clone() }) }
+    if patch.kind != "update" { return .None }
+    let bytes = std.sys.Fs.read(patch.path) catch { std.sys.IoError { .. } => return .None }
+    let now = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    let other = across(now, patch.diff, made) ?? (return .None)
+    .Some(if made { Edit { path: patch.path.clone(), old: .Some(other), new: now } } else { Edit { path: patch.path.clone(), old: .Some(now), new: other } })
+}
+
+/// A text with a difference put into it, or taken out of it. `.None` if it does not fit exactly.
+priv fn across(text: str, diff: str, back: bool) -> Option<str> {
+    let lines = whole_lines(text)
+    let rows = whole_lines(diff)
+    let (gone, new) = if back { ("+", "-") } else { ("-", "+") }
+    let out = ""
+    let at: u64 = 0
+    let seen = false
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        if row.starts_with("@@") {
+            let (start, count) = hunk_place(row, if back { "+" } else { "-" }) ?? (return .None)
+            let from = if count == 0 || start == 0 { start } else { start - 1 }
+            if from < at || from > lines.len() { return .None }
+            for j in at..from { out.push(lines[j]) }
+            at = from
+            seen = true
+            continue
+        }
+        if row.starts_with("\\") { continue }
+        if !seen || row.is_empty() { return .None }
+        // A line without an end says so in the next row.
+        let words = row[1..row.len()].clone()
+        if i + 1 < rows.len() && rows[i + 1].starts_with("\\") && words.ends_with("\n") { words = words[0..words.len() - 1].clone() }
+        if row.starts_with(" ") || row.starts_with(gone) {
+            if at >= lines.len() || lines[at] != words { return .None }
+            at += 1
+        }
+        if row.starts_with(" ") || row.starts_with(new) { out.push(words) }
+    }
+    if !seen { return .None }
+    for j in at..lines.len() { out.push(lines[j]) }
+    .Some(out)
+}
+
+/// The lines of a text with their ends.
+priv fn whole_lines(text: str) -> Vec<str> {
+    let parts = text.split("\n")
+    let all: Vec<str> = []
+    for i in 0..parts.len() { if i + 1 < parts.len() { all.push("${parts[i]}\n") } else if !parts[i].is_empty() { all.push(parts[i].clone()) } }
+    all
+}
+
+/// Where a piece begins and how many lines it has, from "@@ -1,3 +1,4 @@".
+priv fn hunk_place(row: str, side: str) -> Option<(u64, u64)> {
+    for word in row.split(" ") {
+        if !word.starts_with(side) { continue }
+        let numbers = word[1..word.len()].clone().split(",")
+        let start = std.num.parse_u64(numbers[0]) catch { _ => return .None }
+        let count: u64 = if numbers.len() > 1 { std.num.parse_u64(numbers[1]) catch { _ => return .None } } else { 1 }
+        return .Some((start, count))
+    }
+    .None
+}

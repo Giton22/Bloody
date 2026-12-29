@@ -87,6 +87,8 @@ if ($Verb -in 'start', 'empty', 'again') {
   $env:BLOODY_BROWSER_WINDOW = 'none'
   # What the window saves must not end up among the files of a person.
   $env:USERPROFILE = $Trial
+  # Codex finds the home of the person without that, so both get an empty one.
+  $env:CODEX_HOME = $env:CLAUDE_CONFIG_DIR = (New-Item -ItemType Directory -Force (Join-Path $Trial 'nobody')).FullName
   # curl gets no further than this computer, so that a trial fetches nothing real. TRIAL_WEB lets it out.
   if (!$env:TRIAL_WEB) { $env:https_proxy = 'http://127.0.0.1:9'; $env:NO_PROXY = '127.0.0.1,localhost' }
   # Another program of the person, such as Hex, is not there for a trial.
