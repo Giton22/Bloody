@@ -297,9 +297,16 @@ export function passages(all, lead, acts) {
   });
 }
 
-const TOOL = { write_calendar: "pen", write_spreadsheet: "pen", open_page: "globe", use_page: "globe", hand_over: "globe", github_search: "branch", github_read: "branch", github_mine: "branch", github_write: "branch", run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_notes: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", look_at_pictures: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note", held: "shield", told: "up", again: "right", hint: "chat", ask_person: "chat", look_again: "clock", end_quietly: "check", check_work: "check" };
+const TOOL = { looks: "search", write_calendar: "pen", write_spreadsheet: "pen", open_page: "globe", use_page: "globe", hand_over: "globe", github_search: "branch", github_read: "branch", github_mine: "branch", github_write: "branch", run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_notes: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", look_at_pictures: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note", held: "shield", told: "up", again: "right", hint: "chat", ask_person: "chat", look_again: "clock", end_quietly: "check", check_work: "check" };
 
 function did(one) {
+  if (one.parts?.length) {
+    const open = S.unfolded.has(one.id);
+    return [
+      h("button", { key: one.id, class: "step more", type: "button", "aria-expanded": String(open), onclick: () => unfold(one.id) }, h("span.pic", {}, icon(TOOL.looks, 15), icon(open ? "down" : "right", 15, { class: "fold" })), h("b", {}, one.title), h("span.what-for.cut.said-it", {}, one.label), h("small", {}, one.time)),
+      open && h("div.parts", { key: `${one.id}-parts` }, one.parts.map(did)),
+    ];
+  }
   const no = one.state === "declined", more = no ? "" : one.output.trim(), there = !more && one.path && S.talk?.changed.some((file) => file.path === one.path), live = one.state === "live" || one.state === "asks", open = more && (live || S.unfolded.has(one.id)), folds = more && !live, bad = one.state === "failed";
   const lines = open ? more.replaceAll("\r", "").split("\n") : [];
   return [
@@ -311,13 +318,14 @@ function did(one) {
 
 /** `place` says where it stands: "end" is the last bot that works, and "past" comes below it. */
 function help(one, place) {
-  const who = mate(one.bot).bot, live = one.state === "live" || one.state === "asks", folded = !live && !S.unfolded.has(one.id);
+  const who = mate(one.bot).bot, live = one.state === "live" || one.state === "asks", folded = !S.unfolded.has(one.id);
   const mood = { live: "live", asks: "asks", failed: "stuck", stopped: "idle" }[one.state] ?? "done", end = one.pieces.at(-1), result = !live && end?.Say;
   return h("div.help", { key: one.id, class: `${live ? "live" : ""} ${place}` },
     live && h("svg.branch", { width: 40, height: 40, viewBox: "0 0 40 40", "aria-hidden": "true", html: '<path d="M3 0V14A18 18 0 0 0 21 32H34" stroke-width="6"/>' }),
     h("div.who-face", {}, face(who.shape, 34, mood)),
-    h("div.help-row", {}, button({ class: "help-head", "aria-expanded": String(!folded), onclick: () => unfold(one.id) }, h("b", {}, who.name), h("span.cut.grow", {}, one.task), !live && icon(folded ? "right" : "down", 13), h("small", {}, live ? lasts(one.at_ms) : one.state === "stopped" ? `Stopped after ${one.time}` : one.time)), live && button({ class: "word", "aria-label": `Stop ${who.name}`, onclick: () => stopHelp(one.id) }, "Stop")),
-    live ? pieces(one.pieces) : [!folded && pieces(result ? one.pieces.slice(0, -1) : one.pieces), result && h("div.result.said", {}, passages(folded ? result.passages.slice(0, 6) : result.passages)), one.goes_on && h("div.acts", {}, small(`Continue with ${who.name}`, () => goOnWith(one.id, one.bot)))]);
+    h("div.help-row", {}, button({ class: "help-head", "aria-expanded": String(!folded), onclick: () => unfold(one.id) }, h("b", {}, who.name), h("span.cut.grow", {}, one.task), icon(folded ? "right" : "down", 13), h("small", {}, live ? lasts(one.at_ms) : one.state === "stopped" ? `Stopped after ${one.time}` : one.time)), live && button({ class: "word", "aria-label": `Stop ${who.name}`, onclick: () => stopHelp(one.id) }, "Stop")),
+    live && h("div.help-now", {}, h("span.cut", {}, one.now), one.count > 0 && h("small", {}, one.count === 1 ? "1 step" : `${one.count} steps`)),
+    live ? !folded && pieces(one.pieces) : [!folded && pieces(result ? one.pieces.slice(0, -1) : one.pieces), result && h("div.result.said", {}, folded && one.brief ? h("p.brief", {}, one.brief) : passages(result.passages), one.brief && button({ class: "word", "aria-expanded": String(!folded), onclick: () => unfold(one.id) }, folded ? "Show all" : "Show less")), one.goes_on && h("div.acts", {}, small(`Continue with ${who.name}`, () => goOnWith(one.id, one.bot)))]);
 }
 
 const helps_now = (piece) => piece.Help?.state === "live" || piece.Help?.state === "asks";

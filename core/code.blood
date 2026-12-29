@@ -93,6 +93,10 @@ pub struct CodeJob {
     pub diff: str = "",
     /// Why the last press did not work.
     pub wrong: str = "",
+    /// What the person wrote to it and what was refused, in full, until they send something that gets through.
+    pub unsaid: str = "",
+    /// The last turn of the coder whose use is counted already, as the time of its end.
+    pub counted_ms: i64 = 0,
     /// Its way to GitHub, see pulls.blood.
     pub pull: CodePull = CodePull {},
 }
@@ -130,6 +134,21 @@ pub fn find_code(home: Home, id: str) -> Option<CodeJob> needs { std.sys.Fs } {
     for one in load_code(home) { if one.id == id { return .Some(one.clone()) } }
     .None
 }
+
+/// Puts words together that did not get through, unless one has the other in it already.
+pub fn with_unsaid(now: str, unsaid: str) -> str { if unsaid.trim().is_empty() || now.contains(unsaid) { now.clone() } else if now.trim().is_empty() || unsaid.contains(now) { unsaid.clone() } else { "$unsaid\n\n$now" } }
+
+/// The jobs that a bot began in this session. If the chat went on into its next part, those of the parts before count, too.
+priv fn jobs_begun(home: Home, bot: str, session: str) -> Vec<CodeJob> needs { std.sys.Fs } {
+    if session.is_empty() { return [] }
+    let chat = load_chat(home)
+    let parts: Vec<str> = if chat.bot == bot && chat.sessions.contains(session) { chat.sessions.clone() } else { [] }
+    [one.clone() for one in load_code(home) if one.session == session || (one.bot == bot && parts.contains(one.session))]
+}
+
+/// What somebody saw who looks at the job: its commit, and its question if it has one. Words and presses are only for that.
+/// The question counts as a server has it, so that both sides say the same.
+pub fn CodeJob.look(job: CodeJob) -> str { if job.state == "asks" { "${job.tip}?${hash_key(clip_words(plain(job.asks), 4000))[0..12]}" } else { job.tip.clone() } }
 
 /// The job that works in this session.
 pub fn code_of(home: Home, session: str) -> Option<CodeJob> needs { std.sys.Fs } {
@@ -243,7 +262,7 @@ priv fn code_step(desk: Desk, call: genai.ToolCall) -> std.json.Value needs { st
         "continue_coding" => {
             let input = read_input<GoOnInput>(call)?
             let job: Option<CodeJob> = .None
-            for one in load_code(home) { if one.id == input.job.trim() && one.session == desk.session { job = .Some(one.clone()) } }
+            for one in jobs_begun(home, desk.home.bot_id(), desk.session) { if one.id == input.job.trim() { job = .Some(one.clone()) } }
             let .Some(one) = job else { fail Refused { why: "There is no such coding job in this session." } }
             if code_moves(one.state) { fail Refused { why: "It still works. You hear from it when it is done." } }
             if one.state == "in" { fail Refused { why: "The person has brought it in already. Start a new one." } }
@@ -260,7 +279,8 @@ priv fn code_step(desk: Desk, call: genai.ToolCall) -> std.json.Value needs { st
                 let because = if !used { "The bot read something from outside in this turn" } else { "It used all that one coding job may use, and would get as much again${if read { ". The bot also read something from outside in this turn" } else { "" }}" }
                 permit(desk, Question { tool: "continue_coding", kind: "code", title: if used { "Let this coding job go on?" } else { "Go on with this coding job?" }, because, detail: "${one.title}\n\n${input.say.trim()}", sum: if used { spent_line(code_reins(one), Spent {}) } else { "" }, yes: "Go on", strict: true })?
             }
-            let wrong = Others.steer_code(one.id, input.say.trim(), !desk.asked.is_empty())
+            // The question above may have waited for a long time, and the yes is only for the work that it was about.
+            let wrong = Others.steer_code(one.id, input.say.trim(), !desk.asked.is_empty(), one.look())
             if !wrong.is_empty() { fail Refused { why: wrong } }
             out.push("ok", .Bool(true))
         },
@@ -271,8 +291,7 @@ priv fn code_step(desk: Desk, call: genai.ToolCall) -> std.json.Value needs { st
             out.push("now", text_value("It is on its way. End your turn now. The answer is your next message."))
         },
         _ => {
-            for one in load_code(home) {
-                if one.session != desk.session { continue }
+            for one in jobs_begun(home, desk.home.bot_id(), desk.session) {
                 let row = std.json.object()
                 for (key, value) in [("job", one.id.clone()), ("title", one.title.clone()), ("state", one.line()), ("branch", one.branch.clone()), ("folder", one.folder.clone()), ("asks", one.asks.clone()), ("trouble", one.trouble.clone()), ("pull_request", if one.pull.number > 0 { one.pull.link.clone() } else { "" }), ("checks_that_fail", std.text.join([run.name.clone() for run in one.pull.runs if run.state == "fails"], ", "))] { if !value.is_empty() { row.push(key, text_value(value)) } }
                 out.push(one.id, row.finish())
@@ -312,14 +331,15 @@ priv fn start_coding(desk: Desk, input: StartInput) -> str needs { std.sys.Fs, s
     job.id
 }
 
-/// Whether a step of a bot brought in words from somewhere else.
+/// Whether a step of a bot brought in words from somewhere else. What a command wrote that began in an earlier turn may come
+/// from anywhere, since nothing here says any more what that command did.
 priv fn from_outside(step: Step) -> bool {
     if step.name.is_empty() || is_aside(step.name) { return false }
     if step.name == "run_command" {
         let line = std.text.ascii_lower_str(step.label)
         return ["http", "curl", "wget", "iwr", "irm", "invoke-web", "invoke-rest", "gh "].any({ word => line.contains(word) })
     }
-    !one_of(["list_files", "search_files", "search_notes", "read_file", "read_document", "look_at_pictures", "photo_details", "write_file", "edit_file", "write_calendar", "write_spreadsheet", "delete_files", "move_files", "running_command", "read_output", "remember", "forget", "read_skill", "save_skill", "offer_skill", "search_sessions", "check_work", "start_coding", "continue_coding", "coding_jobs", "offer_date", "offer_goal", "note_progress", PLAN_STEPS, "told", "fold", "held"][..], step.name)
+    !one_of(["list_files", "search_files", "search_notes", "read_file", "read_document", "look_at_pictures", "photo_details", "write_file", "edit_file", "write_calendar", "write_spreadsheet", "delete_files", "move_files", "remember", "forget", "read_skill", "save_skill", "offer_skill", "search_sessions", "check_work", "start_coding", "continue_coding", "coding_jobs", "offer_date", "offer_goal", "note_progress", PLAN_STEPS, "told", "fold", "held"][..], step.name)
 }
 
 /// Commands that send work away. The promise is that Bloody asks before Bloody pushes.
@@ -405,9 +425,9 @@ priv fn pays_in(home: Home, project: Project) -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// Something new for a job that rests. `person` is true if the person wrote that in this turn. `wish` is its number if the
-/// server wants it, which is kept in the same step, so that it never happens twice. `seen` is the commit that these words are
+/// server wants it, which is kept in the same step, so that it never happens twice. `seen` is the `look` that these words are
 /// about, if somebody said that: words about older work are not for the newer one.
-priv fn steer_code(home: Home, id: str, say: str, person: bool, wish: u64 = 0, seen: Option<str> = .None) -> str needs { std.sys.Fs, std.sys.Clock, Board } {
+priv fn steer_code(home: Home, id: str, say: str, person: bool, wish: u64 = 0, seen: Option<str> = .None, typed: bool = false) -> str needs { std.sys.Fs, std.sys.Clock, Board } {
     let done = false
     let long = false
     let other = ""
@@ -418,7 +438,7 @@ priv fn steer_code(home: Home, id: str, say: str, person: bool, wish: u64 = 0, s
     let kept = kept_code(home, id) { mut one =>
         // What a computer would cut off is not sent at all.
         if !one.at.is_empty() && plain(said_there(one, say)).len() > FAR_WORDS { long = true }
-        else if (seen ?? one.tip.clone()) != one.tip { other = OLD_LOOK.clone() }
+        else if (seen ?? one.look()) != one.look() { other = OLD_LOOK.clone() }
         // It goes into the checkout or out of it right now, and that would say in a moment that it is done.
         else if one.half_in() { other = "It is on its way into your checkout. Try again in a moment.".clone() }
         else if !code_moves(one.state) && one.state != "in" {
@@ -433,6 +453,7 @@ priv fn steer_code(home: Home, id: str, say: str, person: bool, wish: u64 = 0, s
             one.tell_ms = 0
             one.tells = 0
             one.wrong = ""
+            if typed { one.unsaid = "" }
             if wish > 0 { one.wish_n = wish }
             // What failed on GitHub goes along.
             if one.at.is_empty() && one.fails_there() { one.pull.order = "fix" }
@@ -441,7 +462,7 @@ priv fn steer_code(home: Home, id: str, say: str, person: bool, wish: u64 = 0, s
             one.was = ""
             one.now = ""
             // What the computer has to hear is written down in the same step.
-            if !one.at.is_empty() { steer_there(mut one, say, person, now, seen) }
+            if !one.at.is_empty() { steer_there(mut one, say, person, now, seen, typed) }
             done = true
         }
     }
@@ -657,10 +678,11 @@ priv fn hear_coder(home: Home, job: CodeJob) needs { std.sys.Fs, std.sys.Process
         if entry.is_prompt() { begun = entry.at_ms >= job.sent_ms; end = .None }
         if entry.end is .Some(one) {
             end = .Some(one.clone())
-            if begun { used.used_calls += one.counts.calls; used.used_ms += one.ms; used.used_tokens += one.input_tokens + one.output_tokens }
+            // Bloody may have closed right after it counted this.
+            if begun && entry.at_ms > job.counted_ms { used.counted_ms = entry.at_ms; used.used_calls += one.counts.calls; used.used_ms += one.ms; used.used_tokens += one.input_tokens + one.output_tokens }
         }
     }
-    if used != job { change_code(home, job.id) { mut one => one.used_calls = used.used_calls; one.used_ms = used.used_ms; one.used_tokens = used.used_tokens } }
+    if used != job { change_code(home, job.id) { mut one => one.used_calls = used.used_calls; one.used_ms = used.used_ms; one.used_tokens = used.used_tokens; one.counted_ms = used.counted_ms } }
     let .Some(over) = end else { change_code(home, job.id) { mut one => one.state = "ready" }; return }
     // Bloody closed before the message was there, so it goes once more.
     if !begun { change_code(home, job.id) { mut one => one.state = "ready" }; return }
@@ -810,16 +832,16 @@ pub fn send_code_back(home: Home, id: str, words: str, seen: Option<str> = .None
     if words.trim().is_empty() { return "Say what should be different." }
     if job.state == "in" { return "It is in your checkout already. Start a new one, or take it out first." }
     if job.pull.state == "merged" { return "It is merged already. Start a new one." }
-    let wrong = steer_code(home, id, words.trim(), true, 0, seen)
+    let wrong = steer_code(home, id, words.trim(), true, 0, seen, true)
     if wrong.is_empty() && job.at.is_empty() { change_code(home, id) { mut one => one.by_person = true; one.begin_anew() } }
     wrong
 }
 
 /// Sends it back because a check on GitHub fails. The worker adds what that check wrote.
-pub fn fix_code(home: Home, id: str) -> str needs { std.sys.Fs, std.sys.Clock, Board } {
+pub fn fix_code(home: Home, id: str, seen: Option<str> = .None) -> str needs { std.sys.Fs, std.sys.Clock, Board } {
     let .Some(job) = find_code(home, id) else { return "This coding job is not there any more." }
     if job.state != "done" || !job.fails_there() { return "No check fails right now." }
-    steer_code(home, id, "A check on GitHub fails with your work. Find out why and put it right. If it failed before your work too, say so.", true)
+    steer_code(home, id, "A check on GitHub fails with your work. Find out why and put it right. If it failed before your work too, say so.", true, 0, seen)
 }
 
 priv const OLD_LOOK: str = "The work changed since you looked at it. Look once more."
@@ -957,8 +979,11 @@ pub struct CodeView {
     pub files: u64 = 0,
     pub added: u64 = 0,
     pub removed: u64 = 0,
-    /// The commit with the work that this is about. Who presses "in" says it back.
+    /// The commit with the work that this is about, and its question if it has one, see `CodeJob.look`. Whoever presses
+    /// something says it back.
     pub tip: str = "",
+    /// What the person wrote that was refused. It stands in the field again when they write to the job.
+    pub unsaid: str = "",
     /// "stop", "in", "out", "back", "pr", "push" and "fix", as far as they make sense now.
     pub can: Vec<str> = [],
     /// What is on GitHub, such as "PR #12", its page, and the checks there that fail or still run.
@@ -990,8 +1015,9 @@ pub fn CodeJob.view(job: CodeJob, project: str) -> CodeView {
     }
     if job.state == "in" && job.wishes.is_empty() { can.push("out") }
     if one_of(["done", "failed", "stopped", "cut", "asks"][..], job.state) && job.pull.state != "merged" && !sends { can.push("back") }
+    if !job.unsaid.is_empty() && can.contains("back") { notes.push("What you wrote was not sent. It stands in the field again when you write to the job") }
     let shown = job.state == "done" && job.pull.state == "open" && job.pull.sent == job.tip
-    CodeView { place: job.place.clone(), tip: job.tip.clone(), id: job.id.clone(), title: job.title.clone(), project: project.clone(), bot: job.bot.clone(), child: job.child.clone(), state: job.state.clone(), line: job.line(), busy: code_moves(job.state) || sends, at_ms: if sends && !code_moves(job.state) { job.pull.order_ms } else { job.at_ms }, pull: if job.pull.number > 0 { "PR #${job.pull.number}" } else if job.pull.link.is_empty() { "" } else { "Open the PR on GitHub" }, link: job.pull.link.clone(), runs: if shown { [HubRun { about: "", ..run.clone() } for run in job.pull.runs if run.state == "fails" || run.state == "runs"] } else { [] }, asks: job.state == "asks", notes, checks: job.checks.clone(), files: job.files, added: job.added, removed: job.removed, can }
+    CodeView { place: job.place.clone(), tip: job.look(), unsaid: job.unsaid.clone(), id: job.id.clone(), title: job.title.clone(), project: project.clone(), bot: job.bot.clone(), child: job.child.clone(), state: job.state.clone(), line: job.line(), busy: code_moves(job.state) || sends, at_ms: if sends && !code_moves(job.state) { job.pull.order_ms } else { job.at_ms }, pull: if job.pull.number > 0 { "PR #${job.pull.number}" } else if job.pull.link.is_empty() { "" } else { "Open the PR on GitHub" }, link: job.pull.link.clone(), runs: if shown { [HubRun { about: "", ..run.clone() } for run in job.pull.runs if run.state == "fails" || run.state == "runs"] } else { [] }, asks: job.state == "asks", notes, checks: job.checks.clone(), files: job.files, added: job.added, removed: job.removed, can }
 }
 
 /// The jobs that a session began, with the time of the turn that did, or the one that works in it.

@@ -215,3 +215,57 @@ test "a step says who searched and where a skill came from" {
     let shown = [if piece is .Do(did) { "${did.title} ${did.label}" } else { "" } for piece in pieces_of(steps, false, [], "")]
     assert shown == ["Searched with Brave for cats", "Searched the web for cats", "Read the skill letters, from Writing Desk"]
 }
+
+test "a bot that helps says in one line what it does, and how much it did" {
+    let steps: Vec<Step> = []
+    add_step(mut steps, "", Step { id: "h", name: HELP.clone(), bot: "scout", label: "find out" }, 0)
+    assert pieces_of(steps, true, [], "")[0] is .Help { now, count, .. } && now == "Starting" && count == 0
+    add_step(mut steps, "h", Step { id: "a", name: "read_file", label: "a.txt", over: true }, 1)
+    add_step(mut steps, "h", Step { id: "b", name: "run_command", label: "ls" }, 2)
+    assert pieces_of(steps, true, [], "")[0] is .Help { now, count, brief, .. } && now == "Running ls" && count == 2 && brief.is_empty()
+    // A question goes before all else, and so does its list.
+    assert pieces_of(steps, true, [Approval { id: 1, question: Question { tool: "run_command", title: "Run this command?", branch: "h" } }], "")[0] is .Help { state, now, .. } && state == "asks" && now == "Waits for you"
+    assert pieces_of(steps, true, [Approval { id: 1, question: Question { tool: "run_command", title: "Run this command?", branch: "other" } }], "")[0] is .Help { state, now, .. } && state == "live" && now == "Running ls"
+    add_step(mut steps, "h", Step { id: "p", name: PLAN_STEPS.clone(), over: true, todos: [Todo { text: "Read", state: "done" }, Todo { text: "Write the test", state: "doing" }, Todo { text: "Run it" }] }, 3)
+    assert pieces_of(steps, true, [], "")[0] is .Help { now, count, .. } && now == "2 of 3: Write the test" && count == 2
+    add_step(mut steps, "h", Step { id: "p2", name: PLAN_STEPS.clone(), over: true, todos: [] }, 4)
+    add_text(mut steps, "h", "Here it is", 5)
+    assert pieces_of(steps, true, [], "")[0] is .Help { now, .. } && now == "Writing"
+    add_step(mut steps, "", Step { id: "h", name: HELP.clone(), bot: "scout", label: "find out", over: true, ms: 41000 }, 41000)
+    assert pieces_of(steps, true, [], "")[0] is .Help { now, brief, .. } && now.is_empty() && brief.is_empty()
+}
+
+priv fn helped_with(text: str) -> Vec<Piece> { pieces_of([Step { id: "h", name: HELP.clone(), bot: "scout", label: "find out", over: true, inner: [Step { id: "t0", text: text.clone(), over: true }] }], false, [], "") }
+
+test "a long result begins with a few words, and a short one stands there whole" {
+    let long = "It is the lock. ${std.text.join(["Nobody frees it." for i in 0..40u64], " ")}"
+    assert helped_with("It is the lock.")[0] is .Help { brief, .. } && brief.is_empty()
+    assert helped_with("## Found\n\n$long")[0] is .Help { brief, pieces, .. } && brief.starts_with("It is the lock. Nobody") && brief.len() < 300 && pieces.len() == 1
+    // A table is never short, and says nothing in one line.
+    assert helped_with("Two of them.\n\n| a | b |\n|---|---|\n| 1 | 2 |")[0] is .Help { brief, .. } && brief == "Two of them."
+    // Nothing but code or a table shows how it begins.
+    assert helped_with("```sh\n\nnpm ci\nnpm test\n```")[0] is .Help { brief, .. } && brief == "npm ci · npm test"
+    assert helped_with("| File | Lines |\n|---|---|\n| a.txt | 2 |")[0] is .Help { brief, .. } && brief.contains("a.txt, 2")
+    assert helped_with("Three things:\n\n- one\n- zwölf Stück für heute ä\n- three\n\nThat is all of it.")[0] is .Help { brief, .. } && brief == "Three things: one · zwölf Stück für heute ä · three · That is all of it."
+}
+
+priv fn a_look(id: str, name: str, label: str) -> Step { Step { id: id.clone(), name: name.clone(), label: label.clone(), over: true, ms: 1000 } }
+
+test "what only looks becomes one line, and what does something keeps its own" {
+    let steps: Vec<Step> = [a_look("a", "read_file", "a.txt"), a_look("b", "read_file", "b.txt"), a_look("c", "list_files", "src"), a_look("d", "search_files", "lock"), a_look("e", "run_command", "ls"), a_look("f", "read_file", "c.txt"), a_look("g", "list_files", "docs")]
+    let pieces = pieces_of(steps, false, [], "")
+    assert pieces.len() == 4 && pieces[1] is .Do(ran) && ran.title == "Ran" && pieces[2] is .Do(read) && read.label == "c.txt"
+    let .Do(did) = pieces[0] else { assert false; return }
+    assert did.id == "a-looks" && did.title == "Looked at" && did.label == "4 things" && did.time == "4s" && did.parts.len() == 3 && did.parts[0].title == "Read 2 files" && did.parts[2].label == "lock"
+    // What went wrong stays in sight, and so does what runs now.
+    steps[2].failed = true
+    assert pieces_of(steps, false, [], "").len() == 6
+    let live: Vec<Step> = [a_look("a", "read_file", "a.txt"), a_look("b", "list_files", "src"), a_look("c", "search_files", "lock"), Step { id: "d", name: "read_file", label: "b.txt" }]
+    let now = pieces_of(live, true, [], "")
+    assert now.len() == 2 && now[0] is .Do(all) && all.label == "3 things" && now[1] is .Do(one) && one.state == "live"
+}
+
+test "a message says who it is from, also if its turn never begins" {
+    let told = Turn { session: "s-1", text: "It is done", workspace: "/work", by_itself: true, far: .Some(FarTurn { label: "A coding job", code: "j1" }) }.prompt(5)
+    assert told.speaker == .User && told.at_ms == 5 && told.by_itself && told.code == "j1" && told.far == "A coding job" && told.event.is_empty()
+}

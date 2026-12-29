@@ -118,6 +118,7 @@ priv fn now_words(app: App, live: bloody.LiveView) -> str {
 
 priv fn draw_below(mut v: ui.View<Msg>, app: App, live: bloody.LiveView, t: Ink, wide: f32) {
     v.col("below", ui.Box { pad: around(12.0, 6.0, 12.0, 10.0) }) { mut v =>
+        if app.crowded { v.col("crowded", ui.Box { pad: around(6.0, 0.0, 6.0, 8.0) }) { mut v => say(mut v, "text", CROWDED, 14.0, REGULAR, t.ink) } }
         v.row("box", ui.Box { align: .End, gap: 6.0, style: v.style(ui.Style { bg: .Some(paint(t.card)), radius: 26.0, border_w: 1.0, border: .Some(paint(t.line)), pad: ui.Insets.all(4.0) }) }) { mut v =>
             typed(mut v, app.entry, "entry", "Message", t, around(14.0, 10.0, 4.0, 10.0))
             let blank = app.entry.value.trim().is_empty()
@@ -126,6 +127,8 @@ priv fn draw_below(mut v: ui.View<Msg>, app: App, live: bloody.LiveView, t: Ink,
     }
     let _ = wide
 }
+
+pub const CROWDED: str = "Too much is waiting here that was not sent. Send or drop some of it"
 
 /// A round button with an icon. The word is for a screen reader.
 pub fn round(mut v: ui.View<Msg>, key: str, label: str, which: Sign, t: Ink, main: bool, move msg: Msg) {
@@ -180,7 +183,17 @@ priv fn draw_turn(mut v: ui.View<Msg>, app: App, turn: bloody.TurnView, t: Ink, 
         if running {
             // One line of what it does now is enough on a phone.
             for piece in turn.work { if piece is .Say { id, passages, .. } { passage_list(mut v, "say-$id", passages, t, wide) } }
-            if !steps.is_empty() { line(mut v, "now", steps[steps.len() - 1], words(14.5, REGULAR, t.muted), wide) }
+            let helpers = help_lines(turn, app.open)
+            if helpers.is_empty() { if !steps.is_empty() { line(mut v, "now", steps[steps.len() - 1], words(14.5, REGULAR, t.muted), wide) } }
+            else { v.col("helpers", ui.Box { gap: 10.0 }) { mut v => for i in 0..helpers.len() { v.col_ix(i, ui.Box { gap: 2.0 }) { mut v =>
+                let one = helpers[i].clone()
+                v.col("head", ui.Box { gap: 2.0, pad: around(0.0, 2.0, 0.0, 2.0) }) { mut v =>
+                    v.on_click(.Open { id: one.id.clone() })
+                    line(mut v, "who", one.who, words(14.5, REGULAR, t.second), wide)
+                    line(mut v, "now", one.now, words(13.5, REGULAR, t.muted), wide)
+                }
+                for n in 0..one.steps.len() { v.row_at("step", n, ui.Box { pad: around(12.0, 5.0, 0.0, 0.0) }) { mut v => line(mut v, "text", one.steps[n], words(14.0, REGULAR, t.second), wide - 12.0) } }
+            } } } }
         } else if !turn.took.is_empty() {
             v.row("took", ui.Box { w: .Hug, h: .Fixed(30.0), gap: 5.0, align: .Center }) { mut v =>
                 v.on_click(.Open { id: turn.id.clone() })
@@ -196,13 +209,41 @@ priv fn draw_turn(mut v: ui.View<Msg>, app: App, turn: bloody.TurnView, t: Ink, 
     }
 }
 
-/// What was done, one line for each. The work of a helper is one line, however much it was.
-pub fn step_lines(turn: bloody.TurnView) -> Vec<str> {
-    let lines: Vec<str> = []
+/// A bot that helps in a turn that runs: who does what, and below it where that one is or how it went. `steps` is what it
+/// did, if the person opened that.
+@derive(Eq)
+pub struct HelpLine { pub id: str, pub who: str, pub now: str, pub steps: Vec<str> = [] }
+
+pub fn help_lines(turn: bloody.TurnView, open: Vec<str>) -> Vec<HelpLine> {
+    let lines: Vec<HelpLine> = []
     for piece in turn.work {
+        if piece is .Help { id, bot, task, state, now, count, pieces, .. } {
+            let where_ = if state == "failed" { fail_words(pieces) } else if state == "stopped" { "Stopped" } else if state == "live" || state == "asks" { now.clone() } else { "Done" }
+            lines.push(HelpLine { id: id.clone(), who: bloody.one_line("$bot helps: $task", 200), now: if count == 0 || state == "failed" { where_ } else { "$where_, $count ${if count == 1 { "step" } else { "steps" }}" }, steps: if open.contains(id) { work_lines(pieces) } else { [] } })
+        }
+    }
+    lines
+}
+
+/// Why the work of a helper came to nothing. That is the last thing in it.
+priv fn fail_words(pieces: Vec<bloody.Piece>) -> str {
+    let why = ""
+    for piece in pieces { if piece is .Say { passages, .. } { why = std.text.join([one.text.clone() for one in passages], " ") } }
+    bloody.one_line(if why.trim().is_empty() { "Did not work out" } else { "Did not work out: $why" }, 300)
+}
+
+/// What was done, one line for each. The work of a helper is one line, however much it was, and a second one if it failed.
+pub fn step_lines(turn: bloody.TurnView) -> Vec<str> { work_lines(turn.work) }
+priv fn work_lines(pieces: Vec<bloody.Piece>) -> Vec<str> {
+    let lines: Vec<str> = []
+    for piece in pieces {
         match piece {
-            .Do { did } => lines.push(bloody.one_line("${did.title} ${did.label}", 200)),
-            .Help { bot, task, .. } => lines.push(bloody.one_line("$bot helps: $task", 200)),
+            // A phone has no line that opens, so all that was looked at stands there.
+            .Do { did } => {
+                if did.parts.is_empty() { lines.push(bloody.one_line("${did.title} ${did.label}", 200)) }
+                for one in did.parts { lines.push(bloody.one_line("${one.title} ${one.label}", 200)) }
+            },
+            .Help { bot, task, state, pieces, .. } => { lines.push(bloody.one_line("$bot helps: $task", 200)); if state == "failed" { lines.push(fail_words(pieces)) } },
             .Say { .. } => {},
         }
     }

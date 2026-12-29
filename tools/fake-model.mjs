@@ -38,6 +38,7 @@
 //   slow ...                answers a word at a time
 //   ponder ...              thinks for 20 seconds first
 //   tour                    reads six files, 4 seconds for each, and ends early if it hears something in between
+//   survey                  looks at a folder, some files and a word, one after another, then runs a command
 //   markdown                answers with every kind of block
 //   diagrams                answers with a flowchart, a sequence, states, a pie and one that is not drawn
 //   hard diagrams           the same with groups, colours, long rows and long words
@@ -330,6 +331,10 @@ const plan = (messages) => {
     return step < files.length ? { calls: [call("read_file", { path: files[step] })], rest: 4000 } : { say: "I have read all six files. Nothing stands out." };
   }
   if (text === "clumsy") return results.some((one) => /The person (says|wants)/.test(one)) ? { say: "I leave that file out." } : { calls: [call("read_file", { file: `notes-${done}.md` })] };
+  if (text === "survey") return [
+    { calls: [call("list_files", { path: "." })] }, { calls: ["README.md", "core/home.blood"].map((path) => call("read_file", { path })) }, { calls: [call("search_files", { text: "session", path: "core" })] },
+    { calls: [call("list_files", { path: "core" })], rest: 2000 }, { calls: [call("run_command", { command: "echo looked", why: "To say so." })], rest: 2000 },
+  ][results.length ? messages.slice(messages.findLastIndex((m) => m.role === "user" && m.content)).filter((m) => m.role === "assistant").length : 0] ?? { say: "I looked at everything. Nothing stands out." };
   if (text === "endless") return { calls: [call("list_files", { path: "." })] };
   if (done === 0) {
     let found;

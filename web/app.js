@@ -251,10 +251,13 @@ export const fresh = () => go(`/${S.route.bot || "bloody"}`);
 const draftKey = (r = S.route) => (r.page === "home" && chat() ? "@chat/" : `${r.bot}/${r.id}`);
 /** Drafts for sessions that keep nothing. They are gone with the tab. */
 const briefDrafts = () => { try { return JSON.parse(sessionStorage.getItem("bloody.drafts")) ?? {}; } catch { return {}; } };
+/** The sessions that keep nothing, as far as this page ever knew. They may be gone from every list when a draft still needs a place. */
+const passed = new Set();
+const keepsNothing = (id) => passed.has(id) || Boolean(info(id)?.terms?.brief);
 /** What was written and not sent, with its files and the folder that was chosen for it. */
 export function draftOf(key) { const kept = briefDrafts()[key] ?? read("drafts", {})[key]; return typeof kept === "string" ? { text: kept, files: [], folder: "" } : kept; }
-function saveDraft(key, { text, files, folder, remarks = draftOf(key)?.remarks ?? [], instead = draftOf(key)?.instead ?? "" }) {
-  const id = key.slice(key.indexOf("/") + 1), brief = Boolean(id ? info(id)?.terms?.brief ?? briefDrafts()[key] : key === draftKey() ? S.terms.brief : briefDrafts()[key]);
+function saveDraft(key, { text, files, folder, remarks = draftOf(key)?.remarks ?? [], instead = draftOf(key)?.instead ?? "", passes }) {
+  const id = key.slice(key.indexOf("/") + 1), brief = passes ?? Boolean(id ? keepsNothing(id) || briefDrafts()[key] : key === draftKey() ? S.terms.brief : briefDrafts()[key]);
   const drafts = read("drafts", {}), passing = briefDrafts(), ready = plain(files.filter((file) => !file.loading));
   delete drafts[key];
   delete passing[key];
@@ -399,6 +402,7 @@ async function see(id) {
 
 export async function loadHome() {
   S.home = await call("/api/home");
+  for (const row of bots()) for (const one of row.sessions) if (one.terms?.brief) passed.add(one.id); else passed.delete(one.id);
   S.running = S.home.running;
   look();
   if (!S.folder) S.folder = pickFolder();
@@ -583,13 +587,22 @@ function offerBack() {
     else tell(filed.paths.length === 1 ? "It is back" : "They are back");
   });
 }
+/** Puts what was written in a session that is gone into the field for a new one. If that session kept nothing, neither does the new one. */
+function rescue(bot, id, { text, files, folder, remarks = [] }) {
+  // On any other page the state still holds the words of the page before, and nobody would keep what is put there.
+  const here = ["talk", "home"].includes(S.route.page) && draftKey() === `${bot}/`, there = here ? { text: S.text, files: S.files, folder: S.folder, brief: S.terms.brief } : draftOf(`${bot}/`) ?? nothing;
+  const passes = Boolean(there.brief || keepsNothing(id) || briefDrafts()[`${bot}/${id}`]);
+  saveDraft(`${bot}/${id}`, nothing);
+  const all = { text: [there.text, withRemarks(text, remarks)].filter((one) => one.trim()).join("\n\n"), files: [...there.files, ...files], folder: there.folder || folder };
+  if (here) { Object.assign(S, all); if (passes) S.terms = { ...S.terms, brief: true }; }
+  saveDraft(`${bot}/`, { ...all, passes });
+}
 /** The open session was deleted on another device. What was being written stays. */
 function gone(bot, id, { text, files, folder } = S.redo && !S.redo.waited ? S.redo : S) {
   if (S.route.id !== id) return;
   S.redo = undefined;
   Object.assign(S, { text: "", files: [] });
-  const there = draftOf(`${bot}/`) ?? nothing;
-  saveDraft(`${bot}/`, { text: [there.text, text].filter((one) => one.trim()).join("\n\n"), files: [...there.files, ...files], folder: there.folder || folder });
+  rescue(bot, id, { text, files, folder });
   go(`/${bot}`, true);
   loadHome().catch(() => {});
   tell("This session was deleted on another device", async () => { if (await act("restore-session", { bot, session: id })) { await loadHome(); goSession(bot, id); } });
@@ -701,6 +714,7 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
   if (!waits && !rests) S.sent = { id, text: text || `Look at ${files.length === 1 ? "this file" : "these files"}.`, files, at_ms: Date.now() };
   S.follow = true;
   render();
+  const quiet = id ? keepsNothing(id) : S.terms.brief;
   let done;
   try { done = await call("/api/do/send", { bot, session: id, text, files: plain(files), folder, number: redo?.waited ?? 0, held: rests, again, now, turn: from, terms: id ? undefined : S.terms }); }
   catch (problem) {
@@ -708,7 +722,12 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
     // Somebody else's field has other words by now, so these wait where they were written.
     // What they wrote since stands behind it, wherever they are.
     const both = (since) => ({ text: joinWords(written, since.text), files: [...files, ...since.files.filter((file) => !files.includes(file))], folder, remarks: (since.remarks ?? []).reduce(put, remarks) });
-    if (S.route.page !== where.page || S.route.id !== where.id || S.route.bot !== where.bot) { if (own) saveDraft(key, both(draftOf(key) ?? nothing)); complain(problem.message); render(); return false; }
+    if (S.route.page !== where.page || S.route.id !== where.id || S.route.bot !== where.bot) {
+      if (own && problem.status === 410 && id) { rescue(bot, id, both(draftOf(key) ?? nothing)); complain("That session was deleted on another device. Your words are in the field for a new one."); }
+      else { if (own) saveDraft(key, both(draftOf(key) ?? nothing)); complain(problem.message); }
+      render();
+      return false;
+    }
     if (again && talk) S.talk = talk;
     // A session that is gone takes nothing with it that stood in its field.
     let kept = { text: joinWords(text, S.text), files: [...files, ...S.files.filter((file) => !files.includes(file))], folder };
@@ -727,6 +746,7 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
     render();
     return false;
   }
+  if (quiet) passed.add(done.id);
   write("folder", S.folder);
   if (now && waits) telling.push({ id, text });
   if (S.sent) S.sent.id = done.id;

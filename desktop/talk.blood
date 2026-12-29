@@ -388,6 +388,7 @@ priv fn draw_did(mut v: ui.View<Msg>, s: State, did: bloody.Did, t: Ink, wide: f
     let live = did.state == "live" || did.state == "asks"
     let bad = did.state == "failed"
     let zoom = s.zoom()
+    if !did.parts.is_empty() { draw_looks(mut v, s, did, t, wide); return }
     let more = !did.output.trim().is_empty()
     // What it wrote is among the changes, unless somebody put it back.
     let there = !more && !did.path.is_empty() && s.changes.any({ change => change.path == did.path })
@@ -423,6 +424,23 @@ priv fn draw_did(mut v: ui.View<Msg>, s: State, did: bloody.Did, t: Ink, wide: f
     }
 }
 
+/// What it only looked at, in one line. A click shows each of them.
+priv fn draw_looks(mut v: ui.View<Msg>, s: State, did: bloody.Did, t: Ink, wide: f32) {
+    let open = s.is_unfolded(did.id)
+    v.col(did.id, ui.Box {}) { mut v =>
+        v.row("line", ui.Box { h: .Fixed(32.0), gap: 10.0, align: .Center, style: v.style(ui.Style { radius: 8.0 }) }) { mut v =>
+            v.on_click(.Unfold(did.id.clone()))
+            let over = s.over(mut v)
+            sign(mut v, "icon", if over || open { if open { .Down } else { .Right } } else { .Search }, 15.0, t.muted)
+            v.text("title", did.title, v.style(words(14.0, MEDIUM, if over { t.ink } else { t.second })))
+            v.text("label", did.label, v.style(words(14.0, REGULAR, t.second)))
+            v.space()
+            v.text("time", did.time, v.style(words(12.0, MONO, t.muted)))
+        }
+        if open { v.col("parts", ui.Box { pad: around(25.0, 0.0, 0.0, 0.0) }) { mut v => for part in did.parts { draw_did(mut v, s, part, t, wide - 25.0) } } }
+    }
+}
+
 priv fn draw_output(mut v: ui.View<Msg>, output: str, t: Ink, zoom: f32, wide: f32, inside: bool = false) {
     let size = 12.5 * zoom
     let columns = code_columns(mut v, size, wide - 28.0)
@@ -450,43 +468,57 @@ priv fn draw_pieces(mut v: ui.View<Msg>, s: State, pieces: Vec<bloody.Piece>, t:
         match pieces[i] {
             .Say { id, passages, .. } => v.col(id, ui.Box {}) { mut v => draw_passages(mut v, id, passages, t, zoom, wide, s.unfolded, false) },
             .Do(did) => draw_did(mut v, s, did, t, wide),
-            .Help { id, bot, task, state, time, at_ms, goes_on, pieces: inner } => draw_help(mut v, s, id, bot, task, state, time, at_ms, goes_on, inner, t, wide, i + 1 == pieces.len(), i == end),
+            .Help { .. } => draw_help(mut v, s, pieces[i], t, wide, Among { last: i + 1 == pieces.len(), end: i == end, before: i > 0 && pieces[i - 1] is .Help { .. }, after: i + 1 < pieces.len() && pieces[i + 1] is .Help { .. } }),
         }
     }
 }
 
+/// Where a bot that helps stands: the last piece, the last one at work, and whether others are right above and below it.
+struct Among { last: bool, end: bool, before: bool, after: bool }
+
 /// Another bot at work for this one. The line of the turn branches off to it.
-priv fn draw_help(mut v: ui.View<Msg>, s: State, id: str, bot: str, task: str, state: str, time: str, at_ms: i64, goes_on: bool, pieces: Vec<bloody.Piece>, t: Ink, wide: f32, last: bool, end: bool) {
+priv fn draw_help(mut v: ui.View<Msg>, s: State, piece: bloody.Piece, t: Ink, wide: f32, among: Among) {
+    let .Help { id, bot, task, state, time, at_ms, goes_on, now, count, brief, pieces } = piece else { return }
     let who = s.mate(bot).bot
     let live = state == "live" || state == "asks"
     let mood: Mood = match state { "live" => .Live, "asks" => .Asks, "failed" => .Stuck, "stopped" => .Idle, _ => .Done }
-    let folded = !live && !s.is_unfolded(id)
-    v.col(id, ui.Box { pad: around(46.0, if last { 6.0 } else { 6.0 }, 0.0, if last { 4.0 } else { 18.0 }) }) { mut v =>
+    let folded = !s.is_unfolded(id)
+    // Below another helper there is no room above it.
+    let top: f32 = if among.before { 0.0 } else { 6.0 }
+    v.col(id, ui.Box { pad: around(46.0, top, 0.0, if among.last { 4.0 } else if among.after { 8.0 } else { 18.0 }) }) { mut v =>
         // The branch, while it works: down from the line, around the corner, and over to the face.
         let x: f32 = -9.0
         // The line goes no further than the last bot at work.
-        if end && s.live.asks.is_empty() { let _ = v.paint_rect(ui.PaintRect { at: at(-31.0, 5.0, 8.0, 4000.0), fill: paint(t.panel) }) }
+        if among.end { let _ = v.paint_rect(ui.PaintRect { at: at(-31.0, top - 1.0, 8.0, 4000.0), fill: paint(t.panel) }) }
         if live {
             for i in 0..29u64 {
                 let turned = i.to_f32() / 28.0 * 1.5708
-                let _ = v.paint_rect(ui.PaintRect { at: at(x - 18.0 * turned.cos() - 3.0, 5.0 + 18.0 * turned.sin() - 3.0, 6.0, 6.0), fill: paint(t.red), radius: 3.0 })
+                let _ = v.paint_rect(ui.PaintRect { at: at(x - 18.0 * turned.cos() - 3.0, top - 1.0 + 18.0 * turned.sin() - 3.0, 6.0, 6.0), fill: paint(t.red), radius: 3.0 })
             }
-            let _ = v.paint_rect(ui.PaintRect { at: at(x, 20.0, 6.0 - x, 6.0), fill: paint(t.red) })
+            let _ = v.paint_rect(ui.PaintRect { at: at(x, top + 14.0, 6.0 - x, 6.0), fill: paint(t.red) })
         }
         let (body, eye) = face_inks(t, mood)
-        paint_face(mut v, 0.0, 6.0, 34.0, who.shape, mood, body, eye)
+        paint_face(mut v, 0.0, top, 34.0, who.shape, mood, body, eye)
         v.row("head", ui.Box { h: .Fixed(34.0), gap: 8.0, align: .Center, style: v.style(ui.Style { radius: 8.0 }) }) { mut v =>
             v.on_click(.Unfold(id.clone()))
             v.text("name", who.name, v.style(words(15.0, SEMIBOLD, t.ink)))
             let note = if live { lasts(s.now_ms, at_ms) } else if state == "stopped" { "Stopped after $time" } else { time.clone() }
-            let room = wide - 46.0 - v.measure_text(who.name, font(15.0, SEMIBOLD)) - v.measure_text(note, font(13.0)) - (if live { 74.0 } else { 56.0 })
+            let room = wide - 46.0 - v.measure_text(who.name, font(15.0, SEMIBOLD)) - v.measure_text(note, font(13.0)) - (if live { 95.0 } else { 56.0 })
             line(mut v, "task", task, words(15.0, REGULAR, t.second), room)
             v.space()
-            if !live { sign(mut v, "fold", if folded { .Right } else { .Down }, 13.0, t.muted) }
+            sign(mut v, "fold", if folded { .Right } else { .Down }, 13.0, t.muted)
             v.text("note", note, v.style(words(13.0, REGULAR, t.muted)))
             if live { plain_word(mut v, "stop", "Stop", t, .StopHelp(id.clone())) }
         }
-        if live { draw_pieces(mut v, s, pieces, t, wide - 46.0) }
+        if live {
+            // What it does now and how much it did is enough, until somebody wants to see all of it.
+            v.row("now", ui.Box { h: .Fixed(20.0), gap: 10.0, align: .Center }) { mut v =>
+                let done = if count == 0 { "" } else if count == 1 { "1 step" } else { "$count steps" }
+                line(mut v, "text", now, words(13.5, REGULAR, t.muted), wide - 56.0 - v.measure_text(done, font(13.0)))
+                if !done.is_empty() { v.text("count", done, v.style(words(13.0, REGULAR, t.muted))) }
+            }
+            if !folded { draw_pieces(mut v, s, pieces, t, wide - 46.0) }
+        }
         else {
             // The result stays in view, the way to it only on request.
             let answer: Vec<bloody.Piece> = []
@@ -494,7 +526,15 @@ priv fn draw_help(mut v: ui.View<Msg>, s: State, id: str, bot: str, task: str, s
             for i in 0..answer.len() {
                 if answer[i] is .Say { passages, .. } && i + 1 == answer.len() {
                     v.col("result", ui.Box { pad: around(0.0, 8.0, 0.0, 0.0) }) { mut v =>
-                        v.col("box", ui.Box { style: v.style(card(t, 14.0, sides(18.0, 8.0))) }) { mut v => draw_passages(mut v, id, short_passages(passages, folded), t, s.zoom() * 0.95, wide - 82.0, s.unfolded, false) }
+                        v.col("box", ui.Box { style: v.style(card(t, 14.0, sides(18.0, 8.0))) }) { mut v =>
+                            let shown: Vec<bloody.Passage> = if folded && !brief.is_empty() { [bloody.Passage { shape: .Text, text: brief.clone(), spans: [bloody.Span { text: brief.clone() }] }] } else { passages.clone() }
+                            draw_passages(mut v, id, shown, t, s.zoom() * 0.95, wide - 82.0, s.unfolded, false)
+                            if !brief.is_empty() { v.row("rest", ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center }) { mut v =>
+                                v.on_click(.Unfold(id.clone()))
+                                let over = s.over(mut v)
+                                v.text("all", if folded { "Show all" } else { "Show less" }, v.style(words(13.0, MEDIUM, if over { t.ink } else { t.second })))
+                            } }
+                        }
                     }
                 } else { draw_pieces(mut v, s, [answer[i].clone()], t, wide - 46.0) }
             }
@@ -502,8 +542,6 @@ priv fn draw_help(mut v: ui.View<Msg>, s: State, id: str, bot: str, task: str, s
         }
     }
 }
-
-priv fn short_passages(all: Vec<bloody.Passage>, short: bool) -> Vec<bloody.Passage> { [all[i].clone() for i in 0..all.len() if !short || i < 6] }
 
 priv fn draw_mine(mut v: ui.View<Msg>, s: State, turn: bloody.TurnView, t: Ink, wide: f32) {
     let zoom = s.zoom()
@@ -594,7 +632,8 @@ priv fn draw_turn(mut v: ui.View<Msg>, s: State, turn: bloody.TurnView, t: Ink, 
         v.row("bot", ui.Box {}) { mut v =>
             // The line is there while the bot works. It stays in the margin, so that the text never moves.
             v.stack("line", ui.Box { w: .Fixed(MARGIN - 8.0), h: .Fill }) { mut v =>
-            if live {
+            // While a bot that helps has a question, the line still leads to all that work.
+            if live || (asks && helped(turn.work)) {
                 v.col("way", ui.Box { h: .Fill, pad: around(10.0, 4.0, 0.0, 20.0) }) { mut v =>
                     v.rect("vein", ui.Box { w: .Fixed(6.0), h: .Fill, style: v.style(ui.Style { bg: .Some(paint(t.red)), radius: 3.0 }) })
                 }

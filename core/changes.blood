@@ -30,6 +30,9 @@ pub struct Change {
     pub command: str = "",
     /// The file was not there any more after that.
     pub gone: bool = false,
+    /// In the copy that going back leaves: it counted as taken back without a word written, because the person had done that
+    /// already. So there is nothing to do again.
+    pub rests: bool = false,
 }
 
 /// One line of a comparison. `mark` is "+", "-", " " or "…" where lines were left out.
@@ -526,8 +529,8 @@ priv fn Ghost.move_back(mut ghost: Ghost, one: Change) -> bool needs { std.sys.F
     true
 }
 
-/// Which changes went back, and the files that stayed.
-priv struct Undone { done: Vec<bool>, left: Vec<Change>, stayed: Vec<str> }
+/// Which changes went back, which of those needed nothing for it, and the files that stayed.
+priv struct Undone { done: Vec<bool>, rested: Vec<bool>, left: Vec<Change>, stayed: Vec<str> }
 
 /// Puts one file, or all of them if `path` is "", back to what it was before the session, or before one turn
 /// of it. With `later` it takes back that turn and all after it. A file that somebody changed since, or that cannot be read, stays as it is. Returns the paths that stayed.
@@ -539,14 +542,22 @@ priv fn put_back(home: Home, session: str, path: str, turn: i64, later: bool, se
     let ghost = Ghost {}
     let went = walk_back(home, all, path, turn, later, seen, mut ghost)
     save_changes(home, session, went.left)?
-    let back = [all[i].clone() for i in 0..all.len() if went.done[i]]
-    if !back.is_empty() { std.sys.Fs.write_atomic(undone_path(home, session), std.json.encode(UndoNote { before: all, left: went.left, back }))? }
+    let back = [all[i].clone() for i in 0..all.len() if went.done[i] && !went.rested[i]]
+    let rested = [all[i].clone() for i in 0..all.len() if went.rested[i]]
+    if !back.is_empty() || !rested.is_empty() { std.sys.Fs.write_atomic(undone_path(home, session), std.json.encode(UndoNote { before: all, left: went.left, back, rested }))? }
     went.stayed
 }
 
 /// The last undo of a session, to take that back as well.
 @derive(std.Json)
-priv struct UndoNote { before: Vec<Change>, left: Vec<Change>, back: Vec<Change> }
+priv struct UndoNote { before: Vec<Change>, left: Vec<Change>, back: Vec<Change>, rested: Vec<Change> = [] }
+
+/// Marks in a list what the last undo of this session found done already.
+priv fn mark_rested(home: Home, session: str, changes: Vec<Change>) -> Vec<Change> needs { std.sys.Fs } {
+    let note = std.json.decode<UndoNote>(read_or_empty(undone_path(home, session)) ?? "") catch { _ => return changes.clone() }
+    if note.before != changes { return changes.clone() }
+    [Change { rests: note.rested.contains(one), ..one.clone() } for one in changes]
+}
 
 priv fn undone_path(home: Home, session: str) -> str { "${home.changes_dir()}/$session.undone.json" }
 
@@ -659,6 +670,7 @@ priv fn walk_back(home: Home, whole: Vec<Change>, path: str, turn: i64, later: b
     let first = [all[start[i]].before.clone() for i in 0..count]
     let stayed: Vec<str> = []
     let undone: Vec<bool> = [false for _ in all]
+    let rested: Vec<bool> = [false for _ in all]
     // Where the files begin that are as they were already.
     let rests: Vec<u64> = []
     // Files that a later change still counts on.
@@ -687,7 +699,7 @@ priv fn walk_back(home: Home, whole: Vec<Change>, path: str, turn: i64, later: b
         // Somebody gave it back what it held in the beginning, so nothing is left to take back. Any step before this one would
         // put older words over that.
         if !fits && !one.loose && (match now { .Text(text) => text == first[i] && all[start[i]].existed, _ => false }) { rests.push(start[i]) }
-        if rests.contains(start[i]) { undone[i] = true; continue }
+        if rests.contains(start[i]) { undone[i] = true; rested[i] = true; continue }
         let safe = match now {
             // Where a later turn left nothing, somebody made this one since.
             .Text(_) => fits,
@@ -709,7 +721,7 @@ priv fn walk_back(home: Home, whole: Vec<Change>, path: str, turn: i64, later: b
         if !safe { if !stayed.contains(one.path) { stayed.push(one.path.clone()) }; held.push(one.path.clone()); continue }
         undone[i] = true
     }
-    Undone { left: [all[i].clone() for i in 0..count if !undone[i]], done: undone, stayed }
+    Undone { left: [all[i].clone() for i in 0..count if !undone[i]], done: undone, rested, stayed }
 }
 
 /// Makes the changes again that `undo_changes` took back, one after the other. Those in `open` were never

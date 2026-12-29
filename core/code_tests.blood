@@ -19,7 +19,7 @@ priv layer Orders: Others, Taken2 {
     let words: std.sync.Mutex<Vec<(str, str, bool)>> = std.sync.Mutex.new([])
     fn help(_desk: Desk, _call: str, _errands: Vec<Errand>) -> Vec<str> { [] }
     fn start_code(job: CodeJob, _model: str) -> str { kept.with { mut all => all.push(job.clone()) }; "" }
-    fn steer_code(id: str, say: str, person: bool) -> str { words.with { mut all => all.push((id.clone(), say.clone(), person)) }; "" }
+    fn steer_code(id: str, say: str, person: bool, _look: str) -> str { words.with { mut all => all.push((id.clone(), say.clone(), person)) }; "" }
     fn ask_lead(session: str, question: str) -> str { words.with { mut all => all.push((session.clone(), question.clone(), false)) }; "" }
     fn jobs() -> Vec<CodeJob> { kept.with { all => all.clone() } }
     fn said() -> Vec<(str, str, bool)> { words.with { all => all.clone() } }
@@ -64,7 +64,7 @@ test "what the person asks for starts at once, and everything else asks first" {
 }
 
 test "a job goes back a few times, and an answer or the person counts apart" {
-    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, Lead(true, false), Orders } {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, Lead(true, false), Orders, Board.Memory } {
         let home = test_home()
         home.prepare()?
         let done = CodeJob { id: "j1", project: "app", session: "s-1", state: "done", round: CODE_ROUNDS }
@@ -75,6 +75,20 @@ test "a job goes back a few times, and an answer or the person counts apart" {
         assert code_tool(lead_desk(""), "continue_coding", r#"{"job":"j4","say":"x"}"#).contains("no such") && code_tool(lead_desk(""), "continue_coding", r#"{"job":"j5","say":"x"}"#).contains("stopped it")
         assert Taken2.said() == [("j1", "x", true), ("j2", "The first", false)]
         assert code_tool(lead_desk(""), "coding_jobs", "{}").contains("Which?") && code_tool(lead_desk(""), "ask_lead", r#"{"question":"x"}"#).contains("Ask the person")
+        // The question may have changed while somebody thought about it, and an answer is only for the one that they saw.
+        let asks = find_code(home, "j2") ?? done
+        let look = asks.look()
+        change_code(home, "j2") { mut one => one.asks = "Which other?" }
+        assert steer_code(home, "j2", "The first", true, 0, .Some(look.clone())) == OLD_LOOK && look != asks.tip && (find_code(home, "j2") ?? done).state == "asks"
+        change_code(home, "j2") { mut one => one.asks = "Which?" }
+        assert steer_code(home, "j2", "The first", true, 0, .Some(look)) == "" && (find_code(home, "j2") ?? done).say == "The first"
+        // Once the chat went on into its next part, the jobs of the one before are still there.
+        change_code(home, "j4") { mut one => { one.bot = lead_desk("").home.bot_id(); one.asks = "Older one?" } }
+        assert !code_tool(lead_desk(""), "coding_jobs", "{}").contains("Older one?")
+        save_json(chat_path(home), Chat { bot: lead_desk("").home.bot_id(), sessions: ["s-2", "s-1"] })?
+        assert code_tool(lead_desk(""), "coding_jobs", "{}").contains("Older one?") && code_tool(lead_desk(""), "continue_coding", r#"{"job":"j4","say":"x"}"#).contains("ok") && jobs_begun(home, "scout", "s-1").len() == 4
+        // Nobody knows any more what a command does that began before.
+        assert from_outside(Step { id: "1", name: "read_output" }) && !from_outside(Step { id: "1", name: "read_file" })
     }
 }
 
@@ -318,6 +332,11 @@ test "a job counts what all its turns use, ends when that is gone, and only the 
         step.once(queue)
         job = find_code(home, "j1") ?? job
         assert job.state == "ready" && job.used_calls == 70 && job.used_ms == 5000 && job.used_tokens == 100 && !job.all_used()
+        // Bloody closed right after it counted that.
+        change_code(home, "j1") { mut one => one.state = "works" }
+        step.once(queue)
+        job = find_code(home, "j1") ?? job
+        assert job.state == "ready" && job.used_calls == 70 && job.used_tokens == 100
         change_code(home, "j1") { mut one => one.state = "works"; one.sent_ms = 13 }
         append_entries(home, job.child, [Entry { speaker: .User, at_ms: 13, text: "Go on" }, Entry { speaker: .Note, at_ms: 14, end: .Some(TurnEnd { state: "stopped", error: "$ALL_USED: 120 of 120 model calls", counts: TurnCounts { calls: 50 } }) }])?
         step.once(queue)

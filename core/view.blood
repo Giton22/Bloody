@@ -98,6 +98,8 @@ pub struct Did {
     pub waited: str = "",
     /// The file that it wrote, to look at the change.
     pub path: str = "",
+    /// What it only looked at, one after another, if this line stands for all of that. See `gather_looks`.
+    pub parts: Vec<Did> = [],
 }
 
 /// A piece of the work of a turn, in order.
@@ -108,7 +110,9 @@ pub enum Piece {
     Do { did: Did },
     /// Another bot at work for this one.
     /// "stopped" is one that the person stopped. `goes_on` says that the person can go on with that bot.
-    Help { id: str, bot: str, task: str, state: str, time: str, at_ms: i64, goes_on: bool, pieces: Vec<Piece> },
+    /// `now` is what it does at the moment, or where it is in its list, and "" once it is over. `count` says how many
+    /// steps there were. `brief` is the beginning of a long result, and "" if the result is short enough to stand there.
+    Help { id: str, bot: str, task: str, state: str, time: str, at_ms: i64, goes_on: bool, now: str = "", count: u64 = 0, brief: str = "", pieces: Vec<Piece> },
 }
 
 /// Something that a turn saved to a notebook, and that is still there.
@@ -683,9 +687,77 @@ priv fn joined_title(name: str, count: u64, running: bool) -> str {
     match name { "read_file" => "$verb $count files", "list_files" => "$verb $count folders", _ => "$verb $count times" }
 }
 
+/// Tools that only look, so that nobody has to see each of them.
+priv fn just_looks(name: str) -> bool {
+    ["read_file", "read_document", "read_output", "read_pages", "list_files", "search_files", "search_notes", "search_sessions", "search_web", "github_search", "github_read", "github_mine", "photo_details", "look_at_pictures", "coding_jobs", "tool_search"].any({ one => one == name })
+}
+
+/// So many lines in a row that only looked become one.
+const LOOKS_JOIN: u64 = 3
+
+/// How much one line stands for, and how long that took.
+struct Size { things: u64, ms: u64 }
+
+/// Joins what only looked into one line that opens. What changed something, ran, failed or still runs keeps its own.
+priv fn gather_looks(pieces: Vec<Piece>, sizes: Map<str, Size>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let run: Vec<Did> = []
+    for i in 0..=pieces.len() {
+        if i < pieces.len() && pieces[i] is .Do(did) && did.state == "done" && just_looks(did.tool) { run.push(did.clone()); continue }
+        if run.len() < LOOKS_JOIN { for did in run { out.push(.Do { did: did.clone() }) } }
+        else {
+            let things: u64 = 0
+            let ms: u64 = 0
+            for did in run { if sizes.lookup(did.id) is .Some(size) { things += size.things; ms += size.ms } }
+            out.push(.Do { did: Did { id: "${run[0].id}-looks", tool: "looks", title: "Looked at", label: "$things things", time: short_ms(ms), at_ms: run[0].at_ms, parts: run.clone() } })
+        }
+        run.clear()
+        if i < pieces.len() { out.push(pieces[i].clone()) }
+    }
+    out
+}
+
+/// What a bot that helps does at the moment, in one line.
+priv fn doing_now(steps: Vec<Step>) -> str {
+    let list = todos_of(steps) ?? []
+    if !todos_left(list).is_empty() { return todo_view(list, true).line }
+    let i = steps.len()
+    while i > 0 {
+        i -= 1
+        let step = steps[i]
+        if step.name.is_empty() { if step.over || step.text.trim().is_empty() { continue }; return "Writing" }
+        if step.name == PLAN_STEPS || step.name == TOLD { continue }
+        return one_line("${if step.failed { failed_title(step.name) } else { tool_title(step.name, !step.over) }} ${step.label}", 200)
+    }
+    "Starting"
+}
+
+/// So long may a result be before only its beginning is shown.
+const BRIEF_ROOM: u64 = 280
+
+/// The beginning of a long result as plain words, and "" for one that is short enough to show.
+priv fn brief_of(passages: Vec<Passage>) -> str {
+    let said = ""
+    let size: u64 = 0
+    let plain = passages.len() <= 3
+    for one in passages {
+        size += one.text.len()
+        match one.shape { .Text | .Item | .Quote => if !one.text.trim().is_empty() {
+                // Points of a list run together otherwise.
+                if !said.is_empty() { let last = said.byte(said.len() - 1); said.push(if last == '.' || last == '!' || last == '?' || last == ':' { " " } else { " · " }) }
+                said.push(one.text.trim())
+            }, _ => plain = false }
+    }
+    if plain && size <= BRIEF_ROOM { return "" }
+    // Nothing but code or a table: its beginning says what it is.
+    if said.is_empty() { for one in passages { for row in one.lines { if said.len() < BRIEF_ROOM { let line = std.text.join([span.text.clone() for span in row], if one.shape == .Table { ", " } else { "" }).trim(); if !line.is_empty() { said.push(if said.is_empty() { line } else { " · $line" }) } } }; if said.is_empty() { said = one.text.trim() } } }
+    one_line(said, BRIEF_ROOM)
+}
+
 /// Steps as pieces to draw. `waits` holds the questions that are open, in the words of the tool.
 priv fn pieces_of(steps: Vec<Step>, live: bool, asks: Vec<Approval>, branch: str) -> Vec<Piece> {
     let pieces: Vec<Piece> = []
+    let sizes: Map<str, Size> = Map.new()
     let i: u64 = 0
     while i < steps.len() {
         let step = steps[i]
@@ -708,7 +780,8 @@ priv fn pieces_of(steps: Vec<Step>, live: bool, asks: Vec<Approval>, branch: str
             for ask in asks { if !step.over && ask.question.branch == step.id { state = "asks" } }
             let inner = pieces_of(step.inner, live && !step.over, asks, step.id)
             if step.failed && !halted && !step.output.is_empty() { inner.push(.Say { id: "${step.id}-why", passages: [Passage { shape: .Text, text: step.output.clone(), spans: [Span { text: step.output.clone() }] }] }) }
-            pieces.push(.Help { id: step.id.clone(), bot: step.bot.clone(), task: step.label.clone(), state: state.clone(), time: if step.over { short_ms(step.ms) } else { "" }, at_ms: step.at_ms, goes_on: !live && state == "done" && !errand_answer(step).is_empty(), pieces: inner })
+            pieces.push(.Help { id: step.id.clone(), bot: step.bot.clone(), task: step.label.clone(), state: state.clone(), time: if step.over { short_ms(step.ms) } else { "" }, at_ms: step.at_ms, goes_on: !live && state == "done" && !errand_answer(step).is_empty(), now: if step.over { "" } else if state == "asks" { "Waits for you" } else { doing_now(step.inner) }, count: count_steps(step.inner)
+                brief: if step.over && !inner.is_empty() && inner[inner.len() - 1] is .Say { passages: result, .. } { brief_of(result) } else { "" }, pieces: inner })
             continue
         }
         let running = live && !step.over
@@ -748,9 +821,10 @@ priv fn pieces_of(steps: Vec<Step>, live: bool, asks: Vec<Approval>, branch: str
         if seen.len() > 1 { did.title = joined_title(step.name, seen.len(), running) }
         if total != step.ms { did.time = short_ms(total) }
         did.output = if step.name == "run_command" || step.name == "running_command" { ends_of(did.output) } else { clip(did.output, OUTPUT_SHOWN) }
+        sizes.insert(did.id.clone(), Size { things: seen.len(), ms: total })
         pieces.push(.Do { did })
     }
-    pieces
+    gather_looks(pieces, sizes)
 }
 
 /// The turns of a session, oldest first. `live` is what runs in it now.
