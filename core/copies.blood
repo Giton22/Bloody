@@ -6,7 +6,7 @@ namespace bloody
 /// with a new one a copy is made, see `mind_format`.
 priv const FORMAT: u64 = 2
 priv const LIST_NAME: str = "bloody-copy.json"
-/// Pictures and other files that a person sent along stay out if there are more bytes of them than that.
+/// So many bytes of pictures and other files that a person sent along go into a copy, the newest first.
 priv const FILES_LIMIT: u64 = 419430400
 priv const COPY_LIMIT: u64 = 2147483648
 priv const ENTRY_LIMIT: u64 = 536870912
@@ -28,6 +28,9 @@ priv struct CopyList {
     /// Where that home was, because sessions name the files that were sent along.
     root: str = "",
     files: Vec<CopyFile> = [],
+    /// How many files that were sent along found no room, and how large they are together.
+    left: u64 = 0,
+    left_size: u64 = 0,
 }
 
 @derive(std.Json, Eq)
@@ -174,15 +177,27 @@ priv fn copy_name(why: str) -> str needs { std.sys.Clock } {
 
 priv fn pad_two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
 
+/// The files that a person sent along and that find no room in a copy, and their size. The newest ones go in first.
+priv fn left_out(home: Home, paths: Vec<str>, room: u64) -> (Vec<str>, u64) needs { std.sys.Fs } {
+    let sent: Vec<(str, u64, i64)> = []
+    for path in paths { if path.contains("files/") { let stat = std.sys.Fs.stat("${home.root}/$path") catch { _ => continue }; sent.push((path.clone(), stat.len, stat.modified.ns)) } }
+    sent.sort_by { a, b => if a.2 == b.2 { b.0.cmp(a.0) } else { b.2.cmp(a.2) } }
+    let out: Vec<str> = []
+    let (kept, size): (u64, u64) = (0, 0)
+    for one in sent { if kept + one.1 <= room { kept += one.1 } else { out.push(one.0.clone()); size += one.1 } }
+    (out, size)
+}
+
 /// Puts everything into one file in `folder`, reads it back, and only then gives it its name. Returns its path.
-pub fn save_copy(home: Home, folder: str, why: str, keys: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails { Unread } {
+pub fn save_copy(home: Home, folder: str, why: str, keys: Vec<str>, room: u64 = FILES_LIMIT) -> str needs { std.sys.Fs, std.sys.Clock } fails { Unread } {
     let list = CopyList { format: FORMAT, made_ms: std.sys.Clock.wall().ns / 1000000, home: home_mark(home), root: home.root.replace("\\", "/") }
     let archive = zip.Archive.new()
     let paths = all_files(home)
-    let heavy: u64 = 0
-    for path in paths { if path.contains("files/") { heavy += (std.sys.Fs.stat("${home.root}/$path") catch { _ => continue }).len } }
+    let (out, size) = left_out(home, paths, room)
+    list.left = out.len()
+    list.left_size = size
     for path in paths {
-        if heavy > FILES_LIMIT && path.contains("files/") { continue }
+        if out.contains(path) { continue }
         let raw = std.sys.Fs.read("${home.root}/$path") catch { std.sys.IoError { kind, .. } if kind == .NotFound => continue, std.sys.IoError { path: at, .. } => fail Unread { why: "Could not read $at" } }
         let bytes = without_keys(path, raw, keys)
         if bytes.is_empty() { continue }
@@ -370,6 +385,7 @@ pub fn look_copy(home: Home, path: str) -> CopyLook needs { std.sys.Fs, std.sys.
     for file in copy.list.files { if file.path.contains("sessions/") { sessions += 1 }; let who = owner_of(file.path); if !bots.contains(who) { bots.push(who) } }
     let plan = plan_copy(home, copy)?
     CopyLook {
+        left: if copy.list.left == 0 { "" } else { "${counted(copy.list.left, "older attachment", "older attachments")} with ${size_words(copy.list.left_size)} found no room in this copy" }
         from: path.clone(), title: day_time(copy.list.made_ms, zone_ms()), parts: plan.parts.clone()
         about: "${if copy.list.home == home_mark(home) && !copy.list.home.is_empty() { "From this computer" } else { "From another computer" }}, with ${counted(bots.len(), "bot", "bots")} and ${counted(sessions, "session", "sessions")}"
     }
@@ -478,6 +494,8 @@ pub struct CopyState {
     pub weekly: bool = false,
     /// The copy of this week is missing, though the person wants one.
     pub late: bool = false,
+    /// Which files of a person find no room in a copy, in one sentence, or "".
+    pub left: str = "",
     pub rows: Vec<CopyRow> = [],
     pub movers: Vec<Mover> = [],
     pub look: Option<CopyLook> = .None,
@@ -539,6 +557,8 @@ pub fn tend_copies(home: Home, ask: CopyAsk) -> CopyState needs { std.sys.Fs, st
     state.weekly = config.copy_weekly
     state.rows = list_copies(home, state.folder)
     state.late = state.weekly && is_late_copy(state.rows, WEEK_MS + 86400000)
+    let (out, size) = left_out(home, all_files(home), FILES_LIMIT)
+    if !out.is_empty() { state.left = "${counted(out.len(), "older attachment", "older attachments")} with ${size_words(size)} ${if out.len() == 1 { "stays" } else { "stay" }} out. A copy takes the newest ones, up to ${size_words(FILES_LIMIT)}" }
     state.undo = can_undo_in(home)
     state.movers = if home.server { [] } else { list_movers() }
     state
