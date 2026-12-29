@@ -20,7 +20,7 @@ pub const EAR: i32 = 15
 /// "calls" is about notifications, with "on", "off", "sleep" to let the line stay open while the phone sleeps, or "settings"
 /// for the page of Android, and "ear" turns the microphone "on" or "off". "pick" lets the person choose "photos" or "files", or take a picture with
 /// the "camera", "thumb" makes a small picture of a file, "know" asks for what the lists above the field need, "save" keeps a bot
-/// with another model, and "draft" writes down what was typed. "pocket" asks for the bots and what waits, "seek" looks for words
+/// with another model, and "draft" writes down what was typed. "extra" fetches a picture or a file of the bot. "pocket" asks for the bots and what waits, "seek" looks for words
 /// in all sessions, and "found" asks what came of that.
 @derive(std.Json)
 pub struct Ask { pub what: str, pub address: str = "", pub code: str = "", pub body: str = "", pub wait_ms: u64 = 0 }
@@ -89,6 +89,9 @@ pub enum Msg {
     Unclip { at: u64 }
     Edit { at: u64 }
     Drop { at: u64 }
+    /// A picture or a file of the bot on a page of its own, and what Android does with it: "open", "share" or "save".
+    See { one: bloody.Extra }
+    Give { way: str }
 }
 
 pub struct Phone {
@@ -96,6 +99,9 @@ pub struct Phone {
     pub app: App,
     /// Small pictures that the screen does not have yet.
     pub thumbs: Vec<(str, Vec<u8>)> = [],
+    /// The same for the pictures of a bot, with what Java said in front. Below it are those that the screen has.
+    pub pics: Vec<Vec<u8>> = [],
+    pub given: Vec<(str, ui.ImageId)> = [],
 }
 
 pub struct App {
@@ -177,6 +183,11 @@ pub struct App {
     pub stops: bool = false,
     pub loud: f32 = 0.0,
     pub shots: Vec<Shot> = [],
+    /// The pictures of the bot, see extras.blood, a number that changes with them, and how wide and high the page is.
+    pub pics: Vec<Pic> = [],
+    pub pics_rev: u64 = 0,
+    pub sheet: Sheet = Sheet {},
+    pub room: ui.Size = ui.Size { w: 0.0, h: 0.0 },
     /// The second that stands on the card of the work, and whether Java had what was typed before the app closed.
     pub second: i64 = 0,
     pub drafted: bool = false,
@@ -239,11 +250,11 @@ pub fn App.ground(app: App) -> u32 { if app.dark { app.ink().win } else { app.in
 /// Asks the server for the chat, or for what else is open. A look waits a little, and an order goes at once.
 pub fn App.look(mut app: App, wait_ms: u64) {
     if !app.talks() { app.look_around(wait_ms); return }
-    let ask = bloody.ChatAsk { session: app.view.session.clone(), bot: if app.is_chat() { "" } else { app.view.says.bot.clone() }, count: app.view.count, mark: if app.stale { "" } else { app.view.says.mark.clone() }, seen: !app.deep() }
+    let ask = bloody.ChatAsk { sees: true, session: app.view.session.clone(), bot: if app.is_chat() { "" } else { app.view.says.bot.clone() }, count: app.view.count, mark: if app.stale { "" } else { app.view.says.mark.clone() }, seen: !app.deep() }
     app.out.push(Ask { what: "look", body: std.json.encode(ask), wait_ms })
 }
 pub fn App.order(mut app: App, ask: bloody.ChatAsk) {
-    let whole = bloody.ChatAsk { count: app.view.count, mark: if ask.session == app.view.session { app.view.says.mark.clone() } else { "" }, ..ask.clone() }
+    let whole = bloody.ChatAsk { sees: true, count: app.view.count, mark: if ask.session == app.view.session { app.view.says.mark.clone() } else { "" }, ..ask.clone() }
     app.out.push(Ask { what: "chat", body: std.json.encode(whole) })
     app.busy = true
     app.pending.push(ask.clone())
@@ -296,6 +307,7 @@ pub fn App.hear(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
 priv fn App.mind_all(mut app: App) {
     app.mind_files()
     app.mind_shots()
+    app.mind_pics()
     app.mind_sight()
     app.mind_menu()
     let hint = app.hint()
@@ -313,6 +325,7 @@ priv fn App.take_in(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
             if app.address != hello.address { app.strand("") }
             app.address = hello.address.clone()
             app.away = false
+            app.pics_again()
             app.zone_ms = hello.zone_ms
             app.since_ms = hello.now_ms - at_ms
             app.now_ms = hello.now_ms
@@ -333,6 +346,7 @@ priv fn App.take_in(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
             // The server answers again. Also a chat that did not change has to say that.
             let back = app.lost
             app.lost = false
+            if back { app.pics_again() }
             let says = std.json.decode<bloody.ChatSays>(data) catch { _ => { if code == HEARD { app.missed(false) }; app.trouble = "Your server has another version of Bloody"; app.look(8000); return true } }
             let new = back || !says.same || !says.problem.is_empty() || code == HEARD
             if !says.problem.is_empty() { app.trouble = says.problem.clone(); if code == HEARD { app.missed(true) } } else if back || !says.same { app.trouble = "" }
@@ -417,6 +431,7 @@ priv fn App.take_in(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
         26 => app.take_pocket(data),
         27 => app.take_old(),
         28 => app.take_found(data),
+        30 => app.take_said(data),
         24 => { app.away = true; app.keep_draft(); false },
         // It only stands in the field. Sending is up to the person.
         7 => {
@@ -520,8 +535,10 @@ priv fn App.do_press(mut app: App, msg: Msg) {
             app.view.take_files(ask.files)
             app.into_entry(ask.text)
         },
+        .See { one } => app.see(one),
+        .Give { way } => app.give(way),
         .Drop { at } => if at < app.adrift.len() { app.drop_adrift(at) },
-        .Leave => { app.setup = false; app.close_models(); app.sure = ""; app.desk = Desk {}; app.kept = []; app.doing = Doing {}; app.rests = []; app.adrift = []; app.after = .None; app.stops = false; app.over = .None; app.knows = ServerKnows {}; app.shots = []; app.picks = []; app.pending = []; app.busy = false; app.looks = 0; app.out.push(Ask { what: "leave" }); app.address = ""; app.view = bloody.ChatView {}; app.places = [Place {}]; app.rooms = []; app.unborn = []; app.pocket = bloody.PocketSays {}; app.old = false; app.entry.set("", 0, 0); app.trouble = "" },
+        .Leave => { app.sheet = Sheet {}; app.setup = false; app.close_models(); app.sure = ""; app.desk = Desk {}; app.kept = []; app.doing = Doing {}; app.rests = []; app.adrift = []; app.after = .None; app.stops = false; app.over = .None; app.knows = ServerKnows {}; app.shots = []; app.picks = []; app.pending = []; app.busy = false; app.looks = 0; app.out.push(Ask { what: "leave" }); app.address = ""; app.view = bloody.ChatView {}; app.places = [Place {}]; app.rooms = []; app.unborn = []; app.pocket = bloody.PocketSays {}; app.old = false; app.entry.set("", 0, 0); app.trouble = "" },
         .Down => { app.follow = true; app.far = false; app.opens = false },
         .Go { place } => app.go(place),
         .Settle { about, choice } => app.settle_matter(about, choice),

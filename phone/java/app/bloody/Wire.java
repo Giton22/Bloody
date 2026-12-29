@@ -29,7 +29,7 @@ import org.json.JSONObject;
 /** The line to the server, and the key for it. What to ask and what the answers mean is up to Blood. */
 final class Wire {
     // The codes that phone/state.blood knows.
-    private static final int HELLO = 1, SAID = 2, PAIRED = 3, TROUBLE = 4, TENDED = 5, UNTENDED = 6, SHARED = 7, UNSEEN = 8, HEARD = 9, MISSED = 10, SEEN = 11, NOTICE = 12, FILED = 13, PHONE = 14, EAR = 15, SETTINGS = 16, HOME = 17, CHOSEN = 18, RETRIED = 19, UNCHOSEN = 20, KNOWN = 21, THUMB = 22, LOUD = 23, RESTS = 24, CALLED = 25, POCKET = 26, OLD = 27, FOUND = 28;
+    private static final int HELLO = 1, SAID = 2, PAIRED = 3, TROUBLE = 4, TENDED = 5, UNTENDED = 6, SHARED = 7, UNSEEN = 8, HEARD = 9, MISSED = 10, SEEN = 11, NOTICE = 12, FILED = 13, PHONE = 14, EAR = 15, SETTINGS = 16, HOME = 17, CHOSEN = 18, RETRIED = 19, UNCHOSEN = 20, KNOWN = 21, THUMB = 22, LOUD = 23, RESTS = 24, CALLED = 25, POCKET = 26, OLD = 27, FOUND = 28, EXTRA = 29, EXTRA_SAID = 30;
     private static final String COOKIE = "__Host-bloody";
     private static final int MOST = 8 << 20;
 
@@ -123,6 +123,23 @@ final class Wire {
     /** A small picture of a file, as its ID and its pixels. */
     static synchronized void thumb(byte[] what) { if (view != null) view.postEvent(THUMB, what); }
 
+    /** A picture for the screen, with its mark and its size in front, and what else there is to say about one. */
+    static synchronized void extra(BloodView from, byte[] what) { if (view != null && from == view) view.postEvent(EXTRA, what); }
+    static void extra(BloodView from, String said) { answer(from, EXTRA_SAID, said); }
+    /** The page that asked, if it is still in front of the person. */
+    static synchronized Main page(BloodView from) { return shown && from == view ? owner : null; }
+
+    /** What the server has for an ID. Only a good answer comes back. */
+    static HttpURLConnection extra(Context at, String body) throws IOException {
+        Pass with = pass(at);
+        if (with == null) throw new Clips.Refused("This phone is not connected to a server");
+        HttpURLConnection to = post(with.address, "/api/link/extra", with.key, body, 60000);
+        int status = to.getResponseCode();
+        if (status == 200) return to;
+        if (status == 401) forgotten(at, with);
+        throw new Clips.Refused(problem(to));
+    }
+
     // ---------- What was typed and not sent, for when the app is closed. Android itself forgets it then.
 
     private static java.io.File draft() { return new java.io.File(app.getFilesDir(), "draft"); }
@@ -212,6 +229,7 @@ final class Wire {
             // At once, because Blood says which files it still needs, and a later one is not in that list.
             if (ask.optString("what").equals("keep")) { Clips.keep(new org.json.JSONArray(ask.optString("body"))); return; }
             if (ask.optString("what").equals("thumb")) { Clips.thumb(ask.optString("body")); return; }
+            if (ask.optString("what").equals("extra")) { BloodView by; synchronized (Wire.class) { by = view; } Extras.take(app, by, new JSONObject(ask.optString("body"))); return; }
             if (ask.optString("what").equals("draft")) { keep(ask.optString("body")); return; }
             if (ask.optString("what").equals("sight")) { sight(ask.optString("body").equals("on")); return; }
             // These need the page, and Android wants them on its thread.
@@ -273,6 +291,7 @@ final class Wire {
         synchronized (Wire.class) { at = owner; }
         if (at != null) Calls.want(at, false);
         synchronized (Wire.class) { kept.edit().clear().commit(); draft().delete(); }
+        Extras.clear(app, true);
         phone();
     }
 

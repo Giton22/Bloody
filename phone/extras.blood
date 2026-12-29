@@ -1,0 +1,178 @@
+/// The pictures and files that a bot made: small below its answer, large on a page of their own, and from there to other apps.
+/// Java fetches them by the ID that the server gave. Nothing goes to another app without a press.
+namespace bloody.phone
+
+/// Codes of the events from Java: a picture as pixels, and what else there is to say about one.
+pub const EXTRA: i32 = 29
+pub const EXTRA_SAID: i32 = 30
+
+/// So many pictures are on the screen of a chat at most, from the end on. Older ones stand there with their names.
+priv const MANY_PICS: u64 = 12
+priv const PIC_ROUND: f32 = 14.0
+priv const PIC_GAP: f32 = 8.0
+
+/// A picture in one size. `mark` names both, so that a file which changed is another one.
+pub struct Pic { pub mark: str, pub image: ui.ImageId = ui.ImageId.none(), pub trouble: str = "", pub again: bool = false }
+
+/// What Java gets for one. `w`, `h` and `round` are in the units of the screen, and `way` is "tile", "large", "open", "share" or "save".
+@derive(std.Json)
+pub struct ExtraOrder { pub way: str, pub mark: str, pub bot: str, pub session: str, pub id: str, pub name: str, pub svg: bool = false, pub w: f64 = 0.0, pub h: f64 = 0.0, pub round: f64 = 0.0 }
+
+@derive(std.Json)
+pub struct ExtraSaid { pub mark: str = "", pub look: bool = false, pub again: bool = false, pub said: str = "" }
+
+/// The one that is open large. `getting` is what Java does with it right now, and `said` what came of the last time.
+pub struct Sheet { pub one: Option<bloody.Extra> = .None, pub getting: str = "", pub said: str = "" }
+
+priv fn is_svg(one: bloody.Extra) -> bool { std.text.ascii_lower_str(one.name).ends_with(".svg") }
+priv fn drawable(one: bloody.Extra) -> bool { one.picture && one.trouble.is_empty() }
+
+/// How large a picture stands below an answer. The box is always the same, so nothing jumps when the picture comes.
+priv fn pic_box(wide: f32, alone: bool) -> (f32, f32) { if alone { (wide, std.num.min((wide * 0.62).round(), 260.0)) } else { (((wide - PIC_GAP) / 2.0).floor(), 124.0) } }
+/// The room for a large one, between the head of its page and the buttons.
+priv fn App.large_box(app: App) -> (f32, f32) { (app.room.w.floor(), std.num.max(app.room.h - 58.0 - 150.0, 120.0).floor()) }
+priv fn pic_mark(one: bloody.Extra, w: f32, h: f32) -> str { "${one.id}-${one.size}-${w.to_u64()}x${h.to_u64()}" }
+
+priv fn number_at(data: [u8], at: u64) -> u64 { let n: u64 = 0; for i in 0..4 { n = n << 8 | data[at + i].to_u64() }; n }
+/// What stands in front of the pixels of a picture: its mark, how wide and high it is, and where the pixels begin.
+pub fn pic_head(data: [u8]) -> Option<(str, u64, u64, u64)> {
+    if data.is_empty() { return .None }
+    let long = data[0].to_u64()
+    if data.len() < 9 + long { return .None }
+    let (w, h) = (number_at(data, 1 + long), number_at(data, 5 + long))
+    if w == 0 || h == 0 || w > 8192 || h > 8192 || data.len() != 9 + long + w * h * 4 { return .None }
+    .Some((std.text.from_utf8_slice(data[1..1 + long]) ?? "", w, h, 9 + long))
+}
+
+/// Lets go of what is not on the screen any more, and asks for what is missing there.
+pub fn App.mind_pics(mut app: App) {
+    let wanted: Vec<ExtraOrder> = []
+    if app.paired() && app.room.w > 0.0 {
+        let bot = app.view.says.bot.clone()
+        if app.sheet.one is .Some(one) { if drawable(one) { let (w, h) = app.large_box(); wanted.push(order_for(bot, one, "large", w, h)) } }
+        let turns = app.view.says.turns
+        let i = turns.len()
+        while i > 0 && wanted.len() < MANY_PICS {
+            i -= 1
+            let some = [one.clone() for one in turns[i].extras if drawable(one)]
+            let (w, h) = pic_box(app.room.w - 2.0 * EDGE, some.len() == 1)
+            for one in some { wanted.push(order_for(bot, one, "tile", w, h)) }
+        }
+    }
+    let had = app.pics.len()
+    let next: Vec<Pic> = []
+    for order in wanted {
+        if next.any({ one => one.mark == order.mark }) { continue }
+        let known = false
+        for one in app.pics { if one.mark == order.mark { known = true; next.push(Pic { mark: one.mark.clone(), image: one.image, trouble: one.trouble.clone(), again: one.again }) } }
+        if known { continue }
+        next.push(Pic { mark: order.mark.clone() })
+        app.out.push(Ask { what: "extra", body: std.json.encode(order) })
+    }
+    if next.len() != had { app.pics_rev += 1 }
+    app.pics = move next
+}
+priv fn order_for(bot: str, one: bloody.Extra, way: str, w: f32, h: f32) -> ExtraOrder {
+    ExtraOrder { way: way.clone(), mark: pic_mark(one, w, h), bot: bot.clone(), session: one.session.clone(), id: one.id.clone(), name: one.name.clone(), svg: is_svg(one), w: w.to_f64(), h: h.to_f64(), round: if way == "tile" { PIC_ROUND.to_f64() } else { 0.0 } }
+}
+
+/// The line works again, so what did not come over it is asked for once more.
+pub fn App.pics_again(mut app: App) { app.pics = [Pic { mark: one.mark.clone(), image: one.image, trouble: one.trouble.clone() } for one in app.pics if !one.again] }
+
+pub fn App.take_said(mut app: App, data: str) -> bool {
+    let now = std.json.decode<ExtraSaid>(data) catch { _ => return false }
+    if now.look {
+        for i in 0..app.pics.len() { if app.pics[i].mark == now.mark { app.pics[i].trouble = now.said.clone(); app.pics[i].again = now.again; app.pics_rev += 1 } }
+        return true
+    }
+    // The page may show another one by now.
+    if app.sheet.one is .Some(one) { if one.id == now.mark { app.sheet.getting = ""; app.sheet.said = now.said.clone() } }
+    true
+}
+
+pub fn App.see(mut app: App, one: bloody.Extra) { app.over = .None; app.sheet = Sheet { one: .Some(one.clone()) } }
+/// Opens, shares or saves the one on the page.
+pub fn App.give(mut app: App, way: str) {
+    let .Some(one) = app.sheet.one.clone() else { return }
+    if !app.sheet.getting.is_empty() { return }
+    app.sheet.getting = way.clone()
+    app.sheet.said = ""
+    let order = order_for(app.view.says.bot, one, way, 0.0, 0.0)
+    order.mark = one.id.clone()
+    app.out.push(Ask { what: "extra", body: std.json.encode(order) })
+}
+
+priv fn App.pic(app: App, one: bloody.Extra, w: f32, h: f32) -> (ui.ImageId, str) {
+    let mark = pic_mark(one, w, h)
+    for pic in app.pics { if pic.mark == mark { return (pic.image, pic.trouble.clone()) } }
+    (ui.ImageId.none(), "Not loaded")
+}
+
+/// "Web page, 12 KB", or why it cannot be had.
+priv fn about_extra(one: bloody.Extra) -> str { if one.trouble.is_empty() { "${one.kind}, ${bloody.size_words(one.size)}" } else { one.trouble.clone() } }
+
+/// What an answer made: pictures next to each other, then everything else as a row.
+priv fn draw_extras(mut v: ui.View<Msg>, app: App, turn: bloody.TurnView, t: draw.Ink, wide: f32) {
+    if turn.extras.is_empty() { return }
+    let pictures = [one.clone() for one in turn.extras if drawable(one)]
+    let (w, h) = pic_box(wide, pictures.len() == 1)
+    let shown = [one.clone() for one in pictures if app.pic(one, w, h).1.is_empty()]
+    v.col("extras", ui.Box { w: .Fixed(wide), gap: PIC_GAP, pad: draw.around(0.0, 6.0, 0.0, 2.0) }) { mut v =>
+        let across = if pictures.len() == 1 { 1u64 } else { 2 }
+        for line in 0..(shown.len() + across - 1) / across { v.row_at("line", line, ui.Box { gap: PIC_GAP }) { mut v =>
+            for i in line * across..std.num.min(shown.len(), line * across + across) { draw_pic(mut v, i, app, shown[i], t, w, h) }
+        } }
+        // A single one has room for what it is.
+        if shown.len() == 1 && !shown[0].words.is_empty() { say(mut v, "words", shown[0].words, 14.0, draw.REGULAR, t.muted) }
+        for i in 0..turn.extras.len() {
+            let one = turn.extras[i]
+            if shown.any({ pic => pic.id == one.id }) { continue }
+            let why = if drawable(one) { let said = app.pic(one, w, h).1; if said == "Not loaded" { about_extra(one) } else { said } } else { about_extra(one) }
+            draw_extra(mut v, i, one, why, t, wide)
+        }
+    }
+}
+
+priv fn draw_pic(mut v: ui.View<Msg>, at: u64, app: App, one: bloody.Extra, t: draw.Ink, w: f32, h: f32) {
+    v.stack_ix(at, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(draw.paint(t.card)), radius: PIC_ROUND }) }) { mut v =>
+        let image = app.pic(one, w, h).0
+        if image.is_none() { draw.center(mut v) { mut v => draw.sign(mut v, "icon", .Image, 22.0, t.muted) } }
+        else { v.image_styled("image", ui.Size { w, h }, image, v.style(ui.Style { radius: PIC_ROUND })) }
+        v.button_box("press", "Picture ${if one.words.is_empty() { one.name } else { one.words }}. Look at it", .Fixed(w), .Fixed(h), v.style(ui.Style { font: draw.font(0.0), bg: .Some(ui.Color.clear()), radius: PIC_ROUND }), .See { one: one.clone() })
+    }
+}
+
+/// A file, or a picture that cannot stand there itself.
+priv fn draw_extra(mut v: ui.View<Msg>, at: u64, one: bloody.Extra, about: str, t: draw.Ink, wide: f32) {
+    let open = one.trouble.is_empty()
+    v.row_at("extra", at, ui.Box { w: .Fixed(wide), min_h: 58.0, gap: 12.0, align: .Center, style: v.style(ui.Style { bg: .Some(draw.paint(t.card)), pressed_bg: .Some(draw.paint(if open { t.raise } else { t.card })), radius: 16.0, border_w: 1.0, border: .Some(draw.paint(t.line)), pad: draw.sides(14.0, 8.0) }) }) { mut v =>
+        if open { v.on_click(.See { one: one.clone() }) }
+        draw.sign(mut v, "sign", if one.picture { .Image } else { .File }, 20.0, t.second)
+        v.col("text", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+            draw.line(mut v, "name", one.name, draw.words(15.0, draw.MEDIUM, if open { t.ink } else { t.second }), wide - 28.0 - 32.0 - 30.0)
+            draw.line(mut v, "about", about, draw.words(13.0, draw.REGULAR, t.muted), wide - 28.0 - 32.0 - 30.0)
+        }
+        if open { draw.sign(mut v, "way", .Right, 15.0, t.muted) }
+    }
+}
+
+/// One of them alone, with what Android can do with it.
+priv fn draw_sheet(mut v: ui.View<Msg>, app: App, one: bloody.Extra, t: draw.Ink, wide: f32) {
+    v.col("sheet", ui.Box { h: .Fill }) { mut v =>
+        head(mut v, one.name, about_extra(one), t, wide)
+        let (w, h) = app.large_box()
+        v.col("what", ui.Box { w: .Fixed(wide), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let (image, trouble) = app.pic(one, w, h)
+            if drawable(one) && !image.is_none() { v.describe(0, if one.words.is_empty() { one.name.clone() } else { one.words.clone() }); v.image_styled("image", ui.Size { w, h }, image, v.style(ui.Style {})) }
+            else {
+                draw.sign(mut v, "sign", if one.picture { .Image } else { .File }, 44.0, t.muted)
+                if one.picture && !trouble.is_empty() { draw.gap(mut v, "gap", 14.0); v.text("why", trouble, v.style(draw.words(15.0, draw.REGULAR, t.second))) }
+            }
+        }
+        v.col("below", ui.Box { w: .Fixed(wide), pad: draw.around(EDGE, 10.0, EDGE, 14.0), gap: 10.0 }) { mut v =>
+            v.row("said", ui.Box { min_h: 22.0, justify: .Center }) { mut v => draw.line(mut v, "text", if app.sheet.getting.is_empty() { if app.sheet.said.is_empty() { one.words } else { app.sheet.said } } else { "On its way" }, draw.words(14.5, draw.REGULAR, t.second), wide - 2.0 * EDGE) }
+            let each = ((wide - 2.0 * EDGE - 2.0 * PIC_GAP) / 3.0).floor()
+            v.row("ways", ui.Box { gap: PIC_GAP }) { mut v => for (way, label) in [("open", "Open"), ("share", "Share"), ("save", "Save")] { button(mut v, way, label, .Fixed(each), t, false, .Give { way: way.clone() }) } }
+        }
+    }
+}
