@@ -1,0 +1,63 @@
+/// The line to a phone that stays connected. The server says nothing on it until something rings, so the phone can sleep.
+namespace bloody.gateway
+
+/// How often a quiet line says that it is still there, and how often the server looks whether the phone may still have it.
+const BEAT_MS: i64 = 120000
+priv const CHECK_MS: i64 = 5000
+
+struct Line { device: str, mark: Option<str> = .None, said_ms: i64 = 0, checked_ms: i64 = 0 }
+
+/// What has to go out on a line now, or "".
+fn Line.says(mut line: Line, ring: bloody.Ring, now_ms: i64) -> str {
+    let new = line.mark is .None || line.mark != .Some(ring.mark.clone())
+    if !new && now_ms - line.said_ms < BEAT_MS { return "" }
+    line.said_ms = now_ms
+    line.mark = .Some(ring.mark.clone())
+    if new { "data: ${std.json.encode(ring)}\n\n" } else { ":\n\n" }
+}
+
+/// Everything else is answered at once, as before.
+priv layer Held(home: bloody.Home): http.Exchange needs { http.App, std.sys.Fs, std.sys.Clock, bloody.Board } {
+    let lines: std.sync.Mutex<Map<u64, Line>> = std.sync.Mutex.new(Map.new())
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let answer = http.App.handle(mut req)
+        if meta.route_id != WATCH || answer.status != 200 { return .Reply(move answer) }
+        let device = std.text.from_utf8_lossy(answer.body.as_bytes())
+        lines.with { mut all => all.insert(meta.request_id, Line { device: move device }) }
+        .Pull { head: http.ResponseHead.sse(), flight: http.FlightId.new(meta.request_id) }
+    }
+
+    /// Asked with every turn of the server, so it has to be cheap.
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let now_ms = std.sys.Clock.wall().ns / 1000000
+        let ring = bloody.Board.ringing()
+        let id = flight.raw()
+        let device = ""
+        let words = lines.with { mut all =>
+            let .Some(line) = all.remove(id) else { return "" }
+            if now_ms - line.checked_ms >= CHECK_MS { line.checked_ms = now_ms; device = line.device.clone() }
+            let words = line.says(ring, now_ms)
+            all.insert(id, move line)
+            words
+        }
+        // Whoever takes the key from a phone ends its line, too.
+        if !device.is_empty() && !bloody.list_devices(home).any({ one => one.id == device }) { lines.with { mut all => { let _ = all.remove(id) } }; return .Done }
+        out.push_str(words)
+        .Wait
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if meta.route_id == WATCH { lines.with { mut all => { let _ = all.remove(meta.request_id) } } }
+    }
+}
+
+/// Looks whether the door is still wanted the way it is.
+priv layer Watchman(door: Door): http.Ticker needs { bloody.Board, Porch } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let now = Porch.door()
+        if bloody.Board.closing() || !now.wanted || now.wide != door.wide || now.port != door.port { .Stop } else { .Continue }
+    }
+}

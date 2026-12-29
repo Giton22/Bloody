@@ -1,0 +1,58 @@
+namespace bloody
+
+test "a phone hears of the chat once nobody else looked, and it says no word of it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        choose_assistant(home, FIRST_BOT)?
+        append_entries(home, "chat-1", [Entry { speaker: .Note, title: CHAT_NAME.clone() }])?
+        save_json(chat_path(home), Chat { bot: FIRST_BOT, sessions: ["chat-1"] })?
+        append_entries(home, "other", [Entry { speaker: .User, text: "Hello" }])?
+        let ended = Ended { bot: FIRST_BOT, session: "chat-1", at_ms: 5, kind: "done", text: "The secret is out" }
+        let said = News { id: 1, bot: FIRST_BOT, session: "chat-1", kind: "done", text: "The secret is out", rings: "now" }
+        let bell = Bell {}
+        assert bell.step(home, [], 0, false) == Ring {}
+        // Another session is not in the app, and quiet work stays quiet.
+        keep_ended(home, Ended { session: "other", ..ended.clone() })
+        for odd in [News { session: "other", ..said.clone() }, News { rings: "no", ..said.clone() }, News { bot: "scout", ..said.clone() }] { assert bell.step(home, [odd.clone()], 0, false) == Ring {} && bell.last is .None && bell.seen == 1 }
+        keep_ended(home, ended)
+        assert bell.step(home, [said.clone()], 1000, false) == Ring {} && bell.step(home, [], 1000 + TELLS_PATIENCE_MS - 1, false) == Ring {}
+        let ring = bell.step(home, [], 1000 + TELLS_PATIENCE_MS, false)
+        assert ring == Ring { mark: "1000-1", text: "Bloody has answered" } && bell.step(home, [], 90000, false) == ring
+        // Somebody looked at it, and then it is over for good.
+        assert look_at_end(home, "chat-1") && bell.step(home, [], 90000, false) == Ring {} && bell.last is .None
+        // In the quiet hours it waits, unless the person is awake and asked for it.
+        keep_ended(home, ended)
+        let late = News { id: 2, rings: "later", ..said.clone() }
+        assert bell.step(home, [late.clone()], 0, true) == Ring {} && bell.step(home, [], 60000, true) == Ring {} && bell.step(home, [], 60000, false).mark == "0-2"
+        assert bell.step(home, [News { id: 3, ..said.clone() }], 0, true) == Ring {} && bell.step(home, [], 60000, true).mark == "0-3"
+        // A question rings as long as it is open, and the next message of the person ends the rest.
+        assert Board.begin(FIRST_BOT, "chat-1", 0) && bell.step(home, [], 60000, false) == Ring {}
+        let id = Board.ask("chat-1", Question { tool: "run_command", title: "Run git push?" })
+        let asks = News { id: 4, kind: "asks", ..said.clone() }
+        assert bell.step(home, [asks.clone()], 0, false) == Ring {} && bell.step(home, [], TELLS_PATIENCE_MS, false) == Ring {}
+        assert bell.step(home, [], ASKS_PATIENCE_MS, false) == Ring { mark: "0-4", text: "Bloody asks you something" }
+        assert Board.answer("chat-1", id, Verdict { allow: true })
+        assert bell.step(home, [], ASKS_PATIENCE_MS, false) == Ring {}
+        assert ring_words("failed", "Patch\nx") == "Patch x could not finish"
+    }
+}
+
+test "looking at the chat from elsewhere ends what waits there, and only for what is on that screen" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        choose_assistant(home, FIRST_BOT)?
+        let session = chat_now(home).session
+        append_entries(home, session, [Entry { speaker: .User, at_ms: 5, text: "Hello" }, Entry { speaker: .Agent, at_ms: 6, text: "Hi" }])?
+        keep_ended(home, Ended { bot: FIRST_BOT, session: session.clone(), at_ms: 5, kind: "done" })
+        let old = chat_for(home, ChatAsk { mark: "old", seen: true })
+        assert !old.same && list_ended(home).len() == 1
+        assert chat_for(home, ChatAsk { mark: old.mark.clone() }).same && list_ended(home).len() == 1
+        assert chat_for(home, ChatAsk { mark: old.mark.clone(), seen: true }).same && list_ended(home).is_empty()
+        // A question that is still open is not over because somebody saw it.
+        keep_ended(home, Ended { bot: FIRST_BOT, session: session.clone(), at_ms: 5, kind: "asks", asks: true })
+        let _ = chat_for(home, ChatAsk { mark: old.mark.clone(), seen: true })
+        assert list_ended(home).len() == 1
+    }
+}

@@ -1,0 +1,60 @@
+/// What a phone hears that stays connected to its server: that the assistant asks something or has answered. It goes from the
+/// server to the phone of the person and over nobody else, and still no word of the chat is in it, because it shows on a
+/// screen that is locked. Nothing can be answered from there either.
+namespace bloody
+
+/// What rings right now, or nothing with an empty `mark`. A phone that knows the mark already stays silent.
+@derive(std.Json, Eq)
+pub struct Ring { pub mark: str = "", pub text: str = "" }
+
+/// Whoever sits at another screen gets so long to answer or to look first. An answer that somebody saw is over, so it takes less.
+priv const ASKS_PATIENCE_MS: i64 = 30000
+priv const TELLS_PATIENCE_MS: i64 = 8000
+
+/// The last thing in the chat that a phone may tell of.
+struct Rung { news: News, since_ms: i64 }
+struct Bell { seen: u64 = 0, last: Option<Rung> = .None }
+
+fn ring_words(kind: str, name: str) -> str {
+    let who = if name.is_empty() { "Bloody" } else { one_line(plain(name), 40) }
+    match kind { "asks" => "$who asks you something", "failed" => "$who could not finish", _ => "$who has answered" }
+}
+
+/// Whether nobody answered or saw it yet.
+priv fn rung_waits(home: Home, item: News) -> bool needs { std.sys.Fs, Board } {
+    let live = Board.view(item.session)
+    let end = list_ended(home)
+    if item.kind == "asks" { return !live.asks.is_empty() || end.any({ one => one.session == item.session && one.asks }) }
+    !live.busy && end.any({ one => one.session == item.session })
+}
+
+/// Takes in the news and says what rings now. Only the chat counts, because the app shows nothing else.
+fn Bell.step(mut bell: Bell, home: Home, news: Vec<News>, now_ms: i64, hushed: bool) -> Ring needs { std.sys.Fs, Board } {
+    if news.is_empty() && bell.last is .None { return Ring {} }
+    let chat = load_chat(home)
+    for item in news {
+        bell.seen = std.num.max(bell.seen, item.id)
+        if item.rings == "no" || item.bot != chat.bot || !chat.sessions.contains(item.session) { continue }
+        bell.last = .Some(Rung { news: item.clone(), since_ms: now_ms })
+    }
+    let .Some(one) = bell.last else { return Ring {} }
+    let (item, since_ms) = (one.news.clone(), one.since_ms)
+    if item.bot != chat.bot || !rung_waits(home, item) { bell.last = .None; return Ring {} }
+    if now_ms - since_ms < (if item.kind == "asks" { ASKS_PATIENCE_MS } else { TELLS_PATIENCE_MS }) || (hushed && item.rings != "now") { return Ring {} }
+    // The numbers of the news begin again with every start.
+    Ring { mark: "$since_ms-${item.id}", text: ring_words(item.kind, (load_bot(home.of(item.bot)) ?? Bot {}).name) }
+}
+
+/// Keeps `Board.ringing` right until the board closes. Whoever holds the line to a phone reads it from there.
+pub fn keep_bell(home: Home) needs { std.sys.Fs, std.sys.Clock, Board } {
+    let bell = Bell {}
+    for item in Board.news(0) { bell.seen = std.num.max(bell.seen, item.id) }
+    loop {
+        if Board.closing() { return }
+        let now_ms = std.sys.Clock.wall().ns / 1000000
+        let hushed = if bell.last is .Some(_) { is_quiet(Config.load(home) ?? Config {}, now_ms, zone_ms()) } else { false }
+        let next = bell.step(home, news_for(home, bell.seen), now_ms, hushed)
+        if next != Board.ringing() { Board.ring(next) }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}

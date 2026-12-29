@@ -26,6 +26,8 @@ pub struct ChatAsk {
     /// So many messages to show, and the state that is on the screen already.
     pub count: u64 = 30,
     pub mark: str = "",
+    /// The state with this mark is in front of the person right now.
+    pub seen: bool = false,
 }
 
 /// The chat as the server shows it. With an empty `bot` nobody is the assistant there. If `same` is true, nothing changed.
@@ -54,6 +56,9 @@ pub struct FarChat {
     pub says: ChatSays = ChatSays {},
     /// Until then somebody looks at it.
     pub shown_ms: i64 = 0,
+    /// The mark of what stood in front of the person, and of the last one that the server was told so.
+    pub saw: str = "",
+    pub told: str = "",
     pub count: u64 = 30,
     pub orders: Vec<ChatAsk> = [],
     /// An order that the server did not take, and why. The window takes it from here.
@@ -247,7 +252,11 @@ pub fn chat_for(home: Home, ask: ChatAsk) -> ChatSays needs { std.sys.Fs, std.sy
     let now = chat_now(home)
     if now.session.is_empty() { return ChatSays { mark: "none" } }
     let mark = "${chat_mark(home)}-${ask.count}"
-    if ask.mark == mark { return ChatSays { mark, same: true } }
+    if ask.mark == mark {
+        // Whoever has it in front of them needs no notification of it, and no line under what waits.
+        if ask.seen && look_at_end(home, now.session) { Board.touch() }
+        return ChatSays { mark, same: true }
+    }
     let own = home.of(now.bot)
     let bot = load_bot(own) ?? Bot {}
     let live = Board.view(now.session)
@@ -320,17 +329,19 @@ priv fn step_chat(home: Home) -> bool needs { std.sys.Fs, std.sys.Clock, Board, 
     let order: Option<ChatAsk> = .None
     if !now.orders.is_empty() { order = .Some(now.orders[0].clone()) }
     let grew = now.count != 30 && !now.says.mark.ends_with("-${now.count}")
-    if order is .None && now.news == now.seen && !grew && !(shown && now.says.live.busy) { return false }
+    let saw = !now.saw.is_empty() && now.saw == now.says.mark && now.saw != now.told
+    if order is .None && now.news == now.seen && !grew && !saw && !(shown && now.says.live.busy) { return false }
     if now.news.is_empty() && order is .None { return false }
     let key = if address.is_empty() { "" } else { get_key(home, LINK_KEY) ?? "" }
     if key.is_empty() { return false }
     let sent = order ?? ChatAsk {}
-    let ask = ChatAsk { count: now.count, mark: now.says.mark.clone(), ..sent.clone() }
+    let ask = ChatAsk { count: now.count, mark: now.says.mark.clone(), seen: saw, ..sent.clone() }
     let (status, said) = post_link(address, "/api/link/chat", "Authorization: Bearer $key", std.json.encode(ask))
     // The answer may have got lost on the way. A message has a key, so it can go again.
     for _ in 0..CHAT_TRIES { if status != 0 || ask.key.is_empty() || Board.closing() { break }; std.sys.Clock.sleep(std.time.millis(1000)); let (next, words) = post_link(address, "/api/link/chat", "Authorization: Bearer $key", std.json.encode(ask)); status = next; said = words }
     let says = if status == 200 { std.json.decode<ChatSays>(said) ?? ChatSays { problem: "The server has another version of Bloody. Update both." } } else { ChatSays { same: true, problem: "${link_problem(server_name(address), status, said)}." } }
     Board.chat_heard(now.news, order, says)
+    if saw { Board.chat_told(now.saw) }
     // Between two looks at work that goes on there is a moment for everything else.
     if order is .None { std.sys.Clock.sleep(std.time.millis(if shown { 500 } else { 3000 })) }
     true
