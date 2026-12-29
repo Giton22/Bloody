@@ -44,6 +44,8 @@
 //   work in steps           keeps a list, writes three files, loses the connection once in the middle, and says that it is done while
 //                           one step is open and nothing ran. It puts that right once Bloody names it
 //   cut off: words          an answer that is too long at first, and cut off: call the same for a file that it writes
+// It also speaks the two ways that Codex and Claude Code know, /responses and /messages, for trying the real programs with
+// an empty home of their own.
 // Anything else gets a short answer. The model "thinking" refuses a conversation whose thoughts are missing,
 // as DeepSeek does. The key "bad" is refused.
 import { createServer } from "node:http";
@@ -380,6 +382,59 @@ const plan = (messages) => {
 };
 
 const seen = [];
+// The way that Codex speaks. A tool without a schema gets its words as they are.
+const responses = async ({ input, tools = [], model }, response) => {
+  const words = (content) => (typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join(" "));
+  const messages = (typeof input === "string" ? [{ type: "message", role: "user", content: input }] : input).flatMap((one) => one.type === "message" || one.role ? [{ role: one.role === "developer" ? "system" : one.role, content: words(one.content) }] : /_call$/.test(one.type) ? [{ role: "assistant", tool_calls: [one] }] : /_output$/.test(one.type) ? [{ role: "tool", content: typeof one.output === "string" ? one.output : words(one.output) }] : []);
+  offered = tools.map((one) => one.name ?? one.type);
+  const next = plan(messages), slow = /slow/.test(messages.findLast((one) => one.role === "user")?.content ?? "") ? 400 : 8, id = `r${Date.now()}`, output = [];
+  response.writeHead(200, { "content-type": "text/event-stream" });
+  let count = 0;
+  const send = (type, more) => response.write(`event: ${type}\ndata: ${JSON.stringify({ type, sequence_number: count++, ...more })}\n\n`);
+  send("response.created", { response: { id, object: "response", model, status: "in_progress", output: [] } });
+  if (next.say) {
+    const item = { type: "message", id: `m${id}`, role: "assistant", status: "in_progress", content: [] };
+    send("response.output_item.added", { output_index: 0, item });
+    for (const delta of next.say.split(/(?<= )/)) { send("response.output_text.delta", { item_id: item.id, output_index: 0, content_index: 0, delta }); await pause(slow); }
+    output.push({ ...item, status: "completed", content: [{ type: "output_text", text: next.say, annotations: [] }] });
+    send("response.output_item.done", { output_index: 0, item: output[0] });
+  }
+  for (const [at, one] of (next.calls ?? []).entries()) {
+    const free = tools.find((tool) => tool.name === one.name)?.type === "custom", call_id = `c${id}${at}`;
+    const item = free ? { type: "custom_tool_call", id: `i${call_id}`, call_id, name: one.name, input: one.input.input ?? "" } : { type: "function_call", id: `i${call_id}`, call_id, name: one.name, arguments: JSON.stringify(one.input) };
+    send("response.output_item.added", { output_index: output.length, item }); send("response.output_item.done", { output_index: output.length, item });
+    output.push(item);
+  }
+  send("response.completed", { response: { id, object: "response", model, status: "completed", output, usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens: 40, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 140 } } });
+  response.end();
+};
+
+// The way that Claude Code speaks. The last piece of a message is what the person wrote.
+const anthropic = async ({ messages: said, tools = [], model, stream }, response) => {
+  const parts = (content) => (typeof content === "string" ? [{ type: "text", text: content }] : content);
+  const messages = said.flatMap(({ role, content }) => {
+    const all = parts(content), text = all.filter((one) => one.type === "text" && !one.text.startsWith("<system-reminder>")).at(-1)?.text ?? "", results = all.filter((one) => one.type === "tool_result").map((one) => ({ role: "tool", content: parts(one.content ?? "").map((each) => each.text ?? "").join(" ") }));
+    return role === "assistant" ? [{ role, content: text }] : [...results, ...(text ? [{ role, content: text }] : [])];
+  });
+  offered = tools.map((one) => one.name);
+  const next = plan(messages), slow = /slow/.test(messages.findLast((one) => one.role === "user")?.content ?? "") ? 400 : 8, id = `msg_${Date.now()}`;
+  const blocks = [...(next.say ? [{ type: "text", text: next.say }] : []), ...(next.calls ?? []).map((one, at) => ({ type: "tool_use", id: `toolu_${Date.now()}${at}`, name: one.name, input: one.input }))];
+  const message = { id, type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 1 } }, stop_reason = next.calls ? "tool_use" : "end_turn";
+  if (!stream) return void response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ...message, content: blocks, stop_reason }));
+  response.writeHead(200, { "content-type": "text/event-stream" });
+  const send = (type, more) => response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...more })}\n\n`);
+  send("message_start", { message });
+  for (const [index, block] of blocks.entries()) {
+    send("content_block_start", { index, content_block: block.type === "text" ? { type: "text", text: "" } : { ...block, input: {} } });
+    if (block.type === "text") for (const text of block.text.split(/(?<= )/)) { send("content_block_delta", { index, delta: { type: "text_delta", text } }); await pause(slow); }
+    else send("content_block_delta", { index, delta: { type: "input_json_delta", partial_json: JSON.stringify(block.input) } });
+    send("content_block_stop", { index });
+  }
+  send("message_delta", { delta: { stop_reason, stop_sequence: null }, usage: { output_tokens: 40 } });
+  send("message_stop", {});
+  response.end();
+};
+
 createServer(async (request, response) => {
   const url = request.url.split("?")[0];
   if (request.headers.authorization === "Bearer bad") {
@@ -393,6 +448,8 @@ createServer(async (request, response) => {
   }
   let body = "";
   for await (const chunk of request) body += chunk;
+  if (request.method === "POST" && url.endsWith("/responses")) return responses(JSON.parse(body), response);
+  if (request.method === "POST" && url.endsWith("/messages")) return anthropic(JSON.parse(body), response);
   if (request.method !== "POST" || !request.url.endsWith("/chat/completions")) {
     response.writeHead(404).end();
     return;

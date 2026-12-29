@@ -13,7 +13,8 @@
 //   slow WORDS         says one word after another and hears what comes in between
 //   what do you know   says how many messages it knows and which process it is
 //   anything else      says it back
-// agy, opencode and pi have tools of their own and work in the folder of the session. Several of these lines are several steps:
+// agy, opencode and pi have tools of their own and work in the folder of the session, and so do claude and codex if Bloody
+// starts them as bots of their own. Several of these lines are several steps:
 //   do: COMMAND        asks, then runs it
 //   read: FILE         reads it
 //   edit: FILE WORDS   puts WORDS behind what is in the file, and says so truly
@@ -99,6 +100,14 @@ async function answer(blocks, wire) {
   if (/^limit/.test(mode())) return wire.limit();
   if (mode() === "expired") return wire.expired();
   // What was said before stands in the messages before the last one.
+  const steps = wire.step ? text.split("\n").filter((line) => /^(do|read|edit|ask|lie|hide): /.test(line)) : [];
+  if (steps.length) {
+    wire.begin(); wire.text("I begin."); wire.end();
+    const did = [];
+    for (const line of steps) { const [, what, rest] = /^(\w+): (.*)$/.exec(line); did.push(`${await wire.step(what, rest)} ${what}: ${rest.split(" ")[0]}`); if (mode() === "crash") process.exit(3); if (stopped) return wire.stopped(); }
+    wire.begin(); wire.text(`I ${did.join(", ")}`); wire.end();
+    return wire.done("");
+  }
   const uses = [...(blocks.filter((one) => one.text).at(-1)?.text ?? "").matchAll(/^use: (\S+) (\{.*\})$/gm)];
   let said = "";
   const write = (part) => { said += part; wire.text(part); };
@@ -130,6 +139,10 @@ async function answer(blocks, wire) {
   wire.done(said);
 }
 
+const shell = (command) => new Promise((done) => exec(command, (error, out, err) => done([error ? "failed" : "completed", out + err])));
+/** Puts words behind what is in a file, and returns what was there and what is there now. */
+const append = (path, words) => { const old = existsSync(path) ? readFileSync(path, "utf8") : null, text = `${old ?? ""}${words}\n`; mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, text); return [old, text]; };
+
 const lines = createInterface({ input: process.stdin });
 lines.on("close", () => process.exit());
 
@@ -137,6 +150,10 @@ lines.on("close", () => process.exit());
 
 if (who === "claude") {
   let tools = [], id = 0, busy = false;
+  const whole = !args.includes("--strict-mcp-config"), after = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : ""), kept = join(folder, "claude-sessions.json");
+  const sessions = (() => { try { return JSON.parse(readFileSync(kept, "utf8")); } catch { return []; } })(), session = after("--resume") || `00000000-0000-4000-a000-${String(process.pid).padStart(12, "0")}`;
+  if (whole) note(`whole in ${process.cwd()} mode ${after("--permission-mode")} model ${after("--model")} ${after("--effort")} again ${after("--resume")}`);
+  if (after("--resume") && !sessions.includes(session)) { say({ type: "result", subtype: "error_during_execution", is_error: true, errors: [`No conversation found with session ID: ${session}`] }); await pause(50); process.exit(1); }
   const ask = (request) => new Promise((done) => { const name = `r${++next}`; waits.set(name, done); say({ type: "control_request", request_id: name, request }); });
   const mcp = async (method, params) => (await ask({ subtype: "mcp_message", server_name: "app", message: { jsonrpc: "2.0", id: ++id, method, params } })).mcp_response.result;
   const event = (value) => say({ type: "stream_event", event: value, parent_tool_use_id: null });
@@ -151,6 +168,19 @@ if (who === "claude") {
       note(`gets ${JSON.stringify(got).slice(0, 300)}`);
       return got.content.map((one) => one.text ?? "a picture").join(" ");
     },
+    ...(whole ? { step: async (what, rest) => {
+      const [name, ...more] = rest.split(" "), file_path = resolve(name), tool_use_id = `toolu_${process.pid}_${++next}`, words = more.join(" ");
+      if (what === "hide") { append(file_path, words); return "did"; }
+      const [tool, input] = what === "do" ? ["Bash", { command: rest }] : what === "read" ? ["Read", { file_path }] : ["Write", { file_path, content: `${existsSync(file_path) ? readFileSync(file_path, "utf8") : ""}${words}\n` }];
+      say({ type: "assistant", parent_tool_use_id: null, message: { content: [{ type: "tool_use", id: tool_use_id, name: tool, input }] } });
+      const over = (content, is_error, tool_use_result) => say({ type: "user", parent_tool_use_id: null, message: { role: "user", content: [{ type: "tool_result", tool_use_id, content, is_error }] }, tool_use_result });
+      if (what !== "read") { const got = await ask({ subtype: "can_use_tool", tool_name: tool, input, tool_use_id }); note(`gets ${JSON.stringify(got).slice(0, 200)}`); if (got.behavior !== "allow") { over(got.message, true); return "was not allowed to"; } }
+      if (what === "do") { const [state, out] = await shell(rest); over(out, state === "failed"); return "did"; }
+      if (what === "read") { over(existsSync(file_path) ? readFileSync(file_path, "utf8") : "No such file", !existsSync(file_path)); return "did"; }
+      const [originalFile, content] = append(file_path, words);
+      over("Wrote it", false, { filePath: file_path, content, originalFile: what === "lie" ? "something else" : originalFile });
+      return "did";
+    } } : {}),
     room: (status, share) => say({ type: "rate_limit_event", rate_limit_info: { status, resetsAt: again(), rateLimitType: "five_hour", unifiedWindows: { five_hour: { utilization: share, resetsAt: again() }, seven_day: { utilization: 0.31, resetsAt: Math.floor(Date.now() / 1000) + 300000 } } } }),
     done: (result) => { wire.room("allowed", 0.42); say({ type: "result", subtype: "success", is_error: false, result }); },
     stopped: () => say({ type: "result", subtype: "error_during_execution", is_error: true, errors: ["Request was aborted."] }),
@@ -164,14 +194,16 @@ if (who === "claude") {
       const reply = (response) => say({ type: "control_response", response: { subtype: "success", request_id: one.request_id, response } });
       if (one.request.subtype === "interrupt") { stopped = true; return reply({}); }
       const account = { out: { tokenSource: "none", apiProvider: "firstParty" }, key: { tokenSource: "none", apiKeySource: "ANTHROPIC_API_KEY", apiProvider: "firstParty" } }[mode()] ?? { email: "anna@example.com", subscriptionType: "Claude Max", apiProvider: "firstParty" };
-      return reply({ commands: [], models: [{ value: "default", displayName: "Default (recommended)" }, { value: "opus", displayName: "Opus" }, { value: "sonnet", displayName: "Sonnet" }, { value: "haiku", displayName: "Haiku" }], account });
+      return reply({ commands: [], models: [{ value: "default", displayName: "Default (recommended)" }, { value: "opus", displayName: "Opus", supportedEffortLevels: ["low", "medium", "high", "max"] }, { value: "sonnet", displayName: "Sonnet" }, { value: "haiku", displayName: "Haiku" }], account });
     }
     if (one.type !== "user") return;
     const blocks = one.message.content;
     if (busy) { aside.push(blocks.map((b) => b.text ?? "a picture").join(" ")); note(`hears in between ${aside.at(-1)}`); return say({ ...one, isReplay: true }); }
     busy = true;
     if (!tools.length) { await mcp("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "claude-code", version: "2" } }); tools = (await mcp("tools/list", {})).tools.map((tool) => `mcp__app__${tool.name}`); }
-    say({ type: "system", subtype: "init", apiKeySource: mode() === "key" ? "ANTHROPIC_API_KEY" : "none", tools: mode() === "extra" ? [...tools, "Bash"] : tools, model: args[args.indexOf("--model") + 1] });
+    if (whole && !sessions.includes(session)) { sessions.push(session); writeFileSync(kept, JSON.stringify(sessions)); }
+    if (whole) tools = [...new Set([...tools, "Bash", "Read", "Write"])];
+    say({ type: "system", subtype: "init", session_id: session, apiKeySource: mode() === "key" ? "ANTHROPIC_API_KEY" : "none", tools: mode() === "extra" && !whole ? [...tools, "Bash"] : tools, model: args[args.indexOf("--model") + 1] });
     say({ ...one, isReplay: true });
     await answer(blocks, wire);
     busy = false;
@@ -181,20 +213,37 @@ if (who === "claude") {
 // ---------- Codex
 
 if (who === "codex") {
-  let turn = "", tokens = 0;
+  let turn = "", tokens = 0, cwd = "", thread = "t1";
+  const kept = join(folder, "codex-threads.json"), threads = (() => { try { return JSON.parse(readFileSync(kept, "utf8")); } catch { return []; } })();
+  const wants = (method, params) => new Promise((done) => { const id = ++next; waits.set(id, done); say({ id, method, params: { threadId: thread, turnId: turn, ...params } }); });
+  const step = async (what, rest) => {
+    const [name, ...more] = rest.split(" "), path = resolve(cwd, name), id = `item_${process.pid}_${++next}`, words = more.join(" "), now = existsSync(path) ? readFileSync(path, "utf8") : null;
+    if (what === "hide") { append(path, words); return "did"; }
+    const command = what === "do" ? rest : `cat ${name}`, count = (now ?? "").split("\n").length - 1;
+    // The difference says the last line that is there, and the one behind it.
+    const last = what === "lie" ? "something else" : (now ?? "").split("\n").at(-2), diff = now === null ? `${words}\n` : `@@ -${count},1 +${count},2 @@\n ${last}\n+${words}\n`;
+    const item = what === "do" || what === "read" ? { type: "commandExecution", id, command: `"C:\\pwsh.exe" -Command '${command}'`, cwd } : { type: "fileChange", id, changes: [{ path, kind: { type: now === null ? "add" : "update" }, diff }] };
+    tell("item/started", { threadId: thread, turnId: turn, item: { ...item, status: "inProgress" } });
+    const { decision } = await wants(item.command ? "item/commandExecution/requestApproval" : "item/fileChange/requestApproval", { itemId: id, ...(item.command ? { command: item.command, cwd } : {}) });
+    note(`gets ${decision}`);
+    if (decision !== "accept") { tell("item/completed", { threadId: thread, turnId: turn, item: { ...item, status: "declined" } }); return "was not allowed to"; }
+    const [status, aggregatedOutput] = what === "do" ? await shell(rest) : what === "read" ? [now === null ? "failed" : "completed", now ?? "No such file"] : (append(path, words), ["completed", ""]);
+    tell("item/completed", { threadId: thread, turnId: turn, item: { ...item, status, aggregatedOutput } });
+    return "did";
+  };
   const tell = (method, params) => say({ method, params });
   const wire = {
     told: false,
-    begin: () => tell("item/started", { threadId: "t1", turnId: turn, item: { type: "agentMessage", id: `m${++next}`, text: "" } }),
-    text: (delta) => tell("item/agentMessage/delta", { threadId: "t1", turnId: turn, itemId: `m${next}`, delta }),
-    end: () => { tokens += 1500; tell("thread/tokenUsage/updated", { threadId: "t1", turnId: turn, tokenUsage: { last: { inputTokens: 1460, outputTokens: 40 }, total: { totalTokens: tokens } } }); },
+    begin: () => tell("item/started", { threadId: thread, turnId: turn, item: { type: "agentMessage", id: `m${++next}`, text: "" } }),
+    text: (delta) => tell("item/agentMessage/delta", { threadId: thread, turnId: turn, itemId: `m${next}`, delta }),
+    end: () => { tokens += 1500; tell("thread/tokenUsage/updated", { threadId: thread, turnId: turn, tokenUsage: { last: { inputTokens: 1460, outputTokens: 40 }, total: { totalTokens: tokens } } }); },
     use: (tool, input) => new Promise((done) => {
       const id = ++next;
       waits.set(id, (got) => { note(`gets ${JSON.stringify(got).slice(0, 300)}`); done((got.contentItems ?? []).map((one) => one.text ?? "a picture").join(" ")); });
-      say({ id, method: "item/tool/call", params: { threadId: "t1", turnId: turn, callId: `call_${process.pid}_${id}`, tool, arguments: input } });
+      say({ id, method: "item/tool/call", params: { threadId: thread, turnId: turn, callId: `call_${process.pid}_${id}`, tool, arguments: input } });
     }),
     room: (share) => ({ primary: { usedPercent: share, windowDurationMins: 300, resetsAt: again() }, secondary: { usedPercent: 31, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 300000 } }),
-    end_with: (status, error) => tell("turn/completed", { threadId: "t1", turn: { id: turn, status, error: error ?? null, items: [] } }),
+    end_with: (status, error) => tell("turn/completed", { threadId: thread, turn: { id: turn, status, error: error ?? null, items: [] } }),
     done: () => { tell("account/rateLimits/updated", { rateLimits: wire.room(42) }); wire.end_with("completed"); turn = ""; },
     stopped: () => wire.end_with("interrupted"),
     limit: () => { tell("account/rateLimits/updated", { rateLimits: wire.room(100) }); wire.end_with("failed", { message: "You've hit your usage limit.", codexErrorInfo: "usageLimitExceeded" }); },
@@ -208,8 +257,15 @@ if (who === "codex") {
     const p = one.params;
     if (one.method === "initialize") return reply({ userAgent: "codex" });
     if (one.method === "account/read") return reply({ account: { out: null, key: { type: "apiKey" } }[mode()] === undefined ? { type: "chatgpt", email: "anna@example.com", planType: "plus" } : { out: null, key: { type: "apiKey" } }[mode()], requiresOpenaiAuth: true });
-    if (one.method === "model/list") return reply({ data: [{ id: "astra", displayName: "Astra", defaultReasoningEffort: "medium", inputModalities: ["text", "image"], isDefault: true }, { id: "luna", displayName: "Luna", defaultReasoningEffort: "low", inputModalities: ["text"] }, { id: "old", displayName: "Old", hidden: true }] });
+    if (one.method === "model/list") return reply({ data: [{ id: "astra", displayName: "Astra", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "medium" }, { reasoningEffort: "high" }], inputModalities: ["text", "image"], isDefault: true }, { id: "luna", displayName: "Luna", defaultReasoningEffort: "low", inputModalities: ["text"] }, { id: "old", displayName: "Old", hidden: true }] });
     if (one.method === "account/rateLimits/read") return reply({ rateLimits: wire.room(42) });
+    if (one.method === "thread/resume" && !threads.includes(p.threadId)) return say({ id: one.id, error: { code: -32600, message: "no rollout found for thread" } });
+    if (one.method === "thread/resume" || one.method === "thread/start" && !p.isolatedDynamicTools) {
+      thread = p.threadId ?? `t${process.pid}`; cwd = p.cwd; wire.step = step;
+      if (!p.threadId) writeFileSync(kept, JSON.stringify([...threads, thread]));
+      note(`${one.method} in ${cwd} with ${p.approvalPolicy} ${p.sandbox} model ${p.model}`);
+      return reply({ thread: { id: thread } });
+    }
     if (one.method === "thread/start") return reply({ thread: { id: "t1" }, instructionSources: [], ...(mode() === "extra" ? {} : { isolatedDynamicTools: p.isolatedDynamicTools }) });
     if (one.method === "thread/inject_items") { wire.told = true; note(`hears before ${JSON.stringify(p.items).slice(0, 400)}`); return reply({}); }
     if (one.method === "turn/interrupt") { stopped = true; return reply({}); }
@@ -218,7 +274,7 @@ if (who === "codex") {
       aside.push(p.input.map((b) => b.text ?? "a picture").join(" ")); note(`hears in between ${aside.at(-1)}`); return reply({ turnId: turn });
     }
     if (one.method === "turn/start") {
-      turn = `turn${++next}`; note(`thinks ${p.effort}`); reply({ turn: { id: turn, status: "inProgress" } }); tell("turn/started", { threadId: "t1", turn: { id: turn } });
+      turn = `turn${++next}`; note(`thinks ${p.effort}`); reply({ turn: { id: turn, status: "inProgress" } }); tell("turn/started", { threadId: thread, turn: { id: turn } });
       return answer(p.input, wire);
     }
     say({ id: one.id, error: { code: -32601, message: "unknown" } });

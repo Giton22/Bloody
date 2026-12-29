@@ -1,0 +1,171 @@
+/// Claude Code as a bot of its own: with its tools and the person's settings, in the folder that they chose. The lines are
+/// those of claude.blood. What differs is here: how it starts, what its steps look like, and what it asks before.
+namespace bloody
+
+/// What it leaves out: questions that nobody would see, and everything that goes on when the turn is over or that works
+/// somewhere else than in its folder.
+priv const CLAUDE_LEFT_OUT: str = "AskUserQuestion,ScheduleWakeup,CronCreate,Monitor,Workflow,SendMessage,EnterWorktree,ExitWorktree,RemoteTrigger,PushNotification"
+
+/// Settings that lie in the folder stay out, because they can have programs in them that run without a question. Whoever
+/// wrote the project would decide that.
+priv fn claude_whole_args(ask: Asking, tools: str, thread: str) -> Vec<str> {
+    let args: Vec<str> = [
+        "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--replay-user-messages"
+        "--mcp-config", tools.clone(), "--setting-sources", "user", "--permission-prompt-tool", "stdio", "--disallowedTools", CLAUDE_LEFT_OUT.clone()
+    ]
+    let more: Vec<(str, str)> = []
+    if ask.mode != "auto" { more.push(("--permission-mode", if ask.mode == "plan" { "plan" } else { "default" })) }
+    if ask.model != OWN_MODEL && !ask.model.is_empty() {
+        let (model, effort) = split_effort(ask.maker, ask.model)
+        more.push(("--model", model))
+        if !effort.is_empty() { more.push(("--effort", effort)) }
+    }
+    if !thread.is_empty() { more.push(("--resume", thread.clone())) }
+    for (name, value) in more { args.push(name.clone()); args.push(value.clone()) }
+    args
+}
+
+/// Since it does not read what lies in the folder by itself, it is told to.
+priv const CLAUDE_FOLDER: str = "If there is a CLAUDE.md or an AGENTS.md in your folder, read it before you begin. It has the rules of the project."
+
+priv fn claude_whole_message(mut s: Speech, id: str, blocks: Vec<Block>) -> str {
+    let first = s.thread.is_empty()
+    s.turn = "ready"
+    let all = opening(mut s, blocks)
+    claude_line(id, if first { let more: Vec<Block> = [.Words(CLAUDE_FOLDER.clone())]; for one in all { more.push(one.clone()) }; more } else { all }, "")
+}
+
+priv fn claude_whole_said(mut s: Speech, line: std.json.Value) -> Vec<Said> {
+    let main = (line.get("parent_tool_use_id") ?? .Null).is_null()
+    match text_of(line, "type") {
+        "control_response" => {
+            let said = claude_said(mut s, line)
+            if said.any({ one => one is .Ready }) {
+                s.turn = "ready"
+                // It goes on in a conversation that has all of this already.
+                if !s.thread.is_empty() { s.before = []; s.system = "" }
+            }
+            said
+        },
+        "control_request" => {
+            let ask = line.get("request") ?? .Null
+            let name = text_of(ask, "tool_name")
+            if text_of(ask, "subtype") != "can_use_tool" || name.starts_with(CLAUDE_NAME) { return claude_wants(s, raw_at(line, "request_id"), ask) }
+            claude_whole_wants(mut s, raw_at(line, "request_id"), name, ask)
+        },
+        "system" => {
+            if text_of(line, "subtype") != "init" { return [] }
+            s.thread = text_of(line, "session_id")
+            let source = text_of(line, "apiKeySource")
+            if !s.as_it_is && !source.is_empty() && source != "none" { [.Wrong { kind: "payer", why: "Claude Code wants to pay with an API key and not with your plan, so Bloody stopped it." }] } else { [] }
+        },
+        "stream_event" => {
+            if !main { return [] }
+            let event = line.get("event") ?? .Null
+            // Two texts without a step between them are two paragraphs.
+            if text_of(event, "type") == "content_block_start" { return if s.wrote && deep(event, "content_block.type").as_str() == .Some("text") { [.Text("\n\n")] } else { [] } }
+            let said = claude_writes(mut s, event)
+            if said.any({ one => one is .Text { .. } }) { s.told = true; s.wrote = true }
+            said
+        },
+        "assistant" => {
+            let _ = claude_said(mut s, line)
+            let all: Vec<Said> = []
+            for one in rows_of(line.get("message") ?? .Null, "content") {
+                if text_of(one, "type") != "tool_use" { continue }
+                let deed = claude_deed(mut s, text_of(one, "id"), text_of(one, "name"), one.get("input") ?? .Null)
+                s.told = true
+                s.wrote = false
+                all.push(.Does { deed })
+            }
+            all
+        },
+        "user" => {
+            if (line.get("isReplay") ?? .Null).as_bool() == .Some(true) { return claude_said(mut s, line) }
+            let all: Vec<Said> = []
+            for one in rows_of(line.get("message") ?? .Null, "content") {
+                if text_of(one, "type") != "tool_result" { continue }
+                let Option.Some(deed) = s.deeds.lookup(text_of(one, "tool_use_id")) else { continue }
+                all.push(.Does { deed: claude_done(mut s, move deed, one, line.get("tool_use_result") ?? .Null) })
+            }
+            all
+        },
+        // It ended before it said who pays. That is how it answers if it does not know the conversation any more.
+        "result" => if s.turn.is_empty() && !s.thread.is_empty() { [.Wrong { kind: LOST_THREAD.clone(), why: "Claude Code does not know this conversation any more." }] } else { claude_said(mut s, line) },
+        _ => claude_said(mut s, line),
+    }
+}
+
+/// How a talk ends that wanted to go on with something that is not there any more. A new one takes its place.
+priv const LOST_THREAD: str = "lost"
+
+priv fn claude_whole_wants(mut s: Speech, request: str, name: str, ask: std.json.Value) -> Vec<Said> {
+    let input = ask.get("input") ?? .Null
+    let which = "{\"request\":$request,\"input\":${input.encode()}}"
+    if s.stopped { return [.Answer(claude_choice(which, ""))] }
+    if name == "ExitPlanMode" { return [.Answer(claude_reply(request, "{\"behavior\":\"deny\",\"message\":\"The person cannot see the plan yet. Write all of it as your answer and end your turn there. They decide what comes next.\"}"))] }
+    let deed = claude_deed(mut s, text_of(ask, "tool_use_id"), name, input)
+    [.Wants { ask: which, deed, offers: plain_offers("allow", "deny") }]
+}
+
+/// The answer to one of its questions. Without an offer it is a no.
+priv fn claude_choice(ask: str, offer: str) -> str {
+    let about = std.json.Value.parse(ask) ?? .Null
+    claude_reply(raw_at(about, "request"), if offer == "allow" { "{\"behavior\":\"allow\",\"updatedInput\":${raw_at(about, "input")}}" } else { "{\"behavior\":\"deny\",\"message\":\"The person did not allow this. Go on without it.\"}" })
+}
+
+/// Steps that say nothing to a person: its own lists, and how it finds its tools.
+priv const CLAUDE_QUIET: [str; 9] = ["TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "ToolSearch", "EnterPlanMode", "ExitPlanMode", "ListAgents"]
+
+priv fn claude_deed(mut s: Speech, id: str, name: str, input: std.json.Value) -> Deed {
+    if s.deeds.lookup(id) is .Some(known) { return known }
+    let deed = Deed { id: id.clone(), name: match name { "Bash" | "PowerShell" => "run_command", "Read" => "read_file", "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => "edit_file", "Grep" | "Glob" => "search_files", "WebFetch" | "WebSearch" => "read_pages", _ => AGENT_STEP } }
+    // Ours have a step of their own.
+    deed.ours = name.starts_with(CLAUDE_NAME) || one_of(CLAUDE_QUIET[..], name)
+    let path = first_text(input, ["file_path", "notebook_path"])
+    if !path.is_empty() { deed.path = plain_path(below(s.cwd, path)) }
+    match deed.name {
+        "run_command" => { let command = plain(text_of(input, "command")); deed.label = one_line(command, 160); deed.detail = command },
+        "read_file" | "edit_file" => {
+            deed.label = short_path(s.cwd, deed.path)
+            deed.detail = deed.path.clone()
+            // For the question, and only until it is done. What it says then counts.
+            if (input.get("content") ?? .Null).as_str() is .Some(text) { deed.written = .Some(text.clone()) }
+            let (old, new) = (text_of(input, "old_string"), text_of(input, "new_string"))
+            if !old.is_empty() || !new.is_empty() { deed.edits = [Edit { path: deed.path.clone(), old: .Some(old), new }] } else if deed.written is .Some(text) { deed.edits = [Edit { path: deed.path.clone(), new: text.clone() }] }
+        },
+        "search_files" | "read_pages" => deed.label = one_line(plain(first_text(input, ["pattern", "url", "query"])), 160),
+        _ => {
+            let parts = name.split("__")
+            deed.label = if parts.len() > 2 && parts[0] == "mcp" { one_line(plain("${std.text.join(parts.slice(2, parts.len()), "__")} of ${parts[1]}"), 160) } else { let about = one_line(plain(first_text(input, ["description", "skill"])), 120); if about.is_empty() { one_line(plain(name), 80) } else { about } }
+            deed.detail = shown_input(input)
+        },
+    }
+    if !id.is_empty() { s.deeds.insert(id.clone(), deed.clone()) }
+    deed
+}
+
+/// What came of a step. `about` has more than the program tells its model, such as what was in a file before.
+priv fn claude_done(mut s: Speech, move deed: Deed, result: std.json.Value, about: std.json.Value) -> Deed {
+    deed.state = if (result.get("is_error") ?? .Null).as_bool() == .Some(true) { "failed" } else { "done" }
+    let content = result.get("content") ?? .Null
+    let words = content.as_str() ?? std.text.join([text_of(one, "text") for one in rows_of(result, "content")], "\n")
+    deed.output = clip(plain(words.replace("<tool_use_error>", "").replace("</tool_use_error>", "")), OUTPUT_SHOWN)
+    if deed.name == "edit_file" {
+        let old = (about.get("originalFile") ?? .Null).as_str()
+        let path = text_of(about, "filePath")
+        if !path.is_empty() { deed.path = plain_path(below(s.cwd, path)) }
+        let new: Option<str> = if (about.get("content") ?? .Null).as_str() is .Some(text) { .Some(text.clone()) } else if old is .Some(was) { put_in(was, text_of(about, "oldString"), text_of(about, "newString"), (about.get("replaceAll") ?? .Null).as_bool() == .Some(true)) } else { .None }
+        deed.edits = if new is .Some(text) { [Edit { path: deed.path.clone(), old, new: text }] } else { [] }
+    }
+    s.deeds.insert(deed.id.clone(), deed.clone())
+    deed
+}
+
+/// A text with one piece replaced, or every such piece.
+priv fn put_in(text: str, old: str, new: str, all: bool) -> Option<str> {
+    if old.is_empty() { return .None }
+    if all { return .Some(text.replace(old, new)) }
+    let Option.Some(at) = (try text.find(old)).ok() else { return .None }
+    .Some("${text[0..at]}$new${text[at + old.len()..text.len()]}")
+}

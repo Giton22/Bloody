@@ -152,6 +152,9 @@ priv fn kept_thread(home: Home, key: str, maker: str, folder: str, said: str) ->
     ""
 }
 
+/// What a kept conversation has to fit to. A thread of Codex keeps the tools that it began with.
+priv fn thread_kind(maker: Maker, tools: Vec<genai.Tool>) -> str { if maker.engine is .Codex { "${maker.id} ${talk_mark("", "", false, "", tools)[0..12]}" } else { maker.id.clone() } }
+
 /// Remembers it for the next message, also after Bloody was closed.
 fn keep_thread(home: Home, key: str, maker: str, folder: str, said: str, thread: str) needs { std.sys.Fs } {
     let all = [one.clone() for one in load_kept(home) if one.key != key]
@@ -170,7 +173,7 @@ priv enum WentHow { Well { messages: Vec<genai.Message> }, Halted { error: genai
 priv fn native(path: str) -> str { if std.os.target() is .Windows { path.replace("/", "\\") } else { path.clone() } }
 
 /// Runs one turn with a program that stays itself.
-priv fn itself_through(desk: Desk, ask: Asking, move id: str, fresh: bool) -> Talked needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Front, Others, Progress, genai.Tools } fails { genai.Error, CallFailed, std.sys.IoError } {
+priv fn itself_through(desk: Desk, ask: Asking, move id: str, fresh: bool, kept: str) -> Talked needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Front, Others, Progress, genai.Tools } fails { genai.Error, CallFailed, std.sys.IoError } {
     let maker = ask.maker.clone()
     let speech = try {
         let wrong = agent_folder_problem(desk.base, desk.workspace, maker.runs)
@@ -188,10 +191,10 @@ priv fn itself_through(desk: Desk, ask: Asking, move id: str, fresh: bool) -> Ta
             }
         }
         let folder = real_path(desk.workspace)
-        let thread = if !fresh { Others.talk_memo(id).thread } else if desk.branch.is_empty() { kept_thread(desk.base, "${desk.session}/", maker.id, folder, ask.said) } else { "" }
+        let thread = if fresh { kept.clone() } else { Others.talk_memo(id).thread }
         Speech {
             maker: maker.clone(), model: ask.model.clone(), system: if fresh { ask.system.clone() } else { "" }, as_it_is: ask.as_it_is, mode: ask.mode.clone(), mark: pi_mark(id), cwd: native(folder)
-            before: if fresh { said_before(ask.history) } else { [] }, thread, ledger: open_ledger(folder), tools: ask.tools.clone(), bridge: lay_bridge(desk.base, id, ask.tools)?
+            before: if fresh { said_before(ask.history) } else { [] }, thread, ledger: open_ledger(folder), tools: ask.tools.clone(), bridge: if maker.engine is .Acp || maker.engine is .Pi { lay_bridge(desk.base, id, ask.tools)? } else { [] }
         }
     } catch {
         CallFailed { why, kind, back_ms } => { Others.talk_end(id); fail CallFailed { why, kind, back_ms } },
@@ -204,7 +207,7 @@ priv fn itself_through(desk: Desk, ask: Asking, move id: str, fresh: bool) -> Ta
         for _ in 0..200 { if !Others.talk_over(id).is_empty() { break }; std.sys.Clock.sleep(std.time.millis(40)) }
     }
     // After a stop or an error it still knows what was said, so the next message goes on there.
-    if desk.branch.is_empty() && !speech.thread.is_empty() && !(went is .Well { .. }) && speech.told { keep_thread(desk.base, "${desk.session}/", maker.id, real_path(desk.workspace), said_mark(load_entries(desk.base, desk.session)?), speech.thread) }
+    if desk.branch.is_empty() && !speech.thread.is_empty() && !(went is .Well { .. }) && speech.told { keep_thread(desk.base, "${desk.session}/", thread_kind(maker, ask.tools), real_path(desk.workspace), said_mark(load_entries(desk.base, desk.session)?), speech.thread) }
     for (path, state) in speech.ledger.loose() { note_loose(desk.base, desk.session, desk.turn, path, state, maker.id)? }
     match went {
         .Well(messages) => Talked { messages: messages.clone(), id, thread: speech.thread },
@@ -249,7 +252,9 @@ priv fn show_deed(desk: Desk, mut s: Speech, mut far: Sofar, deed: Deed) needs {
         step.failed = one.state == "failed"
         step.ms = std.num.max(now - one.at_ms, 0).to_u64()
         step.output = if one.name == "edit_file" && !step.failed { "" } else if step.failed && !one.refused.is_empty() { one.refused.clone() } else if one.output.is_empty() && step.failed { "It did not work" } else { one.output.clone() }
-        for edit in one.edits {
+        let edits = one.edits.clone()
+        for patch in one.patches { if !step.failed { if patch.edit(true) is .Some(edit) { edits.push(edit) } } }
+        for edit in edits {
             if step.failed { break }
             let .Some(real) = s.ledger.check(edit) else { continue }
             let _ = try note_change(desk.base, desk.session, desk.turn, real.path, real.before, real.after, "", "", s.maker.id)
@@ -296,6 +301,11 @@ priv fn put_question(desk: Desk, s: Speech, deed: Deed, offers: Vec<Offer>) -> (
     // Bloody asks by itself before its own tools do something.
     if deed.ours { return (allow.id.clone(), "", "") }
     let refuse = if no is .Some(one) { one.id.clone() } else { "" }
+    // These two leave it to Bloody what may happen in the folder.
+    if s.maker.engine is .Codex || s.maker.engine is .Claude {
+        if s.mode == "plan" && one_of(["run_command", "edit_file"][..], deed.name) { return (refuse, "", "It only plans now") }
+        if s.mode != "auto" && deed.name == "edit_file" && own_ground(desk.workspace, deed) { return (allow.id.clone(), "", "") }
+    }
     let question = Question {
         tool: deed.name.clone(), title: "", detail: if deed.detail.is_empty() { deed.label.clone() } else { deed.detail.clone() }, because: "${s.maker.runs} asks before this"
         // For a coding job the person allowed commands and changes in its worktree. What leaves the computer is asked anyway.
@@ -309,7 +319,10 @@ priv fn put_question(desk: Desk, s: Speech, deed: Deed, offers: Vec<Offer>) -> (
             question.kind = if inside(desk.workspace, deed.path) { "change" } else { "outside" }
             question.title = if deed.path.is_empty() { "Change files?" } else { "Change ${name_of(deed.path)}?" }
             if !deed.path.is_empty() { question.detail = short_in(desk.workspace, deed.path) }
-            if deed.edits.len() == 1 { question.diff = compare_file(deed.path, deed.edits[0].old ?? "", deed.edits[0].new) }
+            let edits = deed.edits.clone()
+            for patch in deed.patches { if patch.edit(false) is .Some(edit) { edits.push(edit) } }
+            if edits.len() == 1 { question.diff = compare_file(deed.path, edits[0].old ?? "", edits[0].new) }
+            if deed.patches.len() > 1 { question.title = "Change ${deed.patches.len()} files?"; question.detail = std.text.join([short_in(desk.workspace, one.path) for one in deed.patches], "\n") }
         },
         "read_file" => { question.kind = if inside(desk.workspace, deed.path) { "other" } else { "outside" }; question.title = "Let ${s.maker.runs} read this?" },
         _ => question.title = "Let ${s.maker.runs} do this?",
@@ -318,6 +331,22 @@ priv fn put_question(desk: Desk, s: Speech, deed: Deed, offers: Vec<Offer>) -> (
     if !said.allow { return (refuse, said.instead.trim(), no_words(said.instead)) }
     for one in offers { if said.way == "offer-${one.id}" { return (one.id.clone(), "", "") } }
     (allow.id.clone(), "", "")
+}
+
+/// Folders whose files decide what runs later without a question, for these programs or for git.
+priv const RUNS_LATER: [str; 5] = [".git", ".claude", ".codex", ".agents", ".husky"]
+
+/// Whether a step only changes files that lie in the folder of the bot, also behind all links.
+priv fn own_ground(folder: str, deed: Deed) -> bool needs { std.sys.Fs } {
+    let paths: Vec<str> = [one.path.clone() for one in deed.patches]
+    if paths.is_empty() { paths.push(deed.path.clone()) }
+    let root = real_path(folder)
+    for path in paths {
+        let real = real_path(path)
+        if path.is_empty() || !inside(root, real) || fold_path(root) == fold_path(real) { return false }
+        for name in real[std.num.min(root.len(), real.len())..real.len()].clone().split("/") { if one_of(RUNS_LATER[..], std.text.ascii_lower_str(name)) { return false } }
+    }
+    true
 }
 
 /// The answer that means this once, or any other one of the same kind.
