@@ -54,7 +54,7 @@ function finish(row) {
 }
 
 /** The same from a page where the settings are not open. */
-export async function goodFor(row) { goSettings("plugins"); await loadSettings(); finish(row); }
+export async function goodFor(row) { goSettings("connections"); await loadSettings(); finish(row); }
 
 /** The bots that can have it. */
 export function whoItems({ id }) {
@@ -87,6 +87,5 @@ function added(row) {
 /** Above what comes with Bloody: what the person has, and the way to more. */
 export function addedCards(label) {
   const all = S.settings.added;
-  return [all.rows.length > 0 && [label("Added by you", !all.plain && button({ class: "word", onclick: () => change({ what: all.off ? "all-on" : "all-off" }) }, all.off ? "Switch them on again" : "Switch all off")), h("div.card.added", {}, all.rows.map(added)), all.plain && h("p.hint", {}, "Bloody was started without plugins, so they all rest")],
-    h("p.hint", {}, "Ask a bot for a new one, such as “Add Kagi as a search” or “Make me a look in dark green”")];
+  return [all.rows.length > 0 && [label("Added by you", !all.plain && button({ class: "word", onclick: () => change({ what: all.off ? "all-on" : "all-off" }) }, all.off ? "Switch them on again" : "Switch all off")), h("div.card.added", {}, all.rows.map(added)), all.plain && h("p.hint", {}, "Bloody was started without plugins, so they all rest")]];
 }

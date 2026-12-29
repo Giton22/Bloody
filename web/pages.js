@@ -8,7 +8,8 @@ import { DAYS, HUB, hubNote, TABS, tabs, askFolder, browserOf, chosen, countMode
 import { goTools, serverCards, sourceCard, toolsLine } from "/servers.js";
 import { copiesPage, moverLine } from "/copies.js";
 import { actionCards, actionDialog } from "/making.js";
-import { OFF, asleep, isOff, offRow, plugins } from "/plugins.js";
+import { OFF, isOff, offRow, partCards, searches } from "/plugins.js";
+import { addedCards } from "/adding.js";
 import { alertRows } from "/alerts.js";
 import { askCard, serverPage } from "/far.js";
 import { shownDialog } from "/shown.js";
@@ -354,13 +355,14 @@ const web = () => S.settings.paired ? devices() : [title("Web access", "You use 
 const deleted = () => [title("Recently deleted", "Bots, sessions and skills stay here until you delete them for good."),
   h("div.card", {}, S.gone?.length ? S.gone.map((one) => { const sure = S.sure === `gone-${one.id}`; return h("div.setting.gone", { key: one.id }, one.shape ? face(one.shape, 26, "idle") : icon(one.kind === "skill" ? "skill" : "note", 18), h("div.about", {}, h("b.cut", {}, one.title), h("span.cut", {}, [one.about, `deleted ${agoWords(one.at_ms)}`].filter(Boolean).join(" · "))), button({ class: "word", onclick: () => (sure ? dropGone(one) : (S.sure = `gone-${one.id}`, render())) }, sure ? "Really?" : "Delete for good"), small("Bring back", () => bringGone(one))); }) : h("p.none", {}, "Nothing here"))];
 
-/** What the bots can reach outside of that computer, and when they last could. */
+/** What the bots can use besides their model, and when it last worked. */
 function connections() {
-  return [title("Connections", "What your bots can reach, and when they last could."), asleep(row), sourceCard(), hubCard(label, row, picker, word, [lookCard()]), serverCards(), h("div.known-links", { key: "known-links" }, word(S.known ? "Close" : "What each one can do", undefined, () => { S.known = !S.known; render(); }),
-    S.known && h("div.card", {}, S.settings.known.map((one) => h("div.setting.known-link", { key: one.name }, h("b", {}, one.name), h("dl", {}, [["Reads", one.reads], ["Changes", one.changes], ["Events", one.events], ["Sign-in", one.signs]].map(([what, text]) => [h("dt", {}, what), h("dd", {}, text)]))))))];
+  return [title("Connections", "What your bots can use besides their model, and when it last worked."), addedCards(label), S.settings.added.rows.length > 0 && label("Comes with Bloody"), partCards(row), S.sources?.length > 0 && label("When it last worked"), sourceCard(), !S.sources?.length && h("div.apart"), hubCard(label, row, picker, word, [lookCard()]), serverCards(), h("div.known-links", { key: "known-links" }, word(S.known ? "Close" : "What each one can do", undefined, () => { S.known = !S.known; render(); }),
+    S.known && h("div.card", {}, S.settings.known.map((one) => h("div.setting.known-link", { key: one.name }, h("b", {}, one.name), h("dl", {}, [["Reads", one.reads], ["Changes", one.changes], ["Events", one.events], ["Sign-in", one.signs]].map(([what, text]) => [h("dt", {}, what), h("dd", {}, text)])))))),
+    searches(label, row, picker), h("p.hint.ask", {}, "Ask a bot for something new, such as “Add Kagi as a search” or “Make me a look in dark green”")];
 }
 
-const PAGES = { models, permissions, connections, plugins: () => plugins(title, label, row, picker), memory, skills, general, look, web, server: () => serverPage(title, label, row, toggle), copies: () => copiesPage(title, label, row, word), deleted };
+const PAGES = { models, permissions, connections, memory, skills, general, look, web, server: () => serverPage(title, label, row, toggle), copies: () => copiesPage(title, label, row, word), deleted };
 /** The pages under their headings: [heading, its pages]. */
 const tabGroups = () => [...new Set(tabs().map(([, , , group]) => group))].map((name) => [name, tabs().filter(([, , , group]) => group === name)]);
 function settings() {

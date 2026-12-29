@@ -1,8 +1,7 @@
-// The page of the plugins: what comes with Bloody, and with what the bots look things up.
+// Parts of the page of the connections: what comes with Bloody, and with what the bots look things up.
 import { button, focused, h, icon, seen, toggle } from "/kit.js";
 import { S, act, call, complain, goSettings, loadHome, loadSettings, phone, render, tell, thatPlace } from "/app.js";
 import { openMenu } from "/menus.js";
-import { addedCards } from "/adding.js";
 
 const seek = () => (S.seek ??= { open: "", address: "", key: "", busy: false, problem: "" });
 const isMine = (one) => one.keys.saved || Boolean(one.address);
@@ -67,22 +66,19 @@ async function switchPart(one) {
 }
 const small = (text, onclick) => button({ class: "small", onclick }, text);
 /** Without an account or a program there is nothing to switch off yet. */
-const control = (one) => (one.on && one.needs === "connect" ? small("Connect", () => goSettings("connections")) : one.on && one.needs === "browser" ? undefined : toggle(one.name, one.on, () => switchPart(one)));
+const control = (one) => (one.on && one.needs ? undefined : toggle(one.name, one.on, () => switchPart(one)));
 
 export const OFF = "Switched off for every bot";
 export const isOff = (part) => S.home.config.parts_off.includes(part);
 /** On the page of a bot, in the place of what it may do there. */
-export const offRow = (name) => [name, OFF, "", undefined, small("Plugins", () => goSettings("plugins"))];
-/** What a person connected and then switched off, on the page of the connections. */
-export function asleep(row) {
-  const names = [["web", "Web search", true], ["browser", "Browser", S.settings?.parts.some((one) => one.id === "browser" && !one.needs)], ["github", "GitHub", S.home.github.way], ["programs", "Connected programs", S.home.servers.some((one) => one.on)]].filter(([id, , there]) => there && isOff(id)).map(([, name]) => name);
-  return names.length > 0 && h("div.card.asleep", {}, row(OFF, names.join(", "), small("Plugins", () => goSettings("plugins"))));
-}
+export const offRow = (name) => [name, OFF, "", undefined, small("Connections", () => goSettings("connections"))];
+/** What comes with Bloody. */
+export const partCards = (row) => [h("div.card.parts", {}, S.settings.parts.map((one) => row(one.name, one.note, control(one)))), h("p.hint", {}, "What is off, no bot can use. That also saves tokens")];
 
-export function plugins(title, label, row, picker) {
+/** With what the bots look things up. */
+export function searches(label, row, picker) {
   const { search, insteads } = S.settings, instead = insteads.find((one) => one.name === search.instead) ?? insteads[0];
-  return [title("Plugins", "What your bots work with, besides their model."), addedCards(label), label("Comes with Bloody"), h("div.card.parts", {}, S.settings.parts.map((one) => row(one.name, one.note, control(one)))), h("p.hint", {}, "What is off, no bot can use. That also saves tokens"),
-    !isOff("web") && [label("Search with"), h("div.card.searches", {}, search.rows.map(line)),
+  return !isOff("web") && [label("Search with"), h("div.card.searches", {}, search.rows.map(line)),
     search.helped && h("div.card.uses", {}, row("If it does not answer", instead.note, picker(instead.title, (event) => openMenu(event, { kind: "instead" })))),
-    h("p.hint", {}, "A bot can have another one, on its page")]];
+    h("p.hint", {}, "A bot can have another one, on its page")];
 }

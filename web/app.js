@@ -254,7 +254,7 @@ function arrive() {
   if (asked) { history.replaceState(null, "", `#${path}`); brought = asked; }
   if (was.bot && begun && (was.page === "talk" || was.page === "home")) keepDraft();
   let next = { page: "home", bot: was.bot || read("bot", "bloody"), id: "" };
-  if (parts[0] === "settings") next = { ...next, page: "settings", tab: parts[1] ?? (phone() ? "" : "models"), part: parts[1] === "skills" ? parts[2] ?? "" : "" };
+  if (parts[0] === "settings") next = { ...next, page: "settings", tab: parts[1] === "plugins" ? "connections" : parts[1] ?? (phone() ? "" : "models"), part: parts[1] === "skills" ? parts[2] ?? "" : "" };
   else if (parts[0] === "waiting") next = { ...next, page: "waiting" };
   else if (parts[0]) {
     next.bot = parts[0];
@@ -1404,7 +1404,7 @@ export function back() {
   const menu = S.menu?.from;
   if (closeTop()) { /* one thing at a time */ }
   else if (S.account?.change || S.account?.another) Object.assign(S.account, { change: false, another: false, key: "", problem: "" });
-  else if (S.route.tab === "plugins" && S.seek?.open) S.seek = undefined;
+  else if (S.route.tab === "connections" && S.seek?.open) S.seek = undefined;
   else if (S.route.tab === "connections" && S.hub?.open) Object.assign(S.hub, { open: "", token: "", problem: "", go: "", until: 0 });
   else if (S.route.page === "bot" || S.route.page === "settings" || S.route.page === "waiting") { history.length > 1 ? history.back() : fresh(); return true; }
   else if (S.talk?.asks.length) refuse(S.talk.asks[0]);
