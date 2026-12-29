@@ -58,6 +58,8 @@ pub struct Server {
     /// The ID of the plugin that it came with, or "", and the only bot that has it, or "" for all.
     pub plugin: str = "",
     pub only: str = "",
+    /// "gmail" or "google-calendar" for a service that Bloody knows by itself, see `google.blood`.
+    pub kind: str = "",
 }
 
 /// What one bot does differently. Without a `tool` it is about all of them.
@@ -452,7 +454,7 @@ pub fn add_servers(home: Home, text: str) -> Added needs { std.sys.Fs, Vault } f
         // Two with one name could not be told apart in a question.
         let title = called.clone()
         for n in 2..100u64 { if !all.servers.any({ server => server.name == title }) { break }; title = "$called $n" }
-        all.servers.push(Server { id: id.clone(), name: title, program: one.program.clone(), args: one.args.clone(), folder: one.folder.clone(), env, address: one.address.clone() })
+        all.servers.push(Server { id: id.clone(), name: title, program: one.program.clone(), args: one.args.clone(), folder: one.folder.clone(), env, address: one.address.clone(), kind: kind_at(one.address) })
         save_json(home.connections_path(), all)?
         ids.push(id)
     }
@@ -606,7 +608,7 @@ priv fn read_tools(page: str) -> (Vec<ServerTool>, Option<str>) fails { Refused 
         let item = items[i].clone()
         let name = (item.get("name") ?? .Null).as_str() ?? ""
         if name.is_empty() || name.len() > 200 { continue }
-        let schema = (item.get("inputSchema") ?? .Null).encode()
+        let schema = only_rules(item.get("inputSchema") ?? .Null, false).encode()
         let title = (item.get("title") ?? .Null).as_str() ?? ""
         if title.is_empty() { title = deep(item, "annotations.title").as_str() ?? "" }
         // A tool without a word about what goes in takes nothing.
@@ -618,6 +620,28 @@ priv fn read_tools(page: str) -> (Vec<ServerTool>, Option<str>) fails { Refused 
     }
     let next = (root.get("nextCursor") ?? .Null).as_str() ?? ""
     (tools, if next.is_empty() { .None } else { .Some(next) })
+}
+
+/// The words of a schema that hold values, and those that hold names with a schema for each.
+priv const DATA_WORDS: [str; 5] = ["enum", "const", "default", "examples", "required"]
+priv const NAME_WORDS: [str; 5] = ["properties", "patternProperties", "dependentSchemas", "$$defs", "definitions"]
+
+/// A schema without what its service wrote beside the rules, such as "x-google-enum-descriptions". Such a word asks for
+/// nothing, and the check would refuse it. With `names` the members are names of inputs, and those stay as they are.
+priv fn only_rules(schema: std.json.Value, names: bool) -> std.json.Value {
+    match schema {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                if !names && keys[i].starts_with("x-") { continue }
+                let data = !names && DATA_WORDS.any({ one => one == keys[i] })
+                out.push(keys[i], if data { values[i].clone() } else { only_rules(values[i], !names && NAME_WORDS.any({ one => one == keys[i] })) })
+            }
+            out.finish()
+        }
+        .List { items } => { let out: Vec<std.json.Value> = [only_rules(items[i], false) for i in 0..items.len()]; .List(out.items) }
+        _ => schema.clone()
+    }
 }
 
 /// Whether Bloody can check every input against this schema. Nothing runs without that check.
@@ -663,15 +687,19 @@ priv fn merged(old: Vec<ServerTool>, now: Vec<ServerTool>) -> Vec<ServerTool> {
 }
 
 /// Keeps what a program has now.
-fn keep_tools(home: Home, id: str, now: Vec<ServerTool>, at_ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let old = if find_server(load_connections(home), id) is .Some(server) { server.tools.clone() } else { [] }
-    let same = [tool.name.clone() for tool in now if old.any({ was => was.name == tool.name && was.reads == tool.reads && !changed_tools([was.clone()], [tool.clone()]).contains(tool.name) })]
+fn keep_tools(home: Home, id: str, all: Vec<ServerTool>, at_ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (old, kind): (Vec<ServerTool>, str) = ([], "")
+    if find_server(load_connections(home), id) is .Some(server) { old = server.tools.clone(); kind = server.kind.clone() }
+    let now = known_tools(kind, all)
+    // Google writes about its tools in another way now and then. What they may do is on Bloody's own list and in the pass.
+    let trusted = !kind.is_empty()
+    let same = [tool.name.clone() for tool in now if old.any({ was => was.name == tool.name && was.reads == tool.reads && (trusted || !changed_tools([was.clone()], [tool.clone()]).contains(tool.name)) })]
     // Whatever is not what it was needs the person again before it works while they are away.
     for bot in list_bots(home) {
         if !bot.tools.any({ one => one.server == id && one.choice == "away" && !same.contains(one.tool) }) { continue }
         let _ = try write_bot(home, Bot { tools: [if one.server == id && one.choice == "away" && !same.contains(one.tool) { ToolChoice { choice: "allow", ..one.clone() } } else { one.clone() } for one in bot.tools], ..bot.clone() })
     }
-    let _ = change_server(home, id) { mut one => { one.tools = merged(one.tools, now); one.checked_ms = at_ms; one.problem = "" } }?
+    let _ = change_server(home, id) { mut one => { one.tools = [if trusted { ServerTool { before: .None, ..tool.clone() } } else { tool.clone() } for tool in merged(one.tools, now)]; one.checked_ms = at_ms; one.problem = "" } }?
 }
 
 priv fn keep_problem(home: Home, id: str, why: str) needs { std.sys.Fs } { let _ = try change_server(home, id) { mut one => one.problem = why.clone() } }
@@ -707,6 +735,8 @@ pub struct ServerView {
     pub keeper: str = "", pub back: str = ""
     /// What a person reads before they connect it.
     pub rights: str = ""
+    /// See `Server.kind`. Without a `client` the person has to make one there before anything else.
+    pub kind: str = "", pub client: bool = false
 }
 
 /// A service that is gone here and may still let Bloody in.
@@ -717,6 +747,7 @@ pub fn farewell_views(home: Home) -> Vec<FarewellView> needs { std.sys.Fs } { [F
 
 /// What a person sees with a service that is switched off.
 priv fn service_rights(server: Server) -> str {
+    if known_of(server.kind) is .Some(known) { return known.rights }
     let rest = "gets what your bots send there, and what it answers can try to talk them into things. Only connect what you trust"
     if server.login.state.is_empty() { return "It $rest" }
     let there = if server.keeper().is_empty() { "there" } else { "at ${server.keeper()}" }
@@ -739,7 +770,7 @@ pub fn server_views(home: Home) -> Vec<ServerView> needs { std.sys.Fs, std.sys.C
     [ServerView {
         id: one.id.clone(), name: one.name.clone(), line: one.line(), folder: if one.plugin.is_empty() { one.folder.clone() } else { "" }, env: [value.clone() for value in one.env if one.plugin.is_empty() || !value.name.starts_with("PLUGIN_")], on: one.on && !resting(active, one.plugin), state: Board.server_state(one.id), problem: one.trouble(now), checked_ms: one.checked_ms
         tools: [ToolView { name: tool.name.clone(), title: tool.shown(), note: tool.short(), choice: if tool.trouble.is_empty() { tool.choice.clone() } else { "off" }, reads: tool.reads, trouble: tool.trouble.clone(), change: tool.difference() } for tool in one.tools], plugin: named_in(plugins, one.plugin), owner: one.only.clone(), only: bot_title(bots, one.only), rests: resting(active, one.plugin)
-        host: if one.address.is_empty() { "" } else { host_in(one.address) }, login: if now < one.start.until_ms { "waits" } else { one.login.state.clone() }, keeper: one.keeper(), back: one.start.back.clone(), rights: if one.address.is_empty() || one.on { "" } else { service_rights(one) }
+        host: if one.address.is_empty() { "" } else { host_in(one.address) }, login: if now < one.start.until_ms { "waits" } else { one.login.state.clone() }, keeper: one.keeper(), back: one.start.back.clone(), rights: if one.address.is_empty() || (one.on && one.kind.is_empty()) { "" } else { service_rights(one) }, kind: one.kind.clone(), client: one.login.own
     } for one in load_connections(home).servers if !home.server || !one.address.is_empty()]
 }
 
@@ -752,9 +783,10 @@ pub fn ServerView.origin(server: ServerView) -> str { if server.plugin.is_empty(
 /// What a person wants to do with a connected program. `what` is "add" with a pasted `text`, "value" with a `name` and its
 /// `text`, "on", "off", "look", "drop", "choose" for `tools`, or "keep" and "block" for one that changed. For a service on
 /// the web there is also "token" with its `text`, "back" with the address where the browser ended up, "cancel" for a
-/// sign-in, and "seen" for one that is gone.
+/// sign-in, and "seen" for one that is gone. "google" adds the service of the kind in `id`, with the client that the
+/// person made there in `text` and `secret`, and "only" says which `bot` has it, or "" for all.
 @derive(std.Json, Eq)
-pub struct ServerOrder { pub what: str = "", pub id: str = "", pub bot: str = "", pub name: str = "", pub tools: Vec<str> = [], pub choice: str = "", pub text: str = "" }
+pub struct ServerOrder { pub what: str = "", pub id: str = "", pub bot: str = "", pub name: str = "", pub tools: Vec<str> = [], pub choice: str = "", pub text: str = "", pub secret: str = "", pub back: str = "" }
 
 /// Does it. Nothing here waits for a program.
 pub fn tend_server(home: Home, order: ServerOrder) -> Added needs { std.sys.Fs, std.sys.Clock, Board, Vault } {
@@ -767,6 +799,8 @@ pub fn tend_server(home: Home, order: ServerOrder) -> Added needs { std.sys.Fs, 
                 for id in added.ids { if find_server(load_connections(home), id) is .Some(one) && !one.address.is_empty() && one.missing().is_empty() { look_at_server(id) } }
                 return added
             },
+            "google" => return add_google(home, order.id, order.text, order.secret, order.back)?,
+            "only" => { let there = change_server(home, order.id) { mut one => if !one.kind.is_empty() { one.only = order.bot.clone() } }?; if there { "" } else { gone.clone() } },
             "token" => if give_token(home, order.id, order.text)? { switch_server(home, order.id, true)? } else { gone.clone() },
             "back" => { Board.reach(ServerCall { id: "look-back-${order.id}", server: order.id.clone(), arguments: order.text.clone() }); "" },
             "cancel" => { let there = change_server(home, order.id) { mut one => one.start = LoginStart {} }?; if there { "" } else { gone.clone() } },
@@ -855,6 +889,7 @@ priv fn said_input(arguments: str) -> str {
 /// The words of an answer, and whether the tool says that it failed.
 priv fn answer_words(raw: str) -> (str, bool) {
     let root = std.json.Value.parse(raw) ?? .Null
+    if word_at(root, "resultType") == "input_required" { return ("It wants a yes from the person on a page of its own, which Bloody does not have. Nothing was done", true) }
     let parts: Vec<str> = []
     if (root.get("content") ?? .Null) is .List(items) {
         for i in 0..items.len() {
@@ -880,7 +915,7 @@ priv fn use_server(desk: Desk, call: genai.ToolCall) -> std.json.Value needs { s
     // The person may have changed their mind since the turn began.
     let all = load_connections(base)
     let known: Option<Linked> = .None
-    for one in linked_for(base, load_bot(desk.home) ?? Bot {}) { if one.name == call.name { known = .Some(one.clone()) } }
+    for one in linked_in(base, load_bot(desk.home) ?? Bot {}, desk.session) { if one.name == call.name { known = .Some(one.clone()) } }
     let .Some(link) = known else { fail Refused { why: "This tool is switched off, or it changed and the person has not looked at it yet. Do without it, or tell them. They find it under Settings, Connections." } }
     let .Some(server) = find_server(all, link.server) else { fail Refused { why: "This connection is gone." } }
     let _ = genai.validate_json(link.tool.schema, if call.arguments.trim().is_empty() { "{}" } else { call.arguments.clone() }) catch {

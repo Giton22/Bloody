@@ -1,0 +1,122 @@
+/// Tests of Gmail and Google Calendar against a stand-in that answers the way Google does. No real account is asked.
+namespace bloody
+
+/// Google, with `gives` as the rights in every pass.
+priv layer Google(gives: str): Runner, Wire {
+    let past: std.sync.Mutex<Vec<Sent>> = std.sync.Mutex.new([])
+    fn sent() -> Vec<Sent> { past.with { s => s.clone() } }
+    fn rename(_who: str) {}
+    fn run(command: std.sys.Command, input: str) -> Ran fails { std.sys.IoError } {
+        past.with { mut s => s.push(Sent { command: command.args.clone(), input: input.clone() }) }
+        let ran = Ran { code: .Some(0), stdout: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new() }
+        let text = if input.contains("gmailmcp.googleapis.com/.well-known") {
+            hub_answer(200, r#"{"authorization_servers":["https://accounts.google.com/"],"resource":"https://gmailmcp.googleapis.com/mcp/v1","scopes_supported":["https://mail.google.com/","https://www.googleapis.com/auth/gmail.send"]}"#)
+        } else if input.contains("accounts.google.com/.well-known/oauth-authorization-server") {
+            hub_answer(200, r#"{"issuer":"https://accounts.google.com","authorization_endpoint":"https://accounts.google.com/o/oauth2/v2/auth","token_endpoint":"https://oauth2.googleapis.com/token","revocation_endpoint":"https://oauth2.googleapis.com/revoke","code_challenge_methods_supported":["plain","S256"],"token_endpoint_auth_methods_supported":["client_secret_post"],"authorization_response_iss_parameter_supported":true}"#)
+        } else if input.contains("/revoke") { hub_answer(200, "") }
+        else if input.contains("oauth2.googleapis.com/token") { hub_answer(200, "{\"access_token\":\"pass-1\",\"token_type\":\"Bearer\",\"expires_in\":3599,\"refresh_token\":\"later-1\",\"scope\":\"$gives\"}") }
+        else { hub_answer(404, "") }
+        ran.stdout.push_str(text)
+        ran
+    }
+}
+
+priv const CLIENT: str = "12-ab.apps.googleusercontent.com"
+priv const G_BACK: str = "https://home.example/connect/back"
+
+priv fn a_file(kind: str, back: str) -> str { "{\"$kind\":{\"client_id\":\"$CLIENT\",\"client_secret\":\"made-up\",\"redirect_uris\":[\"$back\"]}}" }
+
+priv fn google_home() -> Home needs { std.sys.Fs } fails { std.sys.IoError } { let home = test_home(); home.prepare()?; home }
+
+/// What Bloody says to a client for the mail, or "" if it took it.
+priv fn add_mail(home: Home, text: str, secret: str, back: str) -> str needs { std.sys.Fs, std.sys.Clock, Board, Vault } { tend_server(home, ServerOrder { what: "google", id: "gmail", text: text.clone(), secret: secret.clone(), back: back.clone() }).problem }
+
+priv fn mail(home: Home) -> Server needs { std.sys.Fs } { find_server(load_connections(home), "gmail") ?? Server { id: "" } }
+
+/// Signs in and says what came of it.
+priv fn sign_there(home: Home, id: str) -> (str, str) needs { std.sys.Fs, std.sys.Random, Runner, Vault } {
+    try {
+        let state = begin_login(home, id, G_BACK, 1000)?
+        let page = login_page(home, state, 1000)?
+        (page, finish_login(home, "code=abc&state=$state&iss=https%3A%2F%2Faccounts.google.com", 2000)?.id)
+    } catch { Refused { why } => ("", why), std.sys.IoError { path, .. } => ("", path) }
+}
+
+test "the file from Google is read, and one that cannot work is refused before anybody signs in" {
+    provide { std.sys.MemFs, Vault.File, Board.Memory, std.sys.Clock.Fixed } {
+        let home = google_home()?
+        assert add_mail(home, "", "", G_BACK) == "Google has to know Bloody first"
+        assert add_mail(home, "{\"web\":", "", G_BACK) == "This is not the whole file. Copy everything in it"
+        assert add_mail(home, "my-project", "x", G_BACK).starts_with("This is no client ID of Google")
+        assert add_mail(home, CLIENT, " ", G_BACK) == "The client secret is missing"
+        assert add_mail(home, a_file("web", "https://other.example/connect/back"), "", G_BACK).starts_with("Google does not know the address $G_BACK")
+        assert add_mail(home, a_file("installed", "http://localhost"), "", G_BACK).contains("type Web application")
+        assert add_mail(home, a_file("web", "https://home.example/connect/back"), "", "").contains("type Desktop app")
+        assert load_connections(home).servers.is_empty()
+        assert add_mail(home, a_file("web", G_BACK), "", G_BACK).is_empty()
+        assert mail(home).login.own && mail(home).login.state == "wanted" && !mail(home).on && get_key(home, "server-gmail-secret")? == "made-up"
+        assert !std.sys.Fs.read_text(home.connections_path())?.contains("made-up")
+        // The calendar takes the same client.
+        assert [one.kind.clone() for one in known_views(home) if one.ready] == ["google-calendar"]
+        assert tend_server(home, ServerOrder { what: "google", id: "google-calendar" }).ids == ["google-calendar"] && known_views(home).is_empty()
+        // A typed one works on this computer, where nobody writes an address down.
+        assert add_mail(home, CLIENT, "other", "").is_empty() && get_key(home, "server-gmail-secret")? == "other" && load_connections(home).servers.len() == 2
+    }
+}
+
+test "Bloody asks Google for reading and drafts only, and keeps no pass that can do more" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Vault.File } {
+        let home = google_home()?
+        let _ = add_google(home, "gmail", a_file("web", G_BACK), "", G_BACK)?
+        let (page, id) = provide { Google("${GOOGLE_RIGHT}gmail.readonly ${GOOGLE_RIGHT}gmail.drafts") } { sign_there(home, "gmail") }
+        assert id == "gmail" && page.starts_with("https://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id=$CLIENT&")
+        assert page.contains("scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fgmail.readonly%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fgmail.drafts&access_type=offline&prompt=consent") && !page.contains("send") && !page.contains("mail.google.com")
+        assert mail(home).login.state == "in" && mail(home).on && mail(home).login.client == CLIENT
+        // One that could send is thrown away, whatever the reason.
+        let (_, more) = provide { Google("${GOOGLE_RIGHT}gmail.readonly ${GOOGLE_RIGHT}gmail.drafts ${GOOGLE_RIGHT}gmail.send") } { sign_there(home, "gmail") }
+        assert more.contains("gave more rights than Bloody asked for") && mail(home).problem == more
+        // Somebody left out a tick on the page of Google.
+        let (_, less) = provide { Google("${GOOGLE_RIGHT}gmail.readonly") } { sign_there(home, "gmail") }
+        assert less == "gmail" && mail(home).login.state == "more" && mail(home).login.client == CLIENT
+    }
+}
+
+test "only what reads and what drafts is there, for the assistant alone and never in a coding job" {
+    provide { std.sys.MemFs, Vault.File, Board.Memory, std.sys.Clock.Fixed } {
+        let home = google_home()?
+        save_json("${home.root}/chat.json", Chat { bot: "bloody" })?
+        let _ = add_google(home, "gmail", a_file("web", G_BACK), "", G_BACK)?
+        let _ = change_server(home, "gmail") { mut one => one.on = true }?
+        let all: Vec<ServerTool> = [ServerTool { name: "search_threads", schema: "{}" }, ServerTool { name: "create_draft" }, ServerTool { name: "update_draft" }, ServerTool { name: "send_message", reads: true }, ServerTool { name: "trash_thread" }]
+        keep_tools(home, "gmail", all, 5)?
+        let me = Bot { id: "bloody" }
+        assert [one.name.clone() for one in linked_for(home, me)] == ["gmail__search_threads", "gmail__create_draft", "gmail__update_draft"]
+        assert [one.choice.clone() for one in linked_for(home, me)] == ["allow", "allow", "ask"] && linked_for(home, me)[0].tool.reads && !linked_for(home, me)[1].tool.reads
+        assert linked_for(home, Bot { id: "scout" }).is_empty()
+        // Google writes about its tools in another way now and then. Our own list still counts.
+        all[0].about = "Finds mail"; all[1].about = "Writes a draft"
+        keep_tools(home, "gmail", all, 6)?
+        assert [one.name.clone() for one in linked_for(home, me)] == ["gmail__search_threads", "gmail__create_draft", "gmail__update_draft"]
+        let jobs: Vec<CodeJob> = [CodeJob { id: "j1", project: "p1", bot: "bloody", session: "s-1", child: "s-2" }]
+        save_json(home.code_path(), jobs)?
+        assert linked_in(home, me, "s-1").len() == 3 && linked_in(home, me, "s-2").is_empty()
+        assert tend_server(home, ServerOrder { what: "only", id: "gmail" }).problem.is_empty() && linked_for(home, Bot { id: "scout" }).len() == 3
+    }
+}
+
+test "taking the mail away leaves the calendar signed in, and the last one gives the client back" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, Vault.File, Board.Memory, std.sys.Clock.Fixed } {
+        let home = google_home()?
+        let _ = add_google(home, "gmail", a_file("web", G_BACK), "", G_BACK)?
+        let _ = add_google(home, "google-calendar", "", "", G_BACK)?
+        for id in ["gmail", "google-calendar"] { let _ = change_server(home, id) { mut one => { one.login.state = "in"; one.login.revoke_at = "https://oauth2.googleapis.com/revoke" } }?; put_key(home, server_key(id, REFRESH), "later-$id")? }
+        provide { Google("") } {
+            assert drop_server(home, "gmail")?
+            say_farewell(home, "gmail")
+            assert Wire.sent().is_empty() && farewell_views(home).is_empty() && get_key(home, "server-gmail-refresh")?.is_empty()
+            assert drop_server(home, "google-calendar")?
+            say_farewell(home, "google-calendar")
+            assert Wire.sent().len() == 1 && Wire.sent()[0].input.contains("token=later-google-calendar")
+        }
+    }
+}

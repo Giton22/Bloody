@@ -5,7 +5,7 @@ import { settleSearch } from "/plugins.js";
 import { codeModel } from "/coding.js";
 import { whoItems } from "/adding.js";
 import { keepItems, madeItems } from "/making.js";
-import { toolItems, whoseItems } from "/servers.js";
+import { onlyItems, toolItems, whoseItems } from "/servers.js";
 import { approvalsName, approvalsNote, name, request } from "/talk.js";
 
 /** The pages of the settings, and the heading that each one stands under, like `tabs` and `tab_group` in the window. */
@@ -186,7 +186,7 @@ function alwaysItems({ ask }) {
 function changeRule(at, change) { saveRules(S.settings.rules.map((rule, i) => (i === at ? { ...rule, ...change } : rule))); }
 
 const ITEMS = {
-  model: modelItems, goes: goesItems, mode: modeItems, limits: limitItems, cap: capItems, calls: callItems, browser: browserItems, folder: folderItems, always: alwaysItems, tool: toolItems, whose: whoseItems,
+  model: modelItems, goes: goesItems, mode: modeItems, limits: limitItems, cap: capItems, calls: callItems, browser: browserItems, folder: folderItems, always: alwaysItems, tool: toolItems, whose: whoseItems, only: onlyItems,
   mention: ({ list, from, asks }) => asks ? list.map((one) => ({ id: one.id, title: one.name, note: one.note, aside: true, act: () => request(one, from) })) : list.map(({ bot }) => ({ title: bot.name, note: bot.job, shape: bot.shape, aside: true, act: () => name(bot, from) })),
   session: ({ id, bot }) => [
     phone() && S.route.id === id && { icon: "cpu", title: "Model", side: agentOf()?.model ?? modelName(configOf(openBot()), configOf(openBot()).model), stays: true, act: () => { S.menu = { ...S.menu, kind: "model", whose: "bot", at: -1, search: "" }; wantAllModels(); } },
