@@ -4,8 +4,10 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Bundle;
 import android.view.WindowInsetsController;
+import java.util.ArrayList;
 import org.bloodlang.ui.BloodView;
 
 /** The one page of the app. Blood draws all of it. */
@@ -41,11 +43,22 @@ public final class Main extends Activity {
     @Override
     protected void onNewIntent(Intent intent) { super.onNewIntent(intent); take(intent); }
 
-    /** Text that another app shares. Pictures and files stay outside for now. */
-    private static void take(Intent intent) {
-        if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) return;
-        CharSequence text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
-        if (text != null) Wire.share(text.toString());
+    /** Text, pictures and files that another app shares. They only stand next to the field until the person sends them. */
+    private void take(Intent intent) {
+        if (intent == null) return;
+        try {
+            ArrayList<Uri> all = new ArrayList<>();
+            if (Intent.ACTION_SEND.equals(intent.getAction())) {
+                CharSequence text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+                if (text != null) Wire.share(text.toString());
+                Uri one = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+                if (one != null) all.add(one);
+            } else if (Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction())) {
+                ArrayList<Uri> some = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+                if (some != null) all.addAll(some);
+            }
+            Clips.bring(this, all);
+        } catch (RuntimeException e) { /* Another app can put anything into an intent, and this was nothing to share. */ }
     }
 
     private boolean isDark() {

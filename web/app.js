@@ -332,8 +332,11 @@ export async function pauseAll(on) { if (await act(on ? "pause" : "resume")) { a
 export const terms = () => (S.route.id && info(S.route.id)?.terms) || S.terms;
 export async function setTerms(change) {
   const next = { no_notes: false, brief: false, ...terms(), ...change }, { bot, id } = S.route;
+  const key = draftKey(), quiet = next.brief;
   S.terms = next;
   if (id) { if (!(await act("terms", { bot, session: id, terms: next }))) return; await loadHome(); }
+  // What was written down before moves along at once, so that nothing of it stays where it may not be.
+  if (draftKey() === key) keepDraft(); else { const draft = draftOf(key); if (draft) saveDraft(key, { ...draft, passes: Boolean(quiet) }); }
   loadGoes();
 }
 export async function loadGoes() { const done = await act("goes", { bot: S.route.bot, files: plain(S.files.filter((file) => !file.loading)), terms: terms() }); if (done) { S.goes = done.goes; render(); } }
@@ -724,7 +727,7 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
     const both = (since) => ({ text: joinWords(written, since.text), files: [...files, ...since.files.filter((file) => !files.includes(file))], folder, remarks: (since.remarks ?? []).reduce(put, remarks) });
     if (S.route.page !== where.page || S.route.id !== where.id || S.route.bot !== where.bot) {
       if (own && problem.status === 410 && id) { rescue(bot, id, both(draftOf(key) ?? nothing)); complain("That session was deleted on another device. Your words are in the field for a new one."); }
-      else { if (own) saveDraft(key, both(draftOf(key) ?? nothing)); complain(problem.message); }
+      else { const since = draftOf(key) ?? nothing; if (own) saveDraft(key, { ...both(since), passes: Boolean(quiet || since.brief) }); complain(problem.message); }
       render();
       return false;
     }
@@ -1091,14 +1094,14 @@ async function redo(bot, session) {
 }
 
 export async function attach(list) {
-  const { bot } = S.route, key = draftKey();
+  const { bot, id } = S.route, key = draftKey(), quiet = Boolean(id ? keepsNothing(id) : S.terms.brief);
   for (const file of list) {
     if (file.size > 26214400) { complain(`${file.name} is larger than 25 MB.`); continue; }
     const name = file.name && file.name !== "image.png" ? file.name : `Picture ${new Date().toISOString().slice(0, 19).replace("T", " ").replaceAll(":", "")}.png`;
     const chip = { name, picture: file.type.startsWith("image/") ? file.type : "", loading: true };
     S.files = [...S.files, chip];
     render();
-    try { const kept = await call(`/api/bots/${bot}/files/${encodeURIComponent(name)}`, file, true); if (S.files.includes(chip)) S.files = S.files.map((one) => (one === chip ? kept : one)); else if (draftKey() !== key) { const draft = draftOf(key) ?? nothing; saveDraft(key, { ...draft, files: [...draft.files, kept] }); } }
+    try { const kept = await call(`/api/bots/${bot}/files/${encodeURIComponent(name)}`, file, true); if (S.files.includes(chip)) S.files = S.files.map((one) => (one === chip ? kept : one)); else if (draftKey() !== key) { const draft = draftOf(key) ?? nothing; saveDraft(key, { ...draft, files: [...draft.files, kept], passes: Boolean(quiet || draft.brief) }); } }
     catch (problem) { S.files = S.files.filter((one) => one !== chip); complain(problem.message); }
     render();
   }

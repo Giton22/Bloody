@@ -20,6 +20,9 @@ pub struct ChatAsk {
     pub about: str = "",
     /// Each message has its own, so one whose answer got lost on the way can go once more without standing there twice.
     pub key: str = "",
+    /// What goes along with a message. `path` is only the name in the folder of the bot on the server, where `chat_files`
+    /// looks for it. What still lies on the phone has `HERE_FILE` in front, and goes there right before the message.
+    pub files: Vec<Attached> = [],
     /// So many messages to show, and the state that is on the screen already.
     pub count: u64 = 30,
     pub mark: str = "",
@@ -76,7 +79,12 @@ pub struct ChatView {
     /// A message that nobody knows about. The same words take its key when they go again.
     pub lost: str = "",
     pub lost_key: str = "",
+    pub lost_files: Vec<Attached> = [],
+    /// What goes along with the next message.
+    pub files: Vec<Attached> = [],
 }
+
+pub const HERE_FILE: str = "here:"
 
 pub fn ChatView.there(view: ChatView) -> bool { !view.says.bot.is_empty() }
 
@@ -125,9 +133,11 @@ pub fn ChatView.elsewhere(view: ChatView) -> str {
 pub fn ChatView.say(mut view: ChatView, text: str, now: bool, now_ms: i64) -> ChatAsk {
     // While the bot works a message waits its turn, and the server shows it there.
     if !view.says.live.busy { view.sent = text.clone(); view.sent_ms = now_ms }
-    let key = if text == view.lost && !view.lost_key.is_empty() { view.lost_key.clone() } else { hash_key("$now_ms $text") }
+    let files = std.mem.take(mut view.files)
+    let key = if text == view.lost && files == view.lost_files && !view.lost_key.is_empty() { view.lost_key.clone() } else { hash_key("$now_ms $text") }
     view.lost = ""
-    ChatAsk { what: "send", text: text.clone(), now, key, bot: view.says.bot.clone() }
+    view.lost_files = []
+    ChatAsk { what: "send", text: text.clone(), now, key, files, bot: view.says.bot.clone() }
 }
 /// An order did not get through, or nobody knows. Whoever shows the chat gives the words back to the person.
 pub fn ChatView.missed(mut view: ChatView, ask: ChatAsk) {
@@ -135,7 +145,11 @@ pub fn ChatView.missed(mut view: ChatView, ask: ChatAsk) {
     view.sent = ""
     view.lost = ask.text.clone()
     view.lost_key = ask.key.clone()
+    view.lost_files = ask.files.clone()
+    view.take_files(ask.files)
 }
+/// Files of a message that comes back stand in front of those that are there.
+pub fn ChatView.take_files(mut view: ChatView, files: Vec<Attached>) { let all = files.clone(); for one in view.files { if !all.contains(one) { all.push(one.clone()) } }; view.files = move all }
 /// The question goes away at once, so that nobody answers it twice.
 pub fn ChatView.answer(mut view: ChatView, id: u64, choice: str, text: str) -> ChatAsk {
     let about = ""
@@ -143,17 +157,17 @@ pub fn ChatView.answer(mut view: ChatView, id: u64, choice: str, text: str) -> C
     view.says.live.asks = [ask.clone() for ask in view.says.live.asks if ask.id != id]
     ChatAsk { what: "decide", number: id, choice: choice.clone(), text: text.clone(), about, bot: view.says.bot.clone() }
 }
-/// Takes back a message that waits.
+/// Takes back a message that waits. Its files go along with the next one.
 pub fn ChatView.unqueue(mut view: ChatView, id: u64) -> (ChatAsk, str) {
     let text = ""
-    for one in view.says.live.queue { if one.id == id { text = one.text.clone() } }
+    for one in view.says.live.queue { if one.id == id { text = one.text.clone(); view.take_files(one.files) } }
     view.says.live.queue = [one.clone() for one in view.says.live.queue if one.id != id]
     (ChatAsk { what: "unqueue", number: id, bot: view.says.bot.clone() }, text)
 }
 pub fn ChatView.stop(view: ChatView) -> ChatAsk { ChatAsk { what: "stop", bot: view.says.bot.clone() } }
-pub fn ChatView.code(view: ChatView, what: str, id: str, text: str = "") -> ChatAsk {
-    let about = ""
-    for turn in view.says.turns { for one in turn.codes { if one.id == id { about = one.tip.clone() } } }
+pub fn ChatView.code(view: ChatView, what: str, id: str, text: str = "", look: str = "") -> ChatAsk {
+    let about = look.clone()
+    for turn in view.says.turns { for one in turn.codes { if one.id == id && look.is_empty() { about = one.tip.clone() } } }
     ChatAsk { about, what: "code", choice: what.clone(), id: id.clone(), text: text.clone(), bot: view.says.bot.clone() }
 }
 
@@ -162,6 +176,24 @@ pub fn ask_mark(ask: Approval) -> str { mark_said(std.json.encode(Approval { que
 pub fn ChatView.more(mut view: ChatView) { view.count += 30 }
 
 // ---------- On the server
+
+/// What somebody sent along, as it lies in the folder of the bot. Nothing that the message says about a file counts, only
+/// its name, and that names nothing outside of this folder. A picture that is too large for a model becomes a smaller one.
+pub fn chat_files(home: Home, files: Vec<Attached>) -> Vec<Attached> needs { std.sys.Fs, std.sys.Process } fails { Refused } {
+    let out: Vec<Attached> = []
+    if files.len() > CHAT_FILES { fail Refused { why: "More than $CHAT_FILES files do not go with one message" } }
+    for one in files {
+        let name = one.path
+        let path = std.path.join(home.files_dir(), name)
+        let stat = std.sys.Fs.stat(path) catch { _ => fail Refused { why: "A file did not get to the server. Send it once more" } }
+        if name.is_empty() || name.contains("/") || name.contains("\\") || name.contains(":") || name.starts_with(".") || stat.kind != .File || !inside(real_path(home.files_dir()), real_path(path)) { fail Refused { why: "A file did not get to the server. Send it once more" } }
+        let file = check_file(home, Attached { path: path.replace("\\", "/"), name: name.clone(), picture: picture_type(name) })
+        out.push(if file.state == "large" { smaller_copy(home, file) catch { Unread { .. } => file.clone() } } else { file.clone() })
+    }
+    out
+}
+/// So many files go with one message from a phone.
+pub const CHAT_FILES: u64 = 10
 
 /// Another one whenever the chat looks different. It is cheap, because the server says it every few seconds.
 pub fn chat_mark(home: Home) -> str needs { std.sys.Fs, Board } {
@@ -238,7 +270,7 @@ pub fn chat_for(home: Home, ask: ChatAsk) -> ChatSays needs { std.sys.Fs, std.sy
     let rest: u64 = 0
     for i in 0..turns.len() { rest += without_files(mut turns[i]) }
     let asks = [Approval { question: far_question(one.question), ..one.clone() } for one in live.asks]
-    let says = ChatSays { mark, bot: bot.id.clone(), name: bot.name.clone(), shape: bot.shape.clone(), turns, more, rest, live: LiveView { busy: live.busy, began_ms: live.began_ms, asks, queue: live.queue.clone(), waits: live.waits.clone() } }
+    let says = ChatSays { mark, bot: bot.id.clone(), name: bot.name.clone(), shape: bot.shape.clone(), turns, more, rest, live: LiveView { busy: live.busy, began_ms: live.began_ms, asks, queue: [Waiting { files: [Attached { path: name_of(file.path), ..file.clone() } for file in one.files], ..one.clone() } for one in live.queue], waits: live.waits.clone() } }
     while says.turns.len() > 1 && std.json.encode(says).len() > CHAT_ROOM { says.turns = [says.turns[i].clone() for i in says.turns.len() / 2..says.turns.len()]; says.more = true }
     says
 }

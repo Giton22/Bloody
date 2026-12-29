@@ -29,7 +29,7 @@ import org.json.JSONObject;
 /** The line to the server, and the key for it. What to ask and what the answers mean is up to Blood. */
 final class Wire {
     // The codes that phone/state.blood knows.
-    private static final int HELLO = 1, SAID = 2, PAIRED = 3, TROUBLE = 4, TENDED = 5, UNTENDED = 6, SHARED = 7, UNSEEN = 8, HEARD = 9, MISSED = 10, SEEN = 11, NOTICE = 12;
+    private static final int HELLO = 1, SAID = 2, PAIRED = 3, TROUBLE = 4, TENDED = 5, UNTENDED = 6, SHARED = 7, UNSEEN = 8, HEARD = 9, MISSED = 10, SEEN = 11, NOTICE = 12, FILED = 13;
     private static final String COOKIE = "__Host-bloody";
     private static final int MOST = 8 << 20;
 
@@ -47,6 +47,7 @@ final class Wire {
         owner = main;
         view = to;
         dark = isDark;
+        Clips.open(main);
         kept = main.getApplicationContext().getSharedPreferences("server", Context.MODE_PRIVATE);
     }
 
@@ -80,6 +81,7 @@ final class Wire {
             // A view that is not on the screen yet takes no event.
             if (!view.postEvent(HELLO, say.toString().getBytes(StandardCharsets.UTF_8))) { view.postDelayed(Wire::hello, 30); return; }
             if (!shared.isEmpty() && view.postEvent(SHARED, shared.getBytes(StandardCharsets.UTF_8))) shared = "";
+            Clips.tell(one -> view.postEvent(FILED, one.getBytes(StandardCharsets.UTF_8)));
         } catch (Exception e) { throw new IllegalStateException(e); }
     }
 
@@ -89,6 +91,9 @@ final class Wire {
         shared = shared.isEmpty() ? some : shared + "\n" + some;
         if (shown && view != null) view.post(Wire::hello);
     }
+
+    /** There is a file to tell Blood of. */
+    static synchronized void filed() { if (shown && view != null) view.post(Wire::hello); }
 
     /** Opens a page in the browser. Nothing else than a page can be opened. */
     private static synchronized void browse(String address) {
@@ -102,6 +107,8 @@ final class Wire {
     static void ask(byte[] text) {
         try {
             JSONObject ask = new JSONObject(new String(text, StandardCharsets.UTF_8));
+            // At once, because Blood says which files it still needs, and a later one is not in that list.
+            if (ask.optString("what").equals("keep")) { Clips.keep(new org.json.JSONArray(ask.optString("body"))); return; }
             long wait = ask.optLong("wait_ms");
             BloodView from;
             synchronized (Wire.class) {
@@ -126,13 +133,14 @@ final class Wire {
             switch (what) {
                 case "pair": pair(ask.optString("address"), ask.optString("code")); break;
                 case "look": order(from, "/api/link/chat", ask.optString("body"), SAID, bad); break;
-                case "chat": order(from, "/api/link/chat", ask.optString("body"), HEARD, bad); break;
+                case "chat": order(from, "/api/link/chat", with_files(ask.optString("body")), HEARD, bad); break;
                 case "changes": order(from, "/api/do/code", ask.optString("body"), SEEN, bad); break;
                 case "code": order(from, "/api/do/code", ask.optString("body"), TENDED, bad); break;
                 case "web": browse(ask.optString("body")); break;
                 case "leave": kept.edit().clear().commit(); break;
             }
         } catch (java.net.SocketTimeoutException e) { answer(from, bad, bad == UNTENDED ? "Your server did not answer. Look whether it got through before you try again" : "No connection to your server"); }
+        catch (Clips.Refused e) { answer(from, bad, e.getMessage()); }
         catch (IOException e) { answer(from, bad, "No connection to your server"); }
         catch (Exception e) { answer(from, bad, "Something went wrong in the app"); }
     }
@@ -156,27 +164,64 @@ final class Wire {
         if (address.isEmpty() || key.isEmpty()) { answer(from, bad, "This phone is not connected to a server"); return; }
         HttpURLConnection to = post(address, path, key, body);
         int status = to.getResponseCode();
-        if (status == 200) { answer(from, good, new String(read(to.getInputStream()), StandardCharsets.UTF_8)); return; }
+        if (status == 200) {
+            String said = new String(read(to.getInputStream()), StandardCharsets.UTF_8);
+            if (good == HEARD && !new JSONObject(said).optString("problem").isEmpty()) Clips.again();
+            answer(from, good, said);
+            return;
+        }
         // A server that does not know this phone any more is one to connect with again.
         if (status == 401) { kept.edit().remove("key").commit(); tell(PAIRED, ""); }
         answer(from, bad, problem(to));
     }
 
+    /** Brings the files of a message to the server first, and puts the names that they have there into the message. */
+    private static String with_files(String body) throws Exception {
+        JSONObject say = new JSONObject(body);
+        org.json.JSONArray files = say.optJSONArray("files");
+        if (files == null || files.length() == 0) return body;
+        String address = kept.getString("address", ""), key = key(), bot = say.optString("bot");
+        if (address.isEmpty() || key.isEmpty() || !bot.matches("[A-Za-z0-9_-]+")) return body;
+        for (int i = 0; i < files.length(); i++) {
+            JSONObject one = files.getJSONObject(i);
+            if (!one.optString("path").startsWith(Clips.HERE)) continue;
+            String id = one.getString("path").substring(Clips.HERE.length()), there = Clips.there(id);
+            if (there.isEmpty()) {
+                java.io.File file = Clips.file(id);
+                HttpURLConnection to = open(address, "/api/bots/" + bot + "/files/" + java.net.URLEncoder.encode(one.optString("name", "File"), "UTF-8").replace("+", "%20"), key, "application/octet-stream", 120000);
+                to.setFixedLengthStreamingMode(file.length());
+                try (InputStream in = new java.io.FileInputStream(file); java.io.OutputStream out = to.getOutputStream()) { byte[] some = new byte[65536]; for (int n; (n = in.read(some)) > 0;) out.write(some, 0, n); }
+                if (to.getResponseCode() != 200) throw new Clips.Refused(problem(to));
+                String path = new JSONObject(new String(read(to.getInputStream()), StandardCharsets.UTF_8)).optString("path");
+                there = path.substring(path.lastIndexOf('/') + 1);
+                if (there.isEmpty()) throw new Clips.Refused("Your server did not answer like Bloody");
+                Clips.went(id, there);
+            }
+            one.put("path", there);
+        }
+        return say.toString();
+    }
+
     private static HttpURLConnection post(String address, String path, String key, String body) throws IOException {
+        HttpURLConnection to = open(address, path, key, "application/json", 20000);
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        to.setFixedLengthStreamingMode(bytes.length);
+        to.getOutputStream().write(bytes);
+        return to;
+    }
+
+    private static HttpURLConnection open(String address, String path, String key, String type, int patience) throws IOException {
         // Without https only this phone itself, which is how a trial reaches a server on the desk.
         String host = address.split(":")[0], start = (host.equals("localhost") ? "http://" : "https://") + address;
         HttpURLConnection to = (HttpURLConnection) new URL(start + path).openConnection();
         to.setInstanceFollowRedirects(false);
         to.setConnectTimeout(8000);
-        to.setReadTimeout(20000);
+        to.setReadTimeout(patience);
         to.setRequestMethod("POST");
         to.setDoOutput(true);
-        to.setRequestProperty("Content-Type", "application/json");
+        to.setRequestProperty("Content-Type", type);
         to.setRequestProperty("Origin", start);
         if (!key.isEmpty()) to.setRequestProperty("Cookie", COOKIE + "=" + key);
-        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-        to.setFixedLengthStreamingMode(bytes.length);
-        to.getOutputStream().write(bytes);
         return to;
     }
 

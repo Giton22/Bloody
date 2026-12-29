@@ -280,6 +280,14 @@ test "what is too large to keep loses only its end" {
     app.entry.set("Few words", 0, 0)
     app.mind_typing()
     assert !app.crowded
+    // The same after a new start, and when another app shares a lot.
+    app.entry.set(std.text.join(["Many words" for _ in 0..40000], " "), 0, 0)
+    let full = App.new()
+    full.bring_back(app.save())
+    assert full.crowded
+    let other = an_app([])
+    let _ = other.hear(SHARED, std.text.join(["Many words" for _ in 0..70000], " "), 0)
+    assert other.crowded
 }
 
 test "changes of an older round are not shown, and a late answer does not bring them back" {
@@ -322,6 +330,37 @@ test "what another app shares only stands in the field" {
     assert app.hear(SHARED, "https://example.com/a", 0) && app.entry.value == "Look at this:\nhttps://example.com/a" && !app.out.any({ ask => ask.body.contains("\"send\"") })
 }
 
+test "a shared file waits next to the field, goes along once, and Java keeps it for as long as that takes" {
+    let app = an_app([])
+    for (id, name) in [("a1", "Lease.pdf"), ("b2", "Cat.jpg")] { assert app.hear(FILED, "{\"id\":\"$id\",\"name\":\"$name\"}", 0) }
+    assert [one.name.clone() for one in app.view.files] == ["Lease.pdf", "Cat.jpg"] && !app.view.files[1].picture.is_empty() && !app.out.any({ ask => ask.what == "chat" })
+    assert app.out[app.out.len() - 1].what == "keep" && app.out[app.out.len() - 1].body == "[\"a1\",\"b2\"]"
+    app.act(.Unclip { at: 1 })
+    assert app.out[app.out.len() - 1].body == "[\"a1\"]"
+    // A file needs no words. While it is on its way nobody may delete it.
+    app.out = []
+    app.act(.Send)
+    assert app.pending[0].text == "Look at this file." && app.pending[0].files[0].path == "here:a1" && app.view.files.is_empty() && !app.out.any({ ask => ask.what == "keep" })
+    // Nobody knows whether it got through, and Android ends the app.
+    let _ = app.hear(MISSED, "No connection to your server", 0)
+    let next = App.new()
+    next.bring_back(app.save())
+    let _ = next.hear(HELLO, "{\"address\":\"home.example.ts.net\",\"now_ms\":5000}", 1000)
+    assert next.adrift.len() == 1 && next.out.any({ ask => ask.what == "keep" && ask.body == "[\"a1\"]" })
+    let key = next.adrift[0].ask.key.clone()
+    next.act(.Edit { at: 0 })
+    assert next.view.files.len() == 1 && next.entry.value == "Look at this file."
+    next.act(.Send)
+    assert next.pending[0].key == key && next.pending[0].files.len() == 1
+    next.out = []
+    let _ = next.hear(HEARD, std.json.encode(bloody.ChatSays { mark: "b", bot: "bloody" }), 0)
+    assert next.out.any({ ask => ask.what == "keep" && ask.body == "[]" })
+    // What did not come along says why, and too many do not push the others out.
+    assert next.hear(FILED, "{\"problem\":\"“x” is empty\"}", 0) && next.trouble.contains("empty") && next.view.files.is_empty()
+    for i in 0..bloody.CHAT_FILES + 2 { let _ = next.hear(FILED, "{\"id\":\"n$i\",\"name\":\"$i.txt\"}", 0) }
+    assert next.view.files.len() == bloody.CHAT_FILES && next.trouble.contains("stay here")
+}
+
 test "the buttons of a card, and a page only if it is one" {
     let names = [one.label.clone() for one in deeds(a_job(["in", "pr", "back"], "abc"))]
     assert names == ["Bring it in", "See changes", "Open a PR", "Send it back"]
@@ -362,6 +401,11 @@ test "every bot that helps has its lines on the phone, a failed one says why, an
     let lines = help_lines(turn, [])
     assert lines.len() == 3 && lines[0] == HelpLine { id: "h", who: "scout helps: Find it", now: "Reading a.txt, 4 steps" } && lines[1].now == "Done"
     assert lines[2].now == "Did not work out: No key for this model" && lines[2].steps.is_empty()
+    // What the bot does itself has a line of its own, and a step from before the helpers is not that any more.
+    let own = bloody.TurnView { work: [one.clone() for one in turn.work], ..turn.clone() }
+    assert own_line(own).is_empty()
+    own.work.push(.Do { did: bloody.Did { id: "z", tool: "run_command", title: "Runs", label: "npm test" } })
+    assert own_line(own) == "Runs npm test"
     // The same tap shows what was done, one thing after another, and closes it again.
     let app = an_app([])
     app.act(.Open { id: "k" })

@@ -44,6 +44,8 @@ pub enum Msg {
     Post, Back
     /// What to do with words that did not get through: send them again, put them into the field, or drop them.
     Again { at: u64 }
+    /// A file that shall not go along after all.
+    Unclip { at: u64 }
     Edit { at: u64 }
     Drop { at: u64 }
 }
@@ -64,6 +66,8 @@ pub struct App {
     /// So much waits here unsent that some of it may be lost, and how much was typed when that was last looked at.
     pub crowded: bool = false,
     pub weighed: u64 = 0,
+    /// The files on this phone that Java was told to keep, or nothing as long as nobody said so.
+    pub holds: Option<Vec<str>> = .None,
     /// The server did not answer the last time.
     pub lost: bool = false,
     pub where: ui.android.Editor = ui.android.Editor {},
@@ -168,9 +172,10 @@ priv fn App.answered(mut app: App) -> Option<bloody.ChatAsk> {
 /// Whether there is something new to draw.
 pub fn App.hear(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
     let new = app.take_in(code, data, at_ms)
-    if !app.crowded { return new }
-    app.mind_room()
-    new || !app.crowded
+    app.mind_files()
+    let was = app.crowded
+    app.mind_typing()
+    new || app.crowded != was
 }
 priv fn App.take_in(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
     match code {
@@ -215,6 +220,16 @@ priv fn App.take_in(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
         6 => app.untended(data),
         8 => app.unseen(data),
         11 => app.seen(data),
+        // One at a time. Sending is up to the person here too.
+        13 => {
+            let one = std.json.decode<NewFile>(data) catch { _ => return false }
+            if !one.problem.is_empty() { app.trouble = one.problem.clone(); return true }
+            if app.view.files.len() >= bloody.CHAT_FILES { app.trouble = "${bloody.CHAT_FILES} files go with one message. The others stay here"; return true }
+            app.view.files.push(bloody.Attached { path: "${bloody.HERE_FILE}${one.id}", name: one.name.clone(), picture: bloody.picture_type(one.name) })
+            app.put_aside()
+            app.desk.open = false
+            true
+        },
         12 => { app.trouble = data.clone(); true },
         // It only stands in the field. Sending is up to the person.
         7 => {
@@ -233,6 +248,7 @@ priv fn App.take_in(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
 /// A message is not typed twice because the line broke: it goes back into the field.
 pub fn App.act(mut app: App, msg: Msg) {
     app.do_press(msg)
+    app.mind_files()
     app.mind_room()
 }
 priv fn App.do_press(mut app: App, msg: Msg) {
@@ -247,11 +263,12 @@ priv fn App.do_press(mut app: App, msg: Msg) {
             app.out.push(Ask { what: "pair", address, code })
         },
         .Send => {
-            let text = app.entry.value.trim().clone()
-            if text.is_empty() { return }
+            let typed = app.entry.value.trim().clone()
+            if typed.is_empty() && app.view.files.is_empty() { return }
+            let text = if typed.is_empty() { "Look at ${if app.view.files.len() == 1 { "this file" } else { "these files" }}." } else { typed.clone() }
             // A question that holds up the work is what these words are for.
             let asks = app.view.says.live.asks.clone()
-            if !asks.is_empty() && asks[0].question.kind == "ask" && !asks[0].question.later {
+            if !typed.is_empty() && !asks.is_empty() && asks[0].question.kind == "ask" && !asks[0].question.later {
                 app.tell_points(asks[0], text)
                 app.entry.set("", 0, 0)
                 app.entry.height = 44.0
@@ -281,6 +298,7 @@ priv fn App.do_press(mut app: App, msg: Msg) {
             }
         },
         .Answered { about, skip } => for ask in app.view.says.live.asks.clone() { if bloody.ask_mark(ask) == about { if skip { app.picks = [] }; if skip || !app.picks_words(ask, "").is_empty() { app.tell_points(ask, "") } } },
+        .Unclip { at } => app.view.files = [app.view.files[i].clone() for i in 0..app.view.files.len() if i != at],
         .Unqueue { id } => {
             let (ask, text) = app.view.unqueue(id)
             app.order(ask)
@@ -312,8 +330,9 @@ priv fn App.do_press(mut app: App, msg: Msg) {
         .Edit { at } => if at < app.adrift.len() {
             let ask = app.adrift[at].ask.clone()
             // The same words go with the same key, so that they do not get there twice.
-            if ask.what == "send" && !app.adrift[at].no && app.entry.value.trim().is_empty() { app.view.lost = ask.text.clone(); app.view.lost_key = ask.key.clone() }
+            if ask.what == "send" && !app.adrift[at].no && app.entry.value.trim().is_empty() && app.view.files.is_empty() { app.view.lost = ask.text.clone(); app.view.lost_key = ask.key.clone(); app.view.lost_files = ask.files.clone() }
             app.drop_adrift(at)
+            app.view.take_files(ask.files)
             app.into_entry(ask.text)
         },
         .Drop { at } => if at < app.adrift.len() { app.drop_adrift(at) },

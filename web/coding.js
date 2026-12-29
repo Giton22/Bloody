@@ -69,7 +69,10 @@ export function codeCard(one) {
   const takeOut = async () => { if (await tendCode("out", { id: one.id, tip: one.tip })) tell(one.place ? `${name} comes out of your checkout now` : "Your checkout is as it was before"); };
   // What was said about its lines goes along.
   const lines = () => (S.farJob === one.id || inside ? S.remarks : []);
-  const back = async () => {
+  // The words are for what stood there when the field opened. If it is something else by now, only the button that says so sends them.
+  const stale = p.back === one.id && p.look !== one.tip;
+  const back = async (sure = false) => {
+    if (stale && !sure) return;
     keepRemark(false);
     const words = p.words, said = lines(), text = withRemarks(words.trim(), said), here = stillHere();
     if (!text || !await tendCode("back", { id: one.id, text, tip: one.tip })) return;
@@ -86,9 +89,10 @@ export function codeCard(one) {
     one.checks.map((ran, i) => h("div.check", { key: i, class: ran.ok ? "" : "bad" }, icon(ran.ok ? "check" : "x", 13), h("code.cut", { title: ran.command }, ran.command), h("span", {}, ran.ok ? ran.ms < 9950 ? `${(ran.ms / 1000).toFixed(1)}s` : lasts(Date.now() - ran.ms) : "Fails"))),
     one.runs.slice(0, 6).map((ran, i) => h("div.check", { key: `run-${i}`, class: ran.state === "fails" ? "bad" : "" }, icon(ran.state === "fails" ? "x" : "clock", 13), h("span.cut.name", {}, ran.name), h("span", {}, ran.state === "fails" ? "Fails" : "Runs"), ran.link && h("a.word", { href: ran.link, target: "_blank", rel: "noopener noreferrer" }, "On GitHub"))),
     one.notes.map((text, i) => h("p.note", { key: `note-${i}` }, text)),
-    p.back === one.id && h("form.words", { onsubmit: (event) => { event.preventDefault(); back(); } }, h("input.field", { value: p.words, placeholder: one.asks ? "Your answer" : "What should be different?", "aria-label": one.asks ? "Your answer" : "What should be different?", autocomplete: "off", ref: focused, oninput: (event) => { p.words = event.target.value; render(); }, onkeydown: enter(back) }), button({ class: "small main", disabled: busy || !(p.words.trim() || lines().length || (S.remark && (inside || S.farJob === one.id))), onclick: back }, "Send")),
+    p.back === one.id && h("form.words", { onsubmit: (event) => { event.preventDefault(); back(); } }, h("input.field", { value: p.words, placeholder: one.asks ? "Your answer" : "What should be different?", "aria-label": one.asks ? "Your answer" : "What should be different?", autocomplete: "off", ref: focused, oninput: (event) => { p.words = event.target.value; render(); }, onkeydown: enter(() => back()) }), button({ class: "small main", disabled: busy || !(p.words.trim() || lines().length || (S.remark && (inside || S.farJob === one.id))), onclick: () => back(true) }, stale ? "Send anyway" : "Send")),
+    stale && h("p.note", { key: "stale" }, one.asks ? "It asks something else than when you began to write" : "Something changed since you began to write"),
     (one.can.length > 0 || one.files > 0 || one.busy || !inside) && h("div.acts", {}, one.can.includes("in") && act("in", p.busy === `in ${one.id}` ? "Bringing it in" : "Bring it in", bring, true), one.can.includes("fix") && act("fix", "Fix this", () => tendCode("fix", { id: one.id, tip: one.tip }), true), one.can.includes("push") && act("push", "Push to the PR", () => draftPull(one), true), one.can.includes("pr") && act("pr", p.busy === `draft ${one.id}` ? "Asking GitHub" : "Open a PR", () => draftPull(one)), one.can.includes("out") && act("out", "Take it out again", takeOut), (one.files > 0 || one.busy) && one.child && !(S.showChanges && (inside || S.farJob === one.id)) && small("See changes", see),
-      one.can.includes("back") && act("back", one.asks ? "Answer" : "Send it back", () => { p.back = p.back === one.id ? "" : one.id; p.words = p.back ? one.unsaid : ""; render(); }), one.can.includes("stop") && act("stop", "Stop", () => tendCode("stop", { id: one.id })), !inside && one.child && !one.place && small("Open", () => goSession(one.bot, one.child)), one.link && h("a.small", { href: one.link, target: "_blank", rel: "noopener noreferrer" }, one.pull)));
+      one.can.includes("back") && act("back", one.asks ? "Answer" : "Send it back", () => { p.back = p.back === one.id ? "" : one.id; p.words = p.back ? one.unsaid : ""; p.look = one.tip; render(); }), one.can.includes("stop") && act("stop", "Stop", () => tendCode("stop", { id: one.id })), !inside && one.child && !one.place && small("Open", () => goSession(one.bot, one.child)), one.link && h("a.small", { href: one.link, target: "_blank", rel: "noopener noreferrer" }, one.pull)));
 }
 
 // ---------- The page with the projects
