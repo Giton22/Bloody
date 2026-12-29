@@ -175,7 +175,9 @@ try {
 
   // Five runs with news in one, and a sixth that cannot read its file: two messages, and four times quiet.
   for (const n of [1, 2, 3, 4, 5]) writeFileSync(join(work, `news-${n}.txt`), n === 3 ? "NEW\n" : "old\n");
-  for (const n of [1, 2, 3, 4, 5, 6]) await order("save-job", { job: { text: `news in news-${n}.txt`, days: "daily", at: 0, folder: work } });
+  // Due at the beginning of this hour: a job that is late by most of a day does not run by itself any more.
+  const just = new Date().getHours() * 60;
+  for (const n of [1, 2, 3, 4, 5, 6]) await order("save-job", { job: { text: `news in news-${n}.txt`, days: "daily", at: just, folder: work } });
   writeFileSync(jobsFile, JSON.stringify(jobsNow().map((job) => ({ ...job, last: "" }))));
   await until("six runs", () => jobsNow().filter((job) => /^(quiet|done)$/.test(job.outcome)).length === 6, TICK);
   assert.deepEqual(jobsNow().map((job) => job.outcome), ["quiet", "quiet", "done", "quiet", "quiet", "done"]);
