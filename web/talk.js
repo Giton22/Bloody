@@ -499,7 +499,7 @@ function turnView(turn, last) {
       shows && turn.work.length > 0 && h("div.steps", {}, pieces(work)),
       h("div.said", {}, passages(turn.answer, true, done)),
       // It stays from the first moment to the first words of the answer, whatever the bot does in between.
-      live && !writes && h("div.thinks", { key: "thinks" }, bleeding("Working", `${S.route.id} ${turn.id}`), h("span", {}, lasts(S.talk?.began_ms || turn.at_ms))),
+      live && !writes && h("div.thinks", { key: "thinks" }, bleeding("Working", `${S.route.id} ${turn.id}`), h("span", {}, S.talk?.waits || lasts(S.talk?.began_ms || turn.at_ms))),
       done && sites(turn.sites), done && shots(turn.pictures, turn.ended_ms), done && proof(turn, last), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.made.map((one) => madeCard(one, turn)), done && turn.plans.map(planned), done && last && !busy() && S.talk?.page?.ready && readyCard(), done && want?.goal.state === "offered" && want.goal.turn === turn.at_ms && !(S.edit?.kind === "goal") && wanted(want), done && S.talk?.cheap?.turn === turn.at_ms && S.talk.cheap.state !== "no" && cheaper(S.talk.cheap), done && ending(turn, last)));
 }
 

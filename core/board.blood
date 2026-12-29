@@ -47,6 +47,8 @@ pub struct LiveView {
     pub error: str = "",
     /// Nobody asked for this turn right now.
     pub by_itself: bool = false,
+    /// What it waits for before it can begin or go on, or "".
+    pub waits: str = "",
     /// What is open in the browser of the bot for this session. It stays when the turn ends.
     pub page: PageView = PageView {},
 }
@@ -115,11 +117,19 @@ priv struct KeyRuling { mark: str, to: str, yes: bool, turn: i64 }
 
 /// How many sessions may have a turn at once. Most of them wait for a person then.
 pub const OPEN_TURNS: u64 = 12
-/// How many of them may work at once, and how many helpers besides.
+/// How many of them may work at once, how many helpers besides, and how many turns that nobody waits for.
 priv const SEATS: u64 = 3
+/// This many of the open sessions are kept for the person.
+priv const KEPT_TURNS: u64 = 3
+
+/// What a turn works as. Jobs and coding have places of their own, so that there is always one to talk.
+@derive(Eq)
+pub enum Seat { Talk, Help, Back }
 
 priv struct Slot {
     bot: str = "",
+    /// Nobody waits for this turn, so it has another kind of seat.
+    back: bool = false,
     view: LiveView = LiveView {},
     answers: Map<u64, Verdict> = Map.new(),
     grants: Vec<Grant> = [],
@@ -181,6 +191,7 @@ priv struct BoardState {
     /// How many turns work right now, and how many helpers. Who waits for a person does not count.
     turns: u64 = 0,
     helpers: u64 = 0,
+    backs: u64 = 0,
     handed: Vec<Handed> = [],
     back: Map<str, str> = Map.new(),
     /// What connected programs are asked for, what they answered, and what nobody waits for any more.
@@ -329,10 +340,14 @@ pub shareable service Board {
     fn talk_quits(id: str, now_ms: i64) -> bool
     fn end_talk_run(id: str, why: str)
     /// Takes a seat to work, if one is free. Helpers have seats of their own.
-    fn sit(helper: bool) -> bool
+    fn sit(seat: Seat) -> bool
     /// Takes a seat in any case, to go on after a question.
-    fn sit_down(helper: bool)
-    fn rise(helper: bool)
+    fn sit_down(seat: Seat)
+    fn rise(seat: Seat)
+    /// Says what the turn that runs works as, and which seat that is.
+    fn take_back(session: str)
+    fn seat_of(session: str) -> Seat
+    fn show_wait(session: str, text: str)
     /// Puts an errand down for a helper.
     fn hand(work: Handed)
     fn take_handed() -> Option<Handed>
@@ -389,6 +404,10 @@ priv fn in_place(queue: Vec<Waiting>, message: Waiting) -> Vec<Waiting> {
 /// Changes the slot of a session, unless it has none.
 priv fn change_slot(mut s: BoardState, session: str, change: |mut Slot| -> ()) {
     if s.slots.lookup(session) is .Some(slot) { change(mut slot); s.slots.insert(session.clone(), move slot) }
+}
+
+priv fn seat_more(mut s: BoardState, seat: Seat) {
+    match seat { .Talk => s.turns += 1, .Help => s.helpers += 1, .Back => s.backs += 1 }
 }
 
 pub layer Board.Memory: Board {
@@ -812,16 +831,25 @@ pub layer Board.Memory: Board {
     fn talk_in(id: str, line: str) { state.with { mut s => talk_change(mut s.talks, id) { mut talk => talk.heard.push(line.clone()) } } }
     fn talk_quits(id: str, now_ms: i64) -> bool { state.with { s => talk_quits(s.talks, id, now_ms) } }
     fn end_talk_run(id: str, why: str) { state.with { mut s => talk_ended(mut s.talks, id, why) } }
-    fn sit(helper: bool) -> bool {
+    fn sit(seat: Seat) -> bool {
         state.with { mut s =>
-            if (if helper { s.helpers } else { s.turns }) >= SEATS { false } else {
-                if helper { s.helpers += 1 } else { s.turns += 1 }
-                true
+            let taken = match seat { .Talk => s.turns, .Help => s.helpers, .Back => s.backs }
+            if taken >= SEATS { false } else { seat_more(mut s, seat); true }
+        }
+    }
+    fn sit_down(seat: Seat) { state.with { mut s => seat_more(mut s, seat) } }
+    fn rise(seat: Seat) {
+        state.with { mut s =>
+            match seat {
+                .Talk => if s.turns > 0 { s.turns -= 1 },
+                .Help => if s.helpers > 0 { s.helpers -= 1 },
+                .Back => if s.backs > 0 { s.backs -= 1 },
             }
         }
     }
-    fn sit_down(helper: bool) { state.with { mut s => if helper { s.helpers += 1 } else { s.turns += 1 } } }
-    fn rise(helper: bool) { state.with { mut s => if helper { if s.helpers > 0 { s.helpers -= 1 } } else if s.turns > 0 { s.turns -= 1 } } }
+    fn take_back(session: str) { state.with { mut s => change_slot(mut s, session) { mut slot => slot.back = true } } }
+    fn seat_of(session: str) -> Seat { state.with { s => if (s.slots.get(session) ?? Slot {}).back { Seat.Back } else { Seat.Talk } } }
+    fn show_wait(session: str, text: str) { state.with { mut s => { change_slot(mut s, session) { mut slot => slot.view.waits = text.clone() }; s.touches += 1 } } }
     fn hand(work: Handed) { state.with { mut s => s.handed.push(work.clone()) } }
     fn take_handed() -> Option<Handed> {
         state.with { mut s =>
@@ -913,13 +941,13 @@ pub layer BoardFront(home: Home, session: str): Front needs { Board, std.sys.Fs,
         jot(home, session)
         Board.tell(home.bot_id(), session, "asks", question.title, live.by_itself, false, live.began_ms)
         // The person may take an hour. Somebody else can work in the meantime.
-        let helper = !question.bot.is_empty()
-        Board.rise(helper)
+        let seat = if question.bot.is_empty() { Board.seat_of(session) } else { Seat.Help }
+        Board.rise(seat)
         let since = std.sys.Clock.wall().ns / 1000000000
         loop {
             if question.wait_s > 0 && std.sys.Clock.wall().ns / 1000000000 - since > question.wait_s.to_i64() { let _ = Board.answer(session, id, Verdict { allow: false }) }
             if Board.answered(session, id) is .Some(verdict) {
-                Board.sit_down(helper)
+                Board.sit_down(seat)
                 Board.add_wait(session, std.num.max(std.sys.Clock.wall().ns / 1000000 - since * 1000, 0).to_u64())
                 Board.resume(session, question.bot, question.step, std.sys.Clock.wall().ns / 1000000)
                 // A no is over, and closing Bloody is no answer.
@@ -941,6 +969,7 @@ pub layer BoardFront(home: Home, session: str): Front needs { Board, std.sys.Fs,
     }
     fn on_output(branch: str, step: str, text: str) { Board.show_output(session, branch, step, text) }
     fn on_call() { Board.add_call(session) }
+    fn waits(text: str) { Board.show_wait(session, text) }
     fn on_usage(choice: Choice, model: str, input: u64, output: u64) {
         let price = if Board.catalog(choice) is .Some(catalog) { catalog.price(model) } else { (0u64, 0u64) }
         Board.add_tokens(session, input, output, input * price.0 + output * price.1)
@@ -1200,11 +1229,14 @@ priv fn name_session(home: Home, turn: Turn, answered: str) needs { std.sys.Fs, 
 }
 
 /// Waits for a seat, or takes one anyway once the session is stopped, so that it can end.
-priv fn take_seat(helper: bool, session: str) needs { std.sys.Clock, Board } {
-    while !Board.sit(helper) {
-        if Board.stopping(session) { Board.sit_down(helper); return }
+priv fn take_seat(seat: Seat, session: str) needs { std.sys.Clock, Board } {
+    let told = false
+    while !Board.sit(seat) {
+        if Board.stopping(session) { Board.sit_down(seat); break }
+        if !told && seat != .Help { told = true; Board.show_wait(session, "Waits for a free place, $SEATS ${if seat == .Back { "jobs" } else { "sessions" }} work already") }
         std.sys.Clock.sleep(std.time.millis(40))
     }
+    if told { Board.show_wait(session, "") }
 }
 
 /// Does the turns from the queue until it closes, several at once, and closes the board then. It also runs the
@@ -1237,11 +1269,16 @@ priv fn do_turns(queue: std.sync.Channel<Turn>, home: Home)
 {
     loop {
         let turn = queue.recv() catch { std.sync.ChannelClosed { .. } => return }
-        take_seat(false, turn.session)
+        let seat = if turn.in_the_back() { Seat.Back } else { Seat.Talk }
+        if seat == .Back { Board.take_back(turn.session) }
+        take_seat(seat, turn.session)
         provide { BoardFront(home.of(turn.bot), turn.session) } { run_claimed(home, turn) }
-        Board.rise(false)
+        Board.rise(seat)
     }
 }
+
+/// Whether nobody sits there and waits for it.
+priv fn Turn.in_the_back(turn: Turn) -> bool { turn.by_itself || !turn.terms.errand.is_empty() }
 
 /// Starts a turn, or keeps the message for after the one that runs. Returns one sentence if neither works.
 pub fn send(queue: std.sync.Channel<Turn>, home: Home, turn: Turn) -> str needs { std.sys.Fs, std.sys.Clock, Board } {
@@ -1256,9 +1293,10 @@ pub fn send(queue: std.sync.Channel<Turn>, home: Home, turn: Turn) -> str needs 
     if !Board.begin(bot, turn.session, std.sys.Clock.wall().ns / 1000000) {
         return if Board.queue(turn.session, Waiting { id: turn.place, text: turn.text.clone(), files: turn.files.clone(), folder: turn.workspace.clone(), now: turn.now }) { "" } else { "Bloody is closing." }
     }
-    if [turn.session.clone() for turn in Board.running() if !turn.helps].len() > OPEN_TURNS {
+    let open = [one.session.clone() for one in Board.running() if !one.helps].len()
+    if open > (if turn.in_the_back() { OPEN_TURNS - KEPT_TURNS } else { OPEN_TURNS }) {
         let _ = Board.finish(turn.session, "", false, 0)
-        return "$OPEN_TURNS sessions work or wait for you already. Answer or stop one of them first."
+        return "${open - 1} sessions work or wait for you already. Answer or stop one of them first."
     }
     // Losing the old answer is what the person wants. Keeping it is no harm.
     let next = turn.clone()
