@@ -92,12 +92,12 @@ final class Clips {
     }
 
     /** How many pixels a small picture has on each side, as Blood knows it. */
-    private static final int TILE = 192;
+    private static final int TILE = 192, ROUND = 37;
     /** The middle of a picture, small, for next to the field. If it cannot be drawn, the field shows an icon. */
     static void thumb(String id) {
         hands.execute(() -> {
             try {
-                android.graphics.Bitmap small = android.graphics.ImageDecoder.decodeBitmap(android.graphics.ImageDecoder.createSource(file(id)), (from, about, source) -> {
+                android.graphics.Bitmap middle = android.graphics.ImageDecoder.decodeBitmap(android.graphics.ImageDecoder.createSource(file(id)), (from, about, source) -> {
                     int w = about.getSize().getWidth(), h = about.getSize().getHeight(), less = Math.min(w, h);
                     int wide = Math.max(TILE, Math.round((float) w * TILE / less)), high = Math.max(TILE, Math.round((float) h * TILE / less));
                     from.setAllocator(android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE);
@@ -106,10 +106,17 @@ final class Clips {
                     from.setTargetSize(wide, high);
                     int x = (wide - TILE) / 2, y = (high - TILE) / 2;
                     from.setCrop(new android.graphics.Rect(x, y, x + TILE, y + TILE));
-                }).copy(android.graphics.Bitmap.Config.ARGB_8888, false);
+                });
+                // Blood draws a picture as it is, so the round corners are part of it.
+                android.graphics.Bitmap small = android.graphics.Bitmap.createBitmap(TILE, TILE, android.graphics.Bitmap.Config.ARGB_8888);
+                android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                paint.setShader(new android.graphics.BitmapShader(middle, android.graphics.Shader.TileMode.CLAMP, android.graphics.Shader.TileMode.CLAMP));
+                new android.graphics.Canvas(small).drawRoundRect(0, 0, TILE, TILE, ROUND, ROUND, paint);
+                int[] dots = new int[TILE * TILE];
+                small.getPixels(dots, 0, TILE, 0, 0, TILE, TILE);
                 java.nio.ByteBuffer out = java.nio.ByteBuffer.allocate(36 + TILE * TILE * 4);
                 out.put(id.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
-                small.copyPixelsToBuffer(out);
+                for (int dot : dots) out.putInt(dot << 8 | dot >>> 24);
                 if (id.length() == 36 && out.position() == out.capacity()) Wire.thumb(out.array());
             } catch (Exception | OutOfMemoryError e) { /* It stays an icon. */ }
         });
