@@ -1,0 +1,46 @@
+namespace bloody
+
+/// Looks for a file that is not there, writes a wrong input, runs what fails, and answers. It says what it still had from before.
+priv layer StumblingModel: genai.StreamTransport needs { genai.Observer } {
+    fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        let calls = [r#"{\"path\":\"gone.txt\"}"#, r#"{\"file\":1}"#]
+        let at = request.body.split("tool_call_id").len() - 1
+        if at < calls.len() { stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c$at\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"${calls[at]}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n")? }
+        else { stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}\n\n")? }
+        stream.feed("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":10,\"total_tokens\":1010,\"prompt_tokens_details\":{\"cached_tokens\":${if at == 0 { 0u64 } else { 800u64 }}}}}\n\ndata: [DONE]\n\n")?
+    }
+}
+
+test "a turn keeps its numbers, and no words" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        std.sys.Fs.make_dir_all("/work")?
+        assert Board.begin(FIRST_BOT, "s-1", 5)
+        let model = genai.Model { provider: .Compatible("http://127.0.0.1:1/v1"), id: "test" }
+        provide { BoardFront(home, "s-1") } { provide { Relay(""), NoOthers } { provide { StumblingModel } {
+            assert run_with(home, Config {}, model, Turn { bot: FIRST_BOT, session: "s-1", text: "look", workspace: "/work" })?.text == "Done."
+        } } }
+        let _ = close_turn(home, "s-1", "done", "", false, Config {}, Halt {}, .Answer)
+        let entries = load_entries(home, "s-1")?
+        let .Some(end) = entries[entries.len() - 1].end else { assert false; return }
+        assert end.counts == TurnCounts { ended: .Answer, calls: 3, cached: 1600, missing: 1, clumsy: 1 }
+        assert end.input_tokens == 3000
+    }
+}
+
+test "every fault of a tool has its kind" {
+    let none = std.json.Value.parse("{}")?
+    assert fault_of(none, "$DECLINED and said: no").refused == 1
+    assert fault_of(none, "/a does not exist.").missing == 1 && fault_of(none, "The old text is not in /a.").missing == 1
+    assert fault_of(none, "Invalid arguments. Check `path`.").clumsy == 1
+    assert fault_of(none, "shop did not answer. The connection broke, $NOBODY_KNOWS").unclear == 1
+    assert fault_of(std.json.Value.parse("{\"timed_out\":true,\"exit_code\":1}")?, "x").late == 1
+    assert fault_of(std.json.Value.parse("{\"exit_code\":1}")?, "Exit code 1").exits == 1
+    assert fault_of(none, "Could not use /a.").other == 1
+}
+
+test "only what is over by itself counts as passing" {
+    assert passing(.TransportFailed(.None)) && passing(.Timeout) && passing(.Http(503)) && passing(.Http(529)) && passing(.Http(429))
+    assert !passing(.Http(401)) && !passing(.Http(400)) && !passing(.Http(402)) && !passing(.Cancelled)
+}

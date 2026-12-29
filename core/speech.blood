@@ -22,7 +22,8 @@ enum Said {
     Text { text: str },
     /// It wants to use a tool. `ask` is what the answer has to name.
     Call { ask: str, id: str, name: str, arguments: str },
-    Used { input: u64, output: u64 },
+    /// `cached` is the part of the input that the model still had from before.
+    Used { input: u64, output: u64, cached: u64 = 0 },
     /// How much of the plan is used up.
     Room { usage: Vec<UsageBar> },
     /// It took a message in, or it did not.
@@ -47,7 +48,7 @@ struct Speech {
     thread: str = "",
     turn: str = "",
     /// What the message that is on its way cost.
-    input: u64 = 0,
+    input: u64 = 0, cached: u64 = 0,
     /// How hard it should think, if the program needs to hear that, and whether it wrote since the last tool.
     effort: str = "",
     wrote: bool = false,
@@ -304,7 +305,7 @@ priv fn have_turn(desk: Desk, ask: Asking, mut s: Speech, fresh: bool, who: str)
                 .Wrong { why, kind } => fail CallFailed { why: why.clone(), kind: kind.clone() },
                 .Asks => { if !far.due.is_empty() { far.put_text(); far.put_due() }; Front.on_call() },
                 .Text(text) => { far.text.push(text); Front.on_text(desk.branch, text) },
-                .Used { input, output } => Front.on_usage(ask.choice, ask.model, input, output),
+                .Used { input, output, cached } => { Front.on_usage(ask.choice, ask.model, input, output); Front.count(TurnCounts { cached }) },
                 .Room(usage) => Others.plan_used(ask.choice, usage),
                 .Heard { id, yes } => heard_aside(mut far, id, yes),
                 .Call { ask: which, id, name, arguments } => {
@@ -387,14 +388,14 @@ priv fn heard_aside(mut far: Sofar, id: str, yes: bool) needs { Front } {
 /// Does what the program wants with a tool, like for any other model, and keeps what came of it before the program hears it.
 priv fn do_call(desk: Desk, s: Speech, mut far: Sofar, call: genai.ToolCall) -> (Vec<Block>, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, genai.Tools } fails { genai.Error } {
     if far.done.lookup(call.id) is .Some(json) { return ([Block.Words(json)], false) }
-    if !s.offers(call.name) { return ([Block.Words("There is no tool named ${one_line(plain(call.name), 60)}. Use only the tools that you were given.")], true) }
+    if !s.offers(call.name) { Front.count(TurnCounts { clumsy: 1 }); return ([Block.Words("There is no tool named ${one_line(plain(call.name), 60)}. Use only the tools that you were given.")], true) }
     if !far.due.is_empty() { far.put_text(); far.put_due() }
     far.put_text([call.clone()])
     let wrong = ""
     for tool in s.tools {
         if tool.name != call.name { continue }
         let fits = genai.json_issues(tool.schema, call.arguments).is_empty() catch { _ => false }
-        if !fits { wrong = clumsy_words(desk, tool.schema, call) }
+        if !fits { wrong = clumsy_words(desk, tool.schema, call); Front.count(TurnCounts { clumsy: 1 }) }
     }
     let json = if wrong.is_empty() { genai.Tools.execute(call)? } else { json_str(wrong) }
     far.done.insert(call.id.clone(), json.clone())
