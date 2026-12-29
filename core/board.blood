@@ -169,6 +169,10 @@ priv struct Meter {
     calls: u64 = 0,
     /// Tokens times price, so a millionth of `Spent.cost`.
     cost: u64 = 0,
+    /// What of that was too much, because the service had some of it from before.
+    less: u64 = 0,
+    /// How many tokens that were in the last call of each bot.
+    had: Map<str, u64> = Map.new(),
     waited_ms: u64 = 0,
     counts: TurnCounts = TurnCounts {},
     more: Vec<str> = [],
@@ -246,6 +250,9 @@ pub shareable service Board {
     fn add_call(session: str)
     /// `cost` is tokens times price.
     fn add_tokens(session: str, input: u64, output: u64, cost: u64)
+    fn had_before(session: str, branch: str, tokens: u64)
+    /// Takes those tokens out again, at so much less for each.
+    fn costs_less(session: str, branch: str, less: u64)
     fn add_wait(session: str, ms: u64)
     /// Adds to the numbers of the turn, and what they are now.
     fn count(session: str, more: TurnCounts)
@@ -504,6 +511,10 @@ pub layer Board.Memory: Board {
     }
     fn add_source(session: str, one: Attempt) { state.with { mut s => change_slot(mut s, session) { mut slot => slot.tried = with_source(slot.tried, one) } } }
     fn sources(session: str) -> Vec<Attempt> { state.with { s => if s.slots.get_view(session) is .Some(slot) { slot.tried.clone() } else { [] } } }
+    fn had_before(session: str, branch: str, tokens: u64) { state.with { mut s => change_slot(mut s, session) { mut slot => slot.meter.had.insert(branch.clone(), tokens) } } }
+    fn costs_less(session: str, branch: str, less: u64) {
+        state.with { mut s => change_slot(mut s, session) { mut slot => { slot.meter.less += (slot.meter.had.lookup(branch) ?? 0) * less; let _ = slot.meter.had.remove(branch) } } }
+    }
     fn add_wait(session: str, ms: u64) { state.with { mut s => change_slot(mut s, session) { mut slot => slot.meter.waited_ms += ms } } }
     fn spent(session: str, now_ms: i64) -> Spent {
         state.with { s =>
@@ -511,7 +522,7 @@ pub layer Board.Memory: Board {
             let all = std.num.max(now_ms - slot.view.began_ms, 0).to_u64()
             Spent {
                 calls: slot.meter.calls, tokens: slot.view.input_tokens + slot.view.output_tokens, ms: if all > slot.meter.waited_ms { all - slot.meter.waited_ms } else { 0 }
-                cost: slot.meter.cost / 1000000, more: slot.meter.more.clone(), waited_ms: slot.meter.waited_ms
+                cost: (slot.meter.cost - std.num.min(slot.meter.cost, slot.meter.less)) / 1000000, more: slot.meter.more.clone(), waited_ms: slot.meter.waited_ms
             }
         }
     }
@@ -1039,6 +1050,8 @@ pub layer BoardFront(home: Home, session: str): Front needs { Board, std.sys.Fs,
         let price = if Board.catalog(choice) is .Some(catalog) { catalog.price(model) } else { (0u64, 0u64) }
         Board.add_tokens(session, input, output, input * price.0 + output * price.1)
     }
+    fn had_before(branch: str, tokens: u64) { Board.had_before(session, branch, tokens); Board.count(session, TurnCounts { cached: tokens }) }
+    fn costs_less(branch: str, choice: Choice, model: str) { Board.costs_less(session, branch, if Board.catalog(choice) is .Some(catalog) { catalog.less_for_kept(model) } else { 0 }) }
     fn spent() -> Spent { Board.spent(session, std.sys.Clock.wall().ns / 1000000) }
     fn hold_limit(take: bool) -> bool { Board.hold_limit(session, take) }
     fn allow_more(kind: str) { Board.allow_more(session, kind) }

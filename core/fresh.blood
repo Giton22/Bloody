@@ -1,0 +1,120 @@
+/// A steady beginning. What a model reads first stays the same for a whole session, byte for byte, because services keep
+/// what they have read already and ask a tenth for it, and a program that runs already need not begin again. Notes, the goal
+/// and the coding jobs change in between, so the session remembers which of them stood at its beginning. What is new comes
+/// with the next message. What is gone is gone at once, also if everything has to be read again for that.
+namespace bloody
+
+/// What the bot got to know with one message, in a note behind it. It has no words of the notes, only their marks, so that
+/// a note that somebody deletes stays nowhere.
+@derive(std.Json, Eq)
+pub struct Fresh {
+    /// The beginning of the prompt was made here, and has these lines.
+    pub begins: bool = false,
+    /// Such as "Tuesday, 2026-12-29", or "" if it is still the day of the one before.
+    pub day: str = "",
+    pub lines: Vec<str> = [],
+    /// The goal, if it is another one now.
+    pub goal: str = "",
+    /// The coding jobs that were open, if that changed.
+    pub jobs: Option<str> = .None,
+}
+
+/// A line that can change while a session goes on, and what stands above it.
+priv struct Shifting { title: str, text: str }
+
+priv fn line_mark(title: str, text: str) -> str { hash_key("$title\n$text")[0..12].clone() }
+fn Shifting.mark(line: Shifting) -> str { line_mark(line.title, line.text) }
+
+priv const NOTEBOOKS: [(Notebook, str); 3] = [(Notebook.User, "About the person"), (Notebook.Work, "About the person's work"), (Notebook.Own, "Your own notes")]
+priv const GOAL_TITLE: str = "The goal of this session"
+priv const GOAL_MOVE: str = "What moved"
+
+priv fn day_name(now: std.time.DateTime) -> str { "${std.time.weekday_long(std.time.weekday(now.date))}, ${std.time.format_date(now.date)}" }
+
+priv fn lines_under(title: str, text: str) -> Vec<Shifting> { [Shifting { title: title.clone(), text: line.trim_end() } for line in text.lines() if !line.trim().is_empty()] }
+
+/// The part of a text that stood there when the session began. Without a beginning that is all of it.
+priv fn steady_part(title: str, text: str, known: Option<Fresh>) -> str {
+    let .Some(first) = known else { return text.trim() }
+    std.text.join([line.text.clone() for line in lines_under(title, text) if first.lines.contains(line.mark())], "\n")
+}
+
+/// Everything of that kind as it is now.
+priv fn shifting(home: Home, bot: Bot, terms: Terms, goal: Option<Goal>, zone: i64) -> Vec<Shifting> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<Shifting> = []
+    if terms.event.on() || !terms.errand.is_empty() { return all }
+    if !terms.no_notes { for (book, title) in NOTEBOOKS { for line in lines_under(title, read_notebook(home, book)?) { all.push(line.clone()) } } }
+    if terms.code.is_empty() && !terms.brief && load_chat(home.of("")).bot == bot.id { for (title, text) in notes_elsewhere(home.of("")) { for line in lines_under(title, text) { all.push(line.clone()) } } }
+    if goal is .Some(one) && one.state == "open" {
+        all.push(Shifting { title: GOAL_TITLE.clone(), text: goal_head(one) })
+        for line in goal_moves(one, zone) { all.push(Shifting { title: GOAL_MOVE.clone(), text: line.clone() }) }
+    }
+    all
+}
+
+/// Where the beginning that counts was made. A summary cuts the session anyway, so a new one follows it.
+priv fn began_at(entries: Vec<Entry>) -> Option<u64> {
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        if entries[i].fold is .Some(_) { return .None }
+        if entries[i].fresh is .Some(one) { if one.begins { return .Some(i) } }
+    }
+    .None
+}
+
+priv fn beginning(entries: Vec<Entry>) -> Option<Fresh> { if began_at(entries) is .Some(at) { entries[at].fresh.clone() } else { .None } }
+
+/// Whether the bot wrote this note down itself in this session, so that it knows it.
+priv fn noted_here(entries: Vec<Entry>, line: Shifting) -> bool {
+    let json = std.json.encode(read_note(line.text).text)
+    entries.any({ entry => entry.calls.any({ call => call.name == "remember" && call.arguments.contains(json[1..json.len() - 1]) }) })
+}
+
+/// What a bot has to hear with this message, or `.None` if nothing changed.
+priv fn freshen(entries: Vec<Entry>, lines: Vec<Shifting>, goal: str, day: str, jobs: str) -> Option<Fresh> {
+    let .Some(at) = began_at(entries) else { return .Some(Fresh { begins: true, day: day.clone(), lines: [line.mark() for line in lines], jobs: if jobs.is_empty() { .None } else { .Some(jobs.clone()) } }) }
+    let known: Vec<str> = []
+    let (last_day, last_jobs) = ("", "")
+    for i in at..entries.len() {
+        let .Some(one) = entries[i].fresh else { continue }
+        for mark in one.lines { known.push(mark.clone()) }
+        if !one.day.is_empty() { last_day = one.day.clone() }
+        if one.jobs is .Some(said) { last_jobs = said.clone() }
+    }
+    let new = [line.clone() for line in lines if line.title != GOAL_MOVE && !known.contains(line.mark()) && !noted_here(entries, line)]
+    let next = Fresh {
+        day: if day == last_day { "" } else { day.clone() }, lines: [line.mark() for line in new]
+        goal: if new.any({ line => line.title == GOAL_TITLE }) { goal.trim() } else { "" }, jobs: if jobs == last_jobs { .None } else { .Some(jobs.clone()) }
+    }
+    if next == (Fresh {}) { .None } else { .Some(next) }
+}
+
+/// The words for that, with the notes as they are now, or "".
+priv fn fresh_words(one: Fresh, lines: Vec<Shifting>) -> str {
+    let parts: Vec<str> = []
+    if !one.begins {
+        if !one.day.is_empty() { parts.push("Today is ${one.day}.") }
+        let title = ""
+        for line in lines {
+            if line.title == GOAL_TITLE || line.title == GOAL_MOVE || !one.lines.contains(line.mark()) { continue }
+            if line.title != title { title = line.title.clone(); parts.push("New since then under “$title”:") }
+            parts.push(line.text.clone())
+        }
+        if !one.goal.is_empty() && lines.any({ line => line.title == GOAL_TITLE && one.lines.contains(line.mark()) }) { parts.push("This is the goal of this session now.\n${one.goal}") }
+    }
+    if one.jobs is .Some(jobs) { parts.push(if jobs.is_empty() { "No coding job is open any more." } else { "These coding jobs are open now:\n$jobs" }) }
+    if parts.is_empty() { "" } else { hint_text(std.text.join(parts, "\n")) }
+}
+
+/// The entries with these words next to the messages that they came with.
+priv fn with_fresh(entries: Vec<Entry>, lines: Vec<Shifting>) -> Vec<Entry> {
+    let .Some(at) = began_at(entries) else { return entries.clone() }
+    let out = entries.clone()
+    for i in at..out.len() {
+        let .Some(one) = entries[i].fresh else { continue }
+        let j = i
+        while j > 0 { j -= 1; if entries[j].is_prompt() { out[j].beside = fresh_words(one, lines); break } }
+    }
+    out
+}
