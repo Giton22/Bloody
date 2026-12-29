@@ -1,5 +1,5 @@
 // Coding jobs: the card below an answer, and the page with the projects, like desktop/coding.blood.
-import { button, folderName, h, icon, lasts, small } from "/kit.js";
+import { area, button, folderName, h, icon, lasts, small } from "/kit.js";
 import { S, call, complain, goSession, keepRemark, loadChanges, loadTalk, modelName, render, tell, withRemarks } from "/app.js";
 import { askFolder, openMenu } from "/menus.js";
 
@@ -44,6 +44,22 @@ export async function loadFarChanges() {
 const showFar = (id) => { S.farJob = id; S.farWaits = true; S.showChanges = true; S.openedChanges = false; S.changes = undefined; S.file = ""; loadChanges(); render(); };
 const showChanges = () => { S.farJob = ""; S.showChanges = true; S.openedChanges = false; S.file = ""; loadChanges(); render(); };
 
+/** What goes to GitHub, before it does. */
+async function draftPull(one) { const got = await tendCode("draft", { id: one.id }); if (got?.draft) { S.skill = { pull: got.draft, id: one.id, title: got.draft.title, body: got.draft.body, problem: "" }; render(); } }
+export async function sendPull() {
+  const d = S.skill, title = d.title.trim();
+  if (!title && !d.pull.again) { d.problem = "Give it a title"; render(); return; }
+  if (await tendCode("pr", { id: d.id, text: JSON.stringify({ title, body: d.body, tip: d.pull.tip }) }) && S.skill === d) { S.skill = undefined; render(); }
+}
+export function pullDialog(d) {
+  const shut = () => { S.skill = undefined; render(); }, p = d.pull, name = p.again ? "Push to the PR?" : p.bare ? "Push the branch?" : "Open a PR?", type = (key) => (event) => { d[key] = event.target.value; d.problem = ""; render(); };
+  return h("div.over-all.top", { key: "pull" }, h("div.veil.dim", { onclick: shut }), h("div.dialog.skill", { role: "dialog", "aria-label": name }, h("h2", {}, name),
+    h("p", {}, p.base ? `${p.repo}, into ${p.base}` : p.repo, h("br"), h("code", {}, p.branch)),
+    !p.again && h("label", {}, "Title", h("input.field", { value: d.title, autocomplete: "off", oninput: type("title") })), !p.again && h("label", {}, "What it says", area({ class: "field", value: d.body, placeholder: "What is different, and how you tried it", oninput: type("body") })),
+    p.alarm && h("p.bad", {}, p.alarm), p.notes.map((text, i) => h("p.note", { key: `note-${i}` }, text)), d.problem && h("p.bad", {}, d.problem),
+    h("div.acts", {}, h("span.grow"), small("Cancel", shut), button({ class: "small main", disabled: Boolean(S.code?.busy), onclick: sendPull }, p.again || p.bare ? "Push" : "Open PR"))));
+}
+
 /** How a job stands, with what the person can do now. */
 export function codeCard(one) {
   const p = page(), busy = p.busy.endsWith(` ${one.id}`), inside = one.child === S.route.id, name = `“${one.title}”`;
@@ -58,10 +74,11 @@ export function codeCard(one) {
     h("div.top", {}, icon("fork", 16), h("h3.grow", {}, one.title), h("small", {}, one.project)),
     h("p.stands", { class: one.asks ? "asks" : "" }, one.line, one.busy && h("small", {}, lasts(one.at_ms)), one.files > 0 && h("small", {}, `${one.files} ${one.files === 1 ? "file" : "files"}`, h("i.add", {}, `+${one.added}`), one.removed > 0 && h("i.del", {}, `−${one.removed}`))),
     one.checks.map((ran, i) => h("div.check", { key: i, class: ran.ok ? "" : "bad" }, icon(ran.ok ? "check" : "x", 13), h("code.cut", { title: ran.command }, ran.command), h("span", {}, ran.ok ? ran.ms < 9950 ? `${(ran.ms / 1000).toFixed(1)}s` : lasts(Date.now() - ran.ms) : "Fails"))),
+    one.runs.slice(0, 6).map((ran, i) => h("div.check", { key: `run-${i}`, class: ran.state === "fails" ? "bad" : "" }, icon(ran.state === "fails" ? "x" : "clock", 13), h("span.cut.name", {}, ran.name), h("span", {}, ran.state === "fails" ? "Fails" : "Runs"), ran.link && h("a.word", { href: ran.link, target: "_blank", rel: "noopener noreferrer" }, "On GitHub"))),
     one.notes.map((text, i) => h("p.note", { key: `note-${i}` }, text)),
     p.back === one.id && h("form.words", { onsubmit: (event) => { event.preventDefault(); back(); } }, h("input.field", { value: p.words, placeholder: one.asks ? "Your answer" : "What should be different?", "aria-label": one.asks ? "Your answer" : "What should be different?", autocomplete: "off", ref: (node, fresh) => { if (fresh) node.focus(); }, oninput: (event) => { p.words = event.target.value; render(); }, onkeydown: enter(back) }), button({ class: "small main", disabled: busy || !(p.words.trim() || lines().length || (S.remark && (inside || S.farJob === one.id))), onclick: back }, "Send")),
-    (one.can.length > 0 || one.files > 0 || one.busy || !inside) && h("div.acts", {}, one.can.includes("in") && act("in", busy ? "Bringing it in" : "Bring it in", bring, true), one.can.includes("out") && act("out", "Take it out again", takeOut), (one.files > 0 || one.busy) && one.child && !(S.showChanges && (inside || S.farJob === one.id)) && small("See changes", see),
-      one.can.includes("back") && act("back", one.asks ? "Answer" : "Send it back", () => { p.back = p.back === one.id ? "" : one.id; p.words = ""; render(); }), one.can.includes("stop") && act("stop", "Stop", () => tendCode("stop", { id: one.id })), !inside && one.child && !one.place && small("Open", () => goSession(one.bot, one.child))));
+    (one.can.length > 0 || one.files > 0 || one.busy || !inside) && h("div.acts", {}, one.can.includes("in") && act("in", p.busy === `in ${one.id}` ? "Bringing it in" : "Bring it in", bring, true), one.can.includes("fix") && act("fix", "Fix this", () => tendCode("fix", { id: one.id }), true), one.can.includes("push") && act("push", "Push to the PR", () => draftPull(one), true), one.can.includes("pr") && act("pr", p.busy === `draft ${one.id}` ? "Asking GitHub" : "Open a PR", () => draftPull(one)), one.can.includes("out") && act("out", "Take it out again", takeOut), (one.files > 0 || one.busy) && one.child && !(S.showChanges && (inside || S.farJob === one.id)) && small("See changes", see),
+      one.can.includes("back") && act("back", one.asks ? "Answer" : "Send it back", () => { p.back = p.back === one.id ? "" : one.id; p.words = ""; render(); }), one.can.includes("stop") && act("stop", "Stop", () => tendCode("stop", { id: one.id })), !inside && one.child && !one.place && small("Open", () => goSession(one.bot, one.child)), one.link && h("a.small", { href: one.link, target: "_blank", rel: "noopener noreferrer" }, one.pull)));
 }
 
 // ---------- The page with the projects

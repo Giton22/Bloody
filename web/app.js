@@ -6,7 +6,7 @@ import { loadEvents } from "/events.js";
 import { askFolder, menuShut } from "/menus.js";
 import { step as showNext } from "/shown.js";
 import { openCopies } from "/copies.js";
-import { chooseCodeModel, loadFarChanges, openProjects, ownJob } from "/coding.js";
+import { chooseCodeModel, loadFarChanges, openProjects, ownJob, sendPull } from "/coding.js";
 import { saveAction } from "/making.js";
 import { lookAround } from "/servers.js";
 import { onlyFirst } from "/slide.js";
@@ -1528,7 +1528,7 @@ function keys(event) {
       if (one && one.ask.question.kind !== "ask" && one.ask.id === top.id && Date.now() - top.since > 700 && !onlyFirst(one.ask)) answerMatter(one, "once");
       return;
     }
-    if (S.draft) { event.preventDefault(); makeBot(); } else if (S.skill) { event.preventDefault(); S.skill.fold ? saveFold() : takeOffer(S.skill.offer, S.skill); } else if (S.quick) { event.preventDefault(); saveAction(); } else if (ask && !S.palette && !S.menu && !S.ask && !S.source && !S.rewind && !S.drawer) { event.preventDefault(); if (ask.question.kind === "ask") document.querySelector(".wants .instead")?.requestSubmit(); else if (saysInstead()) decide(ask.id, "no"); else if (!onlyFirst(ask)) decide(ask.id, "once"); }
+    if (S.draft) { event.preventDefault(); makeBot(); } else if (S.skill) { event.preventDefault(); S.skill.pull ? sendPull() : S.skill.fold ? saveFold() : takeOffer(S.skill.offer, S.skill); } else if (S.quick) { event.preventDefault(); saveAction(); } else if (ask && !S.palette && !S.menu && !S.ask && !S.source && !S.rewind && !S.drawer) { event.preventDefault(); if (ask.question.kind === "ask") document.querySelector(".wants .instead")?.requestSubmit(); else if (saysInstead()) decide(ask.id, "no"); else if (!onlyFirst(ask)) decide(ask.id, "once"); }
     else if (S.route.page === "talk" && S.talk?.turns.at(-1)?.unfinished && !busy() && !S.text.trim() && !S.files.length && !S.remarks.length && !S.remark && !S.palette && !S.menu && !S.ask && !S.drawer) { event.preventDefault(); send("Go on.", []); }
     return;
   }
