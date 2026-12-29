@@ -8,7 +8,7 @@ import { inbox, inboxRow } from "/inbox.js";
 import { DAYS, HUB, hubNote, TABS, tabs, askFolder, browserOf, chosen, countModels, dayAfter, folderDialog, callsOf, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { goTools, serverCards, sourceCard, toolsLine } from "/servers.js";
 import { copiesPage, moverLine } from "/copies.js";
-import { actionCards, actionDialog, openShare, shareDialog } from "/making.js";
+import { actionCards, actionDialog } from "/making.js";
 import { OFF, asleep, isOff, offRow, plugins } from "/plugins.js";
 import { alertRows } from "/alerts.js";
 import { askCard, serverPage } from "/far.js";
@@ -309,7 +309,7 @@ function skillPage() {
   if (!v?.read) return [back, title(S.route.part)];
   if (!v.text) return [back, title(v.skill || S.route.part), h("div.card", {}, h("p.none", {}, "This skill is gone"))];
   const edit = () => { S.skill = { offer: { name: v.skill, session: "", turn: 0 }, saved: true, name: v.skill, description: v.description, body: v.text }; render(); };
-  return [back, title(v.skill, v.description), label("What it says", word("Share a copy", undefined, () => openShare(`skills/${v.skill}`)), word("Delete", undefined, () => deleteSkill(v.skill)), word("Edit", "pen", edit)), h("div.card.told.work", {}, h("div.said", {}, passages(v.body)))];
+  return [back, title(v.skill, v.description), label("What it says", word("Delete", undefined, () => deleteSkill(v.skill)), word("Edit", "pen", edit)), h("div.card.told.work", {}, h("div.said", {}, passages(v.body)))];
 }
 const skills = () => S.route.part ? skillPage() : [title("Skills", "Ways to do something that worked before. A bot reads one when a task fits, and saves new ones itself."),
   h("div.card", {}, S.settings.skills.length ? S.settings.skills.map((skill) => button({ class: "setting open", key: skill.name, onclick: () => go(`/settings/skills/${skill.name}`) }, h("span.about", {}, h("b", {}, skill.name), h("span", {}, skill.description)), icon("right", 15))) : h("p.none", {}, "None yet. Ask a bot to save how it did something")), h("p.hint", {}, `A folder with a SKILL.md in ${S.settings.home}/skills is a skill`), moverLine(word, () => goSettings("copies")), actionCards(label, word)];
@@ -472,7 +472,7 @@ function toast() {
 export function page() {
   if (S.locked) return locked();
   if (!S.home) return h("div.wait", { key: "wait" }, S.away && h("p", {}, "Cannot reach Bloody. Is it still open on your computer?"));
-  const small = phone(), { page: which, id } = S.route, top = [renameDialog(), rewindDialog(), draft(), skillDialog(), actionDialog(), shareDialog(), sourceDialog(), shownDialog(), folderDialog(), palette(), menu(), toast(), S.away && h("div.toast.away", { key: "away", role: "status" }, h("i.dot"), "Cannot reach Bloody. Trying again")];
+  const small = phone(), { page: which, id } = S.route, top = [renameDialog(), rewindDialog(), draft(), skillDialog(), actionDialog(), sourceDialog(), shownDialog(), folderDialog(), palette(), menu(), toast(), S.away && h("div.toast.away", { key: "away", role: "status" }, h("i.dot"), "Cannot reach Bloody. Trying again")];
   if (!hasModel()) { if (!S.settings || !S.account) import("/app.js").then((app) => { if (!S.asking) { S.asking = true; app.loadSettings().finally(() => { S.asking = false; }); } }); return [h("main.panel.alone", { key: "panel" }, setup()), ...top]; }
   const inner = which === "waiting" ? inbox() : which === "settings" ? settings() : which === "bot" ? botPage() : which === "home" ? phoneHome() : id ? session() : small ? phoneBotStart() : start();
   return [docked() && sidebar(), S.wide < 960 && S.drawer && h("div.drawer", { key: "drawer" }, h("div.veil.dim", { onclick: () => { S.drawer = false; render(); } }), sidebar()), h("main.panel", { key: "panel", class: !small && !docked() ? "alone" : "" }, inner, which === "bot" && !small && !docked() && h("div.show-side.plain", { key: "show-side" }, iconButton("side", `Show the sidebar, ${CTRL} B`, showSide))), ...top];
