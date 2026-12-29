@@ -87,7 +87,7 @@ if ($Verb -in 'start', 'empty', 'again') {
   $env:BLOODY_BROWSER_WINDOW = 'none'
   # What the window saves must not end up among the files of a person.
   $env:USERPROFILE = $Trial
-  # curl gets no further than this computer, so that nothing in a trial can fetch a real installer. TRIAL_WEB lets it out.
+  # curl gets no further than this computer, so that a trial fetches nothing real. TRIAL_WEB lets it out.
   if (!$env:TRIAL_WEB) { $env:https_proxy = 'http://127.0.0.1:9'; $env:NO_PROXY = '127.0.0.1,localhost' }
   # Another program of the person, such as Hex, is not there for a trial.
   $env:APPDATA = Join-Path $Trial 'AppData/Roaming'

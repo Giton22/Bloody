@@ -1,28 +1,19 @@
 /// Hold to talk, with Hex, a program of its own that turns speech into text on this computer. Bloody has no code for
-/// sound: it asks an installed Hex to listen, and offers to install it.
+/// sound: it asks an installed Hex to listen, and names its page if there is none.
 namespace bloody
 
 pub const HEX_PAGE: str = "https://anoma.ly/hex/"
-/// Who has to have signed the installer, or it never runs.
-priv const HEX_MAKER: str = "Anomaly Innovations, Inc"
-priv const HEX_FROM: str = "https://anoma.ly/hex/download/windows-"
-/// The installer has 35 MB. Something much larger is something else.
-priv const HEX_ROOM: u64 = 200000000
 
 /// What came of one order to Hex.
 @derive(Eq)
 pub struct Voice {
     /// "missing", "asleep" if it does not run, "setup" while its own first start is not over, "ready", "hears", "text"
-    /// with what it heard, "silent" if there was nothing, "loading" with `got` of `all`, "checked" with
-    /// the path of an installer that may be opened, "unsigned" if
-    /// nobody can tell who made the download, "" after a cancel, or "wrong" with why.
+    /// with what it heard, "silent" if there was nothing, "" after a cancel, or "wrong" with why.
     pub state: str = "",
     pub text: str = "",
     pub why: str = "",
     /// Who gets the voice, if Hex does not work it out here.
     pub away: str = "",
-    pub got: u64 = 0,
-    pub all: u64 = 0,
 }
 
 /// Hex has to stay when the order that started it is over. This also waits for as long as a slow computer may need for a long text.
@@ -121,70 +112,4 @@ pub fn spoken_between(before: str, text: str, after: str) -> str {
     let left = before.is_empty() || gaps.any({ one => before.ends_with(one) })
     let right = after.is_empty() || gaps.any({ one => after.starts_with(one) }) || [",", ".", ";", ":", "?", "!", ")"].any({ one => after.starts_with(one) })
     "${if left { "" } else { " " }}${text.trim()}${if right { "" } else { " " }}"
-}
-
-// ---------- Getting it
-
-priv fn hex_folder(home: Home) -> str { "${home.root}/hex-setup" }
-
-/// Takes the installer away again.
-pub fn drop_hex_setup(home: Home) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(hex_folder(home)) }
-
-/// Downloads the installer of Hex, and checks who signed it. The window opens it. `tell` hears how far it is, and
-/// ends it with false. Only a click may begin this, never a bot.
-pub fn get_hex(home: Home, tell: |Voice| -> bool) -> Voice needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    if !(std.os.target() is .Windows) { return Voice { state: "missing" } }
-    let folder = hex_folder(home)
-    drop_hex_setup(home)
-    let (setup, head) = ("$folder/HexSetup.exe", "$folder/head.txt")
-    try { std.sys.Fs.make_dir_all(folder)? } catch { std.sys.IoError { path, .. } => return Voice { state: "wrong", why: "Could not write $path." } }
-    let kind = if std.text.ascii_lower_str(std.sys.Env.var("PROCESSOR_ARCHITECTURE") ?? "") == "arm64" { "arm64" } else { "x64" }
-    let command = std.sys.command("curl")
-    command.cwd = folder.clone()
-    command.args = [
-        "-q", "--silent", "--fail", "--globoff", "--location", "--max-redirs", "5", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "10", "--max-time", "1800", "--max-filesize", "$HEX_ROOM"
-        "--user-agent", "Mozilla/5.0 (compatible; reader)", "--dump-header", "head.txt", "--output", "HexSetup.exe", "--url", "$HEX_FROM$kind-setup"
-    ]
-    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() }) catch { std.sys.IoError { .. } => return Voice { state: "wrong", why: "This computer has no curl to download with." } }
-    let end: Option<std.sys.Exit> = .None
-    while end is .None {
-        end = child.wait_within(200000000) catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
-        let got = (try std.sys.Fs.stat(setup)).ok()
-        if end is .None && !tell(Voice { state: "loading", got: if got is .Some(stat) { stat.len } else { 0 }, all: length_in(std.sys.Fs.read_text(head) ?? "") }) {
-            child.abort()
-            drop_hex_setup(home)
-            return Voice {}
-        }
-    }
-    child.abort()
-    if !(end is .Some(.Code(0))) { drop_hex_setup(home); return Voice { state: "wrong", why: "The download did not come through. Is this computer online?" } }
-    provide { NoFront } { provide { Patient } { check_setup(home, setup) } }
-}
-
-/// The length that the last answer announced. The ones before it only lead there.
-priv fn length_in(heads: str) -> u64 {
-    let all: u64 = 0
-    for line in heads.lines() { let low = std.text.ascii_lower_str(line.trim()); if low.starts_with("content-length:") { all = std.num.parse_u64(low[15..low.len()].trim()) ?? 0 } }
-    all
-}
-
-/// The installer may run only if Windows says that Hex's maker signed it and nobody changed it since.
-fn check_setup(home: Home, setup: str) -> Voice needs { std.sys.Fs, std.sys.Env, Runner } {
-    let said = powershell(setup, "$$s = Get-AuthenticodeSignature -LiteralPath $$env:BLOODY_SETUP; [string]$$s.Status; if ($$s.SignerCertificate) { $$s.SignerCertificate.GetNameInfo('SimpleName', $$false) }")
-    let lines = [line.trim().clone() for line in said.split("\n") if !line.trim().is_empty()]
-    if lines.len() != 2 || lines[0] != "Valid" || !is_maker(lines[1]) { drop_hex_setup(home); return Voice { state: "unsigned" } }
-    Voice { state: "checked", text: setup.clone() }
-}
-
-/// The name in the certificate, which has the address of the maker behind it.
-fn is_maker(name: str) -> bool { [HEX_MAKER, "$HEX_MAKER.", "$HEX_MAKER https://anoma.ly/"].any({ one => one == name }) }
-
-/// The path goes through the environment, so that no letter in it can be read as an order.
-priv fn powershell(setup: str, script: str) -> str needs { std.sys.Env, Runner } {
-    let command = std.sys.command("powershell.exe")
-    command.args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script.clone()]
-    // The modules of a newer PowerShell do not load in this one, which finds its own.
-    command.env = .Some([one.clone() for one in quiet_env([("BLOODY_SETUP", setup.replace("/", "\\"))]) if !std.text.ascii_lower_str(one).starts_with("psmodulepath=")])
-    let ran = Runner.run(command, "") catch { std.sys.IoError { .. } => return "" }
-    std.text.from_utf8_lossy(ran.stdout.view_of()).replace("\r", "").clone()
 }

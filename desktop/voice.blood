@@ -2,7 +2,7 @@
 /// The words go into the field, and only the person sends them.
 namespace bloody.desktop
 
-/// One order for the worker, see `tend_voice` in the core. "install" and "quit" are for the download.
+/// One order for the worker, see `tend_voice` in the core.
 pub struct VoiceAsk { pub number: u64, pub what: str }
 pub struct VoiceTold { pub number: u64, pub what: str, pub voice: bloody.Voice }
 
@@ -12,7 +12,7 @@ pub enum Speak {
     Tap,
     Told { told: VoiceTold }
     // On the card.
-    Install, Quit, Close, Show, Page,
+    Close, Show, Page,
 }
 
 pub struct Talker {
@@ -35,11 +35,8 @@ pub struct Talker {
     pub session: str = "",
     /// Who gets the voice, if Hex sends it away.
     pub away: str = "",
-    /// "", "missing", "loading", "installing", "setup", "ready", "unsigned" or "wrong".
+    /// "", "missing", "setup" or "ready".
     pub card: str = "",
-    pub why: str = "",
-    pub got: u64 = 0,
-    pub all: u64 = 0,
     pub look_ms: i64 = 0,
     /// Hex was started once for this card.
     pub woke: bool = false,
@@ -53,20 +50,14 @@ priv const LONGEST_MS: i64 = 300000
 pub fn Talker.listens(voice: Talker) -> bool { voice.on == "begins" || voice.on == "hears" }
 
 /// Asks Hex, one order after the other. Whatever was begun here ends here, also when the window closes.
-pub fn do_voice(home: bloody.Home, asks: std.sync.Channel<VoiceAsk>, told: std.sync.Channel<VoiceTold>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn do_voice(asks: std.sync.Channel<VoiceAsk>, told: std.sync.Channel<VoiceTold>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let mine = false
     while true {
         let ask = asks.recv() catch { std.sync.ChannelClosed { .. } => { if mine { let _ = bloody.tend_voice("cancel") }; return } }
         let (number, what) = (ask.number, ask.what.clone())
-        if what == "quit" || ((what == "stop" || what == "cancel") && !mine) { continue }
-        let voice = if what == "install" {
-            bloody.get_hex(home) { so_far =>
-                let _ = told.try_send(VoiceTold { number, what: "install", voice: so_far.clone() })
-                !asks.is_closed() && !((asks.try_recv()) is .Ok(_))
-            }
-        } else { bloody.tend_voice(what) }
+        if (what == "stop" || what == "cancel") && !mine { continue }
+        let voice = bloody.tend_voice(what)
         if what == "start" { mine = voice.state == "hears" } else if what == "stop" || what == "cancel" { mine = false }
-        if voice.state == "ready" || voice.state == "hears" { bloody.drop_hex_setup(home) }
         let _ = told.try_send(VoiceTold { number, what, voice: move voice })
     }
 }
@@ -88,26 +79,20 @@ pub fn drop_voice(mut s: State) {
     s.voice.early = false
 }
 
-pub fn close_card(mut s: State) {
-    if s.voice.card == "loading" { ask(mut s, "quit"); s.voice.number += 1 }
-    s.voice.card = ""
-}
+pub fn close_card(mut s: State) { s.voice.card = "" }
 
 /// Enter on the card is its main button.
 fn enter_card(s: State, mut cmds: ui.Cmds<Msg>) {
     match s.voice.card {
-        "missing" => cmds.send(.Speak(if std.os.target() is .Windows { .Install } else { .Page })),
-        "wrong" => cmds.send(.Speak(.Install)),
+        "missing" => cmds.send(.Speak(.Page)),
         "setup" => cmds.send(.Speak(.Show)),
-        "unsigned" => cmds.send(.Speak(.Page)),
-        "loading" => {},
         _ => cmds.send(.Speak(.Close)),
     }
 }
 
 /// What has to happen by itself. Returns true if something changed.
 pub fn mind_voice(mut s: State, scene: ui.Scene<Msg>) -> bool {
-    if s.voice.card == "installing" || s.voice.card == "setup" {
+    if s.voice.card == "setup" {
         if s.now_ms > s.voice.look_ms { s.voice.look_ms = s.now_ms + 2500; ask(mut s, "look") }
     }
     if !s.voice.listens() { return false }
@@ -140,10 +125,9 @@ fn use_mic(mut s: State, what: Speak, mut cmds: ui.Cmds<Msg>) {
         // The window lost the pointer, maybe because Hex just came up in front of it.
         .Drop => { if s.voice.on == "begins" { end_early(mut s) } else if s.voice.on == "hears" { drop_voice(mut s) } },
         .Told(told) => heard(mut s, told, mut cmds),
-        .Install => { s.voice.number += 1; s.voice.card = "loading"; s.voice.got = 0; s.voice.all = 0; s.voice.woke = false; ask(mut s, "install") },
-        .Quit | .Close => { close_card(mut s); cmds.focus(composer_id(s)) },
+        .Close => { close_card(mut s); cmds.focus(composer_id(s)) },
         .Show => ask(mut s, "show"),
-        .Page => s.wants.push(.Visit(bloody.HEX_PAGE)),
+        .Page => { close_card(mut s); s.wants.push(.Visit(bloody.HEX_PAGE)) },
     }
 }
 
@@ -161,17 +145,9 @@ priv fn heard(mut s: State, told: VoiceTold, mut cmds: ui.Cmds<Msg>) {
     if voice.state == "ready" || voice.state == "setup" {
         if s.voice.away != voice.away { s.voice.away = voice.away.clone(); show_goes(mut s) }
     }
-    if told.what == "look" || told.what == "wake" || told.what == "show" { if s.voice.card == "installing" || s.voice.card == "setup" { show_hex(mut s, voice) }; return }
+    if told.what == "look" || told.what == "wake" || told.what == "show" { if s.voice.card == "setup" { show_hex(mut s, voice) }; return }
     if told.number != s.voice.number { return }
     match told.what {
-        "install" => {
-            if s.voice.card != "loading" { return }
-            if voice.state == "checked" { s.voice.card = "installing"; s.voice.look_ms = s.now_ms + 2500; s.wants.push(.Setup(voice.text)); return }
-            s.voice.card = voice.state.clone()
-            s.voice.why = voice.why.clone()
-            s.voice.got = voice.got
-            s.voice.all = voice.all
-        },
         "start" => {
             let early = std.mem.take(mut s.voice.early)
             if s.voice.on != "begins" && !early { return }
@@ -187,6 +163,7 @@ priv fn heard(mut s: State, told: VoiceTold, mut cmds: ui.Cmds<Msg>) {
             else if voice.state == "asleep" { complain(mut s, "Hex does not start. Open it once yourself") }
             else {
                 s.voice.card = voice.state.clone()
+                s.voice.woke = false
                 s.voice.look_ms = s.now_ms + 2500
                 // Enter belongs to the card now, not to the microphone, and nothing is written behind it.
                 cmds.focus(ui.Id.none())
@@ -285,47 +262,24 @@ fn draw_hex(mut v: ui.View<Msg>, s: State, t: Ink) {
     let page = v.vp()
     let wide = std.num.min(440.0, page.w - 32.0)
     let left = ((page.w - wide) / 2.0).round()
-    let windows = std.os.target() is .Windows
     let (title, text) = match voice.card {
-        "missing" => ("Voice needs Hex", "It's a free app by Anomaly that turns speech into text on this computer."),
-        "loading" => ("Downloading Hex", ""),
-        "installing" => ("Go on in the installer", "It is open in a window of its own. This goes on by itself when Hex is there."),
+        "missing" => ("Voice needs Hex", "It's a free app by Anomaly that turns speech into text on this computer. Install it from its page, then hold the microphone again."),
         "setup" => ("Finish the setup in Hex", "It asks for your microphone and downloads a speech model. Voice works here as soon as that is done."),
-        "ready" => ("Voice is ready", "Hold the microphone and speak. What you said goes into the message field, so you can read it before you send it."),
-        "unsigned" => ("Hex is not installed", "The download could not be verified, so I did not install it."),
-        _ => ("Hex is not installed", voice.why.clone()),
+        _ => ("Voice is ready", "Hold the microphone and speak. What you said goes into the message field, so you can read it before you send it."),
     }
     v.stack("hex", ui.Box { h: .Fill }) { mut v =>
-        // A click beside it must not end a download.
-        draw_veil(mut v, t, true, if voice.card == "loading" { .Stay } else { .Speak(.Close) })
+        draw_veil(mut v, t, true, .Speak(.Close))
         v.stack("place", ui.Box { w: .Fixed(left + wide), h: .Hug, pad: around(left, std.num.min(120.0, page.h * 0.147), 0.0, 0.0) }) { mut v =>
             draw_floor(mut v)
             v.col("box", ui.Box { w: .Fixed(wide), gap: 12.0, style: v.style(ui.Style { blocks_input: true, ..float(t, 20.0, 24.0) }) }) { mut v =>
                 v.text("title", title, v.style(words(19.0, HEAD, t.ink)))
-                if !text.is_empty() { v.text_box("text", text, .Fill, .Hug, v.style(words(15.0, REGULAR, t.second))) }
-                if voice.card == "missing" && windows { v.text_box("small", "35 MB, then a speech model that Hex downloads itself", .Fill, .Hug, v.style(words(13.0, REGULAR, t.muted))) }
-                if voice.card == "loading" {
-                    let whole = wide - 48.0
-                    let part = if voice.all == 0 { 0.0 } else { std.num.min(voice.got.to_f32() / voice.all.to_f32(), 1.0) }
-                    v.col("bar", ui.Box { w: .Fixed(whole), h: .Fixed(6.0), style: v.style(ui.Style { bg: .Some(paint(t.raise)), radius: 3.0, clip_children: true }) }) { mut v =>
-                        v.rect("ink", ui.Box { w: .Fixed(std.num.max(whole * part, 6.0)), h: .Fixed(6.0), style: v.style(ui.Style { bg: .Some(paint(t.ink)), radius: 3.0 }) })
-                    }
-                    v.text("size", if voice.all == 0 { "Asking for it" } else if voice.got >= voice.all { "Checking who signed it" } else { "${voice.got / 1000000} of ${voice.all / 1000000} MB" }, v.style(words(13.0, MONO, t.muted)))
-                }
+                v.text_box("text", text, .Fill, .Hug, v.style(words(15.0, REGULAR, t.second)))
                 v.row("acts", ui.Box { gap: 8.0, align: .Center, pad: around(0.0, 6.0, 0.0, 0.0) }) { mut v =>
-                    if voice.card == "missing" && windows { plain_word(mut v, "page", "About Hex", t, .Speak(.Page)) }
                     v.space()
                     match voice.card {
-                        "missing" => {
-                            small_button(mut v, "no", "Not now", t, false, .Speak(.Close))
-                            if windows { small_button(mut v, "yes", "Install Hex", t, true, .Speak(.Install)) } else { small_button(mut v, "yes", "Get Hex", t, true, .Speak(.Page)) }
-                        },
-                        "loading" => small_button(mut v, "no", "Cancel", t, false, .Speak(.Quit)),
-                        "installing" => small_button(mut v, "no", "Close", t, false, .Speak(.Close)),
+                        "missing" => { small_button(mut v, "no", "Not now", t, false, .Speak(.Close)); small_button(mut v, "yes", "Get Hex", t, true, .Speak(.Page)) },
                         "setup" => { small_button(mut v, "no", "Later", t, false, .Speak(.Close)); small_button(mut v, "yes", "Open Hex", t, true, .Speak(.Show)) },
-                        "ready" => small_button(mut v, "yes", "Done", t, true, .Speak(.Close)),
-                        "unsigned" => { small_button(mut v, "no", "Close", t, false, .Speak(.Close)); small_button(mut v, "yes", "Open its page", t, true, .Speak(.Page)) },
-                        _ => { small_button(mut v, "no", "Close", t, false, .Speak(.Close)); small_button(mut v, "yes", "Try again", t, true, .Speak(.Install)) },
+                        _ => small_button(mut v, "yes", "Done", t, true, .Speak(.Close)),
                     }
                 }
             }
