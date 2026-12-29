@@ -60,6 +60,7 @@ public final class Main extends Activity {
     /** Text, pictures and files that another app shares. They only stand next to the field until the person sends them. */
     private void take(Intent intent) {
         if (intent == null) return;
+        if (Calls.CHAT.equals(intent.getAction())) { Wire.called(); return; }
         try {
             ArrayList<Uri> all = new ArrayList<>();
             boolean single = Intent.ACTION_SEND.equals(intent.getAction()), more = Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction());
@@ -74,7 +75,7 @@ public final class Main extends Activity {
                 ArrayList<Uri> some = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
                 if (some != null) all.addAll(some);
             }
-            Clips.bring(this, all);
+            Clips.bring(this, all, false);
         } catch (RuntimeException e) { /* Another app can put anything into an intent, and this was nothing to share. */ }
     }
 
@@ -133,7 +134,7 @@ public final class Main extends Activity {
             android.content.ClipData some = data.getClipData();
             for (int i = 0; some != null && i < some.getItemCount(); i++) if (some.getItemAt(i).getUri() != null) all.add(some.getItemAt(i).getUri());
             if (all.isEmpty() && data.getData() != null) all.add(data.getData());
-            Clips.bring(this, all);
+            Clips.bring(this, all, true);
         }
     }
 

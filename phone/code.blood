@@ -16,10 +16,10 @@ pub const NOTICE: i32 = 12
 pub const FILED: i32 = 13
 
 @derive(std.Json)
-priv struct NewFile { id: str = "", name: str = "File", problem: str = "" }
+priv struct NewFile { id: str = "", name: str = "File", problem: str = "", asked: bool = false }
 
 /// Whether this file stands next to the field or goes with a message already.
-priv fn App.has_file(app: App, path: str) -> bool { app.view.files.any({ one => one.path == path }) || app.pending.any({ ask => ask.files.any({ one => one.path == path }) }) || app.adrift.any({ one => one.ask.files.any({ file => file.path == path }) }) || (if app.after is .Some(ask) { ask.files.any({ one => one.path == path }) } else { false }) }
+priv fn App.has_file(app: App, path: str) -> bool { app.view.files.any({ one => one.path == path }) || app.rooms.any({ room => room.view.files.any({ one => one.path == path }) }) || app.pending.any({ ask => ask.files.any({ one => one.path == path }) }) || app.adrift.any({ one => one.ask.files.any({ file => file.path == path }) }) || (if app.after is .Some(ask) { ask.files.any({ one => one.path == path }) } else { false }) }
 /// Takes a file that another app shared, and tells Java that it is known here. The same one may come twice.
 pub fn App.take_file(mut app: App, data: str) -> bool {
     let one = std.json.decode<NewFile>(data) catch { _ => return false }
@@ -27,6 +27,8 @@ pub fn App.take_file(mut app: App, data: str) -> bool {
     // One that comes a second time was dropped or sent since, and its copy may be gone.
     if app.took.contains(one.id) { return false }
     app.took.push(one.id.clone())
+    // What the person chose here is for this session, and what another app shares is for the assistant.
+    if !one.asked || !app.writes_here() { app.to_chat() }
     let path = "${bloody.HERE_FILE}${one.id}"
     if !one.problem.is_empty() { app.trouble = one.problem.clone(); return true }
     if app.has_file(path) { return false }
@@ -43,6 +45,7 @@ pub fn App.take_file(mut app: App, data: str) -> bool {
 pub fn App.mind_files(mut app: App) {
     if !app.ready { return }
     let all: Vec<bloody.Attached> = app.view.files.clone()
+    for room in app.rooms { for one in room.view.files { all.push(one.clone()) } }
     for ask in app.pending { for one in ask.files { all.push(one.clone()) } }
     for one in app.adrift { for file in one.ask.files { all.push(file.clone()) } }
     if app.after is .Some(ask) { for one in ask.files { all.push(one.clone()) } }
@@ -101,7 +104,7 @@ pub struct Desk {
 
 /// The order about a job that nobody answered yet: "in" or another one, which job, and which words went along.
 /// Those of a PR are only worth keeping if the person changed something in them.
-pub struct Doing { pub what: str = "", pub id: str = "", pub remarks: Vec<bloody.Remark> = [], pub title: str = "", pub words: str = "", pub own: bool = false }
+pub struct Doing { pub what: str = "", pub id: str = "", pub remarks: Vec<bloody.Remark> = [], pub title: str = "", pub words: str = "", pub own: bool = false, pub bot: str = "", pub session: str = "" }
 
 /// A page that closed before its words were sent: which one, for which job, and what stood there. It opens with them again.
 @derive(std.Json)
@@ -147,6 +150,11 @@ priv struct Saved {
     lost_key: str = "",
     lost_files: Vec<bloody.Attached> = [],
     files: Vec<bloody.Attached> = [],
+    /// The session that the words above belong to, the others with something in them, and the way to the open page.
+    here: SavedRoom = SavedRoom {},
+    rooms: Vec<SavedRoom> = [],
+    places: Vec<Place> = [],
+    unborn: Vec<Unborn> = [],
 }
 
 priv fn App.whole(app: App) -> Saved {
@@ -157,13 +165,13 @@ priv fn App.whole(app: App) -> Saved {
     for ask in app.pending { if has_words(ask) { adrift.push(Adrift { ask: ask.clone() }) } }
     if app.after is .Some(ask) { adrift.push(Adrift { ask: ask.clone(), no: true }) }
     if app.astray(app.doing, false) is .Some(one) { adrift.push(move one) }
-    Saved { rests: [one.clone() for one in app.rests], adrift, files: app.view.files.clone(), lost_files: app.view.lost_files.clone(), lost: app.view.lost.clone(), lost_key: app.view.lost_key.clone(), entry: app.entry.value.clone(), kept, id: app.desk.id.clone(), open: app.desk.open, path: app.desk.path.clone(), letter: app.desk.letter.clone(), at: app.desk.at.clone(), title: app.title.value.clone(), words: app.words.value.clone() }
+    Saved { here: app.saved_room(), rooms: app.saved_rooms(), places: app.places.clone(), unborn: [Unborn { session: one.session.clone(), folder: one.folder.clone() } for one in app.unborn], rests: [one.clone() for one in app.rests], adrift, files: app.view.files.clone(), lost_files: app.view.lost_files.clone(), lost: app.view.lost.clone(), lost_key: app.view.lost_key.clone(), entry: app.entry.value.clone(), kept, id: app.desk.id.clone(), open: app.desk.open, path: app.desk.path.clone(), letter: app.desk.letter.clone(), at: app.desk.at.clone(), title: app.title.value.clone(), words: app.words.value.clone() }
 }
 
 /// Whether there is anything that would be missed.
 pub fn App.has_draft(app: App) -> bool {
     let all = app.whole()
-    !(all.entry.is_empty() && all.title.is_empty() && all.words.is_empty() && all.files.is_empty() && all.adrift.is_empty() && all.rests.is_empty() && !all.kept.any({ one => !one.remarks.is_empty() || !one.draft.is_empty() }))
+    !(all.entry.is_empty() && all.title.is_empty() && all.words.is_empty() && all.files.is_empty() && all.adrift.is_empty() && all.rests.is_empty() && all.rooms.is_empty() && !all.kept.any({ one => !one.remarks.is_empty() || !one.draft.is_empty() }))
 }
 
 /// All that would be missed, however much it is.
@@ -177,6 +185,7 @@ pub fn App.save(app: App) -> str {
     while text.len() > SAVED_MOST && part > 100 {
         // A message that lost its end is another one, so it gets no key.
         text = std.json.encode(Saved {
+            here: SavedRoom { files: [], ..saved.here.clone() }, places: saved.places.clone(), unborn: [Unborn { session: one.session.clone(), folder: one.folder.clone() } for one in saved.unborn], rooms: [SavedRoom { text: bloody.clip(one.text, part), ..one.clone() } for one in saved.rooms]
             entry: bloody.clip(saved.entry, part), files: saved.files.clone(), id: saved.id.clone(), open: saved.open, path: saved.path.clone(), letter: saved.letter.clone(), at: saved.at.clone(), title: bloody.clip(saved.title, part), words: bloody.clip(saved.words, part)
             kept: [Kept { id: one.id.clone(), remarks: [], draft: bloody.clip(one.draft, part) } for one in saved.kept]
             rests: [Rest { words: bloody.clip(one.words, part), title: bloody.clip(one.title, part), ..one.clone() } for one in saved.rests]
@@ -208,6 +217,7 @@ priv fn salvage(text: str) -> Saved {
         found.kept.push(one)
     }
     let loose: Vec<str> = [said_at(root, "title"), said_at(root, "words")]
+    for part in list_at(root, "rooms") { loose.push(said_at(part, "text")) }
     for part in list_at(root, "rests") { loose.push(said_at(part, "title")); loose.push(said_at(part, "words")) }
     for part in list_at(root, "adrift") { loose.push(said_at(part.get("ask") ?? .Null, "text")) }
     for one in loose { if !one.trim().is_empty() { found.entry = joined(found.entry, one) } }
@@ -235,6 +245,11 @@ pub fn App.bring_back(mut app: App, text: str) {
     app.words.set(old.words.clone(), old.words.len(), old.words.len())
     app.rests = [one.clone() for one in old.rests]
     app.adrift = [Adrift { ask: one.ask.clone(), no: one.no } for one in old.adrift]
+    // An older version knew only the chat.
+    if !old.here.session.is_empty() { let room = old.here.open(); app.view = move room.view }
+    if !old.places.is_empty() { app.places = old.places.clone() }
+    for one in old.rooms { app.rooms.push(one.open()) }
+    app.unborn = [Unborn { session: one.session.clone(), folder: one.folder.clone() } for one in old.unborn]
     app.view.lost = old.lost.clone()
     app.view.lost_key = old.lost_key.clone()
     app.view.lost_files = old.lost_files.clone()
@@ -257,7 +272,7 @@ priv fn App.astray(app: App, did: Doing, no: bool) -> Option<Adrift> {
         let key = "pull\n${did.id}"
         if open && app.desk.letter is .Pull { .. } && app.words.value == did.words && app.title.value == did.title || app.rests.any({ one => page_key(one.id, one.letter) == key && one.words == did.words && one.title == did.title }) { return .None }
     }
-    .Some(Adrift { ask: bloody.ChatAsk { what: "code", choice: did.what.clone(), id: did.id.clone(), text: joined(did.title, did.words) }, no })
+    .Some(Adrift { ask: bloody.ChatAsk { what: "code", choice: did.what.clone(), id: did.id.clone(), text: joined(did.title, did.words), bot: did.bot.clone(), session: did.session.clone() }, no })
 }
 priv fn App.keep_astray(mut app: App, did: Doing, no: bool) { if app.astray(did, no) is .Some(one) { app.adrift.push(move one); app.mind_room() } }
 
@@ -354,7 +369,7 @@ pub fn App.drop_adrift(mut app: App, at: u64) { app.adrift = [Adrift { ask: app.
 /// An answer in own words is typed for one question. If that is gone, the words must not go with it.
 pub fn App.mind_rests(mut app: App) {
     for one in app.rests {
-        if one.letter is .Instead { about, .. } { if !app.view.says.live.asks.any({ ask => bloody.ask_mark(ask) == about }) { app.adrift.push(Adrift { ask: bloody.ChatAsk { what: "decide", text: one.words.clone(), about: about.clone() }, no: true }) } }
+        if one.letter is .Instead { about, .. } { if !app.view.says.live.asks.any({ ask => bloody.ask_mark(ask) == about }) { app.adrift.push(Adrift { ask: bloody.ChatAsk { what: "decide", text: one.words.clone(), about: about.clone(), bot: app.view.says.bot.clone(), session: app.view.session.clone() }, no: true }) } }
     }
     let open = [bloody.ask_mark(ask) for ask in app.view.says.live.asks]
     app.rests = [one.clone() for one in app.rests if !(one.letter is .Instead { about, .. } && !open.contains(about))]
@@ -370,7 +385,7 @@ priv fn App.went_wrong(mut app: App, id: str, why: str) {
 pub fn App.do_code(mut app: App, what: str, id: str, text: str, tip: str = "") {
     if !app.doing.what.is_empty() { return }
     app.take_desk(id)
-    app.doing = Doing { what: what.clone(), id: id.clone() }
+    app.doing = Doing { what: what.clone(), id: id.clone(), bot: app.view.says.bot.clone(), session: app.view.session.clone() }
     if what == "back" { app.doing.remarks = app.desk.remarks.clone() }
     if what == "back" || what == "pr" { app.doing.words = app.words.value.clone(); app.doing.own = !app.doing.words.trim().is_empty() }
     if what == "pr" { app.doing.title = app.title.value.clone(); if app.desk.letter is .Pull { draft } { app.doing.own = app.doing.words != draft.body || app.doing.title != draft.title } }
@@ -514,7 +529,7 @@ pub fn App.send_letter(mut app: App) {
 /// Back closes what lies on top: the letter, then the file, then the changes.
 pub fn App.back(mut app: App) {
     app.desk.wrong = ""
-    if app.over != .None && !app.deep() { app.over = .None } else if app.models.open { app.close_models() } else if app.setup { app.setup = false; app.sure = "" } else if app.desk.letter != .None { app.put_aside() } else if !app.desk.path.is_empty() && app.desk.changes.len() > 1 { app.desk.path = "" } else { app.desk.open = false }
+    if app.over != .None && !app.deep() { app.over = .None } else if app.models.open { app.close_models() } else if app.setup { app.setup = false; app.sure = "" } else if app.desk.letter != .None { app.put_aside() } else if !app.desk.path.is_empty() && app.desk.changes.len() > 1 { app.desk.path = "" } else if app.desk.open { app.desk.open = false } else { let _ = app.go_back() }
 }
 
 /// What was said about a line, or "".

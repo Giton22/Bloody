@@ -20,7 +20,8 @@ pub const EAR: i32 = 15
 /// "calls" is about notifications, with "on", "off", "sleep" to let the line stay open while the phone sleeps, or "settings"
 /// for the page of Android, and "ear" turns the microphone "on" or "off". "pick" lets the person choose "photos" or "files", or take a picture with
 /// the "camera", "thumb" makes a small picture of a file, "know" asks for what the lists above the field need, "save" keeps a bot
-/// with another model, and "draft" writes down what was typed.
+/// with another model, and "draft" writes down what was typed. "pocket" asks for the bots and what waits, "seek" looks for words
+/// in all sessions, and "found" asks what came of that.
 @derive(std.Json)
 pub struct Ask { pub what: str, pub address: str = "", pub code: str = "", pub body: str = "", pub wait_ms: u64 = 0 }
 
@@ -60,6 +61,12 @@ pub enum Msg {
     Leave, Down
     /// The page about this phone, and what is switched there.
     Setup
+    /// Another page, and what stands on them.
+    Go { place: Place }
+    Settle { about: str, choice: str }
+    Hit { at: u64 }
+    Who { bot: str }
+    Where { folder: str }
     Calls { how: str }
     /// The page with the models of the server, and one of them.
     Models
@@ -93,6 +100,19 @@ pub struct Phone {
 
 pub struct App {
     pub view: bloody.ChatView = bloody.ChatView {},
+    /// The pages above the start page, see rooms.blood, and the sessions that are not open now.
+    pub places: Vec<Place> = [],
+    pub rooms: Vec<Room> = [],
+    pub unborn: Vec<Unborn> = [],
+    pub pocket: bloody.PocketSays = bloody.PocketSays {},
+    /// The server knows only the chat.
+    pub old: bool = false,
+    pub seek: ui.android.Editor = ui.android.Editor {},
+    pub found: FoundSays = FoundSays {},
+    pub minute: i64 = 0,
+    /// What drips from the card of the work, and that Android moves nothing.
+    pub blood: draw.Blood = draw.Blood {},
+    pub still: bool = false,
     /// One number for each message in it, which changes with anything of it.
     pub revs: Vec<u64> = [],
     /// The server, or "" before the first one.
@@ -189,7 +209,10 @@ pub struct App {
 priv fn no_edges() -> ui.android.Edges { let none = ui.android.Insets.zero(); ui.android.Edges { status: none, navigation: none, cutout: none, ime: none } }
 
 pub fn App.new() -> App {
-    let app = App {}
+    let app = App { places: [Place {}] }
+    app.seek.placeholder = "Search"
+    app.seek.keyboard = .Plain
+    app.seek.action = .Search
     app.where.placeholder = "home.your-tailnet.ts.net"
     app.where.keyboard = .Link
     app.where.action = .Next
@@ -213,13 +236,14 @@ pub fn App.ink(app: App) -> draw.Ink { if app.dark { draw.DARK } else { draw.LIG
 /// What a page stands on. In the light look the grey of the window would leave no difference to the bubbles and buttons on it.
 pub fn App.ground(app: App) -> u32 { if app.dark { app.ink().win } else { app.ink().panel } }
 
-/// Asks the server for the chat. A look waits a little, and an order goes at once.
+/// Asks the server for the chat, or for what else is open. A look waits a little, and an order goes at once.
 pub fn App.look(mut app: App, wait_ms: u64) {
-    let ask = bloody.ChatAsk { count: app.view.count, mark: if app.stale { "" } else { app.view.says.mark.clone() }, seen: !app.deep() }
+    if !app.talks() { app.look_around(wait_ms); return }
+    let ask = bloody.ChatAsk { session: app.view.session.clone(), bot: if app.is_chat() { "" } else { app.view.says.bot.clone() }, count: app.view.count, mark: if app.stale { "" } else { app.view.says.mark.clone() }, seen: !app.deep() }
     app.out.push(Ask { what: "look", body: std.json.encode(ask), wait_ms })
 }
 pub fn App.order(mut app: App, ask: bloody.ChatAsk) {
-    let whole = bloody.ChatAsk { count: app.view.count, mark: app.view.says.mark.clone(), ..ask.clone() }
+    let whole = bloody.ChatAsk { count: app.view.count, mark: if ask.session == app.view.session { app.view.says.mark.clone() } else { "" }, ..ask.clone() }
     app.out.push(Ask { what: "chat", body: std.json.encode(whole) })
     app.busy = true
     app.pending.push(ask.clone())
@@ -227,11 +251,14 @@ pub fn App.order(mut app: App, ask: bloody.ChatAsk) {
 
 /// An order did not work out, or nobody knows. Its words stay below the chat, and the next look brings back what went away
 /// when the person pressed.
-priv fn App.missed(mut app: App, refused: bool) {
+pub fn App.missed(mut app: App, refused: bool) {
     let .Some(ask) = app.answered() else { return }
-    app.stale = true
-    if ask.what == "stop" { app.stops = false; app.strand("") }
-    if ask.what == "send" && app.view.sent == ask.text { app.view.sent = "" }
+    if ask.session == app.view.session {
+        app.stale = true
+        if ask.what == "stop" { app.stops = false; app.strand("") }
+        if ask.what == "send" && app.view.sent == ask.text { app.view.sent = "" }
+    }
+    for i in 0..app.rooms.len() { if app.rooms[i].view.session == ask.session { app.rooms[i].view.says.mark = ""; if app.rooms[i].view.sent == ask.text { app.rooms[i].view.sent = "" } } }
     if has_words(ask) { app.adrift.push(Adrift { ask: ask.clone(), no: refused }); app.mind_room() }
 }
 /// Exactly this question is open again, so its answer can go to it.
@@ -239,7 +266,7 @@ pub fn App.can_answer(app: App, ask: bloody.ChatAsk) -> bool { ask.what == "deci
 /// Exactly this question is still open.
 pub fn App.asks(app: App, id: u64, about: str) -> bool { app.view.says.live.asks.any({ ask => ask.id == id && bloody.ask_mark(ask) == about }) }
 /// Java carries one order after another, so an answer is always about the oldest.
-priv fn App.answered(mut app: App) -> Option<bloody.ChatAsk> {
+pub fn App.answered(mut app: App) -> Option<bloody.ChatAsk> {
     if app.pending.is_empty() { return .None }
     let first = app.pending[0].clone()
     app.pending = [app.pending[i].clone() for i in 1..app.pending.len()]
@@ -250,7 +277,7 @@ priv fn App.answered(mut app: App) -> Option<bloody.ChatAsk> {
 /// Whether the chat itself is in front of the person. Java rings only if it is not, and listens only if it is.
 pub fn App.mind_sight(mut app: App) {
     if !app.ready { return }
-    let now = app.paired() && !app.deep()
+    let now = app.paired() && !app.deep() && app.talks() && app.is_chat()
     if app.sight == .Some(now) { return }
     app.out.push(Ask { what: "sight", body: if now { "on" } else { "off" } })
     app.sight = .Some(now)
@@ -292,7 +319,7 @@ priv fn App.take_in(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
             app.dark = hello.dark
             app.allowed = Allowed { calls: hello.calls, held: hello.held, denied: hello.denied, hears: hello.hears }
             // Android itself brings back what was typed, unless the person closed the app.
-            if !app.drafted { app.drafted = true; if !hello.draft.is_empty() && !app.has_draft() { app.bring_back(hello.draft) } }
+            if !app.drafted { app.drafted = true; if !hello.draft.is_empty() && !app.has_draft() { app.bring_back(hello.draft); app.to_chat() } }
             // This is what Java has. It keeps that until there is something else to write down.
             app.draft = hello.draft.clone()
             app.keep_draft()
@@ -300,13 +327,16 @@ priv fn App.take_in(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
             true
         },
         2 | 9 => {
+            // A look says for which session it was. Orders are answered in their turn.
+            if code == HEARD { if !app.pending.is_empty() && app.pending[0].session != app.view.session { app.heard_elsewhere(data); return true } }
+            else if !data.starts_with("{") { let end = data.find("\n") ?? 0; if data[0..end] != app.view.session || !app.talks() { return false }; let said = data[end + 1..data.len()].clone(); return app.take_in(code, said, at_ms) }
             // The server answers again. Also a chat that did not change has to say that.
             let back = app.lost
             app.lost = false
             let says = std.json.decode<bloody.ChatSays>(data) catch { _ => { if code == HEARD { app.missed(false) }; app.trouble = "Your server has another version of Bloody"; app.look(8000); return true } }
             let new = back || !says.same || !says.problem.is_empty() || code == HEARD
             if !says.problem.is_empty() { app.trouble = says.problem.clone(); if code == HEARD { app.missed(true) } } else if back || !says.same { app.trouble = "" }
-            if code == HEARD && says.problem.is_empty() { let _ = app.answered() }
+            if code == HEARD && says.problem.is_empty() { if app.answered() is .Some(did) { if did.what == "send" { app.born(did.session) } } }
             if !says.same { app.view.take(says); app.revs = [rev_of(std.json.encode(turn)) for turn in app.view.says.turns]; app.stale = false; app.mind_rests() }
             app.mind_after()
             app.mind_desk()
@@ -318,6 +348,8 @@ priv fn App.take_in(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
             app.second = second
             app.keep_draft()
             app.look(if app.view.live().busy { 600 } else { 2500 })
+            // The start page is one step away, so it is there before anybody goes.
+            if app.pocket.mark.is_empty() && !app.old && app.talks() && code == SAID { app.look_around(0) }
             new
         },
         3 => {
@@ -328,6 +360,8 @@ priv fn App.take_in(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
             app.address = data.clone()
             app.trouble = ""
             app.code.set("", 0, 0)
+            app.pocket = bloody.PocketSays {}
+            app.old = false
             if app.paired() { app.look(0); app.ask_known() }
             true
         },
@@ -374,16 +408,19 @@ priv fn App.take_in(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
         20 => app.untook_model(data),
         21 => app.take_known(data),
         23 => { let now = (std.num.parse_u64(data) ?? 0).to_f32() / 10.0; let new = app.ear.on && now != app.loud; app.loud = now; new },
+        25 => { app.to_chat(); true },
+        26 => app.take_pocket(data),
+        27 => app.take_old(),
+        28 => app.take_found(data),
         24 => { app.away = true; app.keep_draft(); false },
         // It only stands in the field. Sending is up to the person.
         7 => {
+            app.to_chat()
             let had = app.entry.value.trim().clone()
             let all = if had.is_empty() { data.clone() } else { "$had\n$data" }
             let end = all.len()
             app.entry.set(move all, end, end)
             app.mind_room()
-            app.put_aside()
-            app.desk.open = false
             true
         },
         _ => false,
@@ -477,8 +514,13 @@ priv fn App.do_press(mut app: App, msg: Msg) {
             app.into_entry(ask.text)
         },
         .Drop { at } => if at < app.adrift.len() { app.drop_adrift(at) },
-        .Leave => { app.setup = false; app.close_models(); app.sure = ""; app.desk = Desk {}; app.kept = []; app.doing = Doing {}; app.rests = []; app.adrift = []; app.after = .None; app.stops = false; app.over = .None; app.knows = ServerKnows {}; app.shots = []; app.picks = []; app.pending = []; app.busy = false; app.looks = 0; app.out.push(Ask { what: "leave" }); app.address = ""; app.view = bloody.ChatView {}; app.trouble = "" },
+        .Leave => { app.setup = false; app.close_models(); app.sure = ""; app.desk = Desk {}; app.kept = []; app.doing = Doing {}; app.rests = []; app.adrift = []; app.after = .None; app.stops = false; app.over = .None; app.knows = ServerKnows {}; app.shots = []; app.picks = []; app.pending = []; app.busy = false; app.looks = 0; app.out.push(Ask { what: "leave" }); app.address = ""; app.view = bloody.ChatView {}; app.places = [Place {}]; app.rooms = []; app.unborn = []; app.pocket = bloody.PocketSays {}; app.old = false; app.entry.set("", 0, 0); app.trouble = "" },
         .Down => { app.follow = true; app.far = false; app.opens = false },
+        .Go { place } => app.go(place),
+        .Settle { about, choice } => app.settle_matter(about, choice),
+        .Hit { at } => app.open_hit(at),
+        .Who { bot } => app.choose_bot(bot),
+        .Where { folder } => app.view.says.folder = folder.clone(),
         .Setup => { app.setup = true; app.sure = "" },
         .Models => app.open_models(),
         .Choose { choice, model } => app.choose_model(choice, model),

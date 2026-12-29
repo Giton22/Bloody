@@ -43,19 +43,20 @@ final class Clips {
 
     private Clips() {}
 
-    static void bring(Context at, List<Uri> all) {
+    /** `asked` are those that the person chose here. They belong to the session that is open, and what another app shares to the chat. */
+    static void bring(Context at, List<Uri> all, boolean asked) {
         ContentResolver from = at.getApplicationContext().getContentResolver();
         String own = at.getPackageName();
         for (int i = 0; i < Math.min(all.size(), MANY); i++) {
             Uri one = all.get(i);
             String id = UUID.randomUUID().toString();
             synchronized (Clips.class) { coming.add(id); }
-            hands.execute(() -> copy(from, one, id, own));
+            hands.execute(() -> copy(from, one, id, own, asked));
         }
-        if (all.size() > MANY) say(UUID.randomUUID().toString(), "problem", MANY + " files go with one message. The others did not come along");
+        if (all.size() > MANY) say(UUID.randomUUID().toString(), asked, "problem", MANY + " files go with one message. The others did not come along");
     }
 
-    private static void copy(ContentResolver from, Uri one, String id, String own) {
+    private static void copy(ContentResolver from, Uri one, String id, String own, boolean asked) {
         String name = "File";
         File to = new File(folder, id);
         try {
@@ -70,10 +71,10 @@ final class Clips {
                 for (int n; (n = in.read(some)) > 0;) { all += n; if (all > MOST) throw new Refused("“" + name + "” is larger than 25 MB, so it did not come along"); out.write(some, 0, n); }
             }
             if (all == 0) throw new Refused("“" + name + "” is empty");
-            say(id, "name", name);
+            say(id, asked, "name", name);
         } catch (Exception e) {
             to.delete();
-            say(id, "problem", e instanceof Refused ? e.getMessage() : "“" + name + "” could not be read");
+            say(id, asked, "problem", e instanceof Refused ? e.getMessage() : "“" + name + "” could not be read");
         }
     }
 
@@ -83,10 +84,10 @@ final class Clips {
         synchronized (Clips.class) { coming.add(id); }
         hands.execute(() -> {
             folder.mkdirs();
-            if (shot.length() == 0) say(id, "problem", "The camera gave no picture");
-            else if (shot.length() > MOST) say(id, "problem", "This picture is larger than 25 MB, so it did not come along");
-            else if (shot.renameTo(new File(folder, id))) { say(id, "name", name); return; }
-            else say(id, "problem", "The picture could not be kept");
+            if (shot.length() == 0) say(id, true, "problem", "The camera gave no picture");
+            else if (shot.length() > MOST) say(id, true, "problem", "This picture is larger than 25 MB, so it did not come along");
+            else if (shot.renameTo(new File(folder, id))) { say(id, true, "name", name); return; }
+            else say(id, true, "problem", "The picture could not be kept");
             shot.delete();
         });
     }
@@ -137,9 +138,9 @@ final class Clips {
         return name;
     }
 
-    private static void say(String id, String what, String words) {
+    private static void say(String id, boolean asked, String what, String words) {
         try {
-            String one = new JSONObject().put("id", id).put(what, words).toString();
+            String one = new JSONObject().put("id", id).put("asked", asked).put(what, words).toString();
             synchronized (Clips.class) { news.put(id, one); }
         } catch (JSONException e) { throw new IllegalStateException(e); }
         Wire.filed();

@@ -29,7 +29,7 @@ import org.json.JSONObject;
 /** The line to the server, and the key for it. What to ask and what the answers mean is up to Blood. */
 final class Wire {
     // The codes that phone/state.blood knows.
-    private static final int HELLO = 1, SAID = 2, PAIRED = 3, TROUBLE = 4, TENDED = 5, UNTENDED = 6, SHARED = 7, UNSEEN = 8, HEARD = 9, MISSED = 10, SEEN = 11, NOTICE = 12, FILED = 13, PHONE = 14, EAR = 15, SETTINGS = 16, HOME = 17, CHOSEN = 18, RETRIED = 19, UNCHOSEN = 20, KNOWN = 21, THUMB = 22, LOUD = 23, RESTS = 24;
+    private static final int HELLO = 1, SAID = 2, PAIRED = 3, TROUBLE = 4, TENDED = 5, UNTENDED = 6, SHARED = 7, UNSEEN = 8, HEARD = 9, MISSED = 10, SEEN = 11, NOTICE = 12, FILED = 13, PHONE = 14, EAR = 15, SETTINGS = 16, HOME = 17, CHOSEN = 18, RETRIED = 19, UNCHOSEN = 20, KNOWN = 21, THUMB = 22, LOUD = 23, RESTS = 24, CALLED = 25, POCKET = 26, OLD = 27, FOUND = 28;
     private static final String COOKIE = "__Host-bloody";
     private static final int MOST = 8 << 20;
 
@@ -37,7 +37,7 @@ final class Wire {
     private static Main owner;
     private static BloodView view;
     private static SharedPreferences kept;
-    private static boolean dark, shown, chat;
+    private static boolean dark, shown, chat, called;
     private static Context app;
     private static String shared = "";
     private static ScheduledFuture<?> look;
@@ -173,6 +173,7 @@ final class Wire {
             if (!view.postEvent(HELLO, say.toString().getBytes(StandardCharsets.UTF_8))) { view.postDelayed(Wire::hello, 30); return; }
             // The event only waits in line, so the draft stays until Blood writes another one or none.
             if (!shared.isEmpty() && view.postEvent(SHARED, shared.getBytes(StandardCharsets.UTF_8))) shared = "";
+            if (called && view.postEvent(CALLED, new byte[0])) called = false;
             Clips.tell(one -> view.postEvent(FILED, one.getBytes(StandardCharsets.UTF_8)));
         } catch (Exception e) { throw new IllegalStateException(e); }
     }
@@ -183,6 +184,9 @@ final class Wire {
         shared = shared.isEmpty() ? some : shared + "\n" + some;
         if (shown && view != null) view.post(Wire::hello);
     }
+
+    /** The person pressed a notification. */
+    static synchronized void called() { called = true; if (shown && view != null) view.post(Wire::hello); }
 
     /** There is a file to tell Blood of. */
     static synchronized void filed() { if (shown && view != null) view.post(Wire::hello); }
@@ -237,8 +241,12 @@ final class Wire {
         try {
             switch (what) {
                 case "pair": pair(ask.optString("address"), ask.optString("code")); break;
-                case "look": order(from, "/api/link/chat", ask.optString("body"), SAID, bad); break;
-                case "chat": order(from, "/api/link/chat", with_files(ask.optString("body")), HEARD, bad); break;
+                case "look": order(from, talk(ask.optString("body")), ask.optString("body"), SAID, bad); break;
+                case "chat": order(from, talk(ask.optString("body")), with_files(ask.optString("body")), HEARD, bad); break;
+                case "pocket": order(from, "/api/link/pocket", ask.optString("body"), POCKET, bad); break;
+                // The search of the server goes on by itself, and this asks how far it is.
+                case "seek": order(from, "/api/do/search", ask.optString("body"), 0, bad); order(from, "/api/found", null, FOUND, bad); break;
+                case "found": order(from, "/api/found", null, FOUND, bad); break;
                 case "changes": order(from, "/api/do/code", ask.optString("body"), SEEN, bad); break;
                 case "code": order(from, "/api/do/code", ask.optString("body"), TENDED, bad); break;
                 case "settings": order(from, "/api/settings", null, SETTINGS, bad); break;
@@ -286,6 +294,9 @@ final class Wire {
         } finally { to.disconnect(); }
     }
 
+    /** The chat has a way of its own, which every server knows. Other sessions came later. */
+    private static String talk(String body) throws org.json.JSONException { return new JSONObject(body).optString("session").isEmpty() ? "/api/link/chat" : "/api/link/talk"; }
+
     private static void order(BloodView from, String path, String body, int good, int bad) throws Exception {
         Pass with = pass(app);
         if (with == null) { answer(from, bad, "This phone is not connected to a server"); return; }
@@ -297,10 +308,16 @@ final class Wire {
         if (status == 200) {
             String said = new String(read(to.getInputStream()), StandardCharsets.UTF_8);
             if (good == HEARD && !new JSONObject(said).optString("problem").isEmpty()) Clips.again();
-            answer(from, good, good == HOME || good == KNOWN ? some(said) : said);
+            // A look also says which session it was for, since another one may be open by now.
+            answer(from, good, good == HOME || good == KNOWN ? some(said) : good == SAID ? new JSONObject(body).optString("session") + "\n" + said : said);
             boolean here;
             synchronized (Wire.class) { here = from == view && shown && chat; }
-            if (here && (good == SAID || good == HEARD)) Calls.saw(app, since);
+            if (here && path.equals("/api/link/chat")) Calls.saw(app, since);
+            return;
+        }
+        if ((status == 404 || status == 405) && (path.equals("/api/link/talk") || path.equals("/api/link/pocket"))) {
+            answer(from, OLD, "");
+            if (bad == MISSED) answer(from, bad, "Your server needs a newer Bloody for this");
             return;
         }
         // A server that does not know this phone any more is one to connect with again.

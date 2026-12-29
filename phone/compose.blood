@@ -47,9 +47,9 @@ pub fn App.has_ways(app: App) -> bool { app.view.says.live.busy && !app.answers(
 /// While somebody reads older messages the panel is one line. Words and files that are not sent yet keep it open.
 pub fn App.folded(app: App) -> bool { app.far && app.over == .None && !app.ear.on && !app.opens && app.view.files.is_empty() && !(app.writing && !app.entry.value.is_empty()) }
 /// What the panel wants to hear.
-pub fn App.hint(app: App) -> str { if app.answers() { "Your answer" } else if app.view.says.live.busy { "Add something" } else if app.view.says.name.is_empty() { "Message" } else { "Message ${app.view.says.name}" } }
+pub fn App.hint(app: App) -> str { if app.answers() { "Your answer" } else if app.view.says.live.busy { "Add something" } else if app.view.session == NEW_ROOM && !app.view.says.name.is_empty() { "What should ${app.view.says.name} do?" } else if app.view.says.name.is_empty() { "Message" } else { "Message ${app.view.says.name}" } }
 /// Whether Back has something to close.
-pub fn App.closes(app: App) -> bool { app.deep() || app.over != .None }
+pub fn App.closes(app: App) -> bool { app.deep() || app.over != .None || !app.places.is_empty() }
 
 pub fn App.tell(mut app: App, way: Way) {
     let typed = app.entry.value.trim().clone()
@@ -60,7 +60,8 @@ pub fn App.tell(mut app: App, way: Way) {
     // A question that holds up the work is what these words are for.
     if !typed.is_empty() && app.answers() { app.tell_points(app.view.says.live.asks[0].clone(), text) }
     else {
-        let ask = app.view.say(text, way == .Now && app.view.says.live.busy, app.now_ms)
+        app.begin(text)
+        let ask = app.with_birth(app.view.say(text, way == .Now && app.view.says.live.busy, app.now_ms))
         // After a stop the server holds what waits there, so this one waits here until it has stopped.
         if way == .Instead && app.view.says.live.busy { app.after = .Some(ask); app.after_ms = app.now_ms; app.stops = true; app.order(app.view.stop()) } else { app.order(ask) }
     }
@@ -171,6 +172,8 @@ pub fn App.own_look(app: App) -> Option<BotLook> { for one in app.knows.bots { i
 /// The model that the assistant answers with, and whether it is its own. An empty name says that nobody chose one yet.
 pub fn App.model_now(app: App) -> Option<(bloody.Choice, str, bool)> {
     let .Some(bot) = app.own_look() else { return .None }
+    // A program of its own chooses its model itself.
+    if app.pocket_bot(bot.id) is .Some(one) && one.whole { return .None }
     let all = app.knows.config
     .Some(if !bot.model.is_empty() { (bloody.Choice { provider: bot.provider.clone(), base_url: bot.base_url.clone() }, bot.model.clone(), true) } else { (bloody.Choice { provider: all.provider.clone(), base_url: all.base_url.clone() }, all.model.clone(), false) })
 }
@@ -191,8 +194,12 @@ pub fn App.mind_shots(mut app: App) {
 pub fn here_path(id: str) -> str { "${bloody.HERE_FILE}$id" }
 pub fn App.shot(app: App, path: str) -> ui.ImageId { for one in app.shots { if one.path == path { return one.image } }; ui.ImageId.none() }
 
-/// What the assistant does right now, how long it works on it and which step that is.
-pub fn App.does(app: App) -> (str, str) {
+/// What the card above the field says about the work. While the bot is at it, the title is "Working" and drips. Otherwise it
+/// says what holds the work up. `what` is the step of right now, and `count` its number and how long the work takes already.
+@derive(Eq)
+pub struct Does { pub title: str = "", pub what: str = "", pub count: str = "", pub works: bool = false }
+pub const WORKING: str = "Working"
+pub fn App.does(app: App) -> Does {
     let live = app.view.live()
     let turns = app.view.turns()
     let steps: u64 = 0
@@ -204,14 +211,29 @@ pub fn App.does(app: App) -> (str, str) {
         writes = !last.answer.is_empty()
         for piece in last.work { if piece is .Do(did) { steps += if did.parts.is_empty() { 1 } else { did.parts.len() } } }
     }
-    let title = if app.stops { "Stops" } else if !live.asks.is_empty() { "Waits for you" } else if !live.waits.is_empty() { live.waits.clone() } else if now.is_empty() { if writes { "Writes" } else { "Thinks" } } else { now }
-    let time = if live.began_ms > 0 { long_words(app.now_ms - live.began_ms) } else { "" }
-    (title, if steps == 0 { time } else if time.is_empty() { "Step $steps" } else { "Step $steps, $time" })
+    let held = if app.stops { "Stops" } else if !live.asks.is_empty() { "Waits for you" } else { live.waits.clone() }
+    let time = if live.began_ms > 0 { short_time(app.now_ms - live.began_ms) } else { "" }
+    Does {
+        title: if held.is_empty() { WORKING.clone() } else { held.clone() }, works: held.is_empty()
+        what: if !held.is_empty() { "" } else if !now.is_empty() { now } else if writes { "Writes" } else { "Thinks" }
+        count: if steps == 0 { time } else if time.is_empty() { "Step $steps" } else { "Step $steps, $time" }
+    }
 }
-/// "for 42 seconds", or in minutes and hours when it takes longer.
-pub fn long_words(ms: i64) -> str {
+/// "42 s", "3 min" or "1 h".
+pub fn short_time(ms: i64) -> str {
     let s = std.num.max(ms, 0) / 1000
-    if s < 60 { "for ${if s == 1 { "1 second" } else { "$s seconds" }}" } else if s < 3600 { "for ${if s < 120 { "1 minute" } else { "${s / 60} minutes" }}" } else { "for ${if s < 7200 { "1 hour" } else { "${s / 3600} hours" }}" }
+    if s < 60 { "$s s" } else if s < 3600 { "${s / 60} min" } else { "${s / 3600} h" }
+}
+/// Whether the word on the card moves. Android asks for no movement with `still`, and nobody sees it while the app is away.
+pub fn App.bleeds(app: App) -> bool { app.paired() && !app.still && !app.away && !app.deep() && app.talks() && app.over == .None && !app.folded() && app.view.live().busy && app.does().works }
+
+/// The word runs red once for each time that the bot works. A message that just went has no turn of the server yet, and is
+/// the same work when it gets one.
+pub fn App.mind_blood(mut app: App) {
+    let turns = app.view.turns()
+    let turn = if !app.view.live().busy || turns.is_empty() { "" } else { "${app.view.session} ${turns[turns.len() - 1].id}" }
+    if turn == app.blood.turn { return }
+    if app.blood.turn == "${app.view.session} sent" && !turn.is_empty() { app.blood.turn = turn } else { app.blood = draw.Blood { turn } }
 }
 
 // ---------- How it looks
@@ -223,17 +245,18 @@ priv const FACE: f32 = 16.5
 /// The lines of the field are as far apart as those that Android draws.
 pub const PITCH: f32 = 1.4
 /// `k` is how much larger text is, `low` the room of the bar or the keyboard at the bottom, `h` the height of the page.
-priv struct Pen { t: draw.Ink, k: f32, w: f32, low: f32, h: f32 }
-priv fn Pen.of(p: Pen, size: f32, face: u8, rgb: u32) -> ui.Style { draw.words(size * p.k, face, rgb) }
-priv fn Pen.line(p: Pen, mut v: ui.View<Msg>, key: str, what: str, size: f32, face: u8, rgb: u32, room: f32) { draw.line(mut v, key, what, p.of(size, face, rgb), room) }
+pub struct Pen { pub t: draw.Ink, pub k: f32, pub w: f32, pub low: f32, pub h: f32 }
+pub fn App.pen(app: App, mut v: ui.View<Msg>, wide: f32) -> Pen { let edges = app.edges.combined(); Pen { t: app.ink(), k: app.grown(16.0) / 16.0, w: wide, low: edges.bottom, h: v.vp().h - edges.top - edges.bottom - 58.0 } }
+pub fn Pen.of(p: Pen, size: f32, face: u8, rgb: u32) -> ui.Style { draw.words(size * p.k, face, rgb) }
+pub fn Pen.line(p: Pen, mut v: ui.View<Msg>, key: str, what: str, size: f32, face: u8, rgb: u32, room: f32) { draw.line(mut v, key, what, p.of(size, face, rgb), room) }
 /// The room in the panel, inside of its edge.
 priv fn Pen.inner(p: Pen) -> f32 { p.w - 24.0 - 8.0 }
 
 /// A panel that floats: solid, since nothing here can blur what lies under it, with a thin line and a soft shadow.
-priv fn floats(p: Pen, line: u32, pad: ui.Insets) -> ui.Style { ui.Style { bg: .Some(draw.paint(p.t.card)), radius: 26.0, border_w: 1.0, border: .Some(draw.paint(line)), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: if p.t.win == draw.DARK.win { 0.6 } else { 0.18 }, pad } }
+pub fn floats(p: Pen, line: u32, pad: ui.Insets) -> ui.Style { ui.Style { bg: .Some(draw.paint(p.t.card)), radius: 26.0, border_w: 1.0, border: .Some(draw.paint(line)), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: if p.t.win == draw.DARK.win { 0.6 } else { 0.18 }, pad } }
 
 /// A round button with nothing around it, 48 on each side.
-priv fn tap(mut v: ui.View<Msg>, p: Pen, key: str, label: str, which: draw.Sign, look: (u32, u32), move msg: Msg) {
+pub fn tap(mut v: ui.View<Msg>, p: Pen, key: str, label: str, which: draw.Sign, look: (u32, u32), move msg: Msg) {
     let (bg, ink) = look
     v.stack(key, ui.Box { w: .Fixed(48.0), h: .Fixed(48.0) }) { mut v =>
         if bg != p.t.card { v.col("plate", ui.Box { w: .Fixed(48.0), h: .Fixed(48.0) }) { mut v => v.decorative(); let _ = v.paint_rect(ui.PaintRect { at: draw.at(3.0, 3.0, 42.0, 42.0), fill: draw.paint(bg), radius: 21.0 }) } }
@@ -258,8 +281,7 @@ priv fn ear(mut v: ui.View<Msg>, p: Pen, loud: f32) {
 
 /// Everything that floats over the end of the chat. The chat has room for all of it below its last message.
 pub fn draw_dock(mut v: ui.View<Msg>, app: App, live: bloody.LiveView, t: draw.Ink, wide: f32) {
-    let edges = app.edges.combined()
-    let p = Pen { t, k: app.grown(16.0) / 16.0, w: wide, low: edges.bottom, h: v.vp().h - edges.top - edges.bottom - 58.0 }
+    let p = app.pen(mut v, wide)
     let list = app.offers()
     v.col("dock", ui.Box { h: .Fill, justify: .End }) { mut v =>
         if app.far { v.row("newest", ui.Box { justify: .Center }) { mut v =>
@@ -272,27 +294,55 @@ pub fn draw_dock(mut v: ui.View<Msg>, app: App, live: bloody.LiveView, t: draw.I
         let fade = ui.Gradient { from: draw.paint(app.ground(), 0.0), to: draw.paint(app.ground(), 0.9), vertical: true }
         v.col("float", ui.Box { pad: draw.around(0.0, 26.0, 0.0, p.low), style: v.style(ui.Style { gradient: .Some(fade) }) }) { mut v =>
             if list.over != .None { draw_offers(mut v, app, p, list) }
-            else if live.busy && !app.folded() && p.h > least_high(mut v, app, p) + 60.0 { draw_doing(mut v, app, p, live) }
+            else if app.has_card(mut v, p) { draw_doing(mut v, app, p, live) }
             draw_notices(mut v, app, p)
             v.col("below", ui.Box { pad: draw.around(12.0, 6.0, 12.0, 10.0) }) { mut v => draw_panel(mut v, app, p) }
         }
     }
 }
 
+/// Whether there is room for the card of the work.
+pub fn App.has_card(app: App, mut v: ui.View<Msg>, p: Pen) -> bool { app.offers().over == .None && app.view.live().busy && !app.folded() && p.h > least_high(mut v, app, p) + 60.0 }
+
+pub fn card_id() -> ui.Id { float_id().child("doing").child("card") }
+pub fn field_id() -> ui.Id { float_id().child("below").child("box") }
+pub fn notices_id() -> ui.Id { float_id().child("notices").child("card") }
+pub fn word_id() -> ui.Id { card_id().child("in").child("about").child("top").child("word") }
+priv const WORD: f32 = 18.0
+/// How large the dripping word is, and how high its line.
+pub fn App.word_size(app: App) -> (f32, f32) { let k = app.grown(16.0) / 16.0; (WORD * k, 25.0 * k) }
+
 /// What the bot does right now. How many steps are left nobody knows, so there is no bar.
 priv fn draw_doing(mut v: ui.View<Msg>, app: App, p: Pen, live: bloody.LiveView) {
-    let (title, below) = app.does()
+    let does = app.does()
     // Next to a keyboard on a small phone one line has to do.
     let slim = p.h < 330.0 * p.k
-    v.col("doing", ui.Box { pad: draw.around(12.0, 0.0, 12.0, 2.0) }) { mut v => v.row("card", ui.Box { min_h: if slim { 50.0 } else { 62.0 }, gap: 11.0, align: .Center, style: v.style(floats(p, p.t.line, draw.around(14.0, 0.0, 6.0, 0.0))) }) { mut v =>
-        v.on_click(.Down)
-        draw.face(mut v, "face", p.t, if slim { 24.0 } else { 30.0 }, app.view.says.shape, if live.asks.is_empty() { .Live } else { .Asks })
-        v.col("about", ui.Box { w: .Fill, gap: 1.0, pad: draw.sides(0.0, 7.0) }) { mut v =>
-            let room = p.w - 24.0 - 22.0 - 30.0 - 48.0 - 24.0
-            p.line(mut v, "name", title, 15.5, draw.SEMIBOLD, p.t.ink, room)
-            if !slim && !below.is_empty() { p.line(mut v, "what", below, 13.5, draw.REGULAR, p.t.second, room) }
+    let room = p.w - 24.0 - 26.0 - 30.0 - 48.0 - 24.0
+    let (size, row) = app.word_size()
+    let (face_size, rgb) = (if slim { 24.0f32 } else { 32.0f32 }, p.t.second)
+    let count = v.measure_text(does.count, draw.font(13.5 * p.k, draw.REGULAR)) + 10.0
+    let beside = room - v.measure_text(WORKING, draw.font(size, draw.SEMIBOLD)) - 10.0
+    // Large letters need a line more, or nothing would be left of the step.
+    let apart = !slim && !does.what.is_empty() && !does.count.is_empty() && room - count < 90.0
+    v.col("doing", ui.Box { pad: draw.around(12.0, 0.0, 12.0, 2.0) }) { mut v => v.stack("card", ui.Box {}) { mut v =>
+        v.col("plate", ui.Box { h: .Fill, style: v.style(floats(p, p.t.line, ui.Insets.zero())) }) { mut v => v.on_click(.Down); v.decorative() }
+        // It runs down behind the line below and onto the field, which is drawn after it.
+        if app.blood.shows && does.works { v.stack("blood", ui.Box { w: .Fill, h: .Fill }) { mut v => v.decorative(); draw.drips(mut v, app.blood, p.t, app.blood.x, app.blood.y, size) } }
+        v.row("in", ui.Box { min_h: if slim { 50.0 } else { 64.0 }, gap: 12.0, align: .Center, pad: draw.around(14.0, 0.0, 6.0, 0.0) }) { mut v =>
+            draw.face(mut v, "face", p.t, face_size, app.view.says.shape, if live.asks.is_empty() { .Live } else { .Asks })
+            v.col("about", ui.Box { w: .Fill, gap: 2.0, pad: draw.sides(0.0, 7.0) }) { mut v =>
+                v.row("top", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    if does.works { draw.bleeding(mut v, app.blood, p.t, size, row, app.still); v.describe_label(WORKING) } else { p.line(mut v, "name", does.title, 15.5, draw.SEMIBOLD, p.t.ink, room) }
+                    if slim && does.works { p.line(mut v, "count", does.count, 13.5, draw.REGULAR, rgb, beside) }
+                }
+                if !slim && !(does.what.is_empty() && does.count.is_empty()) { v.row("low", ui.Box { gap: 10.0 }) { mut v =>
+                    if !does.what.is_empty() { p.line(mut v, "what", does.what, 13.5, draw.REGULAR, rgb, if apart { room } else { room - count }) }
+                    if !apart { p.line(mut v, "count", does.count, 13.5, draw.REGULAR, if does.what.is_empty() { rgb } else { p.t.muted }, room) }
+                } }
+                if apart { p.line(mut v, "count", does.count, 13.5, draw.REGULAR, p.t.muted, room) }
+            }
+            if !app.stops { tap(mut v, p, "halt", "Stop", .Halt, (p.t.raise, p.t.ink), .Stop) }
         }
-        if !app.stops { tap(mut v, p, "halt", "Stop", .Halt, (p.t.raise, p.t.ink), .Stop) }
     } }
 }
 

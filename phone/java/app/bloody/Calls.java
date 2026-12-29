@@ -281,8 +281,10 @@ public final class Calls extends Service {
         }
     }
 
+    /** A notification is about the chat, so that is what it opens. */
+    static final String CHAT = "app.bloody.CHAT";
     private static PendingIntent page(Context at) {
-        Intent to = new Intent(at, Main.class).setAction(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        Intent to = new Intent(at, Main.class).setAction(CHAT).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         return PendingIntent.getActivity(at, 0, to, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
     }
 

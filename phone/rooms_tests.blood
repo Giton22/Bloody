@@ -1,0 +1,210 @@
+/// The pages of the app and the sessions on them, without a phone: what goes to the server, and what stays with which session.
+namespace bloody.phone
+
+priv const POCKETFUL: str = "{\"mark\":\"p1\",\"chat\":\"bloody\",\"line\":\"Done\",\"folders\":[\"/work\",\"/work/letters\"],\"bots\":[{\"id\":\"bloody\",\"name\":\"Bloody\"},{\"id\":\"scout\",\"name\":\"Scout\",\"shape\":\"legs\",\"sessions\":[{\"id\":\"s1\",\"title\":\"Letter\",\"at_ms\":4000,\"folder\":\"/work/letters\",\"state\":\"asks\"},{\"id\":\"s2\",\"title\":\"Trains\",\"at_ms\":3000,\"folder\":\"/work\"}]},{\"id\":\"quill\",\"name\":\"Quill\",\"whole\":true}]}"
+
+priv fn a_home() -> App {
+    let app = App.new()
+    let _ = app.hear(HELLO, "{\"address\":\"home.example.ts.net\",\"now_ms\":5000}", 0)
+    let _ = app.hear(SAID, "\n{\"mark\":\"a\",\"bot\":\"bloody\",\"name\":\"Bloody\"}", 0)
+    let _ = app.hear(POCKET, POCKETFUL, 0)
+    app.out = []
+    app
+}
+priv fn asked(app: App, what: str) -> Vec<bloody.ChatAsk> { [std.json.decode<bloody.ChatAsk>(ask.body) ?? bloody.ChatAsk {} for ask in app.out if ask.what == what] }
+priv fn a_talk(bot: str, session: str) -> Msg { .Go { place: Place { bot: bot.clone(), session: session.clone() } } }
+
+test "the app begins in the chat, and Back goes to the start page before it leaves" {
+    let app = App.new()
+    let _ = app.hear(HELLO, "{\"address\":\"home.example.ts.net\",\"now_ms\":5000}", 0)
+    assert app.at().spot == .Talk && app.is_chat() && app.closes()
+    // The start page is asked for as soon as the chat is there.
+    let _ = app.hear(SAID, "\n{\"mark\":\"a\",\"bot\":\"bloody\",\"name\":\"Bloody\"}", 0)
+    assert app.out.any({ ask => ask.what == "pocket" })
+    app.act(.Back)
+    assert app.at().spot == .Start && !app.closes()
+    app.act(.Go { place: Place {} })
+    assert app.is_chat() && app.talks()
+}
+
+test "words stay with the session that they were typed in" {
+    let app = a_home()
+    app.entry.set("For the assistant", 0, 0)
+    app.act(.Back)
+    app.act(.Go { place: Place { spot: .Bot, bot: "scout" } })
+    app.act(a_talk("scout", "s1"))
+    assert app.entry.value.is_empty() && app.view.says.title == "Letter" && app.view.says.name == "Scout"
+    let look = asked(app, "look")
+    assert look[look.len() - 1].session == "s1" && look[look.len() - 1].bot == "scout"
+    app.entry.set("For the letter", 0, 0)
+    app.act(.Back)
+    app.act(a_talk("scout", "s2"))
+    assert app.entry.value.is_empty()
+    app.act(.Back)
+    assert app.at().spot == .Bot
+    app.act(a_talk("scout", "s1"))
+    assert app.entry.value == "For the letter"
+    app.to_chat()
+    assert app.entry.value == "For the assistant" && app.places.len() == 1
+    // The same after Android has closed the app in between, also on the same page.
+    app.act(.Back)
+    app.act(a_talk("scout", "s1"))
+    let next = App.new()
+    next.bring_back(app.save())
+    assert next.view.session == "s1" && next.entry.value == "For the letter" && next.view.says.title == "Letter" && next.places == app.places
+    next.to_chat()
+    assert next.entry.value == "For the assistant"
+}
+
+test "an answer counts only for the session that it was asked for" {
+    let app = a_home()
+    app.act(a_talk("scout", "s1"))
+    assert !app.hear(SAID, "\n{\"mark\":\"b\",\"bot\":\"bloody\",\"name\":\"Bloody\",\"turns\":[{\"id\":\"t\",\"text\":\"Hi\"}]}", 0)
+    assert !app.hear(SAID, "s2\n{\"mark\":\"b\",\"bot\":\"scout\"}", 0)
+    assert app.view.says.turns.is_empty()
+    assert app.hear(SAID, "s1\n{\"mark\":\"b\",\"bot\":\"scout\",\"session\":\"s1\",\"name\":\"Scout\",\"title\":\"Letter\",\"turns\":[{\"id\":\"t\",\"text\":\"Hi\"}]}", 0)
+    assert app.view.says.turns.len() == 1 && app.head_name() == "Letter" && app.head_line(false) == "Scout"
+    // An order goes to its session, and its answer finds the way there after the person left.
+    app.entry.set("Go on", 0, 0)
+    app.act(.Send)
+    let sent = asked(app, "chat")
+    assert sent.len() == 1 && sent[0].session == "s1" && sent[0].choice.is_empty()
+    app.to_chat()
+    let _ = app.hear(HEARD, "{\"mark\":\"c\",\"bot\":\"scout\",\"session\":\"s1\",\"turns\":[{\"id\":\"t\",\"text\":\"Hi\"},{\"id\":\"u\",\"text\":\"Go on\",\"state\":\"live\"}]}", 0)
+    assert app.pending.is_empty() && app.view.says.turns.is_empty() && app.is_chat()
+    app.act(a_talk("scout", "s1"))
+    assert app.view.says.turns.len() == 2
+}
+
+test "a new session begins once, however often its first message is sent" {
+    let app = a_home()
+    app.act(.Back)
+    app.act(.Go { place: Place { spot: .New } })
+    assert app.view.session == NEW_ROOM && app.view.says.bot == "scout" && app.view.says.folder == "/work/letters" && app.hint() == "What should Scout do?"
+    app.act(.Who { bot: "quill" })
+    app.act(.Where { folder: "/work" })
+    app.entry.set("Write a poem", 0, 0)
+    app.act(.Send)
+    let first = asked(app, "chat")
+    assert first.len() == 1 && first[0].choice == bloody.BEGINS && first[0].bot == "quill" && first[0].folder == "/work" && !first[0].session.is_empty() && first[0].session != NEW_ROOM
+    assert app.at().spot == .Talk && app.at().session == first[0].session && app.view.says.title == "Write a poem"
+    // Nobody knows whether it got through, so the same goes out again.
+    let _ = app.hear(MISSED, "No connection to your server", 0)
+    assert app.adrift.len() == 1
+    app.act(.Again { at: 0 })
+    let all = asked(app, "chat")
+    assert all.len() == 2 && all[1].session == first[0].session && all[1].key == first[0].key && all[1].choice == bloody.BEGINS && all[1].folder == "/work"
+    let _ = app.hear(HEARD, "{\"mark\":\"n\",\"bot\":\"quill\",\"session\":\"${first[0].session}\",\"turns\":[{\"id\":\"t\",\"text\":\"Write a poem\",\"state\":\"live\"}]}", 0)
+    assert app.unborn.is_empty()
+    app.entry.set("In rhymes", 0, 0)
+    app.act(.TellNow)
+    let last = asked(app, "chat")
+    assert last[last.len() - 1].choice != bloody.BEGINS && last[last.len() - 1].session == first[0].session
+    // Back does not go to the page where it began.
+    app.act(.Back)
+    assert app.at().spot == .Start
+}
+
+test "a notification and what another app shares go to the chat, a file chosen here stays" {
+    let app = a_home()
+    app.act(a_talk("scout", "s1"))
+    app.entry.set("Half a", 0, 0)
+    let _ = app.hear(FILED, "{\"id\":\"11111111-1111-1111-1111-111111111111\",\"name\":\"a.pdf\",\"asked\":true}", 0)
+    assert app.view.session == "s1" && app.view.files.len() == 1
+    let _ = app.hear(FILED, "{\"id\":\"22222222-2222-2222-2222-222222222222\",\"name\":\"b.pdf\"}", 0)
+    assert app.is_chat() && app.view.files.len() == 1 && app.view.files[0].name == "b.pdf"
+    app.act(a_talk("scout", "s1"))
+    let _ = app.hear(SHARED, "Look at this", 0)
+    assert app.is_chat() && app.entry.value == "Look at this"
+    app.act(a_talk("scout", "s1"))
+    assert app.entry.value == "Half a" && app.view.files[0].name == "a.pdf"
+    let _ = app.hear(CALLED, "", 0)
+    assert app.is_chat() && app.talks() && app.places.len() == 1
+}
+
+test "with an older server the chat goes on, and the other pages say why they are empty" {
+    let app = App.new()
+    let _ = app.hear(HELLO, "{\"address\":\"home.example.ts.net\",\"now_ms\":5000}", 0)
+    let _ = app.hear(SAID, "\n{\"mark\":\"a\",\"bot\":\"bloody\",\"name\":\"Bloody\"}", 0)
+    let _ = app.hear(OLD, "", 0)
+    assert app.old && app.trouble.is_empty()
+    app.entry.set("Hello", 0, 0)
+    app.act(.Send)
+    assert asked(app, "chat").len() == 1 && asked(app, "chat")[0].session.is_empty()
+    app.act(.Back)
+    app.out = []
+    let _ = app.hear(OLD, "", 0)
+    assert app.out.len() == 1 && app.out[0].what == "pocket" && app.out[0].wait_ms >= 10000
+    let _ = app.hear(POCKET, POCKETFUL, 0)
+    assert !app.old && app.crew().len() == 2
+}
+
+test "an answer on the page of what waits goes to exactly that question" {
+    let app = a_home()
+    app.act(.Back)
+    let ask = bloody.Approval { id: 9, question: bloody.Question { tool: "run", kind: "run", title: "May I run this?", detail: "ls" } }
+    let about = bloody.ask_mark(ask)
+    let one = bloody.PocketMatter { kind: "approval", bot: "scout", owner: "scout", session: "s1", title: "Letter", ask: .Some(ask), about: about.clone(), quick: true }
+    let says = bloody.PocketSays { mark: "p2", chat: "bloody", matters: [one] }
+    let _ = app.hear(POCKET, std.json.encode(says), 0)
+    app.out = []
+    app.act(.Settle { about: "another", choice: "once" })
+    assert asked(app, "chat").is_empty()
+    app.act(.Settle { about: about.clone(), choice: "once" })
+    app.act(.Settle { about: about.clone(), choice: "once" })
+    let sent = asked(app, "chat")
+    assert sent.len() == 1 && sent[0].what == "decide" && sent[0].number == 9 && sent[0].choice == "once" && sent[0].about == about && sent[0].session == "s1" && sent[0].bot == "scout"
+}
+
+test "the search asks for the last words, and leaves out what others look for" {
+    let app = a_home()
+    app.act(.Go { place: Place { spot: .Search } })
+    app.seek.set("letter", 0, 0)
+    app.sought()
+    assert app.out.any({ ask => ask.what == "seek" && ask.body.contains("letter") }) && app.found.loading
+    assert !app.hear(FOUND, "{\"query\":\"other\",\"hits\":[{\"bot\":\"scout\",\"session\":\"s2\",\"text\":\"x\"}]}", 0)
+    assert app.hear(FOUND, "{\"query\":\"letter\",\"hits\":[{\"bot\":\"scout\",\"session\":\"s1\",\"title\":\"Letter\",\"text\":\"a letter\"}]}", 0)
+    app.act(.Hit { at: 0 })
+    assert app.view.session == "s1"
+    app.act(.Back)
+    assert app.at().spot == .Search
+}
+
+test "the card says Working once, and what holds the work up in its own words" {
+    let app = a_home()
+    let says = bloody.ChatSays { mark: "b", bot: "bloody", name: "Bloody", turns: [bloody.TurnView { id: "t", text: "Do it", state: "live" }], live: bloody.LiveView { busy: true, began_ms: 1000 } }
+    let _ = app.hear(SAID, "\n${std.json.encode(says)}", 0)
+    let does = app.does()
+    assert does.title == "Working" && does.works && does.what == "Thinks" && does.count == "4 s" && app.bleeds()
+    assert app.head_line(true) == "On your home server" && app.head_line(false) == "Works"
+    // The word belongs to one time of working: a message without a turn yet is the same as the turn that it becomes.
+    app.mind_blood()
+    let turn = app.blood.turn.clone()
+    app.mind_blood()
+    assert app.blood.turn == turn && turn == " t"
+    app.still = true
+    assert !app.bleeds()
+    app.still = false
+    says.live.asks = [bloody.Approval { id: 3, question: bloody.Question { tool: "run", title: "May I?" } }]
+    says.mark = "c"
+    let _ = app.hear(SAID, "\n${std.json.encode(says)}", 0)
+    assert app.does().title == "Waits for you" && !app.does().works && !app.bleeds() && app.head_line(true) == "Asks you"
+    app.act(.Back)
+    assert !app.bleeds()
+}
+
+test "the word starts again with the next work, not when a sent message gets its turn" {
+    let app = a_home()
+    app.entry.set("Do it", 0, 0)
+    app.act(.Send)
+    app.mind_blood()
+    app.blood.go(5000)
+    app.blood.go(5100)
+    assert app.blood.turn == " sent"
+    let had = app.blood.clone()
+    let _ = app.hear(HEARD, "{\"mark\":\"b\",\"bot\":\"bloody\",\"name\":\"Bloody\",\"turns\":[{\"id\":\"t\",\"text\":\"Do it\",\"state\":\"live\"}],\"live\":{\"busy\":true}}", 0)
+    app.mind_blood()
+    assert app.blood.turn == " t"
+    app.blood.turn = had.turn.clone()
+    assert app.blood == had
+}

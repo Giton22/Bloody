@@ -1,0 +1,295 @@
+/// The pages of the app and the way between them: the start page, what waits, the sessions of a bot, a new one, and the search.
+/// The app begins in the chat with the assistant, and Back goes from there to the start page. What was typed in a session stays
+/// with that session.
+namespace bloody.phone
+
+/// The bots and what waits, or that the server is too old to say it.
+pub const POCKET: i32 = 26
+pub const OLD: i32 = 27
+pub const FOUND: i32 = 28
+/// The person pressed a notification, which is always about the chat.
+pub const CALLED: i32 = 25
+
+@derive(Copy, Eq, std.Json)
+pub enum Spot { Start, Waiting, Talk, Bot, New, Search }
+/// A page. With an empty `session` a talk is the chat with the assistant.
+@derive(Eq, std.Json)
+pub struct Place { pub spot: Spot = .Talk, pub bot: str = "", pub session: str = "" }
+
+/// A session that is not open now, with what was typed there.
+pub struct Room { pub view: bloody.ChatView, pub text: str = "" }
+/// What of it has to survive.
+@derive(std.Json)
+pub struct SavedRoom {
+    pub bot: str = "", pub session: str = "", pub name: str = "", pub shape: str = "drop", pub title: str = "", pub folder: str = ""
+    pub text: str = "", pub files: Vec<bloody.Attached> = [], pub lost: str = "", pub lost_key: str = "", pub lost_files: Vec<bloody.Attached> = []
+}
+/// A session whose first message the server did not take in yet, and where it is going to work.
+@derive(std.Json)
+pub struct Unborn { pub session: str = "", pub folder: str = "" }
+
+/// The room for a session that does not exist yet.
+pub const NEW_ROOM: str = "new"
+/// So many sessions stay at hand, besides those with words that were not sent.
+priv const ROOMS: u64 = 6
+
+@derive(std.Json)
+pub struct FoundSays { pub query: str = "", pub hits: Vec<bloody.Hit> = [], pub loading: bool = false }
+
+pub const TOO_OLD: str = "Your server needs a newer Bloody for this"
+
+pub fn App.at(app: App) -> Place { if app.places.is_empty() { Place { spot: .Start } } else { app.places[app.places.len() - 1].clone() } }
+/// The chat with the assistant, and not another session.
+pub fn App.is_chat(app: App) -> bool { app.view.session.is_empty() }
+pub fn App.talks(app: App) -> bool { app.at().spot == .Talk }
+/// A page with the field for messages.
+pub fn App.writes_here(app: App) -> bool { let spot = app.at().spot; spot == .Talk || spot == .New }
+
+/// Opens a page on top of this one.
+pub fn App.go(mut app: App, place: Place) {
+    app.settle()
+    if place.spot == .Talk { app.enter(place.bot, place.session) }
+    if place.spot == .New { app.enter_new(place.bot) }
+    if place.spot == .Search { app.seek.set("", 0, 0); app.found = FoundSays {} }
+    // The same page twice would only make the way back longer.
+    if app.at() != place { app.places.push(place.clone()) }
+    app.look(0)
+}
+/// Closes this page. False on the start page, where Back leaves the app.
+pub fn App.go_back(mut app: App) -> bool {
+    if app.places.is_empty() { return false }
+    app.settle()
+    app.places = [app.places[i].clone() for i in 0..app.places.len() - 1]
+    let now = app.at()
+    if now.spot == .Talk { app.enter(now.bot, now.session) }
+    if now.spot == .New { app.enter_new(now.bot) }
+    app.look(0)
+    true
+}
+/// The chat with the assistant, whatever is open. Words that somebody was writing elsewhere stay there.
+pub fn App.to_chat(mut app: App) {
+    app.put_aside()
+    app.desk.open = false
+    app.setup = false
+    app.close_models()
+    if app.talks() && app.is_chat() { return }
+    app.settle()
+    app.enter("", "")
+    app.places = [Place {}]
+    if app.paired() { app.look(0) }
+}
+
+/// What belongs to the page that goes away.
+priv fn App.settle(mut app: App) {
+    app.over = .None
+    app.sure = ""
+    app.trouble = ""
+    app.opens = false
+    if app.ear.on { app.out.push(Ask { what: "ear", body: "off" }) }
+}
+
+/// Another session is the open one now. The one before waits with its words.
+pub fn App.enter(mut app: App, bot: str, session: str) {
+    if app.view.session == session { app.follow = true; app.far = false; return }
+    app.stash()
+    let next = Room { view: bloody.ChatView { session: session.clone(), says: app.first_says(bot, session) } }
+    let rest: Vec<Room> = []
+    for one in std.mem.take(mut app.rooms) { if one.view.session == session { next = one.clone() } else { rest.push(one.clone()) } }
+    app.rooms = move rest
+    app.unpack(next)
+}
+priv fn App.enter_new(mut app: App, bot: str) {
+    app.enter(bot, NEW_ROOM)
+    // Words that wait there are for the bot that was chosen for them, unless the person comes from the page of another one.
+    if !bot.is_empty() || app.pocket_bot(app.view.says.bot) is .None { app.choose_bot(if bot.is_empty() { app.usual_bot() } else { bot.clone() }) }
+}
+
+priv fn App.stash(mut app: App) {
+    app.strand("The message to ${app.view.says.name} was not sent. It waits in its session")
+    app.put_aside()
+    app.desk.open = false
+    app.close_models()
+    app.rooms.push(Room { view: std.mem.replace(mut app.view, bloody.ChatView {}), text: app.entry.value.clone() })
+    // The oldest without anything unsent go first. The chat always stays.
+    let spare = app.rooms.filter({ one => !one.view.session.is_empty() && !one.waits() }).len()
+    let keep: Vec<Room> = []
+    for one in std.mem.take(mut app.rooms) { if spare > ROOMS && !one.view.session.is_empty() && !one.waits() { spare -= 1 } else { keep.push(one.clone()) } }
+    app.rooms = move keep
+}
+priv fn Room.waits(room: Room) -> bool { !room.text.trim().is_empty() || !room.view.files.is_empty() }
+priv fn App.unpack(mut app: App, move room: Room) {
+    app.entry.set(room.text.clone(), room.text.len(), room.text.len())
+    app.entry.height = 44.0
+    app.view = move room.view
+    app.revs = [rev_of(std.json.encode(turn)) for turn in app.view.says.turns]
+    app.open = []
+    app.picks = []
+    app.stops = false
+    app.stale = false
+    app.lost = false
+    app.follow = true
+    app.far = false
+    app.last_at = 0.0
+    app.last_most = 0.0
+}
+/// What the start page knows already about a session, so that it has its name before the server answers.
+priv fn App.first_says(app: App, bot: str, session: str) -> bloody.ChatSays {
+    let says = bloody.ChatSays { bot: bot.clone(), session: session.clone() }
+    if app.pocket_bot(if session.is_empty() { app.pocket.chat } else { bot }) is .Some(one) {
+        says.bot = one.id.clone(); says.name = one.name.clone(); says.shape = one.shape.clone()
+        for row in one.sessions { if row.id == session { says.title = row.title.clone(); says.folder = row.folder.clone() } }
+    }
+    says
+}
+
+pub fn App.pocket_bot(app: App, id: str) -> Option<bloody.PocketBot> { for one in app.pocket.bots { if one.id == id { return .Some(one.clone()) } }; .None }
+/// Who most likely gets a new session: the one with the latest, but not the assistant if there is another.
+priv fn App.usual_bot(app: App) -> str {
+    let (best, at) = (app.pocket.chat.clone(), 0i64)
+    for one in app.pocket.bots { if one.id != app.pocket.chat { let last = if one.sessions.is_empty() { 1i64 } else { one.sessions[0].at_ms }; if last > at { best = one.id.clone(); at = last } } }
+    best
+}
+/// Who does the new session, and where.
+pub fn App.choose_bot(mut app: App, id: str) {
+    let .Some(bot) = app.pocket_bot(id) else { return }
+    app.view.says.bot = bot.id.clone()
+    app.view.says.name = bot.name.clone()
+    app.view.says.shape = bot.shape.clone()
+    app.view.says.folder = if !bot.folder.is_empty() { bot.folder.clone() } else if !bot.sessions.is_empty() && !bot.sessions[0].folder.is_empty() { bot.sessions[0].folder.clone() } else if !app.pocket.folders.is_empty() { app.pocket.folders[0].clone() } else { "" }
+}
+/// The folders to choose from: what the bot used last comes first.
+pub fn App.folders(app: App) -> Vec<str> {
+    let all: Vec<str> = []
+    if app.pocket_bot(app.view.says.bot) is .Some(bot) {
+        if !bot.folder.is_empty() { all.push(bot.folder.clone()) }
+        for one in bot.sessions { if !one.folder.is_empty() && !all.contains(one.folder) && all.len() < 5 { all.push(one.folder.clone()) } }
+    }
+    for one in app.pocket.folders { if !one.is_empty() && !all.contains(one) { all.push(one.clone()) } }
+    all
+}
+pub fn folder_name(path: str) -> str { let end = path.clone(); for part in path.split("/") { if !part.is_empty() { end = part.clone() } }; end }
+
+/// The first message of a new session gives it an ID here, so the same message never begins two of them.
+pub fn App.begin(mut app: App, text: str) {
+    if app.view.session != NEW_ROOM { return }
+    let id = bloody.session_id_at(app.now_ms, text)
+    app.unborn.push(Unborn { session: id.clone(), folder: app.view.says.folder.clone() })
+    app.view.session = id.clone()
+    app.view.says.session = id.clone()
+    app.view.says.title = bloody.one_line(text, 80)
+    let next = [app.places[i].clone() for i in 0..app.places.len() if i + 1 < app.places.len() || app.places[i].spot != .New]
+    next.push(Place { bot: app.view.says.bot.clone(), session: id.clone() })
+    app.places = move next
+}
+/// Until the server has it, each message to it says that it begins one.
+pub fn App.with_birth(app: App, ask: bloody.ChatAsk) -> bloody.ChatAsk {
+    for one in app.unborn { if one.session == ask.session { return bloody.ChatAsk { choice: bloody.BEGINS.clone(), folder: one.folder.clone(), ..ask.clone() } } }
+    ask.clone()
+}
+pub fn App.born(mut app: App, session: str) { app.unborn = [Unborn { session: one.session.clone(), folder: one.folder.clone() } for one in app.unborn if one.session != session] }
+
+/// Asks for what the open page shows.
+pub fn App.look_around(mut app: App, wait_ms: u64) {
+    if app.at().spot == .Search { if app.found.loading { app.out.push(Ask { what: "found", wait_ms }) }; return }
+    app.out.push(Ask { what: "pocket", body: std.json.encode(bloody.PocketAsk { mark: app.pocket.mark.clone() }), wait_ms })
+}
+pub fn App.take_pocket(mut app: App, data: str) -> bool {
+    let says = std.json.decode<bloody.PocketSays>(data) catch { _ => return app.take_old() }
+    let new = !says.same || app.lost || app.old
+    if app.lost { app.trouble = "" }
+    app.lost = false
+    app.old = false
+    if !says.same { app.pocket = says.clone(); if app.at().spot == .New && app.view.says.bot.is_empty() { app.choose_bot(app.usual_bot()) } }
+    if !app.talks() && app.at().spot != .Search { app.look(if says.same { 3000 } else { 2000 }) }
+    // The times on the page grow old, too.
+    let minute = app.now_ms / 60000
+    if minute != app.minute { app.minute = minute; return true }
+    new
+}
+/// The server has no such pages. The chat is older than they are, so it goes on.
+pub fn App.take_old(mut app: App) -> bool {
+    let new = !app.old
+    app.old = true
+    app.lost = false
+    if !app.talks() { app.look(15000) } else if !app.is_chat() { app.trouble = TOO_OLD; app.look(15000) }
+    new
+}
+
+/// An order was for a session that is not the open one any more.
+pub fn App.heard_elsewhere(mut app: App, data: str) {
+    let ask = app.pending[0].clone()
+    let says = std.json.decode<bloody.ChatSays>(data) catch { _ => { app.missed(false); app.trouble = OTHER_SERVER; app.look(8000); return } }
+    if !says.problem.is_empty() { app.trouble = says.problem.clone(); app.missed(true) } else { let _ = app.answered(); if ask.what == "send" { app.born(ask.session) } }
+    for i in 0..app.rooms.len() { if app.rooms[i].view.session == ask.session && !says.same && says.problem.is_empty() { app.rooms[i].view.take(says) } }
+    app.look(0)
+}
+
+/// An answer to a question right on the page of what waits. It goes to exactly this question.
+pub fn App.settle_matter(mut app: App, about: str, choice: str) {
+    for one in app.pocket.matters.clone() {
+        if one.about != about || !one.quick { continue }
+        let .Some(ask) = one.ask else { continue }
+        app.pocket.matters = [row.clone() for row in app.pocket.matters if row.about != about]
+        // The next look has to say again what waits, whatever became of this.
+        app.pocket.mark = ""
+        app.trouble = ""
+        app.order(bloody.ChatAsk { what: "decide", number: ask.id, choice: choice.clone(), about: about.clone(), bot: one.owner.clone(), session: if one.chat { "" } else { one.session.clone() } })
+        return
+    }
+}
+
+/// The words in the search changed. The server is asked after a short rest.
+pub fn App.sought(mut app: App) {
+    let words = app.seek.value.trim().clone()
+    if words == app.found.query { return }
+    app.found.query = words.clone()
+    app.found.loading = !words.is_empty()
+    if words.is_empty() { app.found.hits = [] } else { app.out.push(Ask { what: "seek", body: std.json.encode(Seeks { text: words }), wait_ms: 250 }) }
+}
+@derive(std.Json)
+priv struct Seeks { text: str }
+pub fn App.take_found(mut app: App, data: str) -> bool {
+    if app.at().spot != .Search || app.found.query.is_empty() { return false }
+    let says = std.json.decode<FoundSays>(data) catch { _ => return false }
+    // The board of the server is for everybody. What another device looks for is not ours.
+    if says.query.trim() != app.found.query { app.found.loading = true; app.look(400); return false }
+    app.found = says.clone()
+    app.found.query = says.query.trim().clone()
+    if says.loading { app.look(300) }
+    true
+}
+pub fn App.open_hit(mut app: App, at: u64) {
+    if at >= app.found.hits.len() { return }
+    let hit = app.found.hits[at].clone()
+    if app.in_chat(hit) { app.go(Place {}) } else if app.old { app.trouble = TOO_OLD } else { app.go(Place { bot: hit.bot.clone(), session: hit.session.clone() }) }
+}
+pub fn App.in_chat(app: App, hit: bloody.Hit) -> bool { hit.title == bloody.CHAT_NAME && (hit.bot == app.pocket.chat || app.pocket.chat.is_empty()) }
+
+/// Words that did not get through in a session that is not the chat. The start page says so, since nobody sees it elsewhere.
+pub struct Unsent { pub at: Place, pub name: str, pub shape: str, pub text: str, pub no: bool }
+pub fn App.unsent(app: App) -> Vec<Unsent> {
+    let all: Vec<Unsent> = []
+    for one in app.adrift {
+        let bot = if one.ask.session.is_empty() { app.pocket.chat.clone() } else { one.ask.bot.clone() }
+        if all.any({ row => row.at.session == one.ask.session }) { continue }
+        let (name, shape) = if app.pocket_bot(bot) is .Some(known) { (known.name.clone(), known.shape.clone()) } else { ("your bot".clone(), "drop".clone()) }
+        all.push(Unsent { at: Place { bot: if one.ask.session.is_empty() { "" } else { bot.clone() }, session: one.ask.session.clone() }, name, shape, text: bloody.one_line(one.ask.text, 200), no: one.no })
+    }
+    all
+}
+
+// ---------- What survives the end of the app
+
+/// The chat needs none, because the draft itself has its words.
+pub fn App.saved_room(app: App) -> SavedRoom { if app.is_chat() { SavedRoom {} } else { saved_as(app.view, "") } }
+priv fn saved_as(view: bloody.ChatView, text: str) -> SavedRoom {
+    let says = view.says
+    SavedRoom { bot: says.bot.clone(), session: view.session.clone(), name: says.name.clone(), shape: says.shape.clone(), title: says.title.clone(), folder: says.folder.clone(), text: text.clone(), files: view.files.clone(), lost: view.lost.clone(), lost_key: view.lost_key.clone(), lost_files: view.lost_files.clone() }
+}
+/// Only rooms with something in them that was not sent.
+pub fn App.saved_rooms(app: App) -> Vec<SavedRoom> { [saved_as(one.view, one.text) for one in app.rooms if one.waits() || !one.view.lost.is_empty()] }
+pub fn SavedRoom.open(room: SavedRoom) -> Room {
+    let view = bloody.ChatView { session: room.session.clone(), files: room.files.clone(), lost: room.lost.clone(), lost_key: room.lost_key.clone(), lost_files: room.lost_files.clone() }
+    view.says = bloody.ChatSays { bot: room.bot.clone(), session: room.session.clone(), name: room.name.clone(), shape: room.shape.clone(), title: room.title.clone(), folder: room.folder.clone() }
+    Room { view, text: room.text.clone() }
+}

@@ -55,7 +55,7 @@ pub fn reader(handle: u64, mut out: [u8]) -> u64 {
 @export("blood_android_event")
 pub fn event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, still: bool, text: [u8]) -> u32 needs { Bridge, ui.WindowHost, ui.AndroidViewHost } {
     let .Some(phone) = std.hot.try_box_take<bloody.phone.Phone>(handle) else { return 0 }
-    let _ = still
+    if phone.app.still != still { phone.app.still = still; phone.surface.inner.window.invalidate() }
     if !phone.app.fonts {
         phone.app.fonts = true
         for (face, file, weight) in draw.FACES { let _ = weight; let _ = ui.android.font(handle, face, "$file.ttf", 0, false) }
@@ -102,7 +102,7 @@ priv fn take(mut phone: bloody.phone.Phone, handle: u64, ev: ui.engine.HostEvent
             let at = ui.engine.a11y_event_id(ev)
             let words = std.text.from_utf8_slice(text) ?? ""
             let end = words.len()
-            if at == bloody.phone.entry_id() { phone.app.entry.set(move words, end, end) } else if at == bloody.phone.where_id() { phone.app.where.set(move words, end, end) } else if at == bloody.phone.code_id() { phone.app.code.set(move words, end, end) } else if at == bloody.phone.words_id() { phone.app.words.set(move words, end, end) } else if at == bloody.phone.title_id() { phone.app.title.set(move words, end, end) }
+            if at == bloody.phone.entry_id() { phone.app.entry.set(move words, end, end) } else if at == bloody.phone.where_id() { phone.app.where.set(move words, end, end) } else if at == bloody.phone.code_id() { phone.app.code.set(move words, end, end) } else if at == bloody.phone.words_id() { phone.app.words.set(move words, end, end) } else if at == bloody.phone.title_id() { phone.app.title.set(move words, end, end) } else if at == bloody.phone.seek_id() { phone.app.seek.set(move words, end, end); phone.app.sought() }
             phone.surface.inner.window.invalidate()
         }
     } else if ev.kind == ui.android.EV_SUBMIT {
@@ -112,6 +112,8 @@ priv fn take(mut phone: bloody.phone.Phone, handle: u64, ev: ui.engine.HostEvent
             if field == bloody.phone.where_id().bits { phone.surface.inner.window.input(mut phone.app, .Focus { id: bloody.phone.code_id() }) }
             if field == bloody.phone.code_id().bits { phone.app.act(.Pair) }
             if field == bloody.phone.title_id().bits { phone.surface.inner.window.input(mut phone.app, .Focus { id: bloody.phone.words_id() }) }
+            // The answers are there already, so only the keyboard is in the way.
+            if field == bloody.phone.seek_id().bits { phone.surface.inner.window.input(mut phone.app, .Focus { id: ui.Id.none() }) }
             if field == bloody.phone.entry_id().bits && ev.a == 3 { phone.app.act(.Send) }
             phone.surface.inner.window.invalidate()
         }
@@ -125,7 +127,9 @@ priv fn take(mut phone: bloody.phone.Phone, handle: u64, ev: ui.engine.HostEvent
         let three = phone.app.code.receive(bloody.phone.code_id(), ev, text)
         let four = phone.app.words.receive(bloody.phone.words_id(), ev, text)
         let five = phone.app.title.receive(bloody.phone.title_id(), ev, text)
-        if one || two || three || four || five { phone.app.mind_typing(); phone.surface.inner.window.invalidate() }
+        let six = phone.app.seek.receive(bloody.phone.seek_id(), ev, text)
+        if six && ev.kind == ui.android.EV_EDIT { phone.app.sought() }
+        if six || one || two || three || four || five { phone.app.mind_typing(); phone.surface.inner.window.invalidate() }
     }
     if !handled {
         ui.android.route(mut phone.surface.inner.window, mut phone.app, ev)
@@ -135,6 +139,7 @@ priv fn take(mut phone: bloody.phone.Phone, handle: u64, ev: ui.engine.HostEvent
     }
     let writing = false
     if ev.kind == ui.engine.EV_TICK {
+        if drip(mut phone) { phone.surface.inner.window.invalidate() }
         phone.surface.step(phone.app, handle)
         // What depends on how high something became is right before anybody sees it.
         if measure(mut phone) { phone.surface.step(phone.app, handle) }
@@ -149,15 +154,44 @@ priv fn take(mut phone: bloody.phone.Phone, handle: u64, ev: ui.engine.HostEvent
     writing = is_field(at)
     if phone.app.writing != (at == bloody.phone.entry_id()) { phone.app.writing = !phone.app.writing; phone.app.opens = false; phone.surface.inner.window.invalidate() }
     let asks = phone.surface.view_requests(handle, if writing { 1 } else { 0 }, ev.kind == ui.android.EV_EDIT)
+    // The next picture of the word that drips. Between two of them nothing runs.
+    if (asks & ui.android.REQ_WANTS_FRAME) == 0 && phone.app.bleeds() && phone.surface.inner.window.rect_of(bloody.phone.word_id()) is .Some(_) { ui.AndroidViewHost.set_wake_delay(handle, DRIP_MS * 1000000) }
     // Back closes a page of ours first. From the chat it leaves the app.
     if phone.app.paired() && phone.app.closes() { asks | ui.android.REQ_BACK } else { asks }
+}
+
+/// So long stands one picture of what drips. That is enough for something this small, and half the work of every frame.
+priv const DRIP_MS: i64 = 33
+/// Moves what drips from the card, and says where the field is that it falls on. All places count from the corner of the card.
+priv fn drip(mut phone: bloody.phone.Phone) -> bool {
+    phone.app.mind_blood()
+    let there = false
+    let window = phone.surface.inner.window
+    if phone.app.bleeds() { if window.rect_of(bloody.phone.word_id()) is .Some(word) { if window.rect_of(bloody.phone.card_id()) is .Some(card) { if window.rect_of(bloody.phone.field_id()) is .Some(field) {
+        there = true
+        let (size, row) = phone.app.word_size()
+        let k = size / draw.BLEED_SIZE
+        // Whatever stands between the card and the field is in the way.
+        let top = if window.rect_of(bloody.phone.notices_id()) is .Some(notes) { notes.y } else { field.y }
+        phone.app.blood.x = word.x - card.x
+        phone.app.blood.y = word.y - card.y + draw.word_drop(row, size) + size * draw.ascent(draw.SEMIBOLD)
+        phone.app.blood.floor = (top - card.y - phone.app.blood.y) / k
+        phone.app.blood.field = (field.x - word.x) / k
+        phone.app.blood.corner = 26.0 / k
+    } } } }
+    if !there { if !phone.app.blood.shows { return false }; phone.app.blood.wipe(); phone.app.blood.shows = false; return true }
+    let late = phone.app.now_ms - phone.app.blood.at_ms
+    if phone.app.blood.shows && late < DRIP_MS - 4 { return false }
+    phone.app.blood.shows = true
+    phone.app.blood.go(phone.app.now_ms)
+    true
 }
 
 priv fn on_float(phone: bloody.phone.Phone, ev: ui.engine.HostEvent) -> bool {
     let .Some(float) = phone.surface.inner.window.rect_of(bloody.phone.float_id()) else { return false }
     ev.b.to_f32() / 16.0 > float.y
 }
-priv fn is_field(at: ui.Id) -> bool { at == bloody.phone.entry_id() || at == bloody.phone.where_id() || at == bloody.phone.code_id() || at == bloody.phone.words_id() || at == bloody.phone.title_id() }
+priv fn is_field(at: ui.Id) -> bool { at == bloody.phone.entry_id() || at == bloody.phone.where_id() || at == bloody.phone.code_id() || at == bloody.phone.words_id() || at == bloody.phone.title_id() || at == bloody.phone.seek_id() }
 
 /// How high everything is that floats over the end of the chat. The chat keeps that room below its last message, so the panel
 /// may become one line and open again without moving a word of it.
@@ -236,6 +270,9 @@ priv fn size_fields(mut app: bloody.phone.App) {
     app.title.face = draw.REGULAR
     app.title.height = 50.0
     app.where.height = 50.0
+    app.seek.size = size
+    app.seek.face = draw.REGULAR
+    app.seek.height = 50.0
     app.code.height = 50.0
     color_fields(mut app)
 }
@@ -244,16 +281,19 @@ priv fn color_fields(mut app: bloody.phone.App) {
     let t = app.ink()
     app.entry.rgb = t.ink
     app.where.rgb = t.ink
+    app.seek.rgb = t.ink
     app.code.rgb = t.ink
     app.words.rgb = t.ink
     app.title.rgb = t.ink
     app.entry.hint_rgb = t.muted
     app.where.hint_rgb = t.muted
+    app.seek.hint_rgb = t.muted
     app.code.hint_rgb = t.muted
     app.words.hint_rgb = t.muted
     app.title.hint_rgb = t.muted
     app.entry.caret_rgb = .Some(t.red)
     app.where.caret_rgb = .Some(t.red)
+    app.seek.caret_rgb = .Some(t.red)
     app.code.caret_rgb = .Some(t.red)
     app.words.caret_rgb = .Some(t.red)
     app.title.caret_rgb = .Some(t.red)
