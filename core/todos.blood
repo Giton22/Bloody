@@ -1,0 +1,99 @@
+/// The list of steps that a bot keeps for longer work. The bot writes it and ticks it, so it shows where the bot thinks that it is.
+/// It gives no right, asks nobody, and never counts as something that Bloody checked. The newest list stands in the step that
+/// brought it, so it lasts as long as the turn does.
+namespace bloody
+
+pub const PLAN_STEPS: str = "plan_steps"
+
+/// One thing on the list: "open", "doing" or "done".
+@derive(std.Json, Eq)
+pub struct Todo { pub text: str, pub state: str = "open" }
+
+@derive(std.Json)
+struct TodoInput { steps: Vec<Todo> }
+
+/// A list as a person sees it: one line that changes, and all of it if they want.
+@derive(std.Json, Eq)
+pub struct TodoView {
+    /// Such as "3 of 5: Write the test", or "2 of 5 done" while nobody works on it. It is empty if there is no list.
+    pub line: str = "",
+    /// How many are not done.
+    pub left: u64 = 0,
+    pub items: Vec<Todo> = [],
+}
+
+priv const TODOS: u64 = 20
+
+priv fn todos_tool() -> genai.Tool {
+    genai.Tool {
+        name: PLAN_STEPS.clone(), description: "Keep a short list of steps for work that has three or more of them, so that you lose none and the person sees where you are. Send the whole list each time: first when you begin, and again whenever a step begins or is done, together with your next call if you can. One step is doing at a time. Not for small tasks or plain questions. It is your own list: it asks nobody and allows nothing.",
+        schema: r#"{"type":"object","properties":{"steps":{"type":"array","maxItems":20,"description":"All steps in order, also those that are done. An empty list takes it away","items":{"type":"object","properties":{"text":{"type":"string","minLength":1,"maxLength":200,"description":"A few plain words, such as: Write the test"},"state":{"type":"string","enum":["open","doing","done"]}},"required":["text","state"],"additionalProperties":false}}},"required":["steps"],"additionalProperties":false}"#,
+    }
+}
+
+priv fn clean_todos(list: Vec<Todo>) -> Vec<Todo> {
+    let all = [Todo { text: one_line(plain(one.text), 120), state: if one.state == "done" || one.state == "doing" { one.state.clone() } else { "open" } } for one in list if !one.text.trim().is_empty()]
+    [all[i].clone() for i in 0..std.num.min(all.len(), TODOS)]
+}
+
+priv fn todos_in_call(arguments: str) -> Vec<Todo> { clean_todos((std.json.decode<TodoInput>(arguments) ?? TodoInput { steps: [] }).steps) }
+
+/// The newest list in some steps. `.None` if there was none, and an empty one if the bot took it away.
+fn todos_of(steps: Vec<Step>) -> Option<Vec<Todo>> {
+    let last: Option<Vec<Todo>> = .None
+    for step in steps { if step.name == PLAN_STEPS && step.over && !step.failed { last = .Some(step.todos.clone()) } }
+    last
+}
+
+/// The same for messages.
+fn todos_said(entries: Vec<Entry>) -> Option<Vec<Todo>> {
+    let last: Option<Vec<Todo>> = .None
+    for entry in entries {
+        for call in entry.calls { if call.name == PLAN_STEPS && !entries.any({ one => one.results.any({ result => result.id == call.id && output_of(result.json).1 }) }) { last = .Some(todos_in_call(call.arguments)) } }
+    }
+    last
+}
+
+fn todos_left(list: Vec<Todo>) -> Vec<str> { [one.text.clone() for one in list if one.state != "done"] }
+
+/// Whether a message only says that the turn before should go on. Then its list goes on, too.
+priv fn goes_on(text: str) -> bool { let said = std.text.ascii_lower_str(text.trim()); said == "go on." || said == "go on" }
+
+/// The list that a turn takes over from the one before, which begins at `start` in the session. Another message leaves it where it is.
+fn todos_before(entries: Vec<Entry>, start: u64) -> Vec<Todo> {
+    if start >= entries.len() || !goes_on(entries[start].text) { return [] }
+    let from = start
+    while from > 0 {
+        from -= 1
+        if !entries[from].is_prompt() { continue }
+        let list = todos_said(entries_from(entries, from, start)) ?? todos_before(entries, from)
+        return if todos_left(list).is_empty() { [] } else { list }
+    }
+    []
+}
+
+pub fn todo_view(list: Vec<Todo>, live: bool) -> TodoView {
+    if list.is_empty() { return TodoView {} }
+    let left = todos_left(list).len()
+    let line = "${list.len() - left} of ${list.len()} done"
+    let items = list.clone()
+    let named = false
+    for i in 0..items.len() {
+        if items[i].state != "doing" { continue }
+        // Nobody works on it any more.
+        if !live { items[i].state = "open"; continue }
+        if !named { line = "${i + 1} of ${list.len()}: ${items[i].text}" }
+        named = true
+    }
+    TodoView { line, left, items }
+}
+
+/// The list in words for a model, such as in front of what is left of a long session.
+fn todo_words(list: Vec<Todo>) -> str { std.text.join(["- ${one.state}: ${one.text}" for one in list], "\n") }
+
+/// What a bot hears about its own list when it wants to be done.
+priv fn todos_open(list: Vec<Todo>) -> Vec<str> {
+    let left = todos_left(list)
+    if left.is_empty() { return [] }
+    ["On your own list of steps ${if left.len() == 1 { "this is" } else { "these are" }} not done: ${std.text.join(["“$one”" for one in left], ", ")}. Update the list if that is wrong"]
+}

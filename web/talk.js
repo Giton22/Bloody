@@ -486,6 +486,13 @@ function writing(turn, end) {
   return size > 0 && Date.now() - wrote.at < 2500;
 }
 
+/** Where the bot is in its own list of steps. It is one line that changes, and a press shows all of it. */
+function todoList(turn, live) {
+  const key = `${turn.id}-todos`, open = S.unfolded.has(key), { line, items } = turn.todos;
+  return h("div.todos", { key: "todos" }, button({ class: "todo-line", "aria-expanded": String(open), onclick: () => unfold(key) }, h("span.cut", {}, line), icon(open ? "down" : "right", 13)),
+    open && h("ol", { "aria-label": "The steps" }, items.map((one, i) => h("li", { key: i, class: live && one.state === "doing" ? "doing" : one.state === "done" ? "done" : "" }, h("span.mark", { role: "img", "aria-label": one.state === "done" ? "Done" : one.state === "doing" ? "At work" : "Open" }, one.state === "done" ? icon("check", 13) : h("i")), h("span", {}, one.text)))));
+}
+
 function turnView(turn, last) {
   const live = turn.state === "live", asks = turn.state === "asks", done = !live && !asks, steps = S.home.config.steps, key = `${turn.id}-work`;
   const shows = !done || steps === "full" || S.unfolded.has(key), end = turn.work.at(-1);
@@ -498,6 +505,7 @@ function turnView(turn, last) {
       !shows && turn.work.some((piece) => piece.Do?.did.tool === "told") && h("div.steps", {}, pieces(turn.work.filter((piece) => piece.Say?.kept || piece.Do?.did.tool === "told"))),
       done && turn.took && steps !== "full" && button({ class: "took", "aria-expanded": String(shows), onclick: () => unfold(key) }, turn.took, icon(shows ? "down" : "right", 13)),
       shows && turn.work.length > 0 && h("div.steps", {}, pieces(work)),
+      turn.todos.line && (shows || turn.todos.left > 0) && todoList(turn, live),
       h("div.said", {}, passages(turn.answer, true, done)),
       // It stays from the first moment to the first words of the answer, whatever the bot does in between.
       live && !writes && h("div.thinks", { key: "thinks" }, bleeding("Working", `${S.route.id} ${turn.id}`), h("span", {}, S.talk?.waits || lasts(S.talk?.began_ms || turn.at_ms))),

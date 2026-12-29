@@ -177,6 +177,8 @@ pub struct TurnView {
     /// The coding job that the message is about, and the cards of those that this turn is the place for.
     pub code: str = "",
     pub codes: Vec<CodeView> = [],
+    /// The list of steps of the bot, in the turn that it belongs to.
+    pub todos: TodoView = TodoView {},
     /// What the bot could not look at. This comes from what happened, not from what the bot says.
     pub missed: Vec<Attempt> = [],
     /// What Bloody checked itself, and what nobody did. `proven_ms` is when it looked again, or 0.
@@ -463,6 +465,7 @@ priv fn failed_title(name: str) -> str {
         "use_page" => "use the page"
         "hand_over" => "hand over the browser"
         "check_work" => "check"
+        "plan_steps" => "note its steps"
         "save_skill" => "save the skill"
         "search_sessions" => "search old sessions"
         "search_web" => "search the web for"
@@ -515,6 +518,7 @@ pub fn tool_title(name: str, running: bool) -> str {
         "use_page" => ("In its browser", "In its browser"),
         "hand_over" => ("Waiting for you", "Handed over"),
         "check_work" => ("Checking", "Checked"),
+        "plan_steps" => ("Noting its steps", "Noted its steps"),
         "save_skill" => ("Saving the skill", "Saved the skill"),
         "search_sessions" => ("Searching old sessions", "Searched old sessions"),
         "search_web" => ("Searching the web for", "Searched the web for"),
@@ -588,7 +592,7 @@ priv fn steps_of(entries: Vec<Entry>, folder: str) -> Vec<Step> {
         for call in entry.calls {
             let (output, failed) = if results.lookup(call.id) is .Some(json) { output_of(json) } else { ("", false) }
             steps.push(Step {
-                id: "c${steps.len()}", name: call.name.clone(), output, failed, over: true, at_ms: entry.at_ms
+                id: "c${steps.len()}", name: call.name.clone(), output, failed, over: true, at_ms: entry.at_ms, todos: if call.name == PLAN_STEPS { todos_in_call(call.arguments) } else { [] }
                 label: call_label(genai.ToolCall { id: "", name: call.name.clone(), arguments: call.arguments.clone() }, folder)
             })
         }
@@ -689,6 +693,8 @@ priv fn pieces_of(steps: Vec<Step>, live: bool, asks: Vec<Approval>, branch: str
             pieces.push(.Do { did: Did { id: step.id.clone(), tool: TOLD.clone(), title: "Told", label: plain(step.label), output: if step.label.starts_with(whole.trim()) { "" } else { whole }, state: "done", at_ms: step.at_ms } })
             continue
         }
+        // It is a line of its own, see `TurnView.todos`.
+        if step.name == PLAN_STEPS { continue }
         if step.name == HELP {
             let halted = step.failed && step.output == STOPPED
             let state = if !step.over { "live" } else if halted { "stopped" } else if step.failed { "failed" } else { "done" }
@@ -747,7 +753,7 @@ pub fn turn_views(entries: Vec<Entry>, live: LiveView, from: u64 = 0) -> Vec<Tur
     let fold = fold_of(entries)
     for k in from..starts.len() {
         let end = if k + 1 < starts.len() { starts[k + 1] } else { entries.len() }
-        turns.push(turn_view(entries, starts[k], end, "turn-$k", if k + 1 == starts.len() { live.clone() } else { LiveView {} }))
+        turns.push(turn_view(entries, starts[k], end, "turn-$k", if k + 1 == starts.len() { live.clone() } else { LiveView {} }, todos_before(entries, starts[k])))
         if fold is .Some(one) && one.turns == k { turns[k - from].fold = fold.clone() }
     }
     if !turns.is_empty() && !live.busy {
@@ -761,7 +767,7 @@ pub fn turn_views(entries: Vec<Entry>, live: LiveView, from: u64 = 0) -> Vec<Tur
 
 /// The last turn of a session with what is needed to draw it again while it runs, so that nobody
 /// reads the whole file many times a second.
-pub struct Tail { pub session: str = "", size: u64 = 0, modified: i64 = 0, index: u64 = 0, entries: Vec<Entry> = [], fold: Option<Fold> = .None }
+pub struct Tail { pub session: str = "", size: u64 = 0, modified: i64 = 0, index: u64 = 0, entries: Vec<Entry> = [], fold: Option<Fold> = .None, todos: Vec<Todo> = [] }
 
 /// How large a session is and when it was written last. Look before reading the entries.
 pub fn session_stamp(home: Home, id: str) -> (u64, i64) needs { std.sys.Fs } {
@@ -776,13 +782,13 @@ pub fn Tail.of(session: str, file: (u64, i64), entries: Vec<Entry>) -> Tail {
     let index = if count > 0 { count - 1 } else { 0 }
     let fold = fold_of(entries)
     if fold is .Some(one) && one.turns != index { fold = .None }
-    Tail { session: session.clone(), size: file.0, modified: file.1, index, fold, entries: [entries[i].clone() for i in start..entries.len()] }
+    Tail { session: session.clone(), size: file.0, modified: file.1, index, fold, todos: todos_before(entries, start), entries: [entries[i].clone() for i in start..entries.len()] }
 }
 
 /// The turn as it is now, or `.None` if the file is not the same any more.
 pub fn Tail.turn(tail: Tail, home: Home, session: str, live: LiveView) -> Option<TurnView> needs { std.sys.Fs } {
     if tail.session != session || tail.entries.is_empty() || session_stamp(home, session) != (tail.size, tail.modified) { return .None }
-    let turn = turn_view(tail.entries, 0, tail.entries.len(), "turn-${tail.index}", live)
+    let turn = turn_view(tail.entries, 0, tail.entries.len(), "turn-${tail.index}", live, tail.todos)
     if proven_in(tail.entries, turn.at_ms) is .Some(again) { put_proofs(mut turn, again.proofs, again.at_ms) }
     .Some(TurnView { fold: tail.fold.clone(), ..turn })
 }
@@ -813,14 +819,14 @@ priv fn take_answer(mut steps: Vec<Step>) -> str {
 }
 
 /// Tools that note something beside the answer. Some models answer first and use them after that.
-priv fn only_notes(name: str) -> bool { ["remember", "forget", "offer_skill", "offer_date", "offer_goal", "note_progress", "offer_cheaper", "offer_plugin", "check_work", "told"].any({ one => one == name }) }
+priv fn only_notes(name: str) -> bool { ["remember", "forget", "offer_skill", "offer_date", "offer_goal", "note_progress", "offer_cheaper", "offer_plugin", "check_work", PLAN_STEPS, "told"].any({ one => one == name }) }
 
 /// Whether a text before such a tool is a part of the answer, and not only "I will note that."
 priv fn belongs(text: str, answer: str) -> bool { !text.trim().is_empty() && (text.trim().len() > 160 || answer.trim().is_empty()) }
 
 priv fn join_answer(text: str, answer: str) -> str { if answer.trim().is_empty() { text.trim() } else { "${text.trim()}\n\n${answer.trim()}" } }
 
-priv fn turn_view(entries: Vec<Entry>, start: u64, end: u64, id: str, live: LiveView) -> TurnView {
+priv fn turn_view(entries: Vec<Entry>, start: u64, end: u64, id: str, live: LiveView, before: Vec<Todo>) -> TurnView {
     let ask = entries[start].clone()
     // The bot hears more than a person has to read. The session of the job itself begins with all of its task.
     if ask.far.starts_with(CODE_NEWS) { ask.text = ask.text.split("\n\n")[0].clone() }
@@ -849,6 +855,7 @@ priv fn turn_view(entries: Vec<Entry>, start: u64, end: u64, id: str, live: Live
     if !closed && live.busy {
         turn.state = if live.asks.is_empty() { "live" } else { "asks" }
         turn.work = pieces_of(live.steps, true, live.asks, "")
+        turn.todos = todo_view(todos_of(live.steps) ?? before, true)
         return turn
     }
     if !closed {
@@ -860,6 +867,7 @@ priv fn turn_view(entries: Vec<Entry>, start: u64, end: u64, id: str, live: Live
         if steps.is_empty() || !steps[steps.len() - 1].name.is_empty() { turn.state = "cut" }
     }
     if turn.state != "done" { turn.happened = happened_in(steps) }
+    turn.todos = todo_view(todos_of(steps) ?? before, false)
     let answer = plain(take_answer(mut steps))
     let (words, pictures) = take_pictures(answer, ask.folder)
     turn.answer = passages(words)

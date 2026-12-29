@@ -38,7 +38,10 @@
 //   hard diagrams           the same with groups, colours, long rows and long words
 //   Which ...               answers with a question back
 //   break: PATH OLD => NEW  changes a file, then the connection ends
-//   fail                    ends in the middle of the answer
+//   fail                    ends in the middle of the answer, each time
+//   work in steps           keeps a list, writes three files, loses the connection once in the middle, and says that it is done while
+//                           one step is open and nothing ran. It puts that right once Bloody names it
+//   cut off: words          an answer that is too long at first, and cut off: call the same for a file that it writes
 // Anything else gets a short answer. The model "thinking" refuses a conversation whose thoughts are missing,
 // as DeepSeek does. The key "bad" is refused.
 import { createServer } from "node:http";
@@ -221,6 +224,20 @@ const together = [
   { say: "", calls: [call("ask_bots", { errands: [{ bot: "Patch", task: "make the app build" }] })] },
   { say: "The app builds with Blood 0.0.23, and all tests pass.\n\n- Scout found three changes, two of them in code we own\n- Patch changed 4 files\n\nNothing else needed a change." },
 ];
+// "work in steps". What the model says in `lost` never arrives the first time.
+const listing = (done) => call("plan_steps", { steps: ["Write the numbers", "Write the sum", "Run it"].map((text, i) => ({ text, state: i < done ? "done" : i === done ? "doing" : "open" })) });
+const stepping = [
+  { say: "Three steps, one after the other.", calls: [listing(0)], rest: 1500 },
+  { say: "", calls: [call("write_file", { path: "numbers.js", content: "module.exports = [1, 2, 3];\n", why: "The sum needs them." })] },
+  { say: "", calls: [listing(1)], rest: 1500, lost: true },
+  { say: "", calls: [call("write_file", { path: "sum.js", content: "console.log(require('./numbers.js').reduce((a, b) => a + b));\n", why: "It adds them up." })] },
+  { say: "", calls: [listing(2)], rest: 1500 },
+  { say: "Both files are there." },
+  { say: "", calls: [call("run_command", { command: "node sum.js", why: "To see that it runs." })] },
+  { say: "", calls: [listing(3)] },
+  { say: "Both files are there, and the sum is **6**." },
+];
+const lost = new Set();
 const notes = [{ say: "Three things break. Two are in code we own.\n\n- A borrow now needs an owner that can lend it\n- A reply can't leave a match without a copy\n- Every package names what it may use" }];
 const building = [
   { say: "", calls: [call("search_files", { text: "borrow", path: "core" })] },
@@ -253,8 +270,11 @@ const onGitHub = (messages, text) => {
 
 // The next step for a conversation: { say, calls }.
 const plan = (messages) => {
-  const at = messages.findLastIndex((m) => m.role === "user");
-  const content = messages[at]?.content;
+  // What Bloody says itself is no new message of the person, and stands behind one of theirs at times.
+  const hint = (m) => m.role === "user" && typeof m.content === "string" && m.content.startsWith("(From Bloody, not from the person: ");
+  const at = messages.findLastIndex((m) => m.role === "user" && !hint(m)), hints = messages.slice(at + 1).filter(hint).length;
+  const whole = messages[at]?.content, bare = (words) => words.split("\n\n(From Bloody, not from the person: ")[0];
+  const content = typeof whole === "string" ? bare(whole) : whole?.map((part) => (part.text ? { ...part, text: bare(part.text) } : part));
   const text = (typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join(" ")).trim().replace(/^\((?:‹)?(?:Asked|Answer|Your task)[^\n]*\)\n\n‹([\s\S]*)›$/, "$1").replace(/^\[The older part[\s\S]*?\]\n\n/, "").replace(/^It is \d\d:\d\d, and [\s\S]*?\n\n/, "").replace(/^\(This happened: [^\n]*\)\n\n/, "");
   // What a coding job sends back is long, and an answer to it is short.
   if (/^\(‹Coding job/.test(text)) return { say: /had to change/.test(text) ? "There was nothing to do." : /‹(Question|Asks)|asks:/.test(text) ? "It has a question for you." : "I looked at it. It does what you asked for, and the checks went well. Look at the new file once before you bring it in." };
@@ -267,11 +287,19 @@ const plan = (messages) => {
   }
   const script = /^fix /i.test(text) ? fixing : /^free up/i.test(text) ? freeing : /^name my receipts/i.test(text) ? naming : /^put the December receipts/i.test(text) ? tabling : /^compare the prices/i.test(text) ? (/Bloody looked by itself/.test(text) ? [{ say: `One price changed since last week.\n\n${/- (.+)/.exec(text)?.[1]}\n\nThe others are the same.` }] : comparing) : /^@Scout find out/.test(text) ? together : /read the release notes/.test(text) ? notes : /make the app build$/.test(text) ? building : null;
   if (/\(This happened: /.test(JSON.stringify(content)) && /^(Review it|Look into it|Help with what)/.test(text)) { const steps = onGitHub(messages, text); return steps[Math.min(done, steps.length - 1)]; }
+  if (/^work in steps/i.test(text)) {
+    const next = stepping[Math.min(done, stepping.length - 1)], mark = `${messages.length} ${messages.find((m) => m.role === "tool")?.tool_call_id}`;
+    if (!next.lost || lost.has(mark)) return next;
+    lost.add(mark);
+    return { say: "Now the", fail: true };
+  }
+  if (text === "cut off: words") return hints ? { say: "Here is the short one." } : { say: "This goes on and on", cut: true };
+  if (text === "cut off: call") return done > 1 ? { say: "It is written." } : hints ? { calls: [call("write_file", { path: "long.txt", content: "Short.\n", why: "You asked for it." })] } : { calls: [call("write_file", { path: "long.txt", content: "It was a dark" })], cut: true };
   if (script) return script[Math.min(done, script.length - 1)];
   if (/by when\b/i.test(text)) return papers(results)[Math.min(done, 2)];
   if (text === "stuck" && !results.some((one) => /The person (says|wants)/.test(one))) return { say: done ? "" : "I look up the price in the list of the supplier.", calls: [call("read_file", { path: "prices/supplier.csv" })] };
   if (text === "stuck") return { say: "The price is in the older list too, so I took it from there: **12.40 EUR** a piece." };
-  const tour = messages.findLastIndex((m) => m.role === "user" && m.content === "tour");
+  const tour = messages.findLastIndex((m) => m.role === "user" && String(m.content).split("\n\n(From Bloody")[0] === "tour");
   if (tour >= 0 && !messages.slice(tour + 1, -1).some((m) => m.role === "assistant" && !m.tool_calls)) {
     if (at > tour) return { say: `All right, "${text}". I read the rest with that in mind.\n\nThe session list and the file it reads from are fine as they are.` };
     const files = ["README.md", "core/session.blood", "core/home.blood", "core/session_tests.blood", "README.md", "core/home.blood"], step = messages.slice(tour + 1).filter((m) => m.role === "assistant").length;
@@ -335,6 +363,7 @@ const plan = (messages) => {
   return { say: `You said: ${text}` };
 };
 
+const seen = [];
 createServer(async (request, response) => {
   const url = request.url.split("?")[0];
   if (request.headers.authorization === "Bearer bad") {
@@ -353,6 +382,10 @@ createServer(async (request, response) => {
     return;
   }
   const { messages, model } = JSON.parse(body);
+  // Like a provider that keeps the beginning of a prompt: what an earlier request began with counts as kept.
+  const now = JSON.stringify([JSON.parse(body).tools, messages]), kept = Math.max(0, ...seen.map((one) => { let same = 0; while (same < one.length && one[same] === now[same]) same += 1; return same; }));
+  seen.push(now);
+  if (seen.length > 40) seen.shift();
   if (model === "thinking" && messages.some((m) => m.tool_calls && !m.reasoning_content)) {
     response.writeHead(400, { "content-type": "application/json" }).end('{"error":{"message":"reasoning_content is missing"}}');
     return;
@@ -376,8 +409,8 @@ createServer(async (request, response) => {
   }
   if (next.fail) { response.destroy(); return; }
   if (next.rest) await pause(next.rest);
-  (next.calls ?? []).forEach((one, index) => send({ tool_calls: [{ index, id: `call_${Date.now()}_${index}`, type: "function", function: { name: one.name, arguments: JSON.stringify(one.input) } }] }));
-  send({}, next.calls ? "tool_calls" : "stop");
-  response.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: Math.round(body.length / 4), completion_tokens: 40 } })}\n\n`);
+  (next.calls ?? []).forEach((one, index) => send({ tool_calls: [{ index, id: `call_${Date.now()}_${index}`, type: "function", function: { name: one.name, arguments: JSON.stringify(one.input).slice(0, next.cut ? -2 : undefined) } }] }));
+  send({}, next.cut ? "length" : next.calls ? "tool_calls" : "stop");
+  response.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: Math.round(body.length / 4), completion_tokens: 40, prompt_tokens_details: { cached_tokens: Math.round(kept / 4) } } })}\n\n`);
   response.end("data: [DONE]\n\n");
 }).listen(port, "127.0.0.1", () => console.log(`http://127.0.0.1:${port}/v1`));

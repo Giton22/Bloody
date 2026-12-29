@@ -226,6 +226,28 @@ try {
   await Promise.all(many.map((session, i) => order("decide", { session, number: questions[i].id, choice: "once" })));
   for (const [i, id] of many.entries()) assert.match(last(await idle(id)).answer_text, new RegExp(`number-${i}`));
   await order("set", { choice: "approvals", text: "auto" });
+
+  const steps = await send("work in steps");
+  const line = (words) => until(words, async () => { const turn = last(await talk(steps)); return turn?.todos.line === words && turn; });
+  assert.deepEqual((await line("1 of 3: Write the numbers")).todos.items.map((one) => one.state), ["doing", "open", "open"]);
+  await until("it says that it goes on", async () => /This goes on in \d+ seconds/.test((await talk(steps)).waits));
+  await line("3 of 3: Run it");
+  const worked = last(await idle(steps)), acts = worked.work.filter((piece) => piece.Do).map((piece) => piece.Do.did);
+  assert.deepEqual([worked.state, worked.todos.line, worked.todos.left], ["done", "3 of 3 done", 0]);
+  assert.deepEqual(acts.map((one) => one.tool), ["write_file", "again", "write_file", "hint", "run_command"], "nothing was done twice");
+  assert.equal(acts.at(-1).output.trim(), "6");
+  assert.match(worked.answer_text, /the sum is \*\*6\*\*/);
+  const noted = readFileSync(join(home, "sessions", `${steps}.jsonl`), "utf8").trim().split("\n").map((one) => JSON.parse(one)), end = noted.findLast((one) => one.end).end;
+  assert.deepEqual([noted.filter((one) => one.hint).length, end.counts.retries], [1, 1]);
+  assert(end.counts.cached > end.input_tokens * 0.8, `the beginning stays the same: ${end.counts.cached} of ${end.input_tokens}`);
+  assert(noted.some((one) => one.hint && /Nothing ran the code[^]*On your own list of steps this is not done: “Run it”/.test(one.text)));
+  console.log("ok  a turn goes on after a broken connection, does nothing twice, keeps its list, and hears once what is open");
+
+  const short = await idle(await send("cut off: words"));
+  assert.deepEqual([last(short).answer_text, last(short).unfinished], ["Here is the short one.", false]);
+  const written = await idle(await send("cut off: call"));
+  assert.deepEqual([last(written).answer_text, readFileSync(join(work, "long.txt"), "utf8")], ["It is written.", "Short.\n"]);
+  console.log("ok  an answer that was cut off is not taken for whole");
   console.log("ok  sessions on a plan that wait for a person do not keep others from starting");
 
   // Noise, so that it is as large as a screenshot can be. Nobody has to draw it.
