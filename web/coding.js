@@ -44,8 +44,10 @@ export async function loadFarChanges() {
 const showFar = (id) => { S.farJob = id; S.farWaits = true; S.showChanges = true; S.openedChanges = false; S.changes = undefined; S.file = ""; loadChanges(); render(); };
 const showChanges = () => { S.farJob = ""; S.showChanges = true; S.openedChanges = false; S.file = ""; loadChanges(); render(); };
 
+/** Says later whether the person is still where they pressed. */
+const stillHere = () => { const { page: at, bot, id } = S.route; return () => S.route.page === at && S.route.bot === bot && S.route.id === id; };
 /** What goes to GitHub, before it does. */
-async function draftPull(one) { const got = await tendCode("draft", { id: one.id }); if (got?.draft) { S.skill = { pull: got.draft, id: one.id, title: got.draft.title, body: got.draft.body, problem: "" }; render(); } }
+async function draftPull(one) { const here = stillHere(), got = await tendCode("draft", { id: one.id }); if (got?.draft && here() && !S.skill) { S.skill = { pull: got.draft, id: one.id, title: got.draft.title, body: got.draft.body, problem: "" }; render(); } }
 export async function sendPull() {
   const d = S.skill, title = d.title.trim();
   if (!title && !d.pull.again) { d.problem = "Give it a title"; render(); return; }
@@ -67,7 +69,7 @@ export function codeCard(one) {
   const takeOut = async () => { if (await tendCode("out", { id: one.id })) tell(one.place ? `${name} comes out of your checkout now` : "Your checkout is as it was before"); };
   // What was said about its lines goes along.
   const lines = () => (S.farJob === one.id || inside ? S.remarks : []);
-  const back = async () => { keepRemark(false); const text = withRemarks(p.words.trim(), lines()), own = lines().length > 0; if (text && await tendCode("back", { id: one.id, text })) { p.back = p.words = ""; if (own) S.remarks = []; render(); } };
+  const back = async () => { keepRemark(false); const text = withRemarks(p.words.trim(), lines()), own = lines().length > 0, here = stillHere(); if (text && await tendCode("back", { id: one.id, text })) { if (p.back === one.id) p.back = p.words = ""; if (own && here()) S.remarks = []; render(); } };
   const see = () => { if (one.place) showFar(one.id); else if (inside) showChanges(); else { goSession(one.bot, one.child); showChanges(); } };
   const act = (key, text, run, main) => button({ key, class: `small ${main ? "main" : ""}`, disabled: busy, onclick: run }, text);
   return h("section.offer.code-job", { key: `code-${one.id}`, "aria-label": one.title },

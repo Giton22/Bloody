@@ -169,8 +169,8 @@ function knownCard() {
   return h("section.card.reach.known-services", { key: "known", "aria-label": "Google" }, all.map((one) => [h("div.setting.place", { key: one.kind }, icon("globe", 18), h("div.about", {}, h("b", {}, one.name), h("span", {}, one.about)), at.google?.kind !== one.kind && small("Connect", () => knownOn(one.kind, one.ready), true)), at.google?.kind === one.kind && googleForm()]), again && googleForm());
 }
 /** The one bot that has the mail, and the way to let every bot have it. */
-const whoHas = (server) => server.kind && h("div.more-tools.who-has", {}, h("span.grow", {}, server.only ? `Only ${server.only} has it` : "Every bot has it"), button({ class: "word", onclick: (event) => openMenu(event, { kind: "only", server }) }, "Change"));
-export const onlyItems = ({ server }) => { const pick = (bot) => () => { S.menu = undefined; tend({ what: "only", id: server.id, bot }); }; return [...bots().map(({ bot }) => ({ title: bot.name, shape: bot.shape, on: server.owner === bot.id, act: pick(bot.id) })), { title: "All bots", on: !server.only, act: pick("") }]; };
+const whoHas = (server) => server.kind && h("div.more-tools.who-has", {}, h("span.grow", {}, server.whose), button({ class: "word", onclick: (event) => openMenu(event, { kind: "only", server }) }, "Change"));
+export const onlyItems = ({ server }) => { const pick = (bot) => () => { S.menu = undefined; tend({ what: "only", id: server.id, bot }); }; return [...bots().map(({ bot }) => ({ title: bot.name, shape: bot.shape, on: server.owner === bot.id, act: pick(bot.id) })), { title: "All bots", on: !server.owner, act: pick("") }]; };
 
 const wantsSign = (server) => ["wanted", "again", "more"].includes(server.login);
 const tokenWord = (server) => (server.kind ? button({ class: "word", onclick: () => { page().google = { kind: server.kind, text: "", secret: "", typed: false, problem: "" }; render(); } }, "Use another client") : page().token !== server.id && button({ class: "word", onclick: () => { Object.assign(page(), { token: server.id }); render(); } }, server.env.some((one) => one.name === "Authorization") ? "Use another token" : "Use a token instead"));

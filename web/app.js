@@ -262,6 +262,7 @@ function saveDraft(key, { text, files, folder, remarks = draftOf(key)?.remarks ?
 /** While a message is being changed, what stood in the field before is the draft. */
 const keepDraft = (key = draftKey()) => saveDraft(key, { ...(S.redo ?? S), remarks: S.remark ? put(S.remarks, S.remark) : S.remarks, instead: S.instead });
 const nothing = { text: "", files: [], folder: "", remarks: [], instead: "" };
+const hasWords = (draft) => Boolean(draft && (draft.text.trim() || draft.files.length));
 export const hasDraft = (bot, id) => Boolean(draftOf(`${bot}/${id}`));
 
 function arrive() {
@@ -685,6 +686,7 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
   if (!text && !files.length) return false;
   if (!hasModel()) return false;
   if (agentOf() && !folder) { askAgentFolder(); return false; }
+  const where = S.route, key = draftKey();
   // On the first page of a phone the field belongs to the chat.
   const toChat = S.route.page === "home" && chat(), { bot, id } = toChat ? { bot: toChat.bot, id: toChat.session } : S.route, waits = busy(), redo = own ? S.redo : undefined, { talk } = S;
   again ||= Boolean(redo && !redo.waited);
@@ -701,7 +703,8 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
   try { done = await call("/api/do/send", { bot, session: id, text, files: plain(files), folder, number: redo?.waited ?? 0, held: rests, again, now, turn: from, terms: id ? undefined : S.terms }); }
   catch (problem) {
     S.sent = undefined;
-    if (!toChat && (S.route.id !== id || S.route.bot !== bot)) { complain(problem.message); return false; }
+    // Somebody else's field has other words by now, so these wait where they were written.
+    if (S.route.page !== where.page || S.route.id !== where.id || S.route.bot !== where.bot) { if (own && !hasWords(draftOf(key))) saveDraft(key, { text: written, files, folder, remarks }); complain(problem.message); render(); return false; }
     if (again && talk) S.talk = talk;
     if (own) { S.text = written; S.files = files; S.redo = redo; if (remarks.length) S.remarks = remarks; S.folder = folder; }
     if (problem.status === 410) gone(bot, id, { text, files, folder }); else complain(problem.message);
