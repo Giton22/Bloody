@@ -29,6 +29,11 @@ pub struct Models {
     pub common: bool = false,
     /// It is only for the assistant, which has one already.
     pub own: bool = false,
+    /// The bot that the page is for. The assistant can be another one by the time that something is chosen.
+    pub bot: str = "",
+    /// How many answers with the page of the server are on their way, and how many of them come before the one that counts.
+    pub homes: u64 = 0,
+    pub fresh: u64 = 0,
     pub wrong: str = "",
 }
 
@@ -49,7 +54,7 @@ pub fn App.stands(app: App) -> bool {
 pub fn App.open_models(mut app: App) {
     // Without a model there is nothing to change yet.
     let own = if app.model_now() is .Some(now) { !now.1.is_empty() } else { false }
-    app.models = Models { open: true, waits: true, own }
+    app.models = Models { open: true, waits: true, own, bot: app.view.says.bot.clone() }
     app.out.push(Ask { what: "settings" })
 }
 
@@ -60,15 +65,19 @@ pub fn App.take_settings(mut app: App, data: str) -> bool {
     if !app.models.open { return false }
     let page = std.json.decode<ServerSettings>(data) catch { _ => { app.models.wrong = OTHER_SERVER; return true } }
     for one in page.providers { if one.asks { app.out.push(Ask { what: "list", body: std.json.encode(ModelOrder { provider: one.id.clone(), base_url: one.base_url.clone() }) }) } }
-    app.out.push(Ask { what: "home" })
+    app.ask_home()
     false
 }
+priv fn App.ask_home(mut app: App) { app.models.homes += 1; app.out.push(Ask { what: "home" }) }
 pub const OTHER_SERVER: str = "Your server has another version of Bloody"
 
 pub fn App.take_home(mut app: App, data: str) -> bool {
     if !app.models.open { return false }
+    if app.models.homes > 0 { app.models.homes -= 1 }
+    if app.models.own { let _ = app.take_known(data) }
+    // Only the answer that was asked for after the press has the bot as it is now, and it goes back once.
+    if app.models.own && app.settling() { if app.models.fresh > 0 { app.models.fresh -= 1; if app.models.fresh == 0 { return app.send_model(data) } }; return false }
     app.models.waits = false
-    if app.models.own { let _ = app.take_known(data); if app.settling() { return app.send_model(data) } }
     app.models.home = std.json.decode<ServerHome>(data) catch { _ => { app.models.wrong = OTHER_SERVER; return true } }
     app.models.known = true
     true
@@ -76,9 +85,10 @@ pub fn App.take_home(mut app: App, data: str) -> bool {
 
 /// The lists come from outside and take a while. The chat is asked again and again anyway, and this goes along.
 pub fn App.mind_models(mut app: App) {
+    if app.models.open && app.models.own && app.models.bot != app.view.says.bot { app.close_models(); app.trouble = "Another bot is your assistant now, so nothing was changed"; return }
     if !app.models.open || app.models.waits || !app.models.known || !app.models.home.catalogs.any({ one => one.loading }) { return }
     app.models.waits = true
-    app.out.push(Ask { what: "home" })
+    app.ask_home()
 }
 
 /// The services with models to choose from. A program that is a bot of its own has its models for itself.
@@ -98,14 +108,14 @@ pub fn App.choose_model(mut app: App, choice: bloody.Choice, model: str) {
     app.models.common = model.is_empty()
     app.models.wrong = ""
     // The bot goes back to the server as a whole, so it has to be the one that the server has right now.
-    if app.models.own { app.models.waits = true; app.out.push(Ask { what: "home" }); return }
+    if app.models.own { app.models.waits = true; app.ask_home(); app.models.fresh = app.models.homes; return }
     app.out.push(Ask { what: "choose", body: std.json.encode(ModelOrder { choice: "bot", provider: choice.provider.clone(), base_url: choice.base_url.clone(), model: model.clone() }) })
 }
 
 priv fn App.settling(app: App) -> bool { !app.models.chosen.is_empty() || app.models.common }
 /// Sends the bot back with another model and everything else as it came, also what this app does not know of.
 priv fn App.send_model(mut app: App, data: str) -> bool {
-    let id = app.view.says.bot.clone()
+    let id = app.models.bot.clone()
     let home = std.json.Value.parse(data) catch { _ => .Null }
     for row in list_at(home, "bots") {
         let bot = row.get("bot") ?? .Null
@@ -144,6 +154,8 @@ pub fn App.untook_model(mut app: App, why: str) -> bool {
     app.models.chosen = ""
     app.models.common = false
     app.models.waits = false
+    app.models.homes = 0
+    app.models.fresh = 0
     app.models.wrong = why.clone()
     true
 }

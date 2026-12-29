@@ -171,8 +171,7 @@ final class Wire {
                 .put("zone_ms", TimeZone.getDefault().getOffset(now)).put("dark", dark).put("draft", kept());
             // A view that is not on the screen yet takes no event.
             if (!view.postEvent(HELLO, say.toString().getBytes(StandardCharsets.UTF_8))) { view.postDelayed(Wire::hello, 30); return; }
-            // It is in the app again. From here on an older one would only bring back what went out since.
-            draft().delete();
+            // The event only waits in line, so the draft stays until Blood writes another one or none.
             if (!shared.isEmpty() && view.postEvent(SHARED, shared.getBytes(StandardCharsets.UTF_8))) shared = "";
             Clips.tell(one -> view.postEvent(FILED, one.getBytes(StandardCharsets.UTF_8)));
         } catch (Exception e) { throw new IllegalStateException(e); }

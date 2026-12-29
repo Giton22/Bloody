@@ -181,6 +181,7 @@ test "another model changes this bot and nothing else of it" {
     assert app.model_now() is .Some(now) && now.1 == "glm-5" && !now.2
     app.act(.Models)
     assert app.models.own
+    let _ = app.hear(SETTINGS, "{\"providers\":[]}", 0)
     let _ = app.hear(HOME, page, 0)
     app.out = []
     app.act(.Choose { choice: bloody.Choice { provider: "glm" }, model: "glm-6" })
@@ -215,4 +216,120 @@ test "a message is drawn again when something of it changed, and never kept whil
     // A card of a job shows what happens to it on this phone.
     let _ = app.hear(SAID, one_turn(bloody.TurnView { id: "t1", text: "Hello", state: "done", codes: [a_job([], "")] }, "e"), 0)
     assert !app.rests_as_is(0)
+}
+
+test "a message that waits never goes to another server, too late, or while nobody looks" {
+    // The server forgot this phone, and another one has a bot with the same name.
+    let app = a_room(true)
+    app.entry.set("Do this instead", 0, 0)
+    app.act(.StopSend)
+    let _ = app.hear(HEARD, says_of("b", "bloody", true), 0)
+    let _ = app.hear(PAIRED, "", 0)
+    let _ = app.hear(PAIRED, "other.example.ts.net", 0)
+    let _ = app.hear(SAID, says_of("c", "bloody", false), 0)
+    assert sends(app) == 0 && app.after is .None && app.adrift.len() == 1 && app.adrift[0].ask.text == "Do this instead"
+    // The line was gone for longer than anybody waits for that.
+    let late = a_room(true)
+    late.entry.set("Do this instead", 0, 0)
+    late.act(.StopSend)
+    let _ = late.hear(HEARD, says_of("b", "bloody", true), 0)
+    late.now_ms += STOPS_MS + 1
+    let _ = late.hear(SAID, says_of("c", "bloody", false), 0)
+    assert sends(late) == 0 && late.adrift.len() == 1 && late.trouble.contains("not sent")
+    // Android has kept what there was when the app left the screen, so nothing may go out behind that.
+    let gone = a_room(true)
+    gone.entry.set("Do this instead", 0, 0)
+    gone.act(.StopSend)
+    let _ = gone.hear(RESTS, "", 0)
+    let _ = gone.hear(HEARD, says_of("b", "bloody", false), 0)
+    assert sends(gone) == 0 && gone.after is .Some(_)
+    let _ = gone.hear(HELLO, "{\"address\":\"home.example.ts.net\",\"now_ms\":6000}", 2000)
+    let _ = gone.hear(SAID, says_of("c", "bloody", false), 2000)
+    assert sends(gone) == 1
+}
+
+test "before words go out it is written down that they may be there already" {
+    let app = a_room(false)
+    app.entry.set("Hello", 0, 0)
+    app.act(.Send)
+    let first = [ask.what.clone() for ask in app.out if ask.what == "draft" || ask.what == "chat"]
+    assert first == ["draft", "chat"]
+    let next = App.new()
+    let hello = std.json.object()
+    hello.push("address", .Str { value: "home.example.ts.net" })
+    hello.push("draft", .Str { value: app.draft.clone() })
+    let _ = next.hear(HELLO, std.json.encode(hello.finish()), 0)
+    assert next.entry.value.is_empty() && next.adrift.len() == 1 && !next.adrift[0].no && next.adrift[0].ask.key == app.pending[0].key
+    // Java has that draft until there is another one, and it is not written again.
+    assert !next.out.any({ ask => ask.what == "draft" })
+    // However long it is, all of it is kept.
+    let long = std.text.join(["0123456789" for _ in 0..60000], "")
+    app.entry.set(long.clone(), 0, 0)
+    app.keep_draft()
+    assert app.draft.contains(long) && !app.save().contains(long)
+}
+
+test "a menu for work goes away when the bot asks something, and a late tap answers nothing" {
+    let app = a_room(true)
+    app.entry.set("Do this instead", 0, 0)
+    app.act(.Show { over: .Ways })
+    assert app.over == .Ways
+    let asks = bloody.ChatSays { mark: "q", bot: "bloody", name: "Bloody", live: bloody.LiveView { busy: true, asks: [bloody.Approval { id: 3, question: bloody.Question { tool: "ask", kind: "ask", title: "Which one?", points: [bloody.Point { ask: "Which one?" }] } }] } }
+    let _ = app.hear(SAID, std.json.encode(asks), 0)
+    assert app.over == .None
+    app.out = []
+    for late in [Msg.StopSend, Msg.TellNow, Msg.AfterIt] { app.act(late.clone()) }
+    assert !app.out.any({ ask => ask.what == "chat" }) && app.entry.value == "Do this instead" && app.trouble.contains("Look once more")
+}
+
+test "words that stand folded open before somebody writes in them" {
+    let app = a_room(false)
+    app.entry.set("Half a thought", 0, 0)
+    app.far = true
+    assert app.folded()
+    app.act(.Write)
+    assert !app.folded()
+}
+
+test "what was typed while a list went on is not lost" {
+    assert went_on("- a\n", "- a\n- ", "- a\nb", 5) == ("- a\n- b", 7)
+    assert went_on("- a\nx", "- a\n- x", "- a\nbx", 5) == ("- a\n- bx", 7)
+    // An empty point ends the list.
+    assert went_on("- a\n- \n", "- a\n\n", "- a\n- \nb", 8).0.ends_with("b")
+    // Somebody changed something else. Then their words stand as they are.
+    assert went_on("- a\n", "- a\n- ", "- \n", 2) == ("- \n", 2)
+    assert went_on("- ä\n", "- ä\n- ", "- ä\nö", 7) == ("- ä\n- ö", 9)
+    let app = a_room(false)
+    app.entry.set("- a\n", 4, 4)
+    let revision = app.entry.revision
+    app.wrote("- a")
+    assert app.entry.value == "- a\n- "
+    assert app.typed_on(revision, "- a\nb", 5) && app.typed_on(revision, "- a\nbc", 6) && app.entry.value == "- a\n- bc"
+    assert !app.typed_on(revision + 7, "x", 1) && app.entry.value == "- a\n- bc"
+}
+
+test "a model goes to the bot that it was chosen for, once, and never with an old answer" {
+    let app = a_room(false)
+    let page = "{\"bots\":[{\"bot\":{\"id\":\"bloody\",\"name\":\"Bloody\"}},{\"bot\":{\"id\":\"scout\",\"name\":\"Scout\"}}],\"config\":{\"provider\":\"glm\",\"model\":\"glm-5\"},\"catalogs\":[{\"choice\":{\"provider\":\"glm\"},\"loading\":true}]}"
+    let _ = app.hear(KNOWN, page, 0)
+    app.act(.Models)
+    let _ = app.hear(SETTINGS, "{\"providers\":[]}", 0)
+    let _ = app.hear(HOME, page, 0)
+    // The lists are still on their way, so the page is already asked for once more.
+    let _ = app.hear(SAID, says_of("b", "bloody", false), 0)
+    app.out = []
+    app.act(.Choose { choice: bloody.Choice { provider: "glm" }, model: "glm-6" })
+    let _ = app.hear(HOME, page, 0)
+    assert !app.out.any({ ask => ask.what == "save" })
+    let _ = app.hear(HOME, page, 0)
+    let _ = app.hear(HOME, page, 0)
+    assert [ask.what.clone() for ask in app.out if ask.what == "save"].len() == 1
+    // The assistant changes while the page is open.
+    let other = a_room(false)
+    let _ = other.hear(KNOWN, page, 0)
+    other.act(.Models)
+    let _ = other.hear(SETTINGS, "{\"providers\":[]}", 0)
+    let _ = other.hear(HOME, page, 0)
+    let _ = other.hear(SAID, says_of("b", "scout", false), 0)
+    assert !other.models.open && other.trouble.contains("Another bot")
 }

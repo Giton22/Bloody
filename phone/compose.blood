@@ -34,6 +34,9 @@ pub enum Way { Later, Now, Instead }
 @derive(Copy, Eq)
 pub struct Told { pub revision: u64 = 0, pub len: u64 = 0 }
 
+/// What stood in the field before and after a list went on, and the number that Android knows the first one by.
+pub struct Went { pub revision: u64 = 0, pub from: str = "", pub to: str = "" }
+
 /// A small picture next to the field. Its image is none until Java has it.
 pub struct Shot { pub path: str, pub image: ui.ImageId = ui.ImageId.none() }
 
@@ -45,7 +48,7 @@ pub fn App.blank(app: App) -> bool { app.entry.value.trim().is_empty() && app.vi
 /// There are several ways to send only while the bot works on something, and an answer has none.
 pub fn App.has_ways(app: App) -> bool { app.view.says.live.busy && !app.answers() && !app.blank() && app.after is .None }
 /// While somebody reads older messages the panel is one line. Words and files that are not sent yet keep it open.
-pub fn App.folded(app: App) -> bool { app.far && app.over == .None && !app.ear.on && app.view.files.is_empty() && !(app.writing && !app.entry.value.is_empty()) }
+pub fn App.folded(app: App) -> bool { app.far && app.over == .None && !app.ear.on && !app.opens && app.view.files.is_empty() && !(app.writing && !app.entry.value.is_empty()) }
 /// What the panel wants to hear.
 pub fn App.hint(app: App) -> str { if app.answers() { "Your answer" } else if app.view.says.live.busy { "Add something" } else if app.view.says.name.is_empty() { "Message" } else { "Message ${app.view.says.name}" } }
 /// Whether Back has something to close.
@@ -76,8 +79,10 @@ pub fn App.mind_after(mut app: App) {
     if !app.view.says.live.busy { app.stops = false }
     let .Some(ask) = app.after.clone() else { return }
     if app.pending.any({ one => one.what == "stop" }) { return }
-    if ask.bot != app.view.says.bot { app.strand(""); return }
-    if app.view.says.live.busy { if app.now_ms - app.after_ms > STOPS_MS { app.strand("It did not stop, so your message was not sent") }; return }
+    if !app.paired() || ask.bot != app.view.says.bot { app.strand(""); return }
+    // After so long nobody may expect any more that it goes, also if the line was only gone.
+    if app.now_ms - app.after_ms > STOPS_MS { app.strand(if app.view.says.live.busy { "It did not stop, so your message was not sent" } else { "It took long to stop, so your message was not sent" }); return }
+    if app.view.says.live.busy || app.away { return }
     app.after = .None
     app.view.sent = ask.text.clone()
     app.view.sent_ms = app.now_ms
@@ -104,17 +109,54 @@ pub fn App.take_after(mut app: App) {
 /// A list goes on after a line break. `was` is what stood there before the last key.
 pub fn App.wrote(mut app: App, was: str) {
     let at = app.entry.selection
-    if at.anchor == at.caret && bloody.list_goes_on(was, app.entry.value, at.caret) is .Some(next) { let (text, caret) = next; app.entry.set(text, caret, caret) }
+    if at.anchor == at.caret && bloody.list_goes_on(was, app.entry.value, at.caret) is .Some(next) {
+        let (text, caret) = next
+        app.went = Went { revision: app.entry.revision, from: app.entry.value.clone(), to: text.clone() }
+        app.entry.set(text, caret, caret)
+    }
     if app.over != .None && !app.entry.value.is_empty() { app.over = .None }
 }
 
-/// What was typed survives also if Android ends the app. Java writes it down when it changed.
+/// Somebody typed on before Android heard that the list went on. Their words count, and the list goes on in them.
+pub fn App.typed_on(mut app: App, revision: u64, value: str, caret: u64) -> bool {
+    if app.went.to.is_empty() || revision != app.went.revision { return false }
+    let (text, at) = went_on(app.went.from, app.went.to, value, caret)
+    app.entry.set(text, at, at)
+    true
+}
+/// `now` is `from` with something typed behind the place where `to` differs from it. Gives the same change to `now`.
+pub fn went_on(from: str, to: str, now: str, caret: u64) -> (str, u64) {
+    let least = std.num.min(from.len(), to.len())
+    let same: u64 = 0
+    while same < least && from.byte(same) == to.byte(same) { same += 1 }
+    same = from.floor_char_boundary(same)
+    let rest: u64 = 0
+    while rest < least - same && from.byte(from.len() - 1 - rest) == to.byte(to.len() - 1 - rest) { rest += 1 }
+    while !from.is_char_boundary(from.len() - rest) { rest -= 1 }
+    let (old, new) = (from.len() - rest, to.len() - rest)
+    if !now.starts_with(from[0..old]) { return (now.clone(), caret) }
+    ("${to[0..new]}${now[old..now.len()]}", if caret >= old { caret - old + new } else { std.num.min(caret, same) })
+}
+
+/// What was typed survives also if Android ends the app. Java writes it down when it changed. A file of ours has room for all
+/// of it, other than what Android keeps.
 pub fn App.keep_draft(mut app: App) {
-    let now = if app.has_draft() { app.save() } else { "" }
+    let now = if app.has_draft() { app.all_of_it() } else { "" }
     if now == app.draft { return }
     app.out.push(Ask { what: "draft", body: now.clone() })
     app.draft = move now
 }
+/// Before words go out it is written down that they may be there already. Otherwise an app that ends right then would offer
+/// them once more as if nobody had sent them.
+pub fn App.write_first(mut app: App) {
+    if !app.out.any({ ask => ask.what == "chat" }) { return }
+    app.keep_draft()
+    let (first, rest) = ([ask.clone() for ask in app.out if ask.what == "draft"], [ask.clone() for ask in app.out if ask.what != "draft"])
+    for ask in rest { first.push(ask.clone()) }
+    app.out = move first
+}
+/// The menu with other ways to send goes away with the work that it was for.
+pub fn App.mind_menu(mut app: App) { if app.over == .Ways && !app.has_ways() { app.over = .None } }
 
 /// The list to show, with the bots or the quick actions that fit what is typed.
 pub struct Offers { pub over: Over = .None, pub actions: Vec<bloody.Ready> = [], pub bots: Vec<BotLook> = [] }
@@ -262,7 +304,7 @@ pub fn draw_dock(mut v: ui.View<Msg>, app: App, live: bloody.LiveView, t: draw.I
         let fade = ui.Gradient { from: draw.paint(app.ground(), 0.0), to: draw.paint(app.ground(), 0.9), vertical: true }
         v.col("float", ui.Box { pad: draw.around(0.0, 26.0, 0.0, p.low), style: v.style(ui.Style { gradient: .Some(fade) }) }) { mut v =>
             if list.over != .None { draw_offers(mut v, app, p, list) }
-            else if live.busy && !app.folded() { draw_doing(mut v, app, p, live) }
+            else if live.busy && !app.folded() && p.h > least_high(mut v, app, p) + 60.0 { draw_doing(mut v, app, p, live) }
             draw_notices(mut v, app, p)
             v.col("below", ui.Box { pad: draw.around(12.0, 6.0, 12.0, 10.0) }) { mut v => draw_panel(mut v, app, p) }
         }
@@ -315,7 +357,8 @@ priv fn draw_offers(mut v: ui.View<Msg>, app: App, p: Pen, list: Offers) {
         .None => [],
     }
     let one = 12.0 + 42.0 * p.k
-    let most = std.num.max(p.h - 150.0 * p.k, 1.6 * one)
+    // It scrolls in itself, so it takes only what the panel leaves.
+    let most = std.num.max(p.h - least_high(mut v, app, p) - 50.0, one)
     let all = rows.len().to_f32() * one
     v.col("offers", ui.Box { pad: draw.around(12.0, 0.0, 12.0, 2.0) }) { mut v => v.stack("card", ui.Box { h: .Fixed(std.num.min(all, most) + 14.0) }) { mut v =>
         v.col("plate", ui.Box { h: .Fill, style: v.style(floats(p, p.t.line, draw.sides(0.0, 6.0))) }) { mut v => v.on_click(.Stay); v.decorative() }
@@ -347,7 +390,8 @@ priv fn tray_high(app: App, p: Pen) -> (f32, f32) {
     let others = app.view.files.len() - photos
     let each = std.num.max(((p.inner() - 8.0) / 80.0).to_u64(), 1)
     let all = ((photos + each - 1) / each).to_f32() * 80.0 + others.to_f32() * 56.0
-    (all, std.num.min(all, if p.h < 420.0 { 88.0 } else { 176.0 }))
+    // While a list needs the room next to a keyboard, the pictures wait.
+    (all, if p.h < 420.0 && app.over != .None { 0.0 } else { std.num.min(all, if p.h < 420.0 { 88.0 } else { 176.0 }) })
 }
 
 /// What goes along, above the words.
@@ -378,6 +422,12 @@ priv fn draw_tray(mut v: ui.View<Msg>, app: App, p: Pen) {
             tap(mut v, p, "off", "Do not send ${files[i].name}", .Cross, (t.card, t.second), .Unclip { at: i })
         } } } }
     } }
+}
+
+/// How high the panel is with one line in it, and with what it leaves free around it.
+priv fn least_high(mut v: ui.View<Msg>, app: App, p: Pen) -> f32 {
+    let (_, tray) = if app.view.files.is_empty() { (0.0f32, 0.0f32) } else { tray_high(app, p) }
+    tray + std.num.max(48.0, 14.0 + app.entry.size * PITCH) + 48.0 + (if app.has_ways() && !beside(mut v, p) { 50.0 } else { 0.0 }) + 8.0 + 42.0
 }
 
 /// How high the words are. Android says it while somebody types, else the words are counted here.
@@ -425,7 +475,7 @@ priv fn draw_inside(mut v: ui.View<Msg>, app: App, p: Pen, folded: bool, fold: f
     let (_, tray) = if app.view.files.is_empty() { (0.0f32, 0.0f32) } else { tray_high(app, p) }
     let low_ways = ways && !beside(mut v, p)
     let free = p.h - tray - 130.0 - (if low_ways { 50.0 } else { 0.0 }) - (if app.view.live().busy { 54.0 } else { 0.0 })
-    let most = std.num.max(std.num.min(8.0 * pitch, free), std.num.min(2.0, 160.0 / pitch) * pitch)
+    let most = std.num.max(std.num.min(8.0 * pitch, free), (if tray > 0.0 && p.h < 420.0 { 1.0f32 } else { std.num.min(2.0, 160.0 / pitch) }) * pitch)
     let tall = std.num.min(words_high(mut v, app, p, p.inner() - 28.0), most)
     let line = std.num.max(48.0, pitch + 12.0)
     v.row("mid", ui.Box { align: .Center }) { mut v =>
@@ -433,8 +483,11 @@ priv fn draw_inside(mut v: ui.View<Msg>, app: App, p: Pen, folded: bool, fold: f
         if folded && !words.is_empty() { v.row("shown", ui.Box { h: .Fixed(line), align: .Center }) { mut v => v.on_click(.Write); draw.line(mut v, "text", bloody.one_line(words, 120), draw.words(app.entry.size, app.entry.face, t.ink), p.inner() - 60.0 - mic) } }
         else {
             let font = ui.Font { line_height: pitch, trim_line_height: false, ..draw.font(app.entry.size, app.entry.face) }
-            let high = 14.0 + tall + (line - 14.0 - tall) * fold
-            let top = 10.0 + ((line - pitch) / 2.0 - 10.0) * fold
+            // One line is as high as a finger, too.
+            let open = std.num.max(48.0, 14.0 + tall)
+            let high = open + (line - open) * fold
+            let top = (open - tall) / 2.0 + 1.0
+            top += ((line - pitch) / 2.0 - top) * fold
             let side = 14.0 - 12.0 * fold
             let style = v.style(ui.Style { font, color: .Some(draw.paint(if words.is_empty() { t.muted } else { t.ink })), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), border_w: 0.0, pad: draw.around(side, top, side, high - top - tall) })
             v.platform_field_with_hint("entry", app.entry.placeholder, app.entry.placeholder, words, app.entry.selection, app.entry.revision, true, ui.FieldSpec { h: .Fixed(high), font: .Some(font), style })
@@ -468,7 +521,7 @@ priv fn draw_inside(mut v: ui.View<Msg>, app: App, p: Pen, folded: bool, fold: f
 priv fn beside(mut v: ui.View<Msg>, p: Pen) -> bool { v.measure_text("After this", draw.font(14.5 * p.k, draw.SEMIBOLD)) + v.measure_text("Tell it now", draw.font(14.5 * p.k, draw.SEMIBOLD)) + 66.0 + 48.0 * 3.0 < p.inner() }
 priv fn draw_ways(mut v: ui.View<Msg>, p: Pen, each: Option<f32>) {
     let wide: ui.Sizing = if each is .Some(half) { .Fixed(half) } else { .Hug }
-    draw_way(mut v, p, "later", "After this", wide, (p.t.raise, p.t.ink), .Send)
+    draw_way(mut v, p, "later", "After this", wide, (p.t.raise, p.t.ink), .AfterIt)
     v.spacer("between", .Fixed(6.0), .Fixed(1.0))
     draw_way(mut v, p, "now", "Tell it now", wide, (p.t.white, p.t.on_white), .TellNow)
     tap(mut v, p, "more", "Other ways to send", .Dots, (p.t.card, p.t.second), .Show { over: .Ways })
