@@ -1,6 +1,6 @@
 namespace bloody
 
-priv struct Counted { calls: u64 = 0, more: Vec<str> = [], asked: Vec<Question> = [], failed: Map<str, u64> = Map.new(), why: str = "", heard: str = "" }
+priv struct Counted { calls: u64 = 0, more: Vec<str> = [], asked: Vec<Question> = [], onces: Vec<str> = [], failed: Map<str, u64> = Map.new(), why: str = "", heard: str = "" }
 
 /// What a test looks at afterwards.
 priv shareable service Counts {
@@ -16,6 +16,7 @@ priv layer CountingFront(answer: Verdict, tokens: u64): Front, Counts {
     fn allow_more(kind: str) { kept.with { mut s => s.more.push(kind.clone()) } }
     fn end_here(why: str) { kept.with { mut s => s.why = why.clone() } }
     fn failed_again(mark: str) -> u64 { kept.with { mut s => { let n = (s.failed.lookup(mark) ?? 0) + 1; s.failed.insert(mark.clone(), n); n } } }
+    fn once(what: str) -> bool { kept.with { mut s => { let first = !s.onces.contains(what); s.onces.push(what.clone()); first } } }
     fn forget_failures() { kept.with { mut s => s.failed = Map.new() } }
     fn seen() -> Counted { kept.with { s => Counted { calls: s.calls, more: s.more.clone(), asked: s.asked.clone(), why: s.why.clone() } } }
 }
@@ -64,6 +65,31 @@ test "a task asks when it used what it may, and only a yes gives it more" {
         provide { CountingFront(Verdict { allow: false }, 0) } {
             assert repeat_turn(Config { limits: "none" }, LOOKING, "", 45) == "Done." && Counts.seen().asked.is_empty()
         }
+    }
+}
+
+test "a coding job has limits of its own, hears of them once, and ends there without a question" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File } {
+        let home = test_home()
+        home.prepare()?
+        std.sys.Fs.make_dir_all("/work")?
+        set_terms(home, "s-1", Terms { code: "j1" })?
+        // The turns before used most of it already.
+        let jobs: Vec<CodeJob> = [CodeJob { id: "j1", project: "p", child: "s-1", state: "works", used_calls: 100 }]
+        std.sys.write_text(home.code_path(), std.json.encode(jobs))?
+        provide { CountingFront(Verdict { allow: true }, 0) } {
+            assert repeat_turn(Config { limits: "short" }, LOOKING, "", 50) == "Stopped."
+            let seen = Counts.seen()
+            assert seen.calls == 20 && seen.asked.is_empty() && seen.why.starts_with("$ALL_USED: 120 of 120 model calls")
+            let entries = load_entries(home, "s-1")?
+            assert [1u64 for entry in entries if entry.hint].len() == 1
+            // It stood behind the second step, where 85 of a hundred were gone.
+            let steps = 0u64
+            for entry in entries { if entry.hint { break }; if !entry.calls.is_empty() { steps += 1 } }
+            assert steps == 2 && [1u64 for entry in entries if !entry.results.is_empty()].len() == 20
+        }
+        // Another bot with short limits still asks.
+        assert !Reins { task: limits_of("short") }.ends && run_out(code_reins(CodeJob { id: "", project: "", used_tokens: 9999999 }), Spent {}) == "" && run_out(code_reins(CodeJob { id: "", project: "", used_ms: 7200000 }), Spent { ms: 3600000 }) == "minutes"
     }
 }
 

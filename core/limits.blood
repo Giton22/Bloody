@@ -27,7 +27,22 @@ pub struct Reins {
     /// How many tokens the bot may use in a day, or 0, and what it used today before this task.
     pub day: u64 = 0,
     pub before: u64 = 0,
+    /// What the turns before used of the same limits, for a coding job.
+    pub done: Spent = Spent {},
+    /// At the end of these limits the turn is over, and nobody is asked. The bot hears of it once shortly before.
+    pub ends: bool = false,
 }
+
+fn Reins.all_of(reins: Reins, spent: Spent) -> Spent {
+    let done = reins.done
+    Spent { calls: done.calls + spent.calls, ms: done.ms + spent.ms, tokens: done.tokens + spent.tokens, cost: done.cost + spent.cost, more: spent.more.clone(), waited_ms: spent.waited_ms }
+}
+
+/// What one coding job may use over all its turns, whatever the limits of its bot are.
+pub fn code_limits() -> Limits { limits_of("long") }
+
+/// How what a job says begins that came to the end of its limits.
+priv const ALL_USED: str = "This coding job used all that it may"
 
 /// No task goes on for longer than this many model calls without a new message, whatever its limits say.
 pub const MOST_CALLS: u64 = 1000
@@ -81,13 +96,34 @@ priv fn grown(limit: u64, kind: str, spent: Spent) -> u64 {
 /// What has run out, or "".
 pub fn run_out(reins: Reins, spent: Spent) -> str {
     let task = reins.task
-    let kinds = [("calls", task.calls, spent.calls), ("minutes", task.minutes, spent.ms / 60000), ("tokens", task.tokens, spent.tokens), ("day", reins.day, reins.before + spent.tokens)]
+    let all = reins.all_of(spent)
+    let kinds = [("calls", task.calls, all.calls), ("minutes", task.minutes, all.ms / 60000), ("tokens", task.tokens, all.tokens), ("day", reins.day, reins.before + spent.tokens)]
     for (kind, limit, used) in kinds { if limit > 0 && used >= grown(limit, kind, spent) { return kind.clone() } }
     ""
 }
 
+/// Whether most of what the task may use is gone.
+priv fn nearly_out(reins: Reins, spent: Spent) -> bool {
+    let task = reins.task
+    let all = reins.all_of(spent)
+    for (limit, used) in [(task.calls, all.calls), (task.minutes * 60000, all.ms), (task.tokens, all.tokens)] { if limit > 0 && used * 100 >= limit * NEAR_END { return true } }
+    false
+}
+
+/// From how many hundredths on a bot hears that the limits come near.
+priv const NEAR_END: u64 = 85
+
+/// What the bot hears then, once in a turn, or "".
+priv fn limit_hint(desk: Desk) -> str needs { std.sys.Clock, Front } {
+    let spent = Front.spent()
+    if !desk.reins.ends || !desk.branch.is_empty() || !nearly_out(desk.reins, spent) || !Front.once("near the end") { return "" }
+    show_hint(desk, "hint-limit", "that this job may not go on for much longer")
+    hint_text("Most of what this coding job may use is gone, and at the end of it the work stops. Begin nothing new. Bring what you have into a state that works, run the checks that matter, and say in your last message what is done and what is still open.")
+}
+
 /// What the task used, such as "7 of 30 model calls · 2 of 30 minutes · 40k tokens · about $$0.01".
-pub fn spent_line(reins: Reins, spent: Spent) -> str {
+pub fn spent_line(reins: Reins, of_turn: Spent) -> str {
+    let spent = reins.all_of(of_turn)
     let calls = grown(reins.task.calls, "calls", spent)
     let minutes = grown(reins.task.minutes, "minutes", spent)
     let parts: Vec<str> = [if calls == 0 { "${spent.calls} model calls" } else { "${spent.calls} of $calls model calls" }]
@@ -122,6 +158,7 @@ priv fn mind_limits(reins: Reins, branch: str) needs { std.sys.Clock, Front } fa
         let spent = Front.spent()
         let kind = run_out(reins, spent)
         if kind.is_empty() { return }
+        if reins.ends && kind != "day" { Front.end_here("$ALL_USED: ${spent_line(reins, spent)}"); fail .Cancelled }
         if Front.hold_limit(true) {
             defer { let _ = Front.hold_limit(false) }
             let said = Front.approve(limit_question(reins, spent, kind))
