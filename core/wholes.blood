@@ -31,6 +31,20 @@ priv fn about_whole(id: str) -> Option<Whole> {
                 AgentMode { id: "plan", name: "Only plans", note: "Reads and writes a plan, and changes nothing" }
             ], pays_at: "_meta.antigravity.tier.id", used_at: "_meta.antigravity.turnUsage", joint: "-"
         }),
+        "opencode" => .Some(Whole {
+            modes: [
+                AgentMode { id: "default", name: "Asks before commands", note: ASKS_FIRST.clone() }
+                AgentMode { id: "auto", name: "As set in OpenCode", note: "Asks before what you chose in its settings" }
+                AgentMode { id: "plan", name: "Only plans", note: "Reads and writes a plan, and changes nothing" }
+            ]
+        }),
+        "pi" => .Some(Whole {
+            modes: [
+                AgentMode { id: "default", name: "Asks before commands", note: ASKS_FIRST.clone() }
+                AgentMode { id: "auto", name: "Never asks", note: "Runs commands and changes files without asking, also outside of its folder" }
+                AgentMode { id: "plan", name: "Only looks", note: "Reads and searches, and changes nothing" }
+            ]
+        }),
         _ => .None,
     }
 }
@@ -47,10 +61,29 @@ pub fn agent_mode(maker: Maker, id: str) -> AgentMode {
 /// What the person should know once about such a bot.
 pub fn agent_note(maker: Maker) -> str { "Uses its own tools and ${maker.runs} settings. Undo covers verified edits only" }
 
+/// What the program itself calls a mode.
+priv fn mode_there(maker: Maker, mode: str) -> str {
+    match maker.id { "opencode" => if mode == "plan" { "plan" } else { "build" }, _ => if mode.is_empty() { "default" } else { mode.clone() } }
+}
+
+/// What the program needs to find around it, besides what is there anyway. `server` is what the one with our tools is called.
+priv fn whole_env(maker: Maker, mode: str, server: str) -> Vec<(str, str)> {
+    if maker.id != "opencode" { return [] }
+    let rules: Vec<str> = []
+    if mode != "auto" { rules.push(open_rule("shell", "ask")); rules.push(open_rule("external_directory", "ask")) }
+    // Otherwise it would write programs that call its tools, and hide ours in there.
+    rules.push(open_rule("execute", "deny"))
+    if !server.is_empty() { rules.push(open_rule("${server}_*", "allow")) }
+    [("OPENCODE_CONFIG_CONTENT", "{\"permissions\":[${std.text.join(rules, ",")}]}")]
+}
+
+/// One of the rules of OpenCode. The last one that fits counts, so ours stand behind those of the person.
+priv fn open_rule(action: str, effect: str) -> str { "{\"action\":${json_str(action)},\"resource\":\"*\",\"effect\":${json_str(effect)}}" }
+
 /// Why such a program must not begin, or "". It is asked for every turn, before the program hears a word.
 priv fn whole_problem(maker: Maker, as_it_is: bool) -> str {
-    let .Some(one) = about_whole(maker.id) else { return "Bloody does not know how ${maker.runs} works, so nothing was sent." }
-    if one.pays_at.is_empty() && maker.engine is .Acp && !as_it_is { "${maker.runs} does not say who pays, so nothing was sent. Use it as it is set up under Settings, Models." } else { "" }
+    if about_whole(maker.id) is .None { return "Bloody does not know how ${maker.runs} works, so nothing was sent." }
+    if maker.as_set && !as_it_is { "${maker.runs} does not say who pays, so nothing was sent. Use it as it is set up under Settings, Models." } else { "" }
 }
 
 /// Why the plan would not pay for a session, or "". Every session has to say it, also one that goes on.
@@ -69,16 +102,23 @@ priv fn turn_tokens(maker: Maker, update: std.json.Value) -> (u64, u64) {
 }
 
 /// The server and the tool that a step calls, and what the tool gets, or two empty texts for a tool of its own.
-priv fn server_call(maker: Maker, line: std.json.Value, input: std.json.Value) -> (str, str, std.json.Value) {
+priv fn server_call(maker: Maker, server: str, line: std.json.Value, input: std.json.Value) -> (str, str, std.json.Value) {
     let name = text_of(line, "name")
     if maker.id == "google" && name == "call_mcp_tool" { return (one_line(plain(text_of(input, "ServerName")), 60), one_line(plain(text_of(input, "ToolName")), 80), input.get("Arguments") ?? input.clone()) }
+    // Others put the server in front of the name. Only ours has a name that says for sure where the tool begins.
+    let ours = if maker.id == "opencode" && !server.is_empty() { "${server}_" } else { "" }
+    if !ours.is_empty() && name.starts_with(ours) { return (server.clone(), one_line(plain(name[ours.len()..name.len()].clone()), 80), input.clone()) }
     ("", "", .Null)
 }
 
 // ---------- What it has
 
 /// How somebody is signed in there, from what it answers to `Maker.check`.
-priv fn whole_says(maker: Maker, text: str) -> (str, str) { if maker.id == "google" { antigravity_says(text) } else { ("wrong", "") } }
+priv fn whole_says(maker: Maker, text: str) -> (str, str) {
+    if maker.id == "google" { return antigravity_says(text) }
+    // It only says that it is there. Who pays is up to its own settings.
+    if maker.as_set && !text.trim().is_empty() { ("other", "") } else { ("wrong", "") }
+}
 
 /// What such a program answers to one order, without a session. "" if it does not work.
 priv fn ask_maker(home: Home, maker: Maker, as_it_is: bool, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
@@ -90,11 +130,29 @@ priv fn ask_maker(home: Home, maker: Maker, as_it_is: bool, args: Vec<str>) -> s
     std.text.from_utf8_lossy(done.stdout)
 }
 
+/// Lines such as "opencode/big-pickle".
+fn opencode_models(text: str) -> Vec<ModelInfo> {
+    let found: Vec<ModelInfo> = []
+    for line in text.lines() {
+        let id = plain(line).trim()
+        let Option.Some(at) = (try id.find("/")).ok() else { continue }
+        if at == 0 || id.contains(" ") { continue }
+        found.push(ModelInfo { id: id.clone(), name: "${id[at + 1..id.len()]} · ${id[0..at]}" })
+    }
+    found
+}
+
 /// How much of the plan is used up right now, or nothing if it does not say.
 fn agent_room(home: Home, maker: Maker, as_it_is: bool) -> Vec<UsageBar> needs { std.sys.Fs, std.sys.Env, std.sys.Process } { if maker.id == "google" { antigravity_room(ask_maker(home, maker, as_it_is, ["usage", "--json"])) } else { [] } }
 
 priv fn agent_catalog(home: Home, service: Service, maker: Maker) -> Catalog needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let catalog = Catalog { choice: service.choice.clone(), models: match maker.id { "google" => antigravity_models(ask_maker(home, maker, service.as_it_is, ["models"])), _ => [] } }
+    let catalog = Catalog { choice: service.choice.clone(), models: match maker.id {
+        "google" => antigravity_models(ask_maker(home, maker, service.as_it_is, ["models"]))
+        // Without the last word a server of it would go on running afterwards.
+        "opencode" => opencode_models(ask_maker(home, maker, service.as_it_is, ["models", "--standalone"]))
+        "pi" => pi_models(ask_maker(home, maker, service.as_it_is, ["--list-models"]))
+        _ => []
+    } }
     if catalog.models.is_empty() { catalog.problem = "${maker.runs} does not say which models it has"; return catalog }
     catalog.usage = agent_room(home, maker, service.as_it_is)
     catalog

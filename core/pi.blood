@@ -1,0 +1,242 @@
+/// What Pi says and wants to hear when it runs for another program, one JSON object in a line. Pi asks nobody before it does
+/// something. So Bloody gives it an extension that does: before a command, and before anything outside of its folder. Nothing
+/// goes to Pi before this extension said that it is there.
+namespace bloody
+
+/// The extension. It says what it was given back to Bloody (`mark`), so that nothing else can pass for it.
+priv const PI_GATE: str = r##"// Written by Bloody for one conversation, and gone when that ends.
+import { readFileSync, statSync } from "node:fs";
+import { resolve, relative, isAbsolute } from "node:path";
+const SET = __SET__;
+export default function (pi) {
+  const old = new Map();
+  if (SET.server) pi.registerMcpServer(SET.server, { command: SET.command, args: SET.args, exposure: "direct" });
+  const text = (path) => {
+    try { if (statSync(path).size > 2000000) return undefined; } catch { return null; }
+    try { return readFileSync(path, "utf8"); } catch { return undefined; }
+  };
+  const tell = (ctx, value) => ctx.ui.setStatus("bloody", JSON.stringify({ mark: SET.mark, ...value }));
+  pi.on("session_start", (_event, ctx) => tell(ctx, { mode: SET.mode }));
+  pi.on("tool_call", async (event, ctx) => {
+    const input = event.input ?? {}, name = event.toolName;
+    const path = typeof input.path === "string" && input.path ? resolve(ctx.cwd, input.path.replace(/^@/, "").replace(/^~(?=[\\/]|$)/, process.env.USERPROFILE ?? process.env.HOME ?? "~")) : "";
+    const from = path ? relative(ctx.cwd, path) : "";
+    const away = from.startsWith("..") || isAbsolute(from);
+    const looks = ["read", "grep", "find", "ls"].includes(name), writes = name === "edit" || name === "write";
+    if (SET.server && name.startsWith(SET.ours)) return;
+    if (SET.mode === "plan" && !looks) return { block: true, reason: "You only plan now. Look, and change nothing." };
+    if (SET.mode !== "auto" && (away || !(looks || writes))) {
+      const said = await ctx.ui.select(JSON.stringify({ mark: SET.mark, id: event.toolCallId, name, input, path }), ["once", "reject"]);
+      if (said !== "once") return { block: true, reason: "The person did not allow that." };
+    }
+    if (writes && path) old.set(event.toolCallId, [path, text(path)]);
+  });
+  pi.on("tool_result", (event, ctx) => {
+    const was = old.get(event.toolCallId);
+    if (!was) return;
+    old.delete(event.toolCallId);
+    if (!event.isError) tell(ctx, { id: event.toolCallId, path: was[0], old: was[1], new: text(was[0]) });
+  });
+}
+"##
+
+/// What the tools of Bloody are called there.
+priv fn pi_ours(server: str) -> str { if server.is_empty() { "" } else { "mcp__${server.replace("-", "_")}__" } }
+
+/// The word that only this conversation and its extension know.
+priv fn pi_mark(id: str) -> str { std.enc.hex_32(std.hash.blake3(std.bytes.of_str("gate $id")))[0..24].clone() }
+
+priv fn pi_gate(id: str, mode: str, bridge: Vec<str>) -> str {
+    let set = "\"mark\":${json_str(pi_mark(id))},\"mode\":${json_str(if mode.is_empty() { "default" } else { mode.clone() })}"
+    if bridge.len() > 1 {
+        let server = name_of(bridge[bridge.len() - 1])
+        set.push(",\"server\":${json_str(server)},\"ours\":${json_str(pi_ours(server))},\"command\":${json_str(bridge[0])},\"args\":[${std.text.join([json_str(bridge[i]) for i in 1..bridge.len()], ",")}]")
+    }
+    PI_GATE.replace("__SET__", "{$set}")
+}
+
+/// It leaves out what lies in the folder as a program for it, because whoever wrote the project would run here without a
+/// question. The person's own ones stay.
+priv fn pi_args(gate: str) -> Vec<str> { ["--mode", "rpc", "--no-approve", "-e", gate.clone()] }
+
+priv fn pi_ask(id: str, kind: str, more: str) -> str { "{\"id\":${json_str(id)},\"type\":${json_str(kind)}$more}" }
+priv fn pi_hello() -> Vec<str> { [pi_ask("hello", "get_state", "")] }
+priv fn pi_stop(mut s: Speech) -> str { s.stopped = true; pi_ask("stop", "abort", "") }
+
+priv fn pi_words(kind: str, id: str, blocks: Vec<Block>) -> str {
+    let words: Vec<str> = []
+    let pictures: Vec<str> = []
+    for block in blocks {
+        match block {
+            .Words(text) => words.push(text.clone()),
+            .Picture { media_type, data } => pictures.push("{\"type\":\"image\",\"data\":${json_str(data)},\"mimeType\":${json_str(media_type)}}"),
+        }
+    }
+    pi_ask(id, kind, ",\"message\":${json_str(std.text.join(words, "\n\n"))}${if pictures.is_empty() { "" } else { ",\"images\":[${std.text.join(pictures, ",")}]" }}")
+}
+
+priv fn pi_message(mut s: Speech, blocks: Vec<Block>) -> str { pi_words("prompt", "prompt", opening(mut s, blocks)) }
+priv fn pi_aside(id: str, blocks: Vec<Block>) -> str { pi_words("steer", "aside $id", blocks) }
+
+priv fn pi_choice(ask: str, offer: str) -> str { "{\"type\":\"extension_ui_response\",\"id\":$ask,${if offer.is_empty() { "\"cancelled\":true" } else { "\"value\":${json_str(offer)}" }}}" }
+
+priv fn pi_said(mut s: Speech, line: std.json.Value) -> Vec<Said> {
+    match text_of(line, "type") {
+        "response" => pi_answers(mut s, text_of(line, "id"), line),
+        "extension_ui_request" => pi_wants(mut s, line),
+        "message_start" => {
+            if deep(line, "message.role").as_str() != .Some("assistant") { return [] }
+            // Two texts without a step between them are two paragraphs.
+            if s.wrote { [.Asks, .Text("\n\n")] } else { [.Asks] }
+        },
+        "message_update" => {
+            let event = line.get("assistantMessageEvent") ?? .Null
+            let text = if text_of(event, "type") == "text_delta" { text_of(event, "delta") } else { "" }
+            if text.is_empty() { return [] }
+            s.told = true
+            s.wrote = true
+            [.Text(text)]
+        },
+        "message_end" => {
+            let message = line.get("message") ?? .Null
+            if text_of(message, "role") != "assistant" { return [] }
+            // It tries again by itself, so only the last one counts.
+            s.trouble = if text_of(message, "stopReason") == "error" { let why = one_line(plain(text_of(message, "errorMessage")), 240); if why.is_empty() { "It gave no reason" } else { why } } else { "" }
+            let input = count_at(message, "usage.input") + count_at(message, "usage.cacheRead") + count_at(message, "usage.cacheWrite")
+            let output = count_at(message, "usage.output")
+            if input + output == 0 { [] } else { [.Used { input, output }] }
+        },
+        "tool_execution_start" => {
+            s.told = true
+            s.wrote = false
+            [.Does { deed: pi_deed(mut s, text_of(line, "toolCallId"), text_of(line, "toolName"), line.get("args") ?? .Null) }]
+        },
+        "tool_execution_end" => {
+            let deed = pi_deed(mut s, text_of(line, "toolCallId"), text_of(line, "toolName"), .Null)
+            let words: Vec<str> = []
+            for one in rows_of(line.get("result") ?? .Null, "content") { let text = text_of(one, "text"); if !text.is_empty() { words.push(text) } }
+            deed.output = clip(plain(std.text.join(words, "\n")), OUTPUT_SHOWN)
+            deed.state = if (line.get("isError") ?? .Null).as_bool() == .Some(true) { "failed" } else { "done" }
+            s.deeds.insert(deed.id.clone(), deed.clone())
+            [.Does { deed }]
+        },
+        // Everything is over, also what it tried again.
+        "agent_settled" => {
+            if s.turn.is_empty() { return [] }
+            s.turn = ""
+            if s.stopped || s.trouble.is_empty() { return [.Done { kind: "", why: "", back_ms: 0 }] }
+            [pi_trouble(s, s.trouble)]
+        },
+        _ => [],
+    }
+}
+
+priv fn pi_trouble(s: Speech, words: str) -> Said {
+    let low = std.text.ascii_lower_str(words)
+    if is_spent(low) { .Done { kind: "limit", why: "Usage limit reached.", back_ms: 0 } } else { .Done { kind: "failed", why: "${s.maker.runs} says: $words", back_ms: 0 } }
+}
+
+/// Its answers to us. One leads to the next, until it is set up as the bot is.
+priv fn pi_answers(mut s: Speech, about: str, line: std.json.Value) -> Vec<Said> {
+    let fine = (line.get("success") ?? .Null).as_bool() == .Some(true)
+    let trouble = one_line(plain(text_of(line, "error")), 240)
+    if about.starts_with("aside ") { return [.Heard { id: about[6..about.len()].clone(), yes: fine }] }
+    match about {
+        "hello" => {
+            if !fine { return [.Wrong { kind: "failed", why: "${s.maker.runs} did not take the greeting. It may be too old. Update it, then try again." }] }
+            if s.mode_now.is_empty() { return [.Wrong { kind: "failed", why: "${s.maker.runs} did not load the part of Bloody that asks you first, so nothing was sent. Update it, then try again." }] }
+            if s.thread.is_empty() { return pi_begins(mut s, line) }
+            [.Answer(pi_ask("again", "switch_session", ",\"sessionPath\":${json_str(s.thread)}"))]
+        },
+        "again" => {
+            // It does not have that conversation any more, so it hears what was said there.
+            if fine && deep(line, "data.cancelled").as_bool() != .Some(true) { s.before = []; s.system = ""; return pi_model(mut s) }
+            s.thread = ""
+            [.Answer(pi_ask("state", "get_state", ""))]
+        },
+        "state" => pi_begins(mut s, line),
+        "model" => if fine { pi_effort(mut s) } else { [.Wrong { kind: "failed", why: "${s.maker.runs} does not offer this model any more. Pick another one on the page of the bot." }] },
+        "effort" => [.Ready],
+        "prompt" => { if fine { s.turn = "runs"; return [] }; [pi_trouble(s, if trouble.is_empty() { "It gave no reason" } else { trouble })] },
+        _ => [],
+    }
+}
+
+priv fn pi_begins(mut s: Speech, line: std.json.Value) -> Vec<Said> { s.thread = deep(line, "data.sessionFile").as_str() ?? ""; pi_model(mut s) }
+
+priv fn pi_model(mut s: Speech) -> Vec<Said> {
+    let (model, _) = split_effort(s.maker, s.model)
+    let Option.Some(at) = (try model.find("/")).ok() else { return [.Ready] }
+    [.Answer(pi_ask("model", "set_model", ",\"provider\":${json_str(model[0..at].clone())},\"modelId\":${json_str(model[at + 1..model.len()].clone())}"))]
+}
+
+priv fn pi_effort(mut s: Speech) -> Vec<Said> {
+    let (_, effort) = split_effort(s.maker, s.model)
+    if effort.is_empty() { [.Ready] } else { [.Answer(pi_ask("effort", "set_thinking_level", ",\"level\":${json_str(effort)}"))] }
+}
+
+/// Our extension speaks, or another one of the person that has nobody to talk to here.
+priv fn pi_wants(mut s: Speech, line: std.json.Value) -> Vec<Said> {
+    let ask = raw_at(line, "id")
+    match text_of(line, "method") {
+        "setStatus" => {
+            if text_of(line, "statusKey") != "bloody" { return [] }
+            let told = std.json.Value.parse(text_of(line, "statusText")) ?? .Null
+            if text_of(told, "mark") != s.mark { return [] }
+            let id = text_of(told, "id")
+            if id.is_empty() { s.mode_now = text_of(told, "mode"); return [] }
+            let .Some(deed) = s.deeds.lookup(id) else { return [] }
+            // Without the old text or the new one nobody can take it back.
+            let .Some(new) = (told.get("new") ?? .Null).as_str() else { return [] }
+            let .Some(old) = told.get_view("old") else { return [] }
+            deed.edits = [Edit { path: text_of(told, "path"), old: old.as_str(), new }]
+            s.deeds.insert(id, deed)
+            []
+        },
+        "select" => {
+            let what = std.json.Value.parse(text_of(line, "title")) ?? .Null
+            if s.stopped || text_of(what, "mark") != s.mark { return [.Answer(pi_choice(ask, ""))] }
+            let deed = pi_deed(mut s, text_of(what, "id"), text_of(what, "name"), what.get("input") ?? .Null)
+            let path = text_of(what, "path")
+            if !path.is_empty() { deed.path = plain_path(path) }
+            [.Wants { ask, deed, offers: [Offer { id: "once", label: "Allow", kind: "allow_once" }, Offer { id: "reject", label: "Deny", kind: "reject_once" }] }]
+        },
+        "confirm" | "input" | "editor" => [.Answer(pi_choice(ask, ""))],
+        _ => [],
+    }
+}
+
+/// Puts what a line says about one of its steps to what it said before.
+priv fn pi_deed(mut s: Speech, id: str, name: str, input: std.json.Value) -> Deed {
+    if s.deeds.lookup(id) is .Some(known) { if input.is_null() || !known.label.is_empty() { return known } }
+    let deed = Deed { id: id.clone(), name: match name { "bash" | "powershell" => "run_command", "read" => "read_file", "edit" | "write" => "edit_file", "grep" | "find" | "ls" => "search_files", _ => AGENT_STEP } }
+    let ours = pi_ours(our_server(s))
+    if !ours.is_empty() && name.starts_with(ours) { deed.ours = true }
+    let path = text_of(input, "path")
+    if !path.is_empty() { deed.path = plain_path(below(s.cwd, path)) }
+    match deed.name {
+        "run_command" => { let command = plain(text_of(input, "command")); deed.label = one_line(command, 160); deed.detail = command },
+        "read_file" | "edit_file" => { deed.label = short_path(s.cwd, deed.path); deed.detail = deed.path.clone() },
+        "search_files" => { let words = first_text(input, ["pattern", "query"]); deed.label = one_line(plain(if words.is_empty() { if path.is_empty() { "Its folder" } else { path } } else { words }), 160) },
+        _ => { deed.label = one_line(plain(name), 80); deed.detail = shown_input(input) },
+    }
+    if !id.is_empty() { s.deeds.insert(id.clone(), deed.clone()) }
+    deed
+}
+
+/// Lines such as "openrouter  some/model  1M  128K  yes  yes", below one with the names of the columns.
+fn pi_models(text: str) -> Vec<ModelInfo> {
+    let found: Vec<ModelInfo> = []
+    let head = false
+    for line in text.lines() {
+        let cells = [one.clone() for one in plain(line).split(" ") if !one.is_empty()]
+        if cells.len() < 6 { continue }
+        if cells[0] == "provider" && cells[1] == "model" { head = true; continue }
+        if !head { continue }
+        let id = "${cells[0]}/${cells[1]}"
+        let one = ModelInfo { id: id.clone(), name: "${cells[1]} · ${cells[0]}", sees: cells[5] == "yes", blind: cells[5] == "no" }
+        found.push(one.clone())
+        if cells[4] == "yes" { for effort in ["low", "medium", "high"] { found.push(ModelInfo { id: "$id:$effort", ..one.clone() }) } }
+    }
+    found
+}

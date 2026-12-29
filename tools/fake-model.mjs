@@ -19,7 +19,7 @@
 //   github: WHAT            reads something on GitHub, github? WORDS searches there, github! REPO#N TEXT comments, and
 //   what waits on GitHub    lists that
 //   dates: PATH.ics         writes three events
-//   use: TOOL {"a":1}       calls any tool, such as one of a connected program
+//   use: TOOL {"a":1}       calls any tool, such as one of a connected program, also if only the end of its name is TOOL
 //   look for a tool: WORDS  searches the tools, and calls the first one that it finds
 //   free up space ...       looks around, then wants to delete three folders
 //   book: FILE              writes an Excel file with two sheets, and answers with a table
@@ -253,10 +253,12 @@ const onGitHub = (messages, text) => {
 };
 
 // The next step for a conversation: { say, calls }.
+// The tools of the request, since a program may put something in front of their names.
+let offered = [];
 const plan = (messages) => {
   const at = messages.findLastIndex((m) => m.role === "user");
   const content = messages[at]?.content;
-  const text = (typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join(" ")).trim().replace(/^\((?:‹)?(?:Asked|Answer|Your task)[^\n]*\)\n\n‹([\s\S]*)›$/, "$1").replace(/^\[The older part[\s\S]*?\]\n\n/, "").replace(/^It is \d\d:\d\d, and [\s\S]*?\n\n/, "").replace(/^\(This happened: [^\n]*\)\n\n/, "");
+  const text = (typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join(" ")).trim().replace(/^# This coding job\n[\s\S]*?(?=\((?:‹)?(?:Asked|Answer|Your task))/, "").replace(/^\((?:‹)?(?:Asked|Answer|Your task)[^\n]*\)\n\n‹([\s\S]*)›$/, "$1").replace(/^\[The older part[\s\S]*?\]\n\n/, "").replace(/^It is \d\d:\d\d, and [\s\S]*?\n\n/, "").replace(/^\(This happened: [^\n]*\)\n\n/, "");
   // What a coding job sends back is long, and an answer to it is short.
   if (/^\(‹Coding job/.test(text)) return { say: /had to change/.test(text) ? "There was nothing to do." : /‹(Question|Asks)|asks:/.test(text) ? "It has a question for you." : "I looked at it. It does what you asked for, and the checks went well. Look at the new file once before you bring it in." };
   const done = messages.slice(at + 1).filter((m) => m.role === "assistant").length;
@@ -306,7 +308,7 @@ const plan = (messages) => {
     if ((found = /^github\? (.+)/s.exec(text))) return { calls: [call("github_search", { kind: "issues", query: found[1] })] };
     if ((found = /^github! ([^#\s]+)#(\d+) (.+)/s.exec(text))) return { calls: [call("github_write", { action: "comment", repo: found[1], number: Number(found[2]), text: found[3], why: "You asked me to answer there." })] };
     if ((found = /^code: (\S+) (.+?) => (.+)/s.exec(text))) return { calls: [call("start_coding", { project: found[1], title: found[2], task: found[3], asked: found[3] })] };
-    if ((found = /^use: (\S+) ?(.*)/s.exec(text))) return { calls: [call(found[1], JSON.parse(found[2] || "{}"))] };
+    if ((found = /^use: (\S+) ?(.*)/s.exec(text))) return { calls: [call(offered.find((one) => one === found[1]) ?? offered.find((one) => one.endsWith(`_${found[1]}`)) ?? found[1], JSON.parse(found[2] || "{}"))] };
     if ((found = /^look for a tool: (.+)/s.exec(text))) return { calls: [call("tool_search", { query: found[1] })] };
     if ((found = /^book: (\S+)/.exec(text))) return { calls: [call("write_spreadsheet", { path: found[1], sheets: [{ name: "Receipts", rows: [["Day", "Shop", "Amount", "Phone"], ["2026-12-03", "Penny", 41.9, "0036 30 123 45 67"], ["2026-12-04", "Lidl, the one near the station", 1284, null], ["2026-12-05", "=1+1", 3, null]] }, { name: "Sum", rows: [["What", "Amount"], ["All of December", 1328.9]] }], why: "You asked for a workbook that you can go on working in." })] };
     if ((found = /^dates: (\S+)/.exec(text))) return { calls: [call("write_calendar", { path: found[1], events: [{ title: "Handover of the flat", day: "2027-01-14", at: "10:00", place: "Lindengasse 4" }, { title: "Swimming", day: "2027-01-12", at: "17:30", minutes: 90, every: "week", until: "2027-03-30" }, { title: "School holidays", day: "2027-02-01", days: 7 }], why: "Three dates from the letter." })] };
@@ -359,7 +361,7 @@ createServer(async (request, response) => {
     response.writeHead(404).end();
     return;
   }
-  const { messages, model } = JSON.parse(body);
+  const { messages, model, tools = [] } = JSON.parse(body);
   if (model === "thinking" && messages.some((m) => m.tool_calls && !m.reasoning_content)) {
     response.writeHead(400, { "content-type": "application/json" }).end('{"error":{"message":"reasoning_content is missing"}}');
     return;
@@ -375,6 +377,7 @@ createServer(async (request, response) => {
     response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
   if (model === "thinking") send({ reasoning_content: "Let me see. " });
   if (/^ponder/.test(String(messages.at(-1)?.content ?? ""))) await pause(20000);
+  offered = tools.map((one) => one.function?.name ?? "");
   const next = plan(messages);
   const wait = /slow/.test(text) ? 400 : /^fix |^free up/i.test(JSON.stringify(messages.at(-1)?.content ?? "").slice(1)) || next.calls ? 25 : 8;
   for (const word of (next.say ?? "").split(/(?<= )/)) {

@@ -273,16 +273,39 @@ try {
   const late = spawnSync(program, ["carry-tools", box], { input: `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "search_notes", arguments: { query: "rent" } } })}\n`, encoding: "utf8", timeout: 20000 });
   assert.deepEqual([JSON.parse(late.stdout).result.isError, late.status], [true, 0]);
   rmSync(box, { recursive: true, force: true });
-  // It has no instructions of ours in its own chats. A task from another bot comes with some, in the place that it has for them.
-  assert.doesNotMatch(gave, /with instructions/);
+  // It has no instructions of ours in its own chats. A task from another bot comes with some, in front of it.
+  assert.doesNotMatch(gave, /Another bot asks you/);
   // The folder is its own already, so nobody is asked.
   const handed = await send("ask: Antigravity read: a.txt", { folder: work });
   await idle(handed);
   const told = readFileSync(join(makers, "log.txt"), "utf8").slice(gave.length);
-  assert.match(told, /session\/new in .* with instructions Another bot asks you for help/);
-  assert.match(told, /hears 1: read: a\.txt/);
+  assert.match(told, /hears 1: Another bot asks you for help.*read: a\.txt/);
   await order("delete-bot", { bot: agent });
   console.log("ok  Antigravity works as a bot of its own in one folder, asks, and Undo covers what is true");
+
+  for (const [id, model] of [["opencode", "openrouter/some/model"], ["pi", "openrouter/some/model:high"]]) {
+    await until(`${id} says that it is there`, async () => (await get("settings")).plans.find((one) => one.id === id).act === "use-as-it-is");
+    assert.equal((await call("/api/do/plan", { text: id, choice: "chat" })).status, 400, "it needs a yes to how it is set up");
+    await order("plan", { text: id, choice: "use-as-it-is" });
+    const bot = (await order("plan", { text: id, choice: "chat" })).id;
+    await order("agent-folder", { bot, text: work });
+    await order("save-bot", { made: { ...(await get("home")).bots.find((one) => one.bot.id === bot).bot, model } });
+    const did = await send("edit: whole.txt true\nhide: other.txt words\ndo: echo hi", { bot, folder: work });
+    const wish = await asked(did, bot);
+    assert.deepEqual([wish.question.title, wish.question.detail], ["Run this command?", "echo hi"]);
+    await order("decide", { bot, session: did, number: wish.id, choice: "once" });
+    assert.match(last(await idle(did, bot)).answer_text, /I did edit: whole.txt, did hide: other.txt, did do: echo/);
+    assert.deepEqual((await talk(did, bot)).changed.map((one) => [one.label, one.locked]).sort(), [["other.txt", true], ["whole.txt", false]]);
+    await order("undo", { bot, session: did });
+    assert.deepEqual([existsSync(join(work, "whole.txt")), existsSync(join(work, "other.txt"))], [false, true]);
+    rmSync(join(work, "other.txt"));
+    await idle(await send("what do you know", { bot, session: did, folder: work }), bot);
+    assert.match(last(await talk(did, bot)).answer_text, /I know 2 messages/);
+    const log = readFileSync(join(makers, "log.txt"), "utf8");
+    assert.match(log, id === "pi" ? /pi \d+ thinks high/ : /opencode \d+ model openrouter\/some\/model/);
+    await order("delete-bot", { bot });
+  }
+  console.log("ok  OpenCode and Pi work as they are set up, after a yes, and ask before a command");
 
   writeFileSync(join(makers, "codex.txt"), "limit");
   const limited = await send("hi", { provider: "chatgpt-plan", model: "luna" });

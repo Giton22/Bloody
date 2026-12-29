@@ -1,0 +1,163 @@
+namespace bloody
+
+/// Plays OpenCode or Pi in the folder /work, with lines like those of the real ones.
+priv layer Stands(who: str, kind: str): Lines, Listened {
+    let state: std.sync.Mutex<Acting> = std.sync.Mutex.new(Acting {})
+    fn hear() -> Option<str> { state.with { mut s => if s.out.is_empty() { .None } else { let line = s.out[0].clone(); s.out = s.out.slice(1, s.out.len()); .Some(line) } } }
+    fn over() -> str { "" }
+    fn heard() -> str { state.with { s => std.text.join(s.heard, "\n") } }
+    fn say(line: str) { state.with { mut s => { s.heard.push(line.clone()); for answer in if who == "pi" { as_pi(mut s, kind, line) } else { as_opencode(mut s, kind, line) } { s.out.push(answer.clone()) } } } }
+}
+
+priv const KNOBS: str = r#""configOptions":[{"id":"model","category":"model","type":"select","currentValue":"a/b","options":[{"value":"a/b","name":"B"},{"value":"c/d","name":"D"}]},{"id":"effort","category":"thought_level","type":"select","currentValue":"medium","options":[{"value":"high","name":"High"}]},{"id":"mode","category":"mode","type":"select","currentValue":"build","options":[{"value":"build","name":"build"},{"value":"plan","name":"plan"}]}]"#
+
+priv fn as_opencode(mut s: Acting, kind: str, line: str) -> Vec<str> {
+    let ask = std.json.Value.parse(line) ?? .Null
+    let id = (ask.get("id") ?? .Null).encode()
+    let reply = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":"
+    match text_of(ask, "method") {
+        "initialize" => ["$reply{\"protocolVersion\":1,\"agentCapabilities\":{\"sessionCapabilities\":{\"resume\":{}}},\"_meta\":{\"steering\":{\"supported\":true}}}}"],
+        "session/new" | "session/resume" => ["$reply{\"sessionId\":\"s-1\",$KNOBS}}"],
+        "session/set_config_option" => ["$reply{$KNOBS}}"],
+        "session/prompt" => {
+            s.open = reply.clone()
+            if kind == "asks" { return [r#"{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"s-1","toolCall":{"toolCallId":"c2","kind":"execute","title":"bash","rawInput":{"command":"git push origin main"}},"options":[{"optionId":"once","name":"Allow once","kind":"allow_once"},{"optionId":"always","name":"Always allow","kind":"allow_always"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}}"#] }
+            if kind == "ours" { return [told_of(r#"{"sessionUpdate":"tool_call","toolCallId":"c3","name":"bloody-1_search_notes","kind":"other","status":"in_progress","title":"bloody-1_search_notes","rawInput":{"query":"x"}}"#), "$reply{\"stopReason\":\"end_turn\"}}"] }
+            [
+                told_of(r#"{"sessionUpdate":"tool_call","toolCallId":"c1","name":"write","kind":"edit","status":"pending","title":"write"}"#)
+                told_of(r#"{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"in_progress","kind":"edit","locations":[{"path":"/work/new.txt"}],"rawInput":{"path":"/work/new.txt","content":"fresh"}}"#)
+                told_of(r#"{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Wrote it"}}]}"#)
+                it_wrote("Done."), "$reply{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":70,\"outputTokens\":7}}}"
+            ]
+        },
+        "" => if line.contains("outcome") { [it_wrote("Done."), "${s.open}{\"stopReason\":\"end_turn\"}}"] } else { [] },
+        _ => [],
+    }
+}
+
+priv fn pi_status(told: str) -> str { "{\"type\":\"extension_ui_request\",\"id\":\"u1\",\"method\":\"setStatus\",\"statusKey\":\"bloody\",\"statusText\":${json_str(told)}}" }
+priv const PI_END: str = r#"{"type":"agent_settled"}"#
+
+priv fn as_pi(mut s: Acting, kind: str, line: str) -> Vec<str> {
+    let ask = std.json.Value.parse(line) ?? .Null
+    let id = text_of(ask, "id")
+    let fine = "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{\"sessionFile\":\"/pi/s1.jsonl\"}}"
+    let mark = pi_mark("s#1")
+    match text_of(ask, "type") {
+        // Somebody else says that it is the gate.
+        "get_state" => if kind == "bare" { [pi_status("{\"mark\":\"other\",\"mode\":\"default\"}"), fine] } else { [pi_status("{\"mark\":\"$mark\",\"mode\":\"default\"}"), fine] },
+        "switch_session" => [if kind == "gone" { "{\"type\":\"response\",\"id\":\"$id\",\"success\":false,\"error\":\"no\"}" } else { fine }],
+        "set_model" | "set_thinking_level" => [fine],
+        "prompt" => {
+            if kind == "fails" { return [fine, r#"{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"No key"}}"#, PI_END.clone()] }
+            if kind == "asks" { return [fine, "{\"type\":\"extension_ui_request\",\"id\":\"q1\",\"method\":\"select\",\"title\":${json_str("{\"mark\":\"$mark\",\"id\":\"c2\",\"name\":\"bash\",\"input\":{\"command\":\"npm test\"},\"path\":\"\"}")},\"options\":[\"once\",\"reject\"]}"] }
+            if kind == "theirs" { return [fine, r#"{"type":"extension_ui_request","id":"q1","method":"select","title":"{\"mark\":\"x\",\"name\":\"bash\",\"input\":{}}","options":["once"]}"#, PI_END.clone()] }
+            [
+                fine, r#"{"type":"message_start","message":{"role":"assistant"}}"#
+                r#"{"type":"tool_execution_start","toolCallId":"c1","toolName":"edit","args":{"path":"a.txt","edits":[]}}"#
+                pi_status("{\"mark\":\"$mark\",\"id\":\"c1\",\"path\":\"/work/a.txt\",\"old\":\"one\",\"new\":\"two\"}")
+                r#"{"type":"tool_execution_end","toolCallId":"c1","toolName":"edit","result":{"content":[{"type":"text","text":"ok"}]},"isError":false}"#
+                r#"{"type":"message_start","message":{"role":"assistant"}}"#
+                r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Done."}}"#
+                r#"{"type":"message_end","message":{"role":"assistant","stopReason":"stop","usage":{"input":70,"output":7}}}"#, PI_END.clone()
+            ]
+        },
+        "extension_ui_response" => ["{\"type\":\"tool_execution_end\",\"toolCallId\":\"c2\",\"toolName\":\"bash\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"fine\"}]},\"isError\":${!line.contains("once")}}", PI_END.clone()],
+        _ => [],
+    }
+}
+
+/// One turn with one of them: what became of it, what it heard, and what may be taken back.
+priv fn play_out(who: str, kind: str, yes: bool = true, thread: str = "", mode: str = "", code: bool = false) -> (str, str, str) fails { std.NotFound } {
+    let maker = find_maker(who) ?? (fail std.NotFound {})
+    let ask = Asking { maker: maker.clone(), choice: Choice { provider: maker.provider.clone() }, model: "c/d:high", as_it_is: true, system: "", tools: [], history: [], message: genai.Message { role: .User, text: "Go" }, said: "", pass: Pass { maker: who.clone() }, mode: mode.clone() }
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, NoOthers, TestFront(yes), Stands(who, kind), Counting } {
+        let _ = try std.sys.Fs.make_dir_all("/work")
+        let _ = try std.sys.write_text("/work/a.txt", "one")
+        let desk = Desk { home: test_home(), base: test_home(), workspace: "/work", session: "s", turn: 1, terms: Terms { code: if code { "j1" } else { "" } } }
+        let speech = Speech { maker, model: "c/d:high", system: "Be kind", cwd: "/work", as_it_is: true, mode: mode.clone(), mark: pi_mark("s#1"), thread: thread.clone(), before: [(genai.Role.User, [Block.Words("Earlier words")])], ledger: open_ledger("/work"), bridge: if kind == "ours" { ["bloody", BRIDGE_WORD.clone(), "/makers/bloody-1"] } else { [] } }
+        if who == "opencode" { let _ = try std.sys.write_text("/work/new.txt", "fresh") } else { let _ = try std.sys.write_text("/work/a.txt", "two") }
+        let end = try {
+            let made = have_turn(desk, ask, mut speech, true, "s#1")?
+            std.text.join(["${if one.role == .User { ">" } else { "<" }}${one.text}${std.text.join([" ${call.name}" for call in one.calls], "")}${std.text.join([" ${result.json}" for result in one.results], "")}" for one in made], "|")
+        } catch { CallFailed { why, kind: which, .. } => "$which: $why", e => explain_error(e) }
+        let changes = std.text.join(["${one.path} ${one.before} ${one.after}" for one in load_changes(desk.base, "s") ?? []], "|")
+        if kind == "asks" { changes = "${Tally.asked()} ${Tally.last().title} ${Tally.last().detail} ${Tally.last().ways.len()}" }
+        (end, Listened.heard(), changes)
+    }
+}
+
+test "OpenCode gets its model, how hard it thinks and its mode over what a session lets one choose" {
+    let (end, heard, changes) = play_out("opencode", "", true, "", "plan")?
+    assert end.ends_with("<Done.") && end.contains("edit_file") && changes == "/work/new.txt  fresh"
+    for part in [r#""configId":"model","value":"c/d""#, r#""configId":"effort","value":"high""#, r#""configId":"mode","value":"plan""#, "Be kind", "Earlier words"] { assert heard.contains(part) }
+    assert (heard.find("set_config_option") ?? 0) < (heard.find("Be kind") ?? 0)
+    let (_, usual, _) = play_out("opencode", "")?
+    assert !usual.contains(r#""configId":"mode""#)
+}
+
+test "a tool of Bloody has one step in OpenCode, not two" {
+    assert play_out("opencode", "ours")?.0 == ""
+    let maker = find_maker("opencode") ?? (fail std.NotFound {})
+    let env = whole_env(maker, "", "bloody-1")
+    assert env.len() == 1 && !rows_of(std.json.Value.parse(env[0].1) ?? .Null, "permissions").is_empty()
+    assert env[0].1.contains(r#"{"action":"shell","resource":"*","effect":"ask"}"#) && env[0].1.contains(r#"{"action":"bloody-1_*","resource":"*","effect":"allow"}"#) && !whole_env(maker, "auto", "")[0].1.contains("shell")
+}
+
+test "a coding job runs commands without a question, but what leaves the computer is asked" {
+    let (_, heard, asked) = play_out("opencode", "asks", false, "", "", true)?
+    assert asked.starts_with("1 Run this command? git push") && heard.contains(r#""id":0,"result":{"outcome":{"outcome":"selected","optionId":"reject"}}"#)
+    let (_, ran, none) = play_out("pi", "asks", false, "", "", true)?
+    assert none.starts_with("0 ") && ran.contains(r#""id":"q1","value":"once""#)
+}
+
+test "Pi says who asks, and its true changes can be taken back" {
+    let (end, heard, changes) = play_out("pi", "")?
+    assert end.ends_with("<Done.") && changes == "/work/a.txt one two"
+    assert heard.contains(r#""provider":"c","modelId":"d""#) && heard.contains(r#""level":"high""#) && heard.contains("Be kind") && heard.contains("Earlier words")
+    let (_, yes, asked) = play_out("pi", "asks")?
+    assert asked == "1 Run this command? npm test 0" && yes.contains(r#""id":"q1","value":"once""#)
+    assert play_out("pi", "asks", false)?.1.contains(r#""id":"q1","value":"reject""#)
+}
+
+test "nothing goes to Pi without the part that asks, and nobody else can ask in its place" {
+    let (end, heard, _) = play_out("pi", "bare")?
+    assert end.contains("asks you first") && !heard.contains("\"prompt\"")
+    assert play_out("pi", "theirs")?.1.contains(r#""id":"q1","cancelled":true"#)
+    assert play_out("pi", "fails")?.0 == "failed: Pi says: No key"
+}
+
+test "a conversation with Pi goes on, or begins again with what was said" {
+    let (_, heard, _) = play_out("pi", "", true, "/pi/s0.jsonl")?
+    assert heard.contains("switch_session") && !heard.contains("Earlier words") && !heard.contains("Be kind")
+    let (_, gone, _) = play_out("pi", "gone", true, "/pi/s0.jsonl")?
+    assert gone.contains("Earlier words") && gone.contains("Be kind")
+}
+
+test "the part that asks is a whole program with everything in it" {
+    let gate = pi_gate("s#1", "", ["C:/x/bloody.exe", "carry-tools", "C:\\h\\makers\\bloody-1"])
+    assert !gate.contains("__SET__") && gate.contains(pi_mark("s#1")) && gate.contains(r#""ours":"mcp__bloody_1__""#) && gate.contains(r#""args":["carry-tools","C:\\h\\makers\\bloody-1"]"#)
+    assert !pi_gate("s#1", "plan", []).contains("carry-tools")
+}
+
+test "OpenCode and Pi run only after a yes to how they are set up" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let home = test_home()
+        std.sys.Fs.make_dir_all(home.root)?
+        for id in ["opencode", "pi"] {
+            let maker = find_maker(id) ?? (fail std.NotFound {})
+            assert whole_problem(maker, false).contains("does not say who pays") && whole_problem(maker, true).is_empty()
+            let refused: Option<Bot> = try agent_bot(home, id, 5)
+            assert refused is .None && !use_plan(home, id, true)?.is_empty()
+            assert use_plan(home, id, true, true)?.is_empty() && agent_bot(home, id, 5)?.itself() is .Some(_)
+            assert !Config.load(home)?.services().any({ one => one.itself() })
+        }
+    }
+}
+
+test "the models of OpenCode and Pi" {
+    assert [one.id.clone() for one in opencode_models("\nopencode/big-pickle\nopenrouter/a/b\nPerforming one time work\n")] == ["opencode/big-pickle", "openrouter/a/b"]
+    let maker = find_maker("pi") ?? (fail std.NotFound {})
+    let models = pi_models("provider    model        context  max-out  thinking  images\nopenrouter  ~a/b-latest  1M       128K     yes       no\nfake        small        8K       1K       no        yes\n")
+    assert [one.name.clone() for one in agent_models(maker, models, "")] == ["~a/b-latest · openrouter", "small · fake"] && agent_efforts(maker, models, "openrouter/~a/b-latest") == ["low", "medium", "high"]
+}
