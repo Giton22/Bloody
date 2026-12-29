@@ -49,7 +49,7 @@ async function draftPull(one) { const got = await tendCode("draft", { id: one.id
 export async function sendPull() {
   const d = S.skill, title = d.title.trim();
   if (!title && !d.pull.again) { d.problem = "Give it a title"; render(); return; }
-  if (await tendCode("pr", { id: d.id, text: JSON.stringify({ title, body: d.body, tip: d.pull.tip }) }) && S.skill === d) { S.skill = undefined; render(); }
+  if (await tendCode("pr", { id: d.id, text: JSON.stringify({ title, body: d.body, tip: d.pull.tip, mark: d.pull.mark }) }) && S.skill === d) { S.skill = undefined; render(); }
 }
 export function pullDialog(d) {
   const shut = () => { S.skill = undefined; render(); }, p = d.pull, name = p.again ? "Push to the PR?" : p.bare ? "Push the branch?" : "Open a PR?", type = (key) => (event) => { d[key] = event.target.value; d.problem = ""; render(); };

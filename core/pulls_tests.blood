@@ -1,6 +1,6 @@
 namespace bloody
 
-priv struct HubTale { calls: Vec<str> = [], state: str = "open", runs: str = "[]", made: bool = false, lost: bool = false, body: str = "" }
+priv struct HubTale { calls: Vec<str> = [], state: str = "open", runs: str = "[]", made: bool = false, lost: bool = false, body: str = "", sha: str = "" }
 
 priv shareable service HubPlay {
     fn now() -> HubTale
@@ -18,7 +18,7 @@ priv layer PlayHub: Runner, HubPlay {
         let p = kept.with { mut p => { p.calls.push("${if write { "POST" } else { "GET" }} $path"); if write { p.made = true; p.body = input.clone() }; p.clone() } }
         let ran = Ran { code: .Some(0), stdout: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new() }
         if write && p.lost { ran.code = .Some(1); return ran }
-        let one = "{\"number\":12,\"html_url\":\"https://github.com/mona/pump/pull/12\",\"state\":\"${if p.state == "merged" { "closed" } else { p.state }}\",\"merged\":${p.state == "merged"},\"mergeable_state\":\"clean\",\"head\":{\"ref\":\"bloody/take-two-out\",\"sha\":\"abc\"}}"
+        let one = "{\"number\":12,\"html_url\":\"https://github.com/mona/pump/pull/12\",\"state\":\"${if p.state == "merged" { "closed" } else { p.state }}\",\"merged\":${p.state == "merged"},\"mergeable_state\":\"clean\",\"head\":{\"ref\":\"bloody/take-two-out\",\"sha\":\"${p.sha}\"}}"
         let text = if write { hub_answer(201, one) }
             else if path.contains("/pulls?") { hub_answer(200, if p.made { "[$one]" } else { "[]" }) }
             else if path.ends_with("/pulls/12") { hub_answer(200, one) }
@@ -29,6 +29,42 @@ priv layer PlayHub: Runner, HubPlay {
         ran.stdout.push_str(text)
         ran
     }
+}
+
+/// A repository on this computer that git reaches as mona/pump on GitHub, with a stand-in for ssh.
+priv fn play_remote(root: str, top: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front } fails { GitFailed, std.sys.IoError } {
+    let hub = "$root/hub.git"
+    let _ = git(root, ["init", "-q", "--bare", "-b", "main", hub.clone()])?
+    std.sys.write_text("$root/ssh.sh", "for last; do :; done\ncase \"$$last\" in\ngit-upload-pack*) exec git upload-pack '$hub' ;;\ngit-receive-pack*) exec git receive-pack '$hub' ;;\nesac\nexit 1\n")?
+    let _ = git(top, ["remote", "add", "origin", "git@github.com:mona/pump.git"])?
+    for (key, value) in [("core.sshCommand", "sh '$root/ssh.sh'"), ("ssh.variant", "simple")] { let _ = git(top, ["config", key.clone(), value.clone()])? }
+    let _ = git(top, ["push", "-q", "origin", "main"])?
+    hub
+}
+
+test "a push goes to the one address that git would push to" {
+    provide { std.sys.Host } { provide { NoFront } {
+        let root = forward(std.test.TempDir.new()?.keep())
+        let top = small_repo(root)?
+        let _ = play_remote(root, top)?
+        assert hub_remote(top, "main") == ("git@github.com:mona/pump.git", "mona/pump") && look_at_side(top, "main", "x")?.base == "main"
+        // Looks like GitHub for fetching, and pushes elsewhere.
+        let _ = git(top, ["config", "remote.origin.pushurl", "https://git.example.com/mona/pump.git"])?
+        assert hub_remote(top, "main") == ("", "")
+        let _ = git(top, ["config", "remote.origin.pushurl", "https://github.com/lisa/pump.git"])?
+        assert hub_remote(top, "main").1 == "lisa/pump"
+        let _ = git(top, ["config", "--add", "remote.origin.pushurl", "https://git.example.com/mona/pump.git"])?
+        assert hub_remote(top, "main") == ("", "")
+        let _ = git(top, ["config", "--unset-all", "remote.origin.pushurl"])?
+        // A rule of git counts, however late it comes.
+        let _ = git(top, ["config", "url.https://git.example.com/.insteadOf", "git@github.com:"])?
+        assert hub_remote(top, "main") == ("", "")
+        let _ = git(top, ["config", "--unset", "url.https://git.example.com/.insteadOf"])?
+        let _ = git(top, ["config", "url.https://git.example.com/.pushInsteadOf", "git@github.com:"])?
+        let _ = git(top, ["remote", "set-url", "origin", "hub:mona/pump"])?
+        let _ = git(top, ["config", "url.git@github.com:.insteadOf", "hub:"])?
+        assert hub_remote(top, "main") == ("", "")
+    } }
 }
 
 test "the address of a remote names a repository on GitHub, or nothing" {
@@ -48,15 +84,8 @@ test "a branch goes to GitHub after a press, and a check that fails goes back" {
         let root = forward(std.test.TempDir.new()?.keep())
         let home = Home { root: "$root/.bloody" }
         home.prepare()?
-        let hub = "$root/hub.git"
-        let top = provide { NoFront } {
-            let top = small_repo(root)?
-            let _ = git(root, ["init", "-q", "--bare", "-b", "main", hub.clone()])?
-            let _ = git(top, ["remote", "add", "origin", "https://github.com/mona/pump.git"])?
-            let _ = git(top, ["config", "url.$hub.insteadOf", "https://github.com/mona/pump.git"])?
-            let _ = git(top, ["push", "-q", "origin", "main"])?
-            top
-        }
+        let top = provide { NoFront } { small_repo(root)? }
+        let hub = provide { NoFront } { play_remote(root, top)? }
         let id = add_project(home, top)?
         let queue = std.sync.Channel.new<Turn>(8)
         defer std.sync.Channel.release(move queue)
@@ -75,7 +104,7 @@ test "a branch goes to GitHub after a press, and a check that fails goes back" {
             assert seen.repo == "mona/pump" && seen.base == "main" && seen.title == "Take two out" && seen.body == "Two is gone" && seen.alarm == "" && seen.notes.len() == 1 && seen.notes[0].contains("not signed in")
             assert order_pull(home, "j1", PullText { title: "x", tip: "old" }, false).contains("changed since") && order_pull(home, "j1", PullText { title: " ", tip: job.tip.clone() }, false).contains("title") && order_pull(home, "j9", PullText {}, false).contains("not there")
             assert git_line(hub, ["for-each-ref", "refs/heads/bloody"]) == "" && !pull_due(job, 0)
-            assert order_pull(home, "j1", PullText { title: "Take two out", body: "Two is gone", tip: job.tip.clone() }, false) == ""
+            assert order_pull(home, "j1", PullText { title: "Take two out", body: "Two is gone", tip: job.tip.clone(), mark: seen.mark.clone() }, false) == ""
             job = find_code(home, "j1") ?? job
             assert pull_due(job, 0) && job.view("App").busy && !job.view("App").can.contains("pr") && bring_in(home, "j1").contains("over GitHub")
             tend_pull(home, job)
@@ -83,20 +112,29 @@ test "a branch goes to GitHub after a press, and a check that fails goes back" {
             assert job.wrong == "" && job.pull.number == 0 && job.pull.link.contains("/mona/pump/compare/main...bloody/take-two-out?expand=1&title=Take%20two%20out&body=Two%20is%20gone") && git_line(hub, ["rev-parse", "refs/heads/bloody/take-two-out"]) == job.tip && HubPlay.now().calls.is_empty()
             // With a login the pull request opens, also if the answer of GitHub gets lost.
             keep_link(home, HubLink { way: "gh", account: "mona" })?
-            HubPlay.play(HubTale { lost: true })
-            let _ = order_pull(home, "j1", PullText { title: "Take \"two\" out", body: "Gone", tip: job.tip.clone() }, false)
+            HubPlay.play(HubTale { lost: true, sha: job.tip.clone() })
+            // They saw a page that said something else, so nothing happens before they look again.
+            let _ = order_pull(home, "j1", PullText { title: "x", tip: job.tip.clone(), mark: seen.mark.clone() }, false)
+            tend_pull(home, find_code(home, "j1") ?? job)
+            assert (find_code(home, "j1") ?? job).wrong.contains("changed since you looked") && HubPlay.now().calls.is_empty()
+            let _ = order_pull(home, "j1", PullText { title: "Take \"two\" out", body: "Gone", tip: job.tip.clone(), mark: draft_pull(home, job)?.mark }, false)
             change_code(home, "j1") { mut one => one.pull.sent = "" }
             tend_pull(home, find_code(home, "j1") ?? job)
             job = find_code(home, "j1") ?? job
             assert job.pull.number == 12 && job.pull.state == "open" && HubPlay.now().body.contains("Take \\\"two\\\" out") && HubPlay.now().body.contains("bloody/take-two-out") && !job.view("App").can.contains("in") && !job.view("App").can.contains("push")
             // A check runs, and then it fails.
             let now = std.sys.Clock.wall().ns / 1000000
-            HubPlay.play(HubTale { made: true, runs: r#"[{"id":77,"name":"tests","status":"in_progress","app":{"slug":"github-actions"},"details_url":"https://github.com/mona/pump/actions/runs/1/job/77"}]"# })
+            HubPlay.play(HubTale { made: true, sha: job.tip.clone(), runs: r#"[{"id":77,"name":"tests","status":"in_progress","app":{"slug":"github-actions"},"details_url":"https://github.com/mona/pump/actions/runs/1/job/77"}]"# })
             assert pull_due(job, now)
             tend_pull(home, job)
             job = find_code(home, "j1") ?? job
             assert job.line() == "Checks run on GitHub" && job.view("App").runs.len() == 1 && Board.news(0).len() == 0 && !pull_due(job, now + 1000) && pull_due(job, now + 40000) && job.pull.runs[1].link == ""
-            HubPlay.play(HubTale { made: true, runs: r#"[{"id":77,"name":"tests","status":"completed","conclusion":"failure","app":{"slug":"github-actions"},"details_url":"https://github.com/mona/pump/actions/runs/1/job/77"},{"id":78,"name":"lint","status":"completed","conclusion":"skipped"}]"# })
+            // Work of somebody else on that branch has checks of its own.
+            HubPlay.play(HubTale { made: true, sha: "other", runs: r#"[{"id":77,"name":"tests","status":"completed","conclusion":"success"}]"# })
+            change_code(home, "j1") { mut one => one.pull.sent_ms -= 130000 }
+            tend_pull(home, find_code(home, "j1") ?? job)
+            assert (find_code(home, "j1") ?? job).pull.runs.is_empty() && (find_code(home, "j1") ?? job).pull.notes(job.tip)[0].contains("Somebody else pushed")
+            HubPlay.play(HubTale { made: true, sha: job.tip.clone(), runs: r#"[{"id":77,"name":"tests","status":"completed","conclusion":"failure","app":{"slug":"github-actions"},"details_url":"https://github.com/mona/pump/actions/runs/1/job/77"},{"id":78,"name":"lint","status":"completed","conclusion":"skipped"}]"# })
             tend_pull(home, job)
             tend_pull(home, find_code(home, "j1") ?? job)
             job = find_code(home, "j1") ?? job
@@ -114,14 +152,15 @@ test "a branch goes to GitHub after a press, and a check that fails goes back" {
             assert job.state == "done" && job.round == 1 && job.line().starts_with("Done") && job.view("App").can == ["push", "back"] && job.view("App").runs.is_empty()
             // Nothing goes out before the next press, and never over the work of somebody else.
             assert git_line(hub, ["rev-parse", "refs/heads/bloody/take-two-out"]) == job.pull.sent
-            assert draft_pull(home, job)?.again && order_pull(home, "j1", PullText { tip: job.tip.clone() }, false) == ""
+            let next = draft_pull(home, job)?
+            assert next.again && order_pull(home, "j1", PullText { tip: job.tip.clone(), mark: next.mark.clone() }, false) == ""
             tend_pull(home, find_code(home, "j1") ?? job)
             job = find_code(home, "j1") ?? job
             assert job.wrong == "" && job.pull.sent == job.tip && git_line(hub, ["rev-parse", "refs/heads/bloody/take-two-out"]) == job.tip && !HubPlay.now().calls.any({ call => call.starts_with("POST") })
             let _ = git(hub, ["update-ref", "refs/heads/bloody/take-two-out", "main"])?
             change_code(home, "j1") { mut one => one.tip = one.base.clone(); one.pull.sent = "" }
             let _ = git(hub, ["update-ref", "refs/heads/bloody/take-two-out", job.tip.clone()])?
-            let _ = order_pull(home, "j1", PullText { tip: job.base.clone() }, false)
+            let _ = order_pull(home, "j1", PullText { tip: job.base.clone(), mark: draft_pull(home, find_code(home, "j1") ?? job)?.mark }, false)
             tend_pull(home, find_code(home, "j1") ?? job)
             assert (find_code(home, "j1") ?? job).wrong.contains("Somebody else changed") && git_line(hub, ["rev-parse", "refs/heads/bloody/take-two-out"]) == job.tip
             change_code(home, "j1") { mut one => one.tip = job.tip.clone(); one.pull.sent = job.tip.clone(); one.wrong = "" }
@@ -139,11 +178,7 @@ test "what should not go out is said before, and a phone cannot let it through" 
         let home = Home { root: "$root/.bloody" }
         home.prepare()?
         let top = small_repo(root)?
-        let hub = "$root/hub.git"
-        let _ = git(root, ["init", "-q", "--bare", "-b", "main", hub.clone()])?
-        let _ = git(top, ["remote", "add", "origin", "git@github.com:mona/pump.git"])?
-        let _ = git(top, ["config", "url.$hub.insteadOf", "git@github.com:mona/pump.git"])?
-        let _ = git(top, ["push", "-q", "origin", "main"])?
+        let hub = play_remote(root, top)?
         std.sys.write_text("$top/mine.txt", "mine\n")?
         let base = commit_all(top, "Mine")?
         let _ = git(top, ["checkout", "-q", "-b", "bloody/x"])?
@@ -151,7 +186,7 @@ test "what should not go out is said before, and a phone cannot let it through" 
         let tip = commit_all(top, "Key")?
         let _ = git(top, ["checkout", "-q", "main"])?
         let id = add_project(home, top)?
-        let job = CodeJob { id: "j1", project: id, title: "X", state: "done", told: true, files: 1, base, tip: tip.clone(), onto: "main", branch: "bloody/x", pull: CodePull { repo: "mona/pump" } }
+        let job = CodeJob { id: "j1", project: id, title: "X", state: "done", told: true, files: 1, base: base.clone(), tip: tip.clone(), onto: "main", branch: "bloody/x", pull: CodePull { repo: "mona/pump" } }
         let jobs: Vec<CodeJob> = [job.clone()]
         save_json(home.code_path(), jobs)?
         let seen = draft_pull(home, job)?
@@ -160,9 +195,16 @@ test "what should not go out is said before, and a phone cannot let it through" 
         tend_pull(home, find_code(home, "j1") ?? job)
         assert (find_code(home, "j1") ?? job).wrong.contains("on the computer") && git_line(hub, ["for-each-ref", "refs/heads/bloody"]) == ""
         // On the computer the person saw it.
-        assert order_pull(home, "j1", PullText { title: "X", tip: tip.clone() }, false) == ""
+        assert order_pull(home, "j1", PullText { title: "X", tip: tip.clone(), mark: seen.mark.clone() }, false) == ""
         tend_pull(home, find_code(home, "j1") ?? job)
         assert (find_code(home, "j1") ?? job).wrong == "" && git_line(hub, ["rev-parse", "refs/heads/bloody/x"]) == tip
+        // A later commit that takes the key out does not take it off GitHub.
+        let _ = git(top, ["checkout", "-q", "bloody/x"])?
+        std.sys.Fs.remove("$top/key.txt")?
+        let clean = commit_all(top, "- Out again")?
+        assert keys_going(top, base, clean)?.contains("key.txt") && keys_going(top, tip, clean)? == ""
+        std.sys.write_text("$top/ok.txt", "ok\n")?
+        assert keys_going(top, clean, commit_all(top, "- AKIA${"1B2C3D4E5F6G7H8J"}")?)?.contains("words of a commit")
         // A press from before Bloody was closed counts no more.
         change_code(home, "j1") { mut one => one.pull = CodePull { repo: "mona/pump", order: "open", order_ms: 5 } }
         tend_pull(home, find_code(home, "j1") ?? job)

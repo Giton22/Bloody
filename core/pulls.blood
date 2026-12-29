@@ -26,6 +26,8 @@ pub struct CodePull {
     pub state: str = ""
     /// Newer work there changes the same lines.
     pub clash: bool = false
+    /// Its newest commit there is not the one that Bloody sent.
+    pub moved: bool = false
     /// The commit that went there last.
     pub sent: str = ""
     pub sent_ms: i64 = 0
@@ -40,6 +42,8 @@ pub struct CodePull {
     pub body: str = ""
     /// It came from a phone, where nobody saw what a look at git finds.
     pub far: bool = false
+    /// See `PullDraft`.
+    pub mark: str = ""
 }
 
 /// What the person sees before it goes out.
@@ -59,17 +63,21 @@ pub struct PullDraft {
     pub notes: Vec<str> = []
     /// Something that should not go out, as a sentence.
     pub alarm: str = ""
+    /// Everything on this page that the person does not write, and the address. If one of it changes, they look again.
+    pub mark: str = ""
 }
 
 /// What comes back with the press.
 @derive(std.Json, Eq)
-pub struct PullText { pub title: str = "", pub body: str = "", pub tip: str = "" }
+pub struct PullText { pub title: str = "", pub body: str = "", pub tip: str = "", pub mark: str = "" }
 
 priv const PULL_BODY: u64 = 30000
 priv const PULL_LOG: u64 = 9000
 /// A press that nobody could follow for this long is forgotten.
 priv const PULL_PATIENCE: i64 = 600000
 priv const PULL_HOUR: i64 = 3600000
+/// More commits than this are not looked through for keys.
+priv const PULL_COMMITS: u64 = 500
 
 /// The repository behind the address of a remote, or "" if that is not on GitHub.
 priv fn repo_at(address: str) -> str {
@@ -90,15 +98,26 @@ priv fn repo_at(address: str) -> str {
     ""
 }
 
-/// The remote that this branch belongs to, and its repository.
+/// Where git would push this branch, and the repository there. Whoever talks to GitHub takes the address and never the name of
+/// the remote: one name can have several addresses, and others for pushing than for fetching.
 priv fn hub_remote(folder: str, onto: str) -> (str, str) needs { std.sys.Process, std.sys.Clock, Front } {
     let own = if onto.is_empty() { "" } else { git_line(folder, ["config", "--get", "branch.$onto.remote"]) }
     for name in [own, "origin"] {
         if name.is_empty() || name == "." || name.starts_with("-") { continue }
-        for ask in ["config --get remote.$name.pushurl", "config --get remote.$name.url", "remote get-url --push $name"] {
-            let repo = repo_at(git_line(folder, ask.split(" ")))
-            if !repo.is_empty() { return (name.clone(), repo) }
+        let all = git_line(folder, ["remote", "get-url", "--push", "--all", name.clone()]).lines()
+        if all.len() != 1 { continue }
+        let address = all[0].trim().clone()
+        let repo = repo_at(address)
+        if repo.is_empty() { continue }
+        // Rules of git could change the address once more when it is used as it is.
+        let stays = true
+        for rule in git_line(folder, ["config", "--get-regexp", r"^url\..*\.pushinsteadof$"]).lines() {
+            let at = rule.find(" ") ?? rule.len()
+            let old = rule[std.num.min(at + 1, rule.len())..rule.len()].clone()
+            if at > 20 && address.starts_with(old) && repo_at("${rule[4..at - 14]}${address[old.len()..address.len()]}") != repo { stays = false }
         }
+        if !stays || repo_at(git_line(folder, ["ls-remote", "--get-url", address.clone()])) != repo { continue }
+        return (address, repo)
     }
     ("", "")
 }
@@ -109,21 +128,21 @@ priv fn git_away(folder: str, args: Vec<str>) -> str needs { std.sys.Process, st
         for sign in ["could not read Username", "could not read Password", "Authentication failed", "Permission denied", "terminal prompts disabled", "Invalid username", "interaction has been disabled"] {
             if why.contains(sign) { fail GitFailed { why: "Git is not signed in to GitHub for this project. Run git push there once yourself, then try again." } }
         }
-        fail GitFailed { why }
+        fail GitFailed { why: std.text.join([if one.contains("://") && one.contains("@") { "${one.split("://")[0]}://${one[(one.find("@") ?? 0) + 1..one.len()]}" } else { one.clone() } for one in why.split(" ")], " ") }
     } }
 }
 
 /// How the repository looks on GitHub right now.
-priv struct HubSide { remote: str, repo: str, base: str, base_at: str, branch_at: str }
+priv struct HubSide { address: str, repo: str, base: str, base_at: str, branch_at: str }
 
 priv fn look_at_side(folder: str, onto: str, branch: str) -> HubSide needs { std.sys.Process, std.sys.Clock, Front } fails { GitFailed } {
-    let (remote, repo) = hub_remote(folder, onto)
-    if repo.is_empty() { fail GitFailed { why: "This project has no remote on GitHub." } }
+    let (address, repo) = hub_remote(folder, onto)
+    if repo.is_empty() { fail GitFailed { why: "This project has no remote on GitHub, or one that pushes to several places." } }
     let follows = git_line(folder, ["config", "--get", "branch.$onto.merge"]).replace("refs/heads/", "")
     let wanted = if follows.is_empty() { onto.clone() } else { follows }
-    let side = HubSide { remote: remote.clone(), repo, base: "", base_at: "", branch_at: "" }
+    let side = HubSide { address: address.clone(), repo, base: "", base_at: "", branch_at: "" }
     let (main, main_at) = ("", "")
-    for line in git_away(folder, ["ls-remote", "--symref", remote, "HEAD", "refs/heads/$wanted", "refs/heads/$branch"])?.lines() {
+    for line in git_away(folder, ["ls-remote", "--symref", address, "HEAD", "refs/heads/$wanted", "refs/heads/$branch"])?.lines() {
         let parts = line.split("\t")
         if parts.len() < 2 { continue }
         if parts[0].starts_with("ref: refs/heads/") { main = parts[0]["ref: refs/heads/".len()..parts[0].len()].trim().clone() }
@@ -145,18 +164,38 @@ priv fn draft_pull(home: Home, job: CodeJob) -> PullDraft needs { std.sys.Fs, st
     draft.repo = side.repo.clone()
     draft.base = side.base.clone()
     // What lies there now is the measure for what goes along.
-    let _ = git_away(project.folder, ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", side.remote.clone(), "refs/heads/${side.base}"])?
+    let _ = git_away(project.folder, ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", side.address.clone(), "refs/heads/${side.base}"])?
     let mine = std.num.parse_u64(git_line(project.folder, ["rev-list", "--count", root_of(project.folder, job.onto, job.tip, job.base), "^${side.base_at}"])) ?? 0
     if mine > 0 { draft.notes.push("${so_many(mine, "commit")} of yours that ${if mine == 1 { "is" } else { "are" }} not on GitHub yet ${if mine == 1 { "goes" } else { "go" }} along") }
     let from = git_line(project.folder, ["merge-base", side.base_at.clone(), job.tip.clone()])
     if from.is_empty() { fail GitFailed { why: "Your branch and ${side.base} on GitHub have nothing in common." } }
-    let holds: Vec<str> = []
-    for one in tree_changes(project.folder, from, job.tip, "", WHOLE_FILE)? { if one.diff.lines.any({ line => line.mark == "+" && !find_keys(line.text, []).is_empty() }) { holds.push(one.label.clone()) } }
-    if !holds.is_empty() { draft.alarm = "What looks like a key is in ${std.text.join(holds.slice(0, std.num.min(holds.len(), 3)), ", ")}${if holds.len() > 3 { " and ${holds.len() - 3} more" } else { "" }}. On GitHub others could read it" }
+    draft.alarm = keys_going(project.folder, side.base_at, job.tip)?
     let link = load_connections(home).github
     draft.bare = link.way.is_empty() || !link.problem.is_empty()
     draft.notes.push(if draft.bare { "Bloody is not signed in to GitHub, so this only pushes the branch. You then open the PR on its page" } else if job.pull.number > 0 { "The new work goes to PR #${job.pull.number}" } else { "Opens as ${link.account}" })
+    draft.mark = mark_said("${side.address} ${link.way} ${link.account} ${std.json.encode(PullDraft { title: "", body: "", ..draft.clone() })}")
     draft
+}
+
+/// Looks for keys in every commit that would go along, also in one that a later commit takes out again: on GitHub it can still
+/// be read. Returns what is wrong as a sentence, or "".
+priv fn keys_going(folder: str, base: str, tip: str) -> str needs { std.sys.Process, std.sys.Clock, Front } fails { GitFailed } {
+    let range: Vec<str> = ["^$base", tip.clone()]
+    if (std.num.parse_u64(git(folder, joined_args(["rev-list", "--count"], range))?.trim()) ?? PULL_COMMITS + 1) > PULL_COMMITS { return "More than $PULL_COMMITS commits would go along, too many to look through for keys" }
+    // The words of a commit get a space in front, so that a line with "-" is always one that goes away.
+    let ran = git_run(folder, joined_args(["log", "-p", "-U0", "--format=%w(0,1,1)%B", "--diff-merges=dense-combined", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--dst-prefix=b/"], range))?
+    if ran.truncated { return "This is too long to look through for keys" }
+    if ran.code != .Some(0) { fail GitFailed { why: "Git could not show what would go along." } }
+    let holds: Vec<str> = []
+    let at = ""
+    for line in std.text.from_utf8_lossy(ran.stdout).lines() {
+        if line.starts_with("+++ ") { at = if line.starts_with("+++ b/") { line[6..line.len()].trim().clone() } else { "" }; continue }
+        if line.starts_with("diff ") { at = ""; continue }
+        if line.starts_with("-") || find_keys(line, []).is_empty() { continue }
+        let where_to = if line.starts_with(" ") && !line.starts_with(" +") || at.is_empty() { "the words of a commit" } else { at.clone() }
+        if !holds.contains(where_to) { holds.push(where_to) }
+    }
+    if holds.is_empty() { "" } else { "What looks like a key is in ${std.text.join(holds.slice(0, std.num.min(holds.len(), 3)), ", ")}${if holds.len() > 3 { " and ${holds.len() - 3} more" } else { "" }}. On GitHub others could read it" }
 }
 
 /// The part of it that needs no look at git.
@@ -172,7 +211,7 @@ priv fn order_pull(home: Home, id: str, said: PullText, far: bool) -> str needs 
     let title = one_line(plain(said.title), 200)
     if title.is_empty() && !again { return "Give it a title." }
     let now = std.sys.Clock.wall().ns / 1000000
-    change_code(home, id) { mut one => one.pull.order = "open"; one.pull.order_ms = now; one.pull.title = title.clone(); one.pull.body = clip(plain(said.body).trim(), PULL_BODY); one.pull.far = far; one.wrong = "" }
+    change_code(home, id) { mut one => one.pull.order = "open"; one.pull.order_ms = now; one.pull.title = title.clone(); one.pull.body = clip(plain(said.body).trim(), PULL_BODY); one.pull.far = far; one.pull.mark = said.mark.clone(); one.wrong = "" }
     ""
 }
 
@@ -217,14 +256,15 @@ priv fn send_pull(home: Home, job: CodeJob) needs { std.sys.Fs, std.sys.Process,
     let side = look_at_side(project.folder, job.onto, job.branch)?
     if side.repo != job.pull.repo { fail GitFailed { why: "The project belonged to ${job.pull.repo} when this began, and now to ${side.repo}. Nothing was sent." } }
     if job.pull.far && (!draft.alarm.is_empty() || draft.notes.len() > 1) { fail GitFailed { why: "${if draft.alarm.is_empty() { draft.notes[0].clone() } else { draft.alarm.clone() }}. Look at it on the computer. Nothing was sent." } }
+    if !job.pull.far && job.pull.mark != draft.mark { fail GitFailed { why: "What would be sent changed since you looked. Look once more. Nothing was sent." } }
     if side.branch_at != job.tip {
         if !side.branch_at.is_empty() && git_run(project.folder, ["merge-base", "--is-ancestor", side.branch_at.clone(), job.tip.clone()])?.code != .Some(0) { fail GitFailed { why: "Somebody else changed ${job.branch} on GitHub. Nothing was sent." } }
-        let _ = git_away(project.folder, ["push", "--quiet", "--no-follow-tags", "--recurse-submodules=no", side.remote.clone(), "${job.tip}:refs/heads/${job.branch}"])?
+        let _ = git_away(project.folder, ["push", "--quiet", "--no-follow-tags", "--recurse-submodules=no", side.address.clone(), "${job.tip}:refs/heads/${job.branch}"])?
         if look_at_side(project.folder, job.onto, job.branch)?.branch_at != job.tip { fail GitFailed { why: "GitHub does not have the branch as it was sent. Try again." } }
     }
     let now = std.sys.Clock.wall().ns / 1000000
     let page = "https://github.com/${side.repo}/compare/${url_path(side.base)}...${url_path(job.branch)}?expand=1&title=${escaped(job.pull.title)}&body=${escaped(clip_words(job.pull.body, 2000))}"
-    change_code(home, job.id) { mut one => one.pull.sent = one.tip.clone(); one.pull.sent_ms = now; one.pull.runs = []; one.pull.looked_ms = 0; one.pull.clash = false; if one.pull.state != "open" { one.pull.link = page.clone(); one.pull.number = 0; one.pull.state = "" } }
+    change_code(home, job.id) { mut one => one.pull.sent = job.tip.clone(); one.pull.sent_ms = now; one.pull.moved = false; one.pull.runs = []; one.pull.looked_ms = 0; one.pull.clash = false; if one.pull.state != "open" { one.pull.link = page.clone(); one.pull.number = 0; one.pull.state = "" } }
     let link = load_connections(home).github
     if job.pull.state == "open" || link.way.is_empty() { return }
     let open = try { open_pull(home, side, job)? } catch { GitFailed { why } => fail GitFailed { why: "The branch is on GitHub, but the PR did not open. $why" } }
@@ -267,7 +307,10 @@ priv fn look_at_pull(home: Home, job: CodeJob, now: i64) needs { std.sys.Fs, std
         let one = ask_hub(home, HubCall { path: "/repos/${job.pull.repo}/pulls/${job.pull.number}" })?
         next.state = if is_true(one, "merged") { "merged" } else if word_at(one, "state") == "closed" { "closed" } else { "open" }
         next.clash = next.state == "open" && word_at(one, "mergeable_state") == "dirty"
-        if next.state == "open" { next.runs = runs_there(home, job.pull.repo, word_at(one, "head.sha"))? }
+        // The checks of other work say nothing about ours. Right after a push GitHub may still name the commit before.
+        let same = word_at(one, "head.sha") == job.pull.sent
+        next.moved = next.state == "open" && !same && now - job.pull.sent_ms > 120000
+        if next.state == "open" { next.runs = if same { runs_there(home, job.pull.repo, job.pull.sent)? } else { [] } }
     } catch { GitFailed { why } => next.trouble = why }
     // Something else may have changed it in the meantime.
     change_code(home, job.id) { mut one => if one.pull.sent == job.pull.sent && one.pull.order.is_empty() { one.pull = next.clone() } }
@@ -344,6 +387,7 @@ fn CodePull.line(pull: CodePull, tip: str) -> str {
 fn CodePull.notes(pull: CodePull, tip: str) -> Vec<str> {
     let notes: Vec<str> = []
     if pull.state != "open" { return notes }
+    if pull.moved { notes.push("Somebody else pushed to it on GitHub, so its checks are about other work") }
     if pull.sent != tip { notes.push("PR #${pull.number} still has the work from before") } else {
         let passed: u64 = 0
         for run in pull.runs { if run.state == "ok" { passed += 1 } }
