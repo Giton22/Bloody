@@ -51,6 +51,8 @@ pub struct LiveView {
     pub waits: str = "",
     /// What is open in the browser of the bot for this session. It stays when the turn ends.
     pub page: PageView = PageView {},
+    /// Commands of this session that go on by themselves, see stays.blood.
+    pub stays: Vec<StayView> = [],
 }
 
 /// A page in the browser of a bot, for the person who watches.
@@ -206,6 +208,7 @@ priv struct BoardState {
     /// The page of each session, and its picture. A picture is never written to a file.
     pages: Map<str, PageView> = Map.new(),
     shots: Map<str, Vec<u8>> = Map.new(),
+    stays: Vec<StayHeld> = [],
     next_id: u64 = 1,
     closing: bool = false,
     /// When all bots were paused, or 0.
@@ -379,6 +382,17 @@ pub shareable service Board {
     /// Ends one that runs.
     fn quit_server(id: str)
     fn server_quits(id: str) -> bool
+    /// Commands that stay running, see stays.blood. The first four are like the ones of `Others`.
+    fn start_stay(ask: StayAsk) -> str
+    fn stays(session: str) -> Vec<StayView>
+    fn read_stay(session: str, id: str) -> Option<(str, StayView)>
+    fn stop_stay(session: str, id: str) -> bool
+    fn owns_port(session: str, port: u64) -> bool
+    /// These are for the worker that looks after one.
+    fn take_stay() -> Option<StayAsk>
+    fn hear_stay(id: str, text: str)
+    fn set_stay(id: str, state: str, ports: Vec<u64>, code: Option<u8>, why: str)
+    fn stay_quits(id: str) -> bool
     /// What the browser shows for a session, with a JPEG of it if there is a new one. Without `whose` the page is gone.
     fn show_page(session: str, page: PageView, picture: Vec<u8>)
     fn page_shot(session: str) -> Vec<u8>
@@ -779,7 +793,7 @@ pub layer Board.Memory: Board {
         state.with { s => if s.slots.get_view(session) is .Some(slot) { slot.cut.contains(branch) } else { false } }
     }
     fn view(session: str) -> LiveView {
-        state.with { s => LiveView { page: s.pages.lookup(session) ?? PageView {}, ..(if s.slots.get_view(session) is .Some(slot) { slot.shown() } else { LiveView {} }) } }
+        state.with { s => LiveView { page: s.pages.lookup(session) ?? PageView {}, stays: [one.view.clone() for one in s.stays if one.ask.session == session], ..(if s.slots.get_view(session) is .Some(slot) { slot.shown() } else { LiveView {} }) } }
     }
     fn running() -> Vec<Running> {
         state.with { s =>
@@ -922,6 +936,26 @@ pub layer Board.Memory: Board {
     }
     fn quit_server(id: str) { state.with { mut s => if s.servers.contains(id) && !s.quitting.contains(id) { s.quitting.push(id.clone()) } } }
     fn server_quits(id: str) -> bool { state.with { s => s.quitting.contains(id) } }
+    fn start_stay(ask: StayAsk) -> str { state.with { mut s => if s.closing { STOPPED.clone() } else { put_stay(mut s.stays, ask) } } }
+    fn stays(session: str) -> Vec<StayView> { state.with { s => [one.view.clone() for one in s.stays if one.ask.session == session] } }
+    fn read_stay(session: str, id: str) -> Option<(str, StayView)> { state.with { mut s => read_stay(mut s.stays, session, id) } }
+    fn stop_stay(session: str, id: str) -> bool { state.with { mut s => { s.touches += 1; quit_stay(mut s.stays, session, id) } } }
+    fn owns_port(session: str, port: u64) -> bool { state.with { s => s.stays.any({ one => one.ask.session == session && one.view.state == "runs" && one.view.ports.contains(port) }) } }
+    fn take_stay() -> Option<StayAsk> {
+        state.with { mut s =>
+            let next: Option<StayAsk> = .None
+            for i in 0..s.stays.len() { if next is .None && !s.stays[i].taken { s.stays[i].taken = true; next = .Some(s.stays[i].ask.clone()) } }
+            next
+        }
+    }
+    fn hear_stay(id: str, text: str) { state.with { mut s => hear_stay(mut s.stays, id, text) } }
+    fn set_stay(id: str, now: str, ports: Vec<u64>, code: Option<u8>, why: str) {
+        state.with { mut s =>
+            move_stay(mut s.stays, id, now, ports, code, why)
+            s.touches += 1
+        }
+    }
+    fn stay_quits(id: str) -> bool { state.with { s => s.stays.any({ one => one.ask.id == id && one.quits }) } }
     fn show_page(session: str, page: PageView, picture: Vec<u8>) {
         state.with { mut s =>
             // Whoever watches a turn that runs asks for its state anyway.
@@ -1039,6 +1073,7 @@ pub layer BoardFront(home: Home, session: str): Front needs { Board, std.sys.Fs,
     fn last_at(address: str) -> str { Board.last_at(session, address) }
     fn may_pay(maker: str) -> bool { Board.may_pay(session, maker) }
     fn let_pay(maker: str) { Board.let_pay(session, maker) }
+    fn owns_port(port: u64) -> bool { Board.owns_port(session, port) }
     fn let_in(sites: Vec<str>) { Board.grant(session, "site", Question { tool: "open_page", kind: "site", title: "", sites: sites.clone() }) }
     fn reach(ask: ServerCall, branch: str) -> ServerReply {
         Board.reach(ask)
@@ -1305,6 +1340,7 @@ pub fn work(queue: std.sync.Channel<Turn>, home: Home)
         for _ in 0..OPEN_TURNS { workers.push_linear(fork { do_turns(queue, home) }) }
         for _ in 0..OPEN_TURNS { others.push_linear(fork { help_out() }) }
         for _ in 0..PIPES { others.push_linear(fork { mind_servers(home) }) }
+        for _ in 0..STAY_SEATS { others.push_linear(fork { mind_stays() }) }
         for _ in 0..TALK_SEATS { others.push_linear(fork { keep_talks() }) }
         others.push_linear(fork { mind_pause(home) })
         for hand in 0..CODE_HANDS { others.push_linear(fork { mind_code(home, queue, hand) }) }
@@ -1326,6 +1362,8 @@ priv fn do_turns(queue: std.sync.Channel<Turn>, home: Home)
         take_seat(seat, turn.session)
         provide { BoardFront(home.of(turn.bot), turn.session) } { run_claimed(home, turn) }
         Board.rise(seat)
+        // Nothing may go on in the copy of a coding job once its round is over.
+        if !turn.terms.code.is_empty() { let _ = Board.stop_stay(turn.session, "") }
     }
 }
 

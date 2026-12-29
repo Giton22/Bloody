@@ -342,6 +342,18 @@ try {
   assert.equal((await halt()).waits, false);
   console.log("ok  a used up plan says when it works again, and goes on by itself only if asked");
 
+  writeFileSync(join(work, "server.mjs"), 'import { createServer } from "node:http"; const s = createServer((q, r) => r.end("hello")); s.listen(0, "127.0.0.1", () => console.log("Local: http://localhost:" + s.address().port));');
+  const dev = await send('use: run_command {"stays":true,"command":"node server.mjs"}', { folder: work });
+  await idle(dev);
+  const [stay] = (await talk(dev)).stays, site = `http://127.0.0.1:${stay.ports[0]}/`;
+  assert.deepEqual([stay.state, stay.command, await (await fetch(site)).text()], ["runs", "node server.mjs", "hello"], "it goes on after the turn");
+  await order("stop-stay", { session: dev, choice: stay.id });
+  await until("the command ends", async () => (await talk(dev)).stays[0].note === "Stopped");
+  await assert.rejects(fetch(site));
+  await order("stop-stay", { session: dev, choice: stay.id });
+  assert.deepEqual((await talk(dev)).stays, []);
+  console.log("ok  a server goes on after the turn that started it, until somebody stops it");
+
   assert.equal((await call("/api/bots/bloody/sessions/no-such-session")).status, 404);
   // The HTTP library refuses an encoded slash before Bloody sees it.
   assert.equal((await call("/api/bots/bloody/sessions/..%2f..%2fconfig")).status, 400);

@@ -44,6 +44,8 @@ pub struct Question {
     pub shell: str = "",
     /// How long a command may take, or 0.
     pub timeout_s: u64 = 0,
+    /// It goes on until somebody stops it.
+    pub stays: bool = false,
     pub diff: Diff = Diff {},
     /// Every file that this is about, and how much that is together. `detail` has the same as text.
     pub items: Vec<Item> = [],
@@ -148,6 +150,8 @@ pub shareable service Front {
     fn reach(_ask: ServerCall, _branch: str) -> ServerReply { ServerReply { why: "It does not run." } }
     /// Counts a yes to these sites for the rest of the session, however it came.
     fn let_in(_sites: Vec<str>) {}
+    /// Whether a command of this session listens at a port of this computer.
+    fn owns_port(_port: u64) -> bool { false }
     /// Remembers a link that may be the last step, and says its name if somebody asks for its address.
     fn note_last(_address: str, _name: str) {}
     fn last_at(_address: str) -> str { "" }
@@ -191,6 +195,11 @@ pub shareable service Others {
     fn start_code(_job: CodeJob, _model: str) -> str { "No coding job can begin here." }
     fn steer_code(_id: str, _say: str, _person: bool) -> str { "No coding job can be reached from here." }
     fn ask_lead(_session: str, _question: str) -> str { "Nobody can be asked from here." }
+    /// Commands that stay running, see stays.blood. The first one returns why not, or "".
+    fn start_stay(_ask: StayAsk) -> str { "No command can stay running here." }
+    fn stays(_session: str) -> Vec<StayView> { [] }
+    fn read_stay(_session: str, _id: str) -> Option<(str, StayView)> { .None }
+    fn stop_stay(_session: str, _id: str) -> bool { false }
 }
 
 pub layer NoOthers: Others {
@@ -210,6 +219,10 @@ priv layer OnlyTalks: Others needs { Others } {
     fn talk_end(id: str) { Others.talk_end(id) }
     fn hold_login(login: str, who: str, take: bool) -> bool { Others.hold_login(login, who, take) }
     fn plan_used(choice: Choice, usage: Vec<UsageBar>) { Others.plan_used(choice, usage) }
+    fn start_stay(ask: StayAsk) -> str { Others.start_stay(ask) }
+    fn stays(session: str) -> Vec<StayView> { Others.stays(session) }
+    fn read_stay(session: str, id: str) -> Option<(str, StayView)> { Others.read_stay(session, id) }
+    fn stop_stay(session: str, id: str) -> bool { Others.stop_stay(session, id) }
 }
 
 /// Fixed facts about one turn.
@@ -292,7 +305,7 @@ priv struct WriteInput { path: str, content: str, why: str = "" }
 @derive(std.Json)
 priv struct EditInput { path: str, old: str, new: str, why: str = "", charset: str = "" }
 @derive(std.Json)
-priv struct CommandInput { command: str, timeout_seconds: u64 = 120, why: str = "" }
+priv struct CommandInput { command: str, timeout_seconds: u64 = 120, stays: bool = false, why: str = "" }
 @derive(std.Json)
 priv struct NoteInput { book: str = "own", text: str }
 @derive(std.Json)
@@ -361,7 +374,11 @@ priv fn own_tools(others: bool) -> Vec<genai.Tool> {
         },
         genai.Tool {
             name: "run_command", description: "Run a shell command in the workspace and return its output. PowerShell on Windows, sh elsewhere. The person usually has to read each command and say yes, so never use one to list, find, read, write, move or delete files: other tools do that.",
-            schema: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"minLength\":1},\"timeout_seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600,\"description\":\"120 if you leave it out. Give a build or a test run enough\"},$WHY},\"required\":[\"command\"],\"additionalProperties\":false}",
+            schema: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"minLength\":1},\"timeout_seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600,\"description\":\"120 if you leave it out. Give a build or a test run enough\"},\"stays\":{\"type\":\"boolean\",\"description\":\"True for something that does not end by itself, such as a development server or a watcher. You get its first words, and it goes on. Never start such a thing without this\"},$WHY},\"required\":[\"command\"],\"additionalProperties\":false}",
+        },
+        genai.Tool {
+            name: "running_command", description: "Look at a command that run_command started with stays: what it wrote since the last look, and whether it still runs. Without an id you see all of them.",
+            schema: r#"{"type":"object","properties":{"id":{"type":"string"},"wait_seconds":{"type":"integer","minimum":0,"maximum":120,"description":"Wait that long first, or until it ends"},"stop":{"type":"boolean","description":"Ends it"}},"additionalProperties":false}"#,
         },
         genai.Tool {
             name: "read_output", description: "Read more of what a long command wrote, by the log that run_command gave you. Search in it first, that is shorter than reading all of it.",
@@ -738,7 +755,9 @@ priv fn run_command(desk: Desk, input: CommandInput) -> std.json.Value
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, Others } fails { Refused }
 {
     let timeout = std.num.clamp(input.timeout_seconds, 1, LONGEST_RUN)
-    permit(desk, Question { tool: "run_command", kind: "run", title: "Run this command?", why: input.why.clone(), detail: input.command.clone(), shell: SHELL.clone(), timeout_s: timeout })?
+    if input.stays && (desk.alone || !desk.terms.errand.is_empty()) { fail Refused { why: "Nobody is here to look after a command that stays running, so none can begin." } }
+    permit(desk, Question { tool: "run_command", kind: "run", title: if input.stays { "Start this command?" } else { "Run this command?" }, why: input.why.clone(), detail: input.command.clone(), shell: SHELL.clone(), timeout_s: if input.stays { 0 } else { timeout }, stays: input.stays })?
+    if input.stays { return start_stay(desk, input.command)? }
     let lock = single_lock(desk, input.command)
     let who = "run/${desk.session}"
     let told = false
@@ -1109,6 +1128,7 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
         "delete_files" => delete_files(desk, read_input<DeleteInput>(call)?)?,
         "move_files" => move_files(desk, read_input<MoveInput>(call)?)?,
         "run_command" => run_command(desk, read_input<CommandInput>(call)?)?,
+        "running_command" => running_command(desk, read_input<StayInput>(call)?)?,
         "read_output" => read_output(desk, read_input<LogInput>(call)?)?,
         "add_job" => add_job(desk, read_input<JobInput>(call)?)?,
         "ask_bots" => ask_bots(desk, call)?,

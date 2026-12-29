@@ -1,0 +1,333 @@
+/// Commands that stay running, such as a development server. A turn starts one and ends, and the command goes on until the
+/// bot or the person stops it, its session goes, or Bloody closes. Nothing of it outlives Bloody.
+namespace bloody
+
+/// What a worker starts.
+struct StayAsk {
+    id: str, bot: str, session: str, command: str, folder: str
+    /// The file of the session. Once that is gone, nobody looks after the command any more.
+    file: str = "",
+    secrets: Vec<str> = [],
+    began_ms: i64 = 0,
+}
+
+/// One such command, for the person and for the bot.
+@derive(std.Json, Eq)
+pub struct StayView {
+    pub id: str,
+    pub command: str,
+    /// "starts", "runs" or "over".
+    pub state: str = "starts",
+    /// The ports of this computer at which it listens. Bloody looks that up itself and never takes the word of the command.
+    pub ports: Vec<u64> = [],
+    pub code: Option<u8> = .None,
+    /// Why it is over, if it did not end by itself.
+    pub why: str = "",
+    pub began_ms: i64 = 0,
+    /// The last lines that it wrote.
+    pub said: str = "",
+    /// How it ended, for the person, or "" while it runs.
+    pub note: str = "",
+}
+
+/// The same on the board.
+struct StayHeld {
+    ask: StayAsk, view: StayView, taken: bool = false, quits: bool = false
+    /// What it wrote, without the beginning if that got long, and how much of it the bot has read.
+    text: str = "", read: u64 = 0, cut: bool = false,
+}
+
+/// How many run at once, in one session and in all of them.
+const STAYS_HERE: u64 = 3
+const STAY_SEATS: u64 = 8
+priv const STAY_TEXT: u64 = 300000
+/// So long the bot waits for the first words of one, at most.
+priv const STAY_FIRST_S: u64 = 20
+/// How many that are over a session still shows.
+priv const STAYS_OVER: u64 = 3
+
+// ---------- On the board
+
+/// Puts a command down for a worker. Returns why not, or "".
+fn put_stay(mut all: Vec<StayHeld>, ask: StayAsk) -> str {
+    if [1u64 for one in all if one.view.state != "over" && one.ask.session == ask.session].len() >= STAYS_HERE { return "$STAYS_HERE commands run in this session already. Stop one of them first." }
+    if [1u64 for one in all if one.view.state != "over"].len() >= STAY_SEATS { return "$STAY_SEATS commands run already, in all sessions together. The person can stop one of them." }
+    let old = [one.ask.id.clone() for one in all if one.view.state == "over" && one.ask.session == ask.session]
+    if old.len() >= STAYS_OVER { let last = old[0].clone(); all = [one.clone() for one in all if one.ask.id != last] }
+    all.push(StayHeld { ask: ask.clone(), view: StayView { id: ask.id.clone(), command: cover(ask.command, ask.secrets), began_ms: ask.began_ms } })
+    ""
+}
+
+priv fn change_stay(mut all: Vec<StayHeld>, id: str, change: |mut StayHeld| -> ()) {
+    for i in 0..all.len() { if all[i].ask.id == id { let one = all[i].clone(); change(mut one); all[i] = move one; return } }
+}
+
+/// Takes in what one wrote.
+fn hear_stay(mut all: Vec<StayHeld>, id: str, text: str) {
+    change_stay(mut all, id) { mut one =>
+        one.text.push(text)
+        if one.text.len() > STAY_TEXT {
+            let from = one.text.floor_char_boundary(one.text.len() - STAY_TEXT * 2 / 3)
+            one.text = one.text[from..one.text.len()].clone()
+            one.cut = one.cut || one.read < from
+            one.read = if one.read > from { one.read - from } else { 0 }
+        }
+        one.view.said = screen_lines(one.text[one.text.floor_char_boundary(if one.text.len() > 6000 { one.text.len() - 6000 } else { 0 })..one.text.len()], 12)
+    }
+}
+
+/// What came since the bot read it last, and how the command is.
+fn read_stay(mut all: Vec<StayHeld>, session: str, id: str) -> Option<(str, StayView)> {
+    let found: Option<(str, StayView)> = .None
+    change_stay(mut all, id) { mut one =>
+        if one.ask.session != session { return }
+        found = .Some(("${if one.cut { "[What came before is left out]\n" } else { "" }}${one.text[one.read..one.text.len()]}", one.view.clone()))
+        one.read = one.text.len()
+        one.cut = false
+    }
+    found
+}
+
+/// Ends one, or all of a session if `id` is "". One that is over goes from the list. False if there is none.
+fn quit_stay(mut all: Vec<StayHeld>, session: str, id: str) -> bool {
+    let any = false
+    let left: Vec<StayHeld> = []
+    for one in all {
+        let mine = one.ask.session == session && (id.is_empty() || one.ask.id == id)
+        any = any || mine
+        if mine && one.view.state == "over" { continue }
+        left.push(StayHeld { quits: one.quits || mine, ..one.clone() })
+    }
+    all = move left
+    any
+}
+
+/// Notes how one is now.
+fn move_stay(mut all: Vec<StayHeld>, id: str, now: str, ports: Vec<u64>, code: Option<u8>, why: str) {
+    change_stay(mut all, id) { mut one =>
+        let note = if now != "over" { "" } else if !why.is_empty() { why.clone() } else if code is .Some(n) { if n == 0 { "Ended" } else { "Ended with error $n" } } else { "Ended" }
+        one.view = StayView { state: now.clone(), ports: ports.clone(), code, why: why.clone(), note, ..one.view.clone() }
+    }
+}
+
+// ---------- The worker
+
+/// Looks after one command after another until the board closes.
+priv fn mind_stays() needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Board } {
+    while !Board.closing() { if Board.take_stay() is .Some(ask) { keep_stay(ask) } else { std.sys.Clock.sleep(std.time.millis(100)) } }
+}
+
+priv fn keep_stay(ask: StayAsk) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Board } {
+    let child = std.sys.spawn_io(shell(ask.command, ask.folder), std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() }) catch {
+        std.sys.IoError { .. } => { Board.set_stay(ask.id, "over", [], .None, "The shell did not start"); return },
+    }
+    Board.set_stay(ask.id, "runs", [], .None, "")
+    let pid = child.pid().to_u64()
+    let (out, err) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (code, why): (Option<u8>, str) = (.None, "")
+    // Ports are looked up when it says something about an address, and a few times without that.
+    let looks: Vec<i64> = [2, 5, 10, 20, 40, 80]
+    let (looked, wants) = (0i64, false)
+    let ports: Vec<u64> = []
+    let began = std.sys.Clock.wall().ns
+    let checked = began
+    let been = false
+    loop {
+        let now = std.sys.Clock.wall().ns
+        let open = true
+        let got = child.read_stdout_within(mut out, 80000000) catch { std.sys.IoError { kind, .. } => { if kind != .TimedOut { open = false }; 0 } }
+        let more = child.read_stderr_within(mut err, 1000000) catch { std.sys.IoError { .. } => 0 }
+        // Half a line may be half a key, so it waits for its end or for a moment of silence.
+        for text in [ready_lines(mut out, got == 0), ready_lines(mut err, more == 0)] {
+            if text.is_empty() { continue }
+            if names_port(text) { wants = true }
+            Board.hear_stay(ask.id, cover(without_marks(text), ask.secrets))
+        }
+        if !open || got == 0 { if (child.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }) is .Some(exit) { if exit is .Code(n) { code = .Some(n) }; break } }
+        if !open { std.sys.Clock.sleep(std.time.millis(80)) }
+        if Board.closing() { why = "Bloody closed"; break }
+        if Board.stay_quits(ask.id) { why = "Stopped"; break }
+        if Board.paused() != 0 { why = "Stopped with all bots"; break }
+        if now - checked > 2000000000 {
+            checked = now
+            let there = ask.file.is_empty() || (std.sys.Fs.exists(ask.file) ?? true)
+            if been && !there { why = "Its session is gone"; break }
+            been = been || there
+        }
+        let due = !looks.is_empty() && now - began > looks[0] * 1000000000
+        if (wants && now - looked > 1500000000) || due {
+            if due { looks = looks.slice(1, looks.len()) }
+            wants = false
+            looked = now
+            let found = ports_of(pid)
+            if found != ports { ports = found.clone(); Board.set_stay(ask.id, "runs", ports, .None, "") }
+            // A server often says its address a moment before it listens.
+            if found.is_empty() && !due && now - began < 30000000000 { wants = true }
+        }
+    }
+    child.abort()
+    for text in [ready_lines(mut out, true), ready_lines(mut err, true)] { if !text.is_empty() { Board.hear_stay(ask.id, cover(without_marks(text), ask.secrets)) } }
+    Board.set_stay(ask.id, "over", [], code, why)
+}
+
+/// Takes the whole lines out, or everything if nothing more comes for now.
+priv fn ready_lines(mut bytes: std.bytes.Bytes, all: bool) -> str {
+    let view = bytes.view_of()
+    let end = view.len()
+    if !all { while end > 0 && view[end - 1] != '\n' { end -= 1 } }
+    if end == 0 { return "" }
+    let text = std.text.from_utf8_lossy(view[0..end]).replace("\r\n", "\n")
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(view[end..view.len()])
+    bytes = move rest
+    text
+}
+
+// ---------- Ports
+
+/// Whether a line speaks about an address of this computer.
+priv fn names_port(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    ["localhost", "127.0.0.1", "0.0.0.0", "[::", "port ", "port:", "listening"].any({ word => low.contains(word) })
+}
+
+/// The ports at which a process or one that it started listens.
+priv fn ports_of(pid: u64) -> Vec<u64> needs { std.sys.Process, std.sys.Clock } {
+    provide { NoFront } {
+        let windows = std.os.target() is .Windows
+        let family = std.sys.command(if windows { "powershell.exe" } else { "ps" })
+        family.args = if windows { ["-NoProfile", "-NonInteractive", "-Command", "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate | ForEach-Object { \"$$($$_.ProcessId) $$($$_.ParentProcessId) $$(if ($$_.CreationDate) { $$_.CreationDate.Ticks } else { 0 })\" }"] } else { ["-eo", "pid=,ppid="] }
+        let known = run_watched("", family, 15, RUN_BYTES) catch { std.sys.IoError { .. } => return [] }
+        let mine = family_of(std.text.from_utf8_lossy(known.stdout), pid)
+        let open = std.sys.command(if windows { "netstat.exe" } else { "lsof" })
+        open.args = if windows { ["-ano"] } else { ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"] }
+        let said = run_watched("", open, 15, RUN_BYTES) catch { std.sys.IoError { .. } => return [] }
+        let text = std.text.from_utf8_lossy(said.stdout)
+        if windows { windows_ports(text, mine) } else { unix_ports(text, mine) }
+    }
+}
+
+/// A process and all that it started, from lines with an ID, the one of its parent, and when it began. Windows gives an ID
+/// away again, so a child that is older than its parent is none.
+priv fn family_of(text: str, pid: u64) -> Vec<u64> {
+    let rows: Vec<(u64, u64, u64)> = []
+    for line in text.lines() {
+        let words = [word.clone() for word in line.trim().split(" ") if !word.is_empty()]
+        if words.len() < 2 { continue }
+        rows.push((std.num.parse_u64(words[0]) ?? 0, std.num.parse_u64(words[1]) ?? 0, if words.len() > 2 { std.num.parse_u64(words[2]) ?? 0 } else { 0 }))
+    }
+    let mine: Vec<u64> = [pid]
+    let ages: Map<u64, u64> = Map.new()
+    for (one, _, age) in rows { ages.insert(one, age) }
+    let at: u64 = 0
+    while at < mine.len() {
+        for (one, parent, age) in rows { if parent == mine[at] && one != 0 && !mine.contains(one) && age >= (ages.lookup(parent) ?? 0) { mine.push(one) } }
+        at += 1
+    }
+    mine
+}
+
+/// From `netstat -ano`, whose words are in the language of Windows. What listens has nobody at the other end.
+priv fn windows_ports(text: str, pids: Vec<u64>) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for line in text.lines() {
+        let words = [word.clone() for word in line.trim().split(" ") if !word.is_empty()]
+        if words.len() != 5 || words[0] != "TCP" || !(words[2] == "0.0.0.0:0" || words[2] == "[::]:0") { continue }
+        if !pids.contains(std.num.parse_u64(words[4]) ?? 0) { continue }
+        add_port(mut found, words[1])
+    }
+    found.sort()
+    found
+}
+
+/// From `lsof -Fpn`: a line with "p" and the process, and lines with "n" and an address for each that it has.
+priv fn unix_ports(text: str, pids: Vec<u64>) -> Vec<u64> {
+    let (found, mine): (Vec<u64>, bool) = ([], false)
+    for line in text.lines() {
+        if line.starts_with("p") { mine = pids.contains(std.num.parse_u64(line[1..line.len()].trim()) ?? 0) }
+        else if mine && line.starts_with("n") { add_port(mut found, line[1..line.len()].trim()) }
+    }
+    found.sort()
+    found
+}
+
+priv fn add_port(mut found: Vec<u64>, address: str) {
+    let parts = address.split(":")
+    let port = std.num.parse_u64(parts[parts.len() - 1]) ?? 0
+    if port > 0 && !found.contains(port) { found.push(port) }
+}
+
+/// "localhost:5173" for an address of this computer, or "" for any other.
+pub fn near_site(address: str) -> str {
+    let full = address.trim()
+    if !full.contains("://") { full = "http://$full" }
+    let url = http.parse_url(full.split("#")[0]) catch { http.BadUrl { .. } => return "" }
+    let host = std.text.ascii_lower_str(url.host.replace("[", "").replace("]", ""))
+    if host == "localhost" || host == "127.0.0.1" || host == "::1" { "localhost:${url.port}" } else { "" }
+}
+
+/// The port of such a site, or 0.
+priv fn near_port(site: str) -> u64 { if site.starts_with("localhost:") { std.num.parse_u64(site[10..site.len()]) ?? 0 } else { 0 } }
+
+// ---------- For the bot
+
+@derive(std.Json)
+priv struct StayInput { id: str = "", stop: bool = false, wait_seconds: u64 = 0 }
+
+/// Starts a command that stays, and waits until it says something or ends.
+priv fn start_stay(desk: Desk, command: str) -> std.json.Value needs { std.sys.Clock, std.sys.Fs, Front, Others } fails { Refused } {
+    let now = std.sys.Clock.wall().ns / 1000000
+    let id = "r${hash_key("${desk.session} ${desk.step} $now")[0..6]}"
+    let why = Others.start_stay(StayAsk { id: id.clone(), bot: desk.home.bot_id(), session: desk.session.clone(), command: command.clone(), folder: desk.workspace.clone(), file: session_path(desk.base, desk.session) ?? "", secrets: desk.secrets.clone(), began_ms: now })
+    if !why.is_empty() { fail Refused { why } }
+    let quiet: u64 = 0
+    let said = ""
+    for _ in 0..STAY_FIRST_S * 10 {
+        std.sys.Clock.sleep(std.time.millis(100))
+        if Front.cancelled(desk.branch) { let _ = Others.stop_stay(desk.session, id); fail Refused { why: STOPPED } }
+        let .Some(view) = Others.stays(desk.session).find({ one => one.id == id }) else { break }
+        if view.state == "over" { break }
+        if view.said == said { quiet += 1 } else { quiet = 0; said = view.said.clone(); Front.on_output(desk.branch, desk.step, said) }
+        // It said something, and then nothing for a while.
+        if !said.is_empty() && quiet > (if view.ports.is_empty() { 40 } else { 8 }) { break }
+    }
+    tell_stay(desk, id)?
+}
+
+/// What came since the last look, and whether it still runs.
+priv fn tell_stay(desk: Desk, id: str) -> std.json.Value needs { Front, Others } fails { Refused } {
+    let .Some((text, view)) = Others.read_stay(desk.session, id) else { fail Refused { why: "No such command runs in this session." } }
+    let out = std.json.object()
+    out.push("id", text_value(id))
+    out.push("state", text_value(if view.state == "over" { "over" } else { "runs" }))
+    if view.code is .Some(code) { out.push("exit_code", count_value(code.to_u64())) }
+    if !view.why.is_empty() { out.push("why", text_value(view.why)) }
+    out.push("new_output", text_value(sift_clip(desk, text, OUTPUT_LIMIT, "the output of ${one_line(view.command, 60)}")))
+    if view.state != "over" {
+        if !view.ports.is_empty() { out.push("listens_at", text_value(std.text.join(["http://localhost:$port" for port in view.ports], ", "))) }
+        out.push("note", text_value("It goes on after your answer, and the person can stop it. ${if view.ports.is_empty() { "" } else { "Your browser may open the address, if you have one. " }}running_command reads what comes next and stops it. Stop it once nobody needs it."))
+    }
+    out.finish()
+}
+
+priv fn running_command(desk: Desk, input: StayInput) -> std.json.Value needs { std.sys.Clock, Front, Others } fails { Refused } {
+    let all = Others.stays(desk.session)
+    if input.id.is_empty() {
+        let out = std.json.object()
+        for one in all { out.push(one.id, text_value("${if one.state == "over" { "over" } else { "runs" }}${if one.ports.is_empty() { "" } else { " at ${std.text.join(["http://localhost:$port" for port in one.ports], ", ")}" }}: ${one_line(one.command, 200)}")) }
+        if all.is_empty() { out.push("none", text_value("No command stays running in this session.")) }
+        return out.finish()
+    }
+    if !all.any({ one => one.id == input.id }) { fail Refused { why: "No command with the ID ${input.id} runs in this session. Without an ID you see all of them." } }
+    if input.stop {
+        let _ = Others.stop_stay(desk.session, input.id)
+        for _ in 0..60 { if Others.stays(desk.session).any({ one => one.id == input.id && one.state != "over" }) { std.sys.Clock.sleep(std.time.millis(50)) } else { break } }
+    } else {
+        for _ in 0..std.num.min(input.wait_seconds, 120) * 10 {
+            if Front.cancelled(desk.branch) { fail Refused { why: STOPPED } }
+            if Others.stays(desk.session).any({ one => one.id == input.id && one.state == "over" }) { break }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+    }
+    tell_stay(desk, input.id)?
+}

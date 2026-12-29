@@ -714,6 +714,7 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
   loadHome().catch(() => {});
   return true;
 }
+export const stopStay = async (id) => { await act("stop-stay", { session: S.route.id, choice: id }); loadTalk(); };
 export const stopHelp = async (id) => { await act("stop-help", { session: S.route.id, choice: id }); loadTalk(); };
 /** Opens what a bot did for this one as a session of its own, to go on there. */
 export async function goOnWith(id, helper) {

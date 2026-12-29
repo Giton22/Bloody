@@ -86,6 +86,8 @@ priv struct EdgeTab {
     kept: Vec<Kept> = [],
     /// Pages that the person has. Bloody does not look at them, and does not decide what they load.
     theirs: Vec<str> = [],
+    /// The page comes from this computer, from a command that the session started.
+    near: bool = false,
     /// Something was written on the page since it opened.
     filled: bool = false,
     /// Whether the next new page is one of Bloody.
@@ -216,10 +218,11 @@ priv fn is_public(mut t: EdgeTab, host: str) -> bool needs { std.sys.Dns } {
 /// Whether the person lets bots open this site in this session.
 fn may_open(home: Home, session: str, site: str) -> bool needs { std.sys.Fs, Board } {
     if site.is_empty() { return false }
+    if near_port(site) != 0 && !Board.owns_port(session, near_port(site)) { return false }
     let rules = load_rules(home) catch { std.sys.IoError { .. } => return false }
     match weigh_site(rules, site) {
         .Never => false, .Allow => true,
-        .Ask | .Open => Board.granted(session, Question { tool: "open_page", kind: "site", title: "", sites: [site.clone()] }),
+        .Ask | .Open => near_port(site) != 0 || Board.granted(session, Question { tool: "open_page", kind: "site", title: "", sites: [site.clone()] }),
     }
 }
 
@@ -229,8 +232,15 @@ priv fn weigh_request(mut t: EdgeTab, address: str, whole: bool) -> str needs { 
     if low.starts_with("data:") || low.starts_with("blob:") || low.starts_with("about:") { return "go" }
     if !(low.starts_with("https://") || low.starts_with("http://")) { return "stop" }
     let url = http.parse_url(address.split("#")[0]) catch { http.BadUrl { .. } => return "stop" }
+    let near = near_site(address)
+    if !near.is_empty() {
+        // Only a page of this computer may load something from it. A public one that leads there is another decision.
+        if !may_open(t.home, t.session, near) { return "stop" }
+        return if t.near { "go" } else if whole { "ask" } else { "stop" }
+    }
     if !is_public(mut t, url.host) { return "stop" }
     if whole && !may_open(t.home, t.session, site_of(address)) { return "ask" }
+    if whole { t.near = false }
     "go"
 }
 
@@ -391,7 +401,7 @@ priv fn see_page(mut w: EdgeLine, mut t: EdgeTab) -> PageNow needs { std.sys.Net
 priv fn show_sight(mut w: EdgeLine, mut t: EdgeTab, now: PageNow, order: Move) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, Board } {
     // Reading it again changes nothing about what is ready.
     let ready = if !order.ready.is_empty() { order.ready.clone() } else if order.act == "read" || order.act == "scroll" { Board.view(t.session).page.ready } else { "" }
-    let page = PageView { whose: "bot", ready, filled: t.filled, address: now.address.clone(), site: site_of(now.address), title: one_line(plain(now.title), 200), mark: now.mark.clone() }
+    let page = PageView { whose: "bot", ready, filled: t.filled, address: now.address.clone(), site: page_site(now.address), title: one_line(plain(now.title), 200), mark: now.mark.clone() }
     Board.show_page(t.session, page, [])
     let line = t.line.clone()
     let shot = string_at((ask_edge(mut w, mut t, line, "Page.captureScreenshot", "{\"format\":\"jpeg\",\"quality\":72,\"optimizeForSpeed\":true}") ?? .Null), "data")
@@ -473,11 +483,12 @@ priv fn do_move(mut w: EdgeLine, mut t: EdgeTab, move_: Move) -> PageNow needs {
     // The person may have gone somewhere else in the meantime.
     if move_.act != "open" {
         let at = std.json.decode<str>(look_with(mut w, mut t, "location.href")?) ?? ""
-        if at.starts_with("http") && !may_open(t.home, t.session, site_of(at)) { return PageNow { blocked: at } }
+        if at.starts_with("http") && !may_open(t.home, t.session, page_site(at)) { return PageNow { blocked: at } }
     }
     let n = move_.number
     match move_.act {
         "open" => {
+            t.near = !near_site(move_.address).is_empty()
             let went = ask_edge(mut w, mut t, line, "Page.navigate", "{\"url\":${text_value(move_.address).encode()}}")?
             let wrong = string_at(went, "errorText")
             if !wrong.is_empty() && t.blocked.is_empty() && wrong != "net::ERR_ABORTED" { fail Refused { why: "The page did not open (${wrong.replace("net::", "")})" } }

@@ -3,7 +3,7 @@ import { ends, slide } from "/slide.js";
 import { ALT, CTRL, ago, agoWords, area, bleeding, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
 import { asker } from "/far.js";
 import { eventInTalk } from "/events.js";
-import { chat, goChat, inChat, isUnseen, sessionsOf, tell, ownReply, refuse, agentOf, askAgentFolder, goOnLater, signIn, toBook, go, settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goConnection, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
+import { stopStay, chat, goChat, inChat, isUnseen, sessionsOf, tell, ownReply, refuse, agentOf, askAgentFolder, goOnLater, signIn, toBook, go, settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goConnection, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu, pickHere } from "/menus.js";
 import { isShown, shot, shots } from "/shown.js";
@@ -532,7 +532,7 @@ function askCard(ask) {
     h("h2", {}, h("span.grow", {}, q.bot ? `${who.name}: ${q.title}` : q.title), S.talk.asks.length > 1 && h("small", {}, `1 of ${S.talk.asks.length}`)), q.why && h("p", {}, q.why),
     h("div.about-it", {}, q.items.length ? itemList(q) : q.detail && !diff && h("pre", {}, q.detail), inside && diffView(q.diff),
     h("div.facts", {}, diff ? [h("span.add", {}, `+${q.diff.added}`), q.diff.removed > 0 && h("span.del", {}, `−${q.diff.removed}`), S.showChanges && !inside ? "Shown on the right" : button({ class: "word", onclick: () => { S.farJob = ""; S.showChanges = true; S.file = ""; loadChanges(); render(); } }, inside ? "Show it larger" : "Show the change")]
-      : [q.sum && h("span.sum", {}, q.sum), q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), q.note && h("span", {}, icon(["hand", "press"].includes(q.kind) ? "globe" : "undo", 14), q.note), run && q.shell && h("span", {}, icon("term", 14), `${q.shell}${q.timeout_s ? `, stops after ${span(q.timeout_s)}` : ""}`)], q.because && h("span.because", {}, icon("shield", 14), q.because))),
+      : [q.sum && h("span.sum", {}, q.sum), q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), q.note && h("span", {}, icon(["hand", "press"].includes(q.kind) ? "globe" : "undo", 14), q.note), run && q.shell && h("span", {}, icon("term", 14), `${q.shell}${q.stays ? ", runs until you stop it" : q.timeout_s ? `, stops after ${span(q.timeout_s)}` : ""}`)], q.because && h("span.because", {}, icon("shield", 14), q.because))),
     narrow ? [h("div.acts", {}, ends(q) && slide({ id: ask.id, question: q, act: () => decide(ask.id, "once") }), button({ class: "big", onclick: () => refuse(ask) }, no), !ends(q) && button({ class: "big yes", onclick: agree }, yes)), ways, always, instead]
       : [h("div.acts", {}, button({ class: "big yes", onclick: agree }, yes, (own || !saysInstead()) && h("kbd", {}, `${CTRL} Enter`)), ways.filter((_, i) => near(q.ways[i])), button({ class: "big", onclick: () => refuse(ask) }, no, h("kbd", {}, "Esc")), h("span.grow"), ways.filter((_, i) => !near(q.ways[i])), always), instead]);
 }
@@ -601,6 +601,17 @@ function head() {
 
 const queue = () => (S.talk?.queue ?? []).map((one, i) => h("div.waiting", { key: `waits-${one.id}` }, h("span.cut.grow", {}, one.text), busy() && one.now && !one.held ? h("small", {}, phone() ? "On its way" : `Waiting to tell ${openBot().name}`) : busy() && !one.held ? [button({ class: "word", onclick: () => tellWaiting(one) }, "Tell it now"), h("small", {}, i && !S.talk.queue[i - 1].held ? "Then" : "Next")] : [h("small", {}, "Waiting"), button({ class: "word", onclick: () => sendWaiting(one.id) }, busy() ? "Send next" : "Send now")], iconButton("pen", "Edit this message", () => unqueue(one.id, true), 15), iconButton("x", "Do not send it", () => unqueue(one.id), 15)));
 
+/** Only a browser on the same computer reaches what listens there. */
+const isNear = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+/** Commands that stay running, with what they wrote if somebody asks for it. */
+const stays = () => (S.talk?.stays ?? []).map((one) => {
+  const key = `stay-${one.id}`, open = S.unfolded.has(key), over = one.state === "over", sites = over ? [] : one.ports.slice(0, phone() ? 1 : 2).map((port) => `localhost:${port}`);
+  return h("section.stay", { key, class: over ? "over" : "", "aria-label": one.command }, h("div.stay-row", {},
+    button({ class: "stay-what", "aria-expanded": String(open), onclick: () => unfold(key) }, icon("term", 15), h("code.cut", {}, one.command.split("\n")[0]), icon(open ? "down" : "right", 12)), h("span.grow"),
+    sites.map((site) => (isNear ? h("a.word", { href: `http://${site}`, target: "_blank", rel: "noreferrer" }, site) : h("small", {}, site))), h("small", {}, over ? one.note : lasts(one.began_ms)),
+    over ? iconButton("x", "Take it off the list", () => stopStay(one.id), 15) : button({ class: "word", onclick: () => stopStay(one.id) }, "Stop")), open && (one.said.trim() ? outputBox(one.said) : h("p", {}, "It has not written anything yet")));
+});
+
 /** The words that somebody looks for in this session, and the way from one place to the next. */
 function findBar() {
   const { find } = S;
@@ -638,6 +649,6 @@ export function session() {
         !busy() && eventInTalk(talk?.event),
         !busy() && (talk?.far ?? []).map((line, i) => h("p.far-wait", { key: `far-${i}`, role: "status" }, icon("home", 14), line)))),
       findBar(),
-      h("div.foot", { key: "foot" }, !S.atEnd && button({ key: "latest", class: "latest", onclick: () => { S.follow = true; render(); } }, busy() ? "Follow along" : "Latest", icon("down", 13)), ask ? [askCard(ask), !phone() && [queue(), S.typing && composer()]] : [queue(), composer()])),
+      h("div.foot", { key: "foot" }, !S.atEnd && button({ key: "latest", class: "latest", onclick: () => { S.follow = true; render(); } }, busy() ? "Follow along" : "Latest", icon("down", 13)), ask ? [askCard(ask), !phone() && [queue(), S.typing && composer()]] : [queue(), stays(), composer()])),
     talk && (S.showChanges ? changesPanel() : pageShows() && talk.page.whose && pagePanel()));
 }

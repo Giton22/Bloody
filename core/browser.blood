@@ -156,6 +156,8 @@ priv fn in_browser(desk: Desk, order: Move) -> PageNow needs { Front } fails { R
 /// Asks for the site of an address if it is a new one, and refuses what is not on the public web.
 /// An address that may do something as soon as it opens has the same question as a link that says so, unless the person `said` yes to that.
 priv fn permit_page(desk: Desk, address: str, why: str, said: bool = false) -> str needs { std.sys.Fs, std.sys.Dns, Front } fails { Refused } {
+    let near = near_site(address)
+    if !near.is_empty() { return permit_near(desk, address, near, why, said)? }
     let url = parse_address(address)?
     let _ = public_addresses(url.host)?
     let full = http.url_text(url)
@@ -168,6 +170,19 @@ priv fn permit_page(desk: Desk, address: str, why: str, said: bool = false) -> s
     Front.let_in([site])
     full
 }
+
+/// An address of this computer opens only if a command of this session listens there. The person said yes to that command,
+/// and whatever else runs here, such as the page of a router or of another program, is none of the bot's business.
+priv fn permit_near(desk: Desk, address: str, site: str, why: str, said: bool) -> str needs { std.sys.Fs, Front } fails { Refused } {
+    if !Front.owns_port(near_port(site)) { fail Refused { why: "Nothing that this session started listens at $site. Start it with run_command and stays, and look with running_command whether it listens." } }
+    if weigh_site(load_rules(desk.home) catch { std.sys.IoError { path, .. } => fail Refused { why: "The person's rules in $path cannot be read, so nothing may be opened." } }, site) is .Never { fail Refused { why: "The person's rules never let a bot open $site." } }
+    let full = if address.contains("://") { address.trim().clone() } else { "http://${address.trim()}" }
+    if !said { permit_last(desk, full, site, why)? }
+    full
+}
+
+/// The name of the site of an address. One on this computer has its port with it.
+fn page_site(address: str) -> str { let near = near_site(address); if near.is_empty() { site_of(address) } else { near } }
 
 /// Stops at an address that may already be the last step: a link on a page said so, or the address itself does.
 priv fn permit_last(desk: Desk, address: str, site: str, why: str) needs { std.sys.Fs, Front } fails { Refused } {
@@ -204,10 +219,10 @@ priv fn note_links(now: PageNow) needs { Front } { for link in now.links { if is
 priv fn open_page(desk: Desk, input: OpenInput) -> std.json.Value needs { std.sys.Fs, std.sys.Dns, std.sys.Clock, Front } fails { Refused } {
     if desk.browser.is_empty() { fail Refused { why: "You have no browser. Use read_pages." } }
     let address = permit_page(desk, input.address, input.why)?
-    let site = site_of(address)
+    let site = page_site(address)
     let now = go_on(desk, Move { act: "open", address: address.clone() }) catch { Refused { why } => { if why != STOPPED { tried_site(desk, site, "Its page did not open", address) }; fail Refused { why } } }
     tried_site(desk, site, if now.door == "sign_in" { SIGN_IN } else { "" }, address)
-    page_answer(now, site_of(now.address))
+    page_answer(now, page_site(now.address))
 }
 
 priv fn use_page(desk: Desk, input: UseInput) -> std.json.Value needs { std.sys.Fs, std.sys.Dns, std.sys.Clock, Front } fails { Refused } {
@@ -241,7 +256,7 @@ priv fn use_page(desk: Desk, input: UseInput) -> std.json.Value needs { std.sys.
     let ruling = weigh_press(desk.browser, desk.alone, target)
     if ruling == "ask" {
         let link = target.kind == "link"
-        let (site, name) = (site_of(target.address), if plain_words(target.name).is_empty() { if link { "a link without a name" } else { "a button without a name" } } else { "“${one_line(plain(target.name), 80)}”" })
+        let (site, name) = (page_site(target.address), if plain_words(target.name).is_empty() { if link { "a link without a name" } else { "a button without a name" } } else { "“${one_line(plain(target.name), 80)}”" })
         let last = is_last(target)
         // The person sees a frame around it.
         let _ = try in_browser(desk, Move { act: "mark", number: input.number })
@@ -277,7 +292,7 @@ priv fn hand_page(desk: Desk, input: HandInput) -> std.json.Value needs { std.sy
     if desk.browser.is_empty() { fail Refused { why: "You have no browser." } }
     if desk.alone { fail Refused { why: "Nobody is here to do this. Say in your answer what the person has to do, and stop there." } }
     let here = in_browser(desk, Move { act: "read" })?
-    let site = site_of(if here.blocked.is_empty() { here.address } else { here.blocked })
+    let site = page_site(if here.blocked.is_empty() { here.address } else { here.blocked })
     let what = one_line(plain(input.what), 160)
     let title = match input.kind {
         "code" => "Please enter the code on $site"
@@ -323,7 +338,7 @@ priv fn browser_label(call: genai.ToolCall) -> str {
     let input = std.json.Value.parse(call.arguments) catch { std.json.Bad { .. } => return "" }
     let text = (input.get("text") ?? .Null).as_str() ?? ""
     match call.name {
-        "open_page" => site_of((input.get("address") ?? .Null).as_str() ?? ""),
+        "open_page" => page_site((input.get("address") ?? .Null).as_str() ?? ""),
         "use_page" => match (input.get("act") ?? .Null).as_str() ?? "" { "type" => "wrote “${one_line(plain(text), 80)}”", "choose" => "chose “${one_line(plain(text), 80)}”", "press" => PRESSES, "enter" => "pressed Enter", "ready" => "left the last step to you", "scroll" => "scrolled", "back" => "went back", _ => "read it" },
         _ => "",
     }

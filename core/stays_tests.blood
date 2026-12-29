@@ -1,0 +1,103 @@
+/// Commands that stay running, and the ports that a session may open because of them.
+namespace bloody
+
+priv fn stay_ask(id: str, session: str) -> StayAsk { StayAsk { id: id.clone(), bot: "", session: session.clone(), command: "npm run dev", folder: "/work" } }
+
+test "a session has a few commands that stay, and only its own" {
+    let all: Vec<StayHeld> = []
+    assert put_stay(mut all, stay_ask("a", "s-1")).is_empty() && put_stay(mut all, stay_ask("b", "s-1")).is_empty() && put_stay(mut all, stay_ask("c", "s-1")).is_empty()
+    assert put_stay(mut all, stay_ask("d", "s-1")).starts_with("3 commands run") && put_stay(mut all, stay_ask("d", "s-2")).is_empty()
+    hear_stay(mut all, "a", "one\n")
+    hear_stay(mut all, "a", "two\n")
+    assert read_stay(mut all, "s-2", "a") is .None
+    let .Some((first, _)) = read_stay(mut all, "s-1", "a") else { assert false; return }
+    std.test.assert_eq("all of it", first, "one\ntwo\n")
+    hear_stay(mut all, "a", "three\n")
+    let .Some((next, view)) = read_stay(mut all, "s-1", "a") else { assert false; return }
+    std.test.assert_eq("only what is new", next, "three\n")
+    std.test.assert_eq("for the person", view.said, "one\ntwo\nthree")
+    // One that writes without an end keeps its end.
+    for i in 0..9000 { hear_stay(mut all, "a", "a line with some words in it, number $i\n") }
+    assert all[0].text.len() <= 300000 && all[0].view.said.ends_with("number 8999")
+    let .Some((rest, _)) = read_stay(mut all, "s-1", "a") else { assert false; return }
+    assert rest.starts_with("[What came before is left out]\n") && rest.ends_with("number 8999\n")
+    assert !quit_stay(mut all, "s-2", "a") && quit_stay(mut all, "s-1", "a") && all[0].quits
+    // One that is over goes from the list, and all of a session can end at once.
+    all[1].view.state = "over"
+    assert quit_stay(mut all, "s-1", "") && all.len() == 3 && all.all({ one => one.quits == (one.ask.session == "s-1") })
+}
+
+test "ports count for a command and what it started, and for nothing else" {
+    let mine = family_of("10 1 500\n20 10 600\n30 20 700\n40 10 400\n50 2 900\n", 10)
+    std.test.assert_eq("the family", mine, [10u64, 20, 30])
+    let table = "  Proto  Local Address          Foreign Address        State           PID\r\n  TCP    0.0.0.0:5173           0.0.0.0:0              ABHÖREN         30\r\n  TCP    127.0.0.1:11434        0.0.0.0:0              LISTENING       99\r\n  TCP    [::1]:5174             [::]:0                 LISTENING       20\r\n  TCP    127.0.0.1:50000        127.0.0.1:5173         ESTABLISHED     30\r\n  UDP    0.0.0.0:500            *:*                                    30\r\n"
+    std.test.assert_eq("windows", windows_ports(table, mine), [5173u64, 5174])
+    std.test.assert_eq("elsewhere", unix_ports("p30\nn*:5173\nn[::1]:5174\np99\nn127.0.0.1:11434\n", mine), [5173u64, 5174])
+}
+
+test "an address of this computer has its port in its name" {
+    for (address, site) in [("http://localhost:5173/a?b#c", "localhost:5173"), ("localhost:5173", "localhost:5173"), ("http://127.0.0.1:80/", "localhost:80"), ("http://[::1]:3000", "localhost:3000"), ("http://LOCALHOST", "localhost:80"), ("https://example.com:5173", ""), ("http://localhost.example.com", ""), ("http://192.168.1.1", ""), ("http://localhost@example.com:5173/", ""), ("file:///c:/a", "")] {
+        std.test.assert_eq(address, near_site(address), site)
+    }
+}
+
+test "a page of this computer loads only from the ports of its session" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, Board.Memory } {
+        let home = test_home()
+        let _ = Board.start_stay(stay_ask("a", "s-1"))
+        let t = EdgeTab { home, session: "s-1" }
+        std.test.assert_eq("nothing listens yet", weigh_request(mut t, "http://localhost:5173/", true), "stop")
+        Board.set_stay("a", "runs", [5173], .None, "")
+        std.test.assert_eq("a page that leads there", weigh_request(mut t, "http://localhost:5173/", true), "ask")
+        std.test.assert_eq("a public page that looks around", weigh_request(mut t, "http://localhost:5173/data", false), "stop")
+        t.near = true
+        std.test.assert_eq("its own page", weigh_request(mut t, "http://127.0.0.1:5173/", true), "go")
+        std.test.assert_eq("what that loads", weigh_request(mut t, "http://localhost:5173/app.js", false), "go")
+        std.test.assert_eq("another program here", weigh_request(mut t, "http://localhost:11434/api", false), "stop")
+        std.test.assert_eq("the home network", weigh_request(mut t, "http://192.168.1.1/", false), "stop")
+        t.session = "s-2"
+        std.test.assert_eq("another session", weigh_request(mut t, "http://localhost:5173/", false), "stop")
+        t.session = "s-1"
+        Board.set_stay("a", "over", [], .Some(0), "")
+        std.test.assert_eq("it ended", weigh_request(mut t, "http://localhost:5173/", false), "stop")
+    }
+}
+
+test "a real command goes on after its first words, listens, and ends with all that it started" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { Board.Memory, Vault.File } {
+        let home = Home { root: "${forward(real_path(std.test.TempDir.new()?.keep()))}/home" }
+        home.prepare()?
+        append_entries(home, "s-1", [Entry { speaker: .User, text: "go", at_ms: 5 }])?
+        scope {
+            let worker = fork { mind_stays() }
+            let trouble = try { stay_trial(home)?; "" } catch { Refused { why } => why, std.sys.IoError { .. } => "a file" }
+            Board.close()
+            worker.join_ok()
+            std.test.assert_eq("no trouble", trouble, "")
+        }
+    } }
+}
+
+priv fn stay_trial(home: Home) needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Board, std.test.Asserts } fails { Refused, std.sys.IoError } {
+    provide { TestFront(true), BoardOthers(home.clone()) } {
+        let desk = Desk { home: home.clone(), base: home.clone(), workspace: home.root.clone(), session: "s-1", turn: 5, step: "one" }
+        // The listener is in a process of its own, as with npm.
+        let inner = "$$l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $$l.Start(); Write-Output ('ready on localhost:' + $$l.LocalEndpoint.Port); while ($$true) { Start-Sleep 1 }"
+        let command = "powershell -NoProfile -Command \"${inner.replace("$$", "`$$")}\""
+        let made = run_tool(desk, genai.ToolCall { id: "c", name: "run_command", arguments: "{\"stays\":true,\"command\":${text_value(command).encode()}}" })?
+        let id = (made.get("id") ?? .Null).as_str() ?? ""
+        assert (made.get("state") ?? .Null).as_str() == .Some("runs") && ((made.get("new_output") ?? .Null).as_str() ?? "").starts_with("ready on localhost:")
+        let at = (made.get("listens_at") ?? .Null).as_str() ?? ""
+        std.test.assert_eq("it says where it listens", "ready on ${at.replace("http://", "")}\n", (made.get("new_output") ?? .Null).as_str() ?? "")
+        let port = near_port(near_site(at))
+        assert Board.owns_port("s-1", port) && !Board.owns_port("s-2", port)
+        let over = run_tool(desk, genai.ToolCall { id: "d", name: "running_command", arguments: "{\"id\":\"$id\",\"stop\":true}" })?
+        assert (over.get("state") ?? .Null).as_str() == .Some("over") && (over.get("why") ?? .Null).as_str() == .Some("Stopped") && !Board.owns_port("s-1", port)
+        // It ends with its session, too.
+        let _ = run_tool(desk, genai.ToolCall { id: "e", name: "run_command", arguments: r#"{"stays":true,"command":"Write-Output hi; Start-Sleep 600"}"# })?
+        std.sys.Fs.remove(session_path(home, "s-1")?)?
+        for _ in 0..100 { if Board.stays("s-1").all({ one => one.state == "over" }) { break }; std.sys.Clock.sleep(std.time.millis(100)) }
+        assert Board.stays("s-1").any({ one => one.why == "Its session is gone" })
+    }
+}
