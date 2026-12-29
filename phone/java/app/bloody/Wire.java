@@ -107,6 +107,7 @@ final class Wire {
     static void ask(byte[] text) {
         try {
             JSONObject ask = new JSONObject(new String(text, StandardCharsets.UTF_8));
+            if (ask.optString("what").equals("took")) { Clips.took(ask.optString("body")); return; }
             // At once, because Blood says which files it still needs, and a later one is not in that list.
             if (ask.optString("what").equals("keep")) { Clips.keep(new org.json.JSONArray(ask.optString("body"))); return; }
             long wait = ask.optLong("wait_ms");

@@ -1095,16 +1095,25 @@ async function redo(bot, session) {
 
 export async function attach(list) {
   const { bot, id } = S.route, key = draftKey(), quiet = Boolean(id ? keepsNothing(id) : S.terms.brief);
+  // All of them stand in the field at once. Each one stays with the draft that it was chosen for, also if the person goes elsewhere.
+  const chosen = [];
   for (const file of list) {
     if (file.size > 26214400) { complain(`${file.name} is larger than 25 MB.`); continue; }
     const name = file.name && file.name !== "image.png" ? file.name : `Picture ${new Date().toISOString().slice(0, 19).replace("T", " ").replaceAll(":", "")}.png`;
-    const chip = { name, picture: file.type.startsWith("image/") ? file.type : "", loading: true };
-    S.files = [...S.files, chip];
-    render();
-    try { const kept = await call(`/api/bots/${bot}/files/${encodeURIComponent(name)}`, file, true); if (S.files.includes(chip)) S.files = S.files.map((one) => (one === chip ? kept : one)); else if (draftKey() !== key) { const draft = draftOf(key) ?? nothing; saveDraft(key, { ...draft, files: [...draft.files, kept], passes: Boolean(quiet || draft.brief) }); } }
-    catch (problem) { S.files = S.files.filter((one) => one !== chip); complain(problem.message); }
+    chosen.push({ file, name, chip: { name, picture: file.type.startsWith("image/") ? file.type : "", loading: true } });
+  }
+  S.files = [...S.files, ...chosen.map((one) => one.chip)];
+  render();
+  for (const { file, name, chip } of chosen) {
+    try {
+      const kept = await call(`/api/bots/${bot}/files/${encodeURIComponent(name)}`, file, true);
+      if (S.files.includes(chip)) S.files = S.files.map((one) => (one === chip ? kept : one));
+      else if (draftKey() === key) S.files = [...S.files, kept];
+      else { const draft = draftOf(key) ?? nothing; saveDraft(key, { ...draft, files: [...draft.files, kept], passes: Boolean(quiet || draft.brief) }); }
+    } catch (problem) { S.files = S.files.filter((one) => one !== chip); complain(problem.message); }
     render();
   }
+  if (draftKey() !== key) return;
   if (S.files.filter((file) => file.picture).length > 8) complain("A bot sees 8 pictures at once, so it will not see the last ones.");
   if (!phone()) requestAnimationFrame(() => document.getElementById("write")?.focus());
 }

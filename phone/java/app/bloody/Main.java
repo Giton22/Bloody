@@ -48,12 +48,15 @@ public final class Main extends Activity {
         if (intent == null) return;
         try {
             ArrayList<Uri> all = new ArrayList<>();
-            if (Intent.ACTION_SEND.equals(intent.getAction())) {
+            boolean single = Intent.ACTION_SEND.equals(intent.getAction()), more = Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction());
+            if (single || more) {
                 CharSequence text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
                 if (text != null) Wire.share(text.toString());
+            }
+            if (single) {
                 Uri one = intent.getParcelableExtra(Intent.EXTRA_STREAM);
                 if (one != null) all.add(one);
-            } else if (Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction())) {
+            } else if (more) {
                 ArrayList<Uri> some = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
                 if (some != null) all.addAll(some);
             }

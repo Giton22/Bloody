@@ -13,6 +13,7 @@ import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -34,7 +35,7 @@ final class Clips {
 
     private static final ExecutorService hands = Executors.newSingleThreadExecutor();
     /** What Blood has not heard of yet, and which copies belong to that. */
-    private static final List<String> news = new ArrayList<>();
+    private static final LinkedHashMap<String, String> news = new LinkedHashMap<>();
     private static final HashSet<String> coming = new HashSet<>();
     /** The names that files have on the server by now, so that a second try does not bring them there twice. */
     private static final HashMap<String, String> gone = new HashMap<>();
@@ -51,7 +52,7 @@ final class Clips {
             synchronized (Clips.class) { coming.add(id); }
             hands.execute(() -> copy(from, one, id, own));
         }
-        if (all.size() > MANY) say(new String[] { "problem", MANY + " files go with one message. The others did not come along" });
+        if (all.size() > MANY) say(UUID.randomUUID().toString(), "problem", MANY + " files go with one message. The others did not come along");
     }
 
     private static void copy(ContentResolver from, Uri one, String id, String own) {
@@ -69,11 +70,10 @@ final class Clips {
                 for (int n; (n = in.read(some)) > 0;) { all += n; if (all > MOST) throw new Refused("“" + name + "” is larger than 25 MB, so it did not come along"); out.write(some, 0, n); }
             }
             if (all == 0) throw new Refused("“" + name + "” is empty");
-            say(new String[] { "id", id, "name", name });
+            say(id, "name", name);
         } catch (Exception e) {
             to.delete();
-            synchronized (Clips.class) { coming.remove(id); }
-            say(new String[] { "problem", e instanceof Refused ? e.getMessage() : "“" + name + "” could not be read" });
+            say(id, "problem", e instanceof Refused ? e.getMessage() : "“" + name + "” could not be read");
         }
     }
 
@@ -92,24 +92,23 @@ final class Clips {
         return name;
     }
 
-    private static void say(String[] pairs) {
+    private static void say(String id, String what, String words) {
         try {
-            JSONObject one = new JSONObject();
-            for (int i = 0; i < pairs.length; i += 2) one.put(pairs[i], pairs[i + 1]);
-            synchronized (Clips.class) { news.add(one.toString()); }
+            String one = new JSONObject().put("id", id).put(what, words).toString();
+            synchronized (Clips.class) { news.put(id, one); }
         } catch (JSONException e) { throw new IllegalStateException(e); }
         Wire.filed();
     }
 
-    /** Tells Blood what is new. What it did not take stays for the next time. */
-    static void tell(Predicate<String> to) throws JSONException {
-        while (true) {
-            String one;
-            synchronized (Clips.class) { if (news.isEmpty()) return; one = news.get(0); }
-            if (!to.test(one)) return;
-            synchronized (Clips.class) { news.remove(one); coming.remove(new JSONObject(one).optString("id")); }
-        }
+    /** Tells Blood what is new. The event only waits in line then, so all of it stays news until Blood says that it has it. */
+    static void tell(Predicate<String> to) {
+        List<String> all;
+        synchronized (Clips.class) { all = new ArrayList<>(news.values()); }
+        for (String one : all) if (!to.test(one)) return;
     }
+
+    /** Blood knows of this one now. From here on its own list says how long the copy stays. */
+    static synchronized void took(String id) { news.remove(id); coming.remove(id); }
 
     /** Deletes every copy that Blood does not name, except those that it has not heard of yet. */
     static synchronized void keep(JSONArray ids) {
