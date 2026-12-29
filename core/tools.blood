@@ -101,6 +101,8 @@ pub shareable service Front {
     fn on_output(_branch: str, _step: str, _text: str) {}
     /// A call to a model begins, and what it used once it is over.
     fn on_call() {}
+    /// Whether the bot saw words from somewhere else in this turn, such as a web page.
+    fn read_outside() -> bool { true }
     /// Says what the turn waits for before it can go on, or "" once it does.
     fn waits(_text: str) {}
     fn on_usage(_choice: Choice, _model: str, _input: u64, _output: u64) {}
@@ -185,6 +187,10 @@ pub shareable service Others {
     fn far_bots() -> Vec<FarThere> { [] }
     /// Gives one of them an errand. Returns why not, or "".
     fn ask_far(_desk: Desk, _there: FarThere, _text: str) -> str { "Nobody can be asked from here." }
+    /// Coding jobs, see code.blood. Each returns why not, or "".
+    fn start_code(_job: CodeJob, _model: str) -> str { "No coding job can begin here." }
+    fn steer_code(_id: str, _say: str, _person: bool) -> str { "No coding job can be reached from here." }
+    fn ask_lead(_session: str, _question: str) -> str { "Nobody can be asked from here." }
 }
 
 pub layer NoOthers: Others {
@@ -253,6 +259,11 @@ pub struct Desk {
     pub alone: bool = false,
     /// Who or what began this, for whoever pays for it.
     pub cause: Cause = .Nobody,
+    /// What the person wrote for this turn, or "" if somebody or something else began it.
+    pub asked: str = "",
+    /// The projects that are open for coding jobs, and whether this session began some.
+    pub projects: Vec<str> = [],
+    pub has_code: bool = false,
     pub terms: Terms = Terms {},
     /// The bots elsewhere that it may ask.
     pub far: Vec<FarThere> = [],
@@ -483,13 +494,20 @@ priv fn ask_first(desk: Desk, move question: Question) -> Verdict needs { std.sy
     let errand = !desk.terms.errand.is_empty()
     if errand { question.strict = true; question.ways = []; question.place = "" }
     let judged = if question.kind == "run" { weigh(rules, question.detail, desk.workspace) } else { Judgement { ruling: .Open } }
+    // A worktree stands for its project, so what the person said about that counts in it. There they allowed files and commands.
+    let coding = !desk.terms.code.is_empty()
+    let leaves = coding && question.kind == "run" && sends_away(question.detail)
+    if coding && question.kind == "run" {
+        for folder in tree_folders(desk) { let more = weigh(rules, question.detail, folder); if more.ruling == .Never || (more.ruling == .Ask && judged.ruling != .Never) { judged = more } }
+    }
+    if leaves { question.strict = true; question.ways = []; question.because = "It sends work away from this computer" }
     match judged.ruling {
         .Never => fail Refused { why: "The person's rules never allow this command. Do not look for a way around it." },
-        .Allow => if !errand && again is .None { Front.begins(question); return Verdict { allow: true } },
+        .Allow => if !errand && !leaves && again is .None { Front.begins(question); return Verdict { allow: true } },
         .Ask => question.strict = true,
         .Open => {},
     }
-    if !question.strict && question.kind != "press" && (desk.mode == "auto" || (desk.mode == "edits" && question.kind == "change")) && again is .None { Front.begins(question); return Verdict { allow: true } }
+    if !question.strict && question.kind != "press" && (desk.mode == "auto" || (coding && one_of(["run", "change", "delete"][..], question.kind)) || (desk.mode == "edits" && question.kind == "change")) && again is .None { Front.begins(question); return Verdict { allow: true } }
     if again is .Some(_) { question.strict = true; question.because = "Bloody closed while this ran, and nobody knows whether it was done" }
     question.because = if !question.because.is_empty() { question.because.clone() }
         else if !judged.because.is_empty() { judged.because.clone() }
@@ -696,11 +714,39 @@ priv fn run_watched(branch: str, command: std.sys.Command, seconds: u64, limit: 
     ran
 }
 
+/// What such a command has to wait for in a worktree, because the person said that only one of them may run in a project.
+priv fn single_lock(desk: Desk, command: str) -> str needs { std.sys.Fs } {
+    if desk.terms.code.is_empty() { return "" }
+    let home = desk.home.of("")
+    let .Some(job) = find_code(home, desk.terms.code) else { return "" }
+    let .Some(project) = find_project(home, job.project) else { return "" }
+    let parts = pieces(bare(command))
+    if project.single.any({ words => parts.any({ part => starts_with_words(part, words) }) }) { "build/${project.id}" } else { "" }
+}
+
+/// Where the project of a coding job is, for the rules that the person wrote for it.
+priv fn tree_folders(desk: Desk) -> Vec<str> needs { std.sys.Fs } {
+    let home = desk.home.of("")
+    let .Some(job) = find_code(home, desk.terms.code) else { return [] }
+    let .Some(project) = find_project(home, job.project) else { return [] }
+    [project.folder.clone()]
+}
+
 priv fn run_command(desk: Desk, input: CommandInput) -> std.json.Value
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front } fails { Refused }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, Others } fails { Refused }
 {
     let timeout = std.num.clamp(input.timeout_seconds, 1, LONGEST_RUN)
     permit(desk, Question { tool: "run_command", kind: "run", title: "Run this command?", why: input.why.clone(), detail: input.command.clone(), shell: SHELL.clone(), timeout_s: timeout })?
+    let lock = single_lock(desk, input.command)
+    let who = "run/${desk.session}"
+    let told = false
+    while !lock.is_empty() && !Others.hold_login(lock, who, true) {
+        if Front.cancelled(desk.branch) { fail Refused { why: STOPPED } }
+        if !told { told = true; Front.waits("Waits for another job, only one of these runs at a time") }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    if told { Front.waits("") }
+    defer { if !lock.is_empty() { let _ = Others.hold_login(lock, who, false) } }
     let done = run_watched(desk.branch, shell(input.command, desk.workspace), timeout, RUN_BYTES, "", desk.step, desk.secrets, false, true) catch {
         std.sys.IoError { .. } => fail Refused { why: "The shell did not start. Check that ${desk.workspace} still exists." },
     }
@@ -925,11 +971,18 @@ priv fn desk_tools(desk: Desk, others: bool) -> Vec<genai.Tool> {
     let all = [tool.clone() for tool in own_tools(others) if !desk.home.server || tool.name != "run_command"]
     if !desk.terms.errand.is_empty() { return [tool.clone() for tool in all if one_of(ERRAND_TOOLS[..], tool.name)] }
     if desk.terms.event.on() { return event_tools(desk) }
+    if !desk.terms.code.is_empty() {
+        for part in every_part() { for tool in part.tools(desk) { all.push(tool.clone()) } }
+        all = [tool.clone() for tool in all if one_of(CODE_TOOLS[..], tool.name)]
+        all.push(ask_lead_tool())
+        return all
+    }
     for part in every_part() { for tool in part.tools(desk) { all.push(tool.clone()) } }
     // A helper has no session of its own.
     if others && !desk.session.is_empty() { for tool in goal_tools(desk.goal) { all.push(tool.clone()) } }
     if others && !desk.job.is_empty() { all.push(cheaper_tool()) }
     if others && !desk.far.is_empty() { all.push(far_tool()) }
+    if others { for tool in code_tools(desk) { all.push(tool.clone()) } }
     all
 }
 
@@ -1017,6 +1070,7 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
     needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front, Others } fails { Refused }
 {
     if !desk.terms.errand.is_empty() && !one_of(ERRAND_TOOLS[..], call.name) { fail Refused { why: "An errand from another place can only use files and commands here. Say what was not possible." } }
+    if !desk.terms.code.is_empty() && call.name != "ask_lead" && !one_of(CODE_TOOLS[..], call.name) { fail Refused { why: "A coding job has only files, commands and the web. Say in your last message what you could not do." } }
     // What a search or an address holds goes to somebody else than the model.
     let part = part_of(call.name)
     if part is .Some(_) && find_keys(call.arguments, desk.secrets).any({ leak => leak.own || leak.kind != "password" }) { fail Refused { why: "This holds what looks like a key, and a key does not belong on the web. Leave it out." } }
@@ -1052,6 +1106,8 @@ pub fn run_tool(desk: Desk, call: genai.ToolCall) -> std.json.Value
         "add_job" => add_job(desk, read_input<JobInput>(call)?)?,
         "ask_bots" => ask_bots(desk, call)?,
         "ask_far" => ask_far(desk, call)?,
+        "start_coding" | "continue_coding" | "coding_jobs" => { if !desk.branch.is_empty() || desk.terms.brief { fail Refused { why: "Coding jobs do not go from here." } }; code_step(desk, call)? },
+        "ask_lead" => { if desk.terms.code.is_empty() || !desk.branch.is_empty() { fail Refused { why: "Ask the person." } }; code_step(desk, call)? },
         "remember" => {
             let input = read_input<NoteInput>(call)?
             let fresh = remember(desk.home, notebook(input.book), input.text, today()) catch { e => fail Refused { why: e.explain() } }
@@ -1121,7 +1177,7 @@ pub fn call_label(call: genai.ToolCall, workspace: str) -> str {
     if call.name == CHECK_WORK { let input = std.json.decode<WorkInput>(call.arguments) ?? WorkInput {}; return if input.checks.is_empty() { "" } else { count_of(input.checks.len(), "thing", "things") } }
     if call.name == "ask_far" { let input = std.json.decode<FarInput>(call.arguments) catch { _ => return "" }; return one_line(plain("${input.bot}: ${input.task}"), 160) }
     let input = std.json.Value.parse(call.arguments) catch { std.json.Bad { .. } => return "" }
-    for key in ["command", "path", "name", "title", "query", "text"] {
+    for key in ["command", "path", "name", "title", "query", "text", "question"] {
         let .Some(value) = input.get_view(key) else { continue }
         // Where a search looked says less than what it looked for.
         if key == "path" && (call.name == "search_files" || call.name == "search_notes") { continue }

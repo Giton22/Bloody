@@ -1,0 +1,190 @@
+/// Git for coding jobs: worktrees, commits of Bloody, and what changed. Hooks never run here, nothing goes over the network,
+/// and the checkout of the person is touched by `bring_tree` alone.
+namespace bloody
+
+priv struct GitFailed { why: str }
+
+/// What git says, whatever the exit code.
+priv fn git_run(folder: str, args: Vec<str>, input: str = "", seconds: u64 = 300) -> Ran needs { std.sys.Process, std.sys.Clock, Front } fails { GitFailed } {
+    let cmd = std.sys.command("git")
+    for one in ["core.hooksPath=/dev/null", "core.fsmonitor=false", "core.longpaths=true", "core.quotePath=false", "commit.gpgsign=false", "gc.auto=0"] { cmd.args.push("-c"); cmd.args.push(one.clone()) }
+    for one in args { cmd.args.push(one.clone()) }
+    cmd.cwd = folder.clone()
+    let ran = run_watched("", cmd, seconds, RUN_BYTES, input) catch { _ => fail GitFailed { why: "Git did not start. Bloody needs it for this, and its folder $folder has to be there." } }
+    if ran.stopped { fail GitFailed { why: STOPPED } }
+    if ran.timed_out { fail GitFailed { why: "Git took longer than $seconds seconds." } }
+    ran
+}
+
+/// The same if it has to work out. Returns what it wrote.
+priv fn git(folder: str, args: Vec<str>, input: str = "") -> str needs { std.sys.Process, std.sys.Clock, Front } fails { GitFailed } {
+    let ran = git_run(folder, args, input)?
+    if ran.code != .Some(0) && !ran.truncated {
+        let said = one_line(plain(std.text.from_utf8_lossy(ran.stderr)), 400)
+        fail GitFailed { why: if said.is_empty() { "Git could not do ${args[0]}." } else { "Git says: $said" } }
+    }
+    std.text.from_utf8_lossy(ran.stdout)
+}
+
+priv fn git_line(folder: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock, Front } { (git(folder, args) ?? "").trim() }
+
+/// Where worktrees are. Nothing below the home of Bloody is open to a bot, so they are beside it.
+priv fn work_root(home: Home) -> str { std.path.join(std.path.parent(forward(home.root)) ?? forward(home.root), "bloody-work") }
+
+/// The changes that lie in a checkout without a commit, one line each. New files count only with `all`.
+priv fn loose_in(folder: str, all: bool) -> Vec<str> needs { std.sys.Process, std.sys.Clock, Front } fails { GitFailed } {
+    [line.clone() for line in git(folder, ["status", "--porcelain", if all { "--untracked-files=normal" } else { "--untracked-files=no" }])?.lines() if !line.trim().is_empty()]
+}
+
+/// Makes the worktree, or finds the one that is there already after a restart in the middle of it.
+priv fn make_tree(top: str, folder: str, branch: str, base: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front } fails { GitFailed } {
+    if std.sys.Fs.exists(std.path.join(folder, ".git")) ?? false { if git_line(folder, ["rev-parse", "--abbrev-ref", "HEAD"]) == branch { return } }
+    let _ = try std.sys.Fs.make_dir_all(std.path.parent(folder) ?? folder)
+    let _ = git(top, ["worktree", "prune"])?
+    let there = !git_line(top, ["rev-parse", "--verify", "--quiet", "refs/heads/$branch"]).is_empty()
+    let _ = git(top, if there { ["worktree", "add", folder.clone(), branch.clone()] } else { ["worktree", "add", "--no-track", "-b", branch.clone(), folder.clone(), base.clone()] })?
+}
+
+/// Commits everything in a worktree, if there is something. Returns the commit that stands there then.
+priv fn commit_all(folder: str, message: str) -> str needs { std.sys.Process, std.sys.Clock, Front } fails { GitFailed } {
+    let _ = git(folder, ["add", "-A"])?
+    if git_run(folder, ["diff", "--cached", "--quiet"])?.code != .Some(0) {
+        let _ = git(folder, joined_args(who_commits(folder), ["commit", "--no-verify", "-F", "-"]), message)?
+    }
+    git(folder, ["rev-parse", "HEAD"])?.trim()
+}
+
+/// Whoever has told git no name gets one here, so that the work is not lost over that.
+priv fn who_commits(folder: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock, Front } {
+    if git_line(folder, ["config", "user.email"]).is_empty() || git_line(folder, ["config", "user.name"]).is_empty() { ["-c", "user.name=Bloody", "-c", "user.email=bloody@localhost"] } else { [] }
+}
+
+priv fn joined_args(first: Vec<str>, rest: Vec<str>) -> Vec<str> {
+    let all = first.clone()
+    for one in rest { all.push(one.clone()) }
+    all
+}
+
+/// Where the work of a branch begins, seen from the branch that it is for.
+priv fn root_of(folder: str, onto: str, tip: str, base: str) -> str needs { std.sys.Process, std.sys.Clock, Front } {
+    let found = if onto.is_empty() { "" } else { git_line(folder, ["merge-base", "refs/heads/$onto", tip.clone()]) }
+    if found.is_empty() { base.clone() } else { found }
+}
+
+/// Everything that is different since `from`: against the commit `to`, or with "" against the files as they lie there.
+priv fn tree_changes(folder: str, from: str, to: str, path: str = "", most: u64 = SHOWN) -> Vec<FileChange> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front } fails { GitFailed } {
+    let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", from.clone()]
+    if !to.is_empty() { args.push(to.clone()) }
+    args.push("--")
+    if !path.is_empty() { args.push(":(literal)$path") }
+    let found = read_diff(git(folder, args)?, folder, most)
+    if !to.is_empty() { return found }
+    // Files that git does not know yet.
+    for name in git(folder, ["ls-files", "--others", "--exclude-standard", "-z"])?.split("\0") {
+        if name.is_empty() || (!path.is_empty() && name != path) { continue }
+        if found.len() >= 2000 { break }
+        let row = FileChange { path: std.path.join(folder, name), label: name.clone(), state: "new", locked: true }
+        let stat = std.sys.Fs.stat(row.path) catch { std.sys.IoError { .. } => continue }
+        if stat.len > TEXT_LIMIT { row.about = "Too large to show" } else {
+            let text: Option<str> = try std.sys.Fs.read_text(row.path)
+            if text is .Some(words) { row.diff = compare("", words) } else { row.about = "Not text" }
+        }
+        if row.diff.lines.is_empty() && row.about.is_empty() { row.about = "An empty file" }
+        found.push(row)
+    }
+    found
+}
+
+/// The files in what `git diff` wrote. Of each one come `most` lines at most, and the counts are of all.
+priv fn read_diff(text: str, folder: str, most: u64) -> Vec<FileChange> {
+    let found: Vec<FileChange> = []
+    let (old, new): (u64, u64) = (0, 0)
+    let (left_old, left_new): (u64, u64) = (0, 0)
+    for line in text.split("\n") {
+        if left_old == 0 && left_new == 0 {
+            if line.starts_with("diff --git ") {
+                // Both names are the same, because a file that moved counts as gone and new.
+                let names = no_return(line["diff --git ".len()..line.len()].clone())
+                let first = names[0..names.floor_char_boundary(names.len() / 2)].trim().replace("\"", "")
+                let name = if first.starts_with("a/") { first[2..first.len()].clone() } else { first }
+                found.push(FileChange { path: std.path.join(folder, name), label: name, state: "changed", locked: true })
+                continue
+            }
+            if found.is_empty() { continue }
+            let at = found.len() - 1
+            if line.starts_with("new file mode") { found[at].state = "new" }
+            else if line.starts_with("deleted file mode") { found[at].state = "gone" }
+            else if line.starts_with("old mode") { found[at].about = "Only its mode changed" }
+            else if line.starts_with("Binary files ") { found[at].about = "Not text" }
+            else if line.starts_with("@@ ") {
+                let parts = line.split(" ")
+                if parts.len() < 3 { continue }
+                let (from, of) = hunk_side(parts[1].clone())
+                let (to, many) = hunk_side(parts[2].clone())
+                old = from
+                left_old = of
+                new = to
+                left_new = many
+                if !found[at].diff.lines.is_empty() && found[at].diff.lines.len() < most { found[at].diff.lines.push(DiffLine { mark: "…" }) }
+            }
+            continue
+        }
+        let at = found.len() - 1
+        let mark = if line.is_empty() { " " } else { line[0..line.floor_char_boundary(1)].clone() }
+        if mark == "\\" { continue }
+        let one = DiffLine { mark: mark.clone(), text: if line.is_empty() { "" } else { no_return(line[1..line.len()].clone()) }, line: if mark == "-" { old } else { new } }
+        if mark == "+" { found[at].diff.added += 1 } else if mark == "-" { found[at].diff.removed += 1 }
+        if mark != "+" { old += 1; if left_old > 0 { left_old -= 1 } }
+        if mark != "-" { new += 1; if left_new > 0 { left_new -= 1 } }
+        let count = found[at].diff.lines.len()
+        if count < most { found[at].diff.lines.push(one) } else if count == most { found[at].diff.lines.push(DiffLine { mark: "…" }) }
+    }
+    [ready_row(one) for one in found]
+}
+
+priv fn ready_row(row: FileChange) -> FileChange { if row.diff.lines.is_empty() && row.about.is_empty() { FileChange { about: if row.state == "new" { "An empty file" } else { "No lines changed" }, ..row.clone() } } else { row.clone() } }
+
+priv fn no_return(line: str) -> str { if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() } }
+
+/// "-12,3" is where a part begins and how many lines it has.
+priv fn hunk_side(text: str) -> (u64, u64) {
+    if text.is_empty() { return (0, 0) }
+    let body = text[1..text.len()].clone()
+    let parts = body.split(",")
+    (std.num.parse_u64(parts[0]) ?? 0, if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? 0 } else { 1 })
+}
+
+/// How a branch comes into the checkout of the person.
+priv struct Brought { was: str, now: str }
+
+/// Puts the work into the checkout as one commit. It refuses whenever something of the person could be in the way, and leaves
+/// everything as it was then.
+priv fn bring_tree(top: str, onto: str, tip: str, message: str) -> Brought needs { std.sys.Process, std.sys.Clock, Front } fails { GitFailed } {
+    let on = git_line(top, ["symbolic-ref", "--short", "-q", "HEAD"])
+    if on != onto { fail GitFailed { why: if on.is_empty() { "Your checkout is on no branch, and this is for $onto. Nothing was changed." } else { "Your checkout is on $on, and this is for $onto. Nothing was changed." } } }
+    let loose = loose_in(top, false)?
+    if !loose.is_empty() { fail GitFailed { why: "Your checkout has ${so_many(loose.len(), "change")} without a commit. Commit or put them away first. Nothing was changed." } }
+    let was = git(top, ["rev-parse", "HEAD"])?.trim()
+    let merged = git_run(top, ["merge-tree", "--write-tree", "--name-only", "--no-messages", was.clone(), tip.clone()])?
+    let lines = std.text.from_utf8_lossy(merged.stdout).lines()
+    if merged.code == .Some(1) && lines.len() > 1 {
+        let files = [line.clone() for line in lines.slice(1, lines.len()) if !line.trim().is_empty()]
+        fail GitFailed { why: "It changes the same lines as newer work in ${std.text.join(files.slice(0, std.num.min(files.len(), 3)), ", ")}${if files.len() > 3 { " and ${files.len() - 3} more" } else { "" }}. Send it back, and the bot puts both together. Nothing was changed." }
+    }
+    if merged.code != .Some(0) || lines.is_empty() { fail GitFailed { why: "Git could not put both together: ${one_line(plain(std.text.from_utf8_lossy(merged.stderr)), 300)}" } }
+    if lines[0].trim() == git(top, ["rev-parse", "$was^{tree}"])?.trim() { fail GitFailed { why: "All of this is in your checkout already." } }
+    let now = git(top, joined_args(who_commits(top), ["commit-tree", lines[0].trim(), "-p", was.clone(), "-F", "-"]), message)?.trim()
+    // Git refuses here if a new file of the person would be overwritten.
+    let _ = git(top, ["merge", "--ff-only", "--no-edit", now.clone()])?
+    Brought { was, now }
+}
+
+/// Takes that back, as long as nothing came after it.
+priv fn unbring_tree(top: str, onto: str, was: str, now: str) needs { std.sys.Process, std.sys.Clock, Front } fails { GitFailed } {
+    if git_line(top, ["symbolic-ref", "--short", "-q", "HEAD"]) != onto || git_line(top, ["rev-parse", "HEAD"]) != now { fail GitFailed { why: "There is newer work on top of it, so it stays. Use git revert ${now[0..std.num.min(now.len(), 9)]} for only this." } }
+    // It keeps files that the person changed since, and refuses where both changed the same one.
+    let _ = git(top, ["reset", "--keep", was.clone()])?
+}
+
+/// "1 change" or "3 changes".
+priv fn so_many(n: u64, word: str) -> str { "$n $word${if n == 1 { "" } else { "s" }}" }

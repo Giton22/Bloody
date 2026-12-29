@@ -1,0 +1,91 @@
+namespace bloody
+
+/// A repository with one commit on main, and nothing of the person's own settings.
+priv fn small_repo(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front } fails { GitFailed, std.sys.IoError } {
+    let top = std.path.join(root, "app")
+    std.sys.Fs.make_dir_all(top)?
+    let _ = git(top, ["init", "-q", "-b", "main"])?
+    for (key, value) in [("user.name", "Ada"), ("user.email", "ada@localhost"), ("core.autocrlf", "false")] { let _ = git(top, ["config", key.clone(), value.clone()])? }
+    std.sys.write_text("$top/a.txt", "one\ntwo\nthree\n")?
+    std.sys.write_text("$top/b.txt", "b\n")?
+    let _ = commit_all(top, "First")?
+    top
+}
+
+test "work stays apart until it is brought in, and comes back out" {
+    provide { std.sys.Host } { provide { NoFront } {
+        let root = forward(std.test.TempDir.new()?.keep())
+        let top = small_repo(root)?
+        let base = git_line(top, ["rev-parse", "HEAD"])
+        // A hook of the project never runs for Bloody.
+        std.sys.write_text("$top/.git/hooks/pre-commit", "#!/bin/sh\nexit 1\n")?
+        let tree = "$root/work/fix it"
+        make_tree(top, tree, "bloody/fix", base)?
+        make_tree(top, tree, "bloody/fix", base)?
+        std.sys.write_text("$tree/a.txt", "one\n2\nthree\n")?
+        std.sys.write_text("$tree/new ä.txt", "hello\n")?
+        std.sys.Fs.remove("$tree/b.txt")?
+        let loose = tree_changes(tree, base, "")?
+        let tip = commit_all(tree, "Fix it\n\nMade by a bot")?
+        let kept = tree_changes(tree, base, tip)?
+        for found in [loose, kept] {
+            assert found.len() == 3
+            for (label, state, added, removed) in [("a.txt", "changed", 1u64, 1u64), ("b.txt", "gone", 0u64, 1u64), ("new ä.txt", "new", 1u64, 0u64)] {
+                let row = [one.clone() for one in found if one.label == label]
+                assert row.len() == 1 && row[0].state == state && row[0].diff.added == added && row[0].diff.removed == removed && row[0].locked
+            }
+        }
+        assert tree_changes(tree, base, tip, "a.txt")?.len() == 1
+        assert std.sys.Fs.read_text("$top/a.txt")?.contains("two") && commit_all(tree, "Nothing")? == tip
+        // Work of the person that is not committed is never touched.
+        std.sys.write_text("$top/a.txt", "mine\n")?
+        assert (try bring_tree(top, "main", tip, "Fix it")) is .Err(GitFailed { why }) && why.contains("1 change without a commit")
+        std.sys.write_text("$top/a.txt", "one\ntwo\nthree\n")?
+        std.sys.write_text("$top/new ä.txt", "mine\n")?
+        assert (try bring_tree(top, "main", tip, "Fix it")) is .Err(_) && std.sys.Fs.read_text("$top/new ä.txt")? == "mine\n" && git_line(top, ["rev-parse", "HEAD"]) == base
+        std.sys.Fs.remove("$top/new ä.txt")?
+        assert (try bring_tree(top, "other", tip, "Fix it")) is .Err(GitFailed { why }) && why.contains("on main")
+        let brought = bring_tree(top, "main", tip, "Fix it")?
+        assert std.sys.Fs.read_text("$top/a.txt")?.contains("2") && !std.sys.Fs.exists("$top/b.txt")? && git_line(top, ["rev-list", "--count", "HEAD"]) == "2"
+        assert (try bring_tree(top, "main", tip, "Fix it")) is .Err(GitFailed { why }) && why.contains("already")
+        unbring_tree(top, "main", brought.was, brought.now)?
+        assert git_line(top, ["rev-parse", "HEAD"]) == base && std.sys.Fs.exists("$top/b.txt")? && (try unbring_tree(top, "main", brought.was, brought.now)) is .Err(_)
+        // The same lines in both.
+        std.sys.write_text("$top/a.txt", "one\nzwei\nthree\n")?
+        std.sys.Fs.remove("$top/.git/hooks/pre-commit")?
+        let newer = commit_all(top, "Mine")?
+        assert (try bring_tree(top, "main", tip, "Fix it")) is .Err(GitFailed { why }) && why.contains("a.txt") && why.contains("Send it back")
+        assert git_line(top, ["rev-parse", "HEAD"]) == newer && loose_in(top, true)?.is_empty()
+    } }
+}
+
+test "a diff is read as it is, also where a line looks like the head of one" {
+    let text = "diff --git a/x y.txt b/x y.txt\nindex 1..2 100644\n--- a/x y.txt\n+++ b/x y.txt\n@@ -1,2 +1,2 @@\n--- old\n+++ new\n same\n@@ -9 +9,2 @@ fn\n nine\n+diff --git a/z b/z\n\\ No newline at end of file\ndiff --git a/p.png b/p.png\nnew file mode 100644\nBinary files /dev/null and b/p.png differ\n"
+    let found = read_diff(text, "/w", 100)
+    assert [one.label.clone() for one in found] == ["x y.txt", "p.png"] && found[1].about == "Not text" && found[1].state == "new"
+    assert found[0].diff.added == 2 && found[0].diff.removed == 1 && [line.mark.clone() for line in found[0].diff.lines] == ["-", "+", " ", "…", " ", "+"]
+    assert found[0].diff.lines[5].line == 10 && found[0].diff.lines[0].text == "-- old"
+    let short = read_diff(text, "/w", 2)
+    assert short[0].diff.lines.len() == 3 && short[0].diff.added == 2
+}
+
+test "a project says how it is checked, and only the person opens one" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        home.prepare()?
+        for folder in ["/code/My App/.git", "/code/My App/src", "/code/loose"] { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.write_text("/code/My App/package.json", r#"{"scripts":{"test":"x","lint":"y","dev":"z"}}"#)?
+        std.sys.write_text("/code/My App/package-lock.json", "{}")?
+        let id = add_project(home, "/code/My App/src")?
+        assert id == "my-app" && add_project(home, "/code/My App")? == id
+        let one = find_project(home, id) ?? Project { id: "", name: "", folder: "" }
+        assert one.folder == "/code/My App" && one.setup == "npm ci" && one.checks == ["npm run lint", "npm run test"]
+        assert (try add_project(home, "/code/loose")) is .Err(_)
+        // Nobody moves a project by saving it, and an empty line is no check.
+        save_project(home, Project { name: "App", folder: "/else", checks: ["npm test", " "], ..one.clone() })?
+        assert project_named(home, "app") is .Some(now) && now.folder == "/code/My App" && now.checks == ["npm test"]
+        save_project(home, Project { off: true, ..one.clone() })?
+        assert project_named(home, "My App") is .None
+        assert slug_of("Fix: the (big) Ünï bug!!", 40) == "fix-the-big-n-bug" && slug_of("???", 9) == "work" && free_name("a", ["a", "a-2"]) == "a-3"
+    }
+}

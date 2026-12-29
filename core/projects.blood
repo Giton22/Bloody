@@ -1,0 +1,122 @@
+/// The projects that the person opened for coding jobs. A bot can begin one only here, and only the person adds a project.
+namespace bloody
+
+@derive(std.Json, Eq)
+pub struct Project {
+    pub id: str,
+    pub name: str,
+    /// The top folder of its repository.
+    pub folder: str,
+    /// Runs once in every new worktree, before the bot begins.
+    pub setup: str = "",
+    /// Run after the work, one after another. All of them have to end with 0.
+    pub checks: Vec<str> = [],
+    /// How commands begin that must not run twice at once in this project, such as "blood". The setup and the checks never do.
+    pub single: Vec<str> = [],
+    /// What does the work, or nothing for the model of the bot that starts it.
+    pub choice: Choice = Choice {},
+    pub model: str = "",
+    /// What reads larger changes afterwards, or nothing for the model of the bot that starts it.
+    pub reader: Choice = Choice {},
+    pub reader_model: str = "",
+    /// It came with a copy and waits for the person.
+    pub off: bool = false,
+}
+
+pub fn Home.projects_path(home: Home) -> str { "${home.root}/projects.json" }
+
+pub fn load_projects(home: Home) -> Vec<Project> needs { std.sys.Fs } { std.json.decode<Vec<Project>>(read_or_empty(home.projects_path()) ?? "") ?? [] }
+
+pub fn find_project(home: Home, id: str) -> Option<Project> needs { std.sys.Fs } {
+    for one in load_projects(home) { if one.id == id { return .Some(one.clone()) } }
+    .None
+}
+
+/// The one that a bot means, by its name or its ID.
+priv fn project_named(home: Home, name: str) -> Option<Project> needs { std.sys.Fs } {
+    let open = [one.clone() for one in load_projects(home) if !one.off]
+    for one in open { if fold(one.name) == fold(name.trim()) || one.id == name.trim() { return .Some(one.clone()) } }
+    .None
+}
+
+/// Adds the project in this folder, with what its files suggest, and returns its ID.
+pub fn add_project(home: Home, folder: str) -> str needs { std.sys.Fs } fails { BotError } {
+    if home.server { fail .Bad("A server does not write code. Open the project on your computer.") }
+    let real = real_path(std.path.normalize(forward(folder.trim())))
+    let top = repo_top(real)
+    if top.is_empty() { fail .Bad("There is no Git repository in ${name_of(real)}. A project needs one, so that the work of a bot stays apart from yours.") }
+    if inside(real_path(home.root), top) || inside(top, real_path(home.root)) { fail .Bad("Bloody keeps its own things there. Choose the folder of one project.") }
+    let all = load_projects(home)
+    for one in all { if fold_path(one.folder) == fold_path(top) { return one.id.clone() } }
+    let id = free_name(slug_of(name_of(top), 24), [one.id.clone() for one in all])
+    let next = guess_project(top)
+    next.id = id.clone()
+    all.push(next)
+    save_json(home.projects_path(), all) catch { std.sys.IoError { path, .. } => fail .Io { path: path.clone() } }
+    id
+}
+
+/// Saves what a person changed about it. Where it is stays.
+pub fn save_project(home: Home, next: Project) needs { std.sys.Fs } fails { BotError } {
+    let all = load_projects(home)
+    for i in 0..all.len() {
+        if all[i].id != next.id { continue }
+        let name = one_line(plain(next.name), 60)
+        if name.is_empty() { fail .Bad("A project needs a name.") }
+        if all.any({ one => one.id != next.id && fold(one.name) == fold(name) }) { fail .Bad("There is a project named $name already.") }
+        all[i] = Project { name, folder: all[i].folder.clone(), setup: next.setup.trim(), checks: filled(next.checks), single: filled(next.single), model: next.model.trim(), reader_model: next.reader_model.trim(), ..next.clone() }
+        save_json(home.projects_path(), all) catch { std.sys.IoError { path, .. } => fail .Io { path: path.clone() } }
+        return
+    }
+    fail .Bad("This project is not there any more.")
+}
+
+/// Closes a project for bots. Its folder, its worktrees and its branches stay.
+pub fn drop_project(home: Home, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_json(home.projects_path(), [one.clone() for one in load_projects(home) if one.id != id])?
+}
+
+priv fn filled(lines: Vec<str>) -> Vec<str> { [line.trim() for line in lines if !line.trim().is_empty()] }
+
+/// What the files of a project suggest. The person sees it and can change it before anything runs.
+priv fn guess_project(top: str) -> Project needs { std.sys.Fs } {
+    let project = Project { id: "", name: name_of(top), folder: top.clone() }
+    if has_file(top, "package.json") {
+        let run = if has_file(top, "pnpm-lock.yaml") { "pnpm" } else if has_file(top, "yarn.lock") { "yarn" } else if has_file(top, "bun.lock") || has_file(top, "bun.lockb") { "bun" } else { "npm" }
+        project.setup = if run == "npm" && has_file(top, "package-lock.json") { "npm ci" } else { "$run install" }
+        let scripts = (std.json.Value.parse(read_or_empty(std.path.join(top, "package.json")) ?? "") ?? .Null).get("scripts") ?? .Null
+        for name in ["typecheck", "lint", "test"] { if (scripts.get(name) ?? .Null).as_str() is .Some(_) { project.checks.push("$run run $name") } }
+    }
+    if has_file(top, "Cargo.toml") { project.checks.push("cargo test"); project.single.push("cargo") }
+    if has_file(top, "go.mod") { project.checks.push("go test ./...") }
+    if has_file(top, "workspace.blood") || has_file(top, "package.blood") { project.checks.push("blood check ."); project.single.push("blood") }
+    if has_file(top, "pyproject.toml") && has_file(top, "tests") { project.checks.push("python -m pytest") }
+    project
+}
+
+priv fn has_file(folder: str, name: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(std.path.join(folder, name)) ?? false }
+
+/// Letters and digits of a name, for a folder or a branch.
+priv fn slug_of(text: str, most: u64) -> str {
+    let out = ""
+    let gap = false
+    let low = std.text.ascii_lower_str(text)
+    for i in 0..low.len() {
+        let c = low.byte(i)
+        let fits = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if !fits { gap = !out.is_empty(); continue }
+        if out.len() + 2 > most { break }
+        if gap { out.push("-"); gap = false }
+        out.push(low[i..i + 1])
+    }
+    // Windows keeps some names for itself.
+    if out.is_empty() || one_of(["con", "nul", "aux", "prn"][..], out) { "work" } else { out }
+}
+
+/// The name, or the first one like it that nobody has.
+priv fn free_name(name: str, taken: Vec<str>) -> str {
+    if !taken.contains(name) { return name.clone() }
+    let n: u64 = 2
+    while taken.contains("$name-$n") { n += 1 }
+    "$name-$n"
+}

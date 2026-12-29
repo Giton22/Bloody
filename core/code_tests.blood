@@ -1,0 +1,245 @@
+namespace bloody
+
+/// A person who answers questions, and whether the bot read something from outside.
+priv layer Lead(yes: bool, read: bool): Front, Tally {
+    let seen: std.sync.Mutex<Seen> = std.sync.Mutex.new(Seen {})
+    fn approve(question: Question) -> Verdict { seen.with { mut s => { s.asked += 1; s.last = question.clone() } }; Verdict { allow: yes } }
+    fn read_outside() -> bool { read }
+    fn last() -> Question { seen.with { s => s.last.clone() } }
+    fn asked() -> u64 { seen.with { s => s.asked } }
+    fn text() -> str { "" }
+}
+
+priv shareable service Taken2 { fn jobs() -> Vec<CodeJob>
+    fn said() -> Vec<(str, str, bool)> }
+
+/// Takes orders without doing them.
+priv layer Orders: Others, Taken2 {
+    let kept: std.sync.Mutex<Vec<CodeJob>> = std.sync.Mutex.new([])
+    let words: std.sync.Mutex<Vec<(str, str, bool)>> = std.sync.Mutex.new([])
+    fn help(_desk: Desk, _call: str, _errands: Vec<Errand>) -> Vec<str> { [] }
+    fn start_code(job: CodeJob, _model: str) -> str { kept.with { mut all => all.push(job.clone()) }; "" }
+    fn steer_code(id: str, say: str, person: bool) -> str { words.with { mut all => all.push((id.clone(), say.clone(), person)) }; "" }
+    fn ask_lead(session: str, question: str) -> str { words.with { mut all => all.push((session.clone(), question.clone(), false)) }; "" }
+    fn jobs() -> Vec<CodeJob> { kept.with { all => all.clone() } }
+    fn said() -> Vec<(str, str, bool)> { words.with { all => all.clone() } }
+}
+
+priv fn lead_desk(asked: str) -> Desk { Desk { home: test_home(), base: test_home(), workspace: "/work", session: "s-1", turn: 5, step: "x", asked: asked.clone(), projects: ["App"], has_code: true } }
+
+priv fn code_tool(desk: Desk, name: str, arguments: str) -> str needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, Front, Others } {
+    try { run_tool(desk, genai.ToolCall { id: "c", name: name.clone(), arguments: arguments.clone() })?.encode() } catch { Refused { why } => why }
+}
+
+priv const CODE_ORDER: str = r#"{"project":"app","title":"Faster list","task":"Make the list faster","asked":"Make the list faster"}"#
+
+test "what the person asks for starts at once, and everything else asks first" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let home = test_home()
+        home.prepare()?
+        std.sys.Fs.make_dir_all("/code/app/.git")?
+        let _ = add_project(home, "/code/app")?
+        provide { Lead(true, false), Orders } {
+            assert code_tool(lead_desk("Please make the  LIST faster, thanks"), "start_coding", CODE_ORDER).contains("It has begun") && Tally.asked() == 0
+            let job = Taken2.jobs()[0]
+            assert job.session == "s-1" && job.turn == 5 && job.project == "app" && job.state == "new"
+            // Words that the person did not say, and a turn that nobody wrote.
+            assert code_tool(lead_desk("What is new?"), "start_coding", CODE_ORDER).contains("It has begun") && Tally.asked() == 1 && Tally.last().strict
+            assert code_tool(lead_desk(""), "start_coding", CODE_ORDER).contains("It has begun") && Tally.asked() == 2
+            // Nobody quotes one short word.
+            assert !is_quoted("Is the app fine?", "the") && is_quoted("Go", "go") && !is_quoted("Go", "")
+            assert code_tool(lead_desk("x"), "start_coding", CODE_ORDER.replace("app", "other")).contains("not open for coding")
+            let alone = lead_desk("")
+            alone.alone = true
+            assert code_tool(alone, "start_coding", CODE_ORDER).contains("not here") && Tally.asked() == 2
+            assert code_tool(lead_desk("Make the list faster"), "start_coding", CODE_ORDER.replace("Make the list faster\",\"asked", "Use AKIA${"1B2C3D4E5F6G7H8J"}\",\"asked")).contains("looks like a key")
+        }
+        provide { Lead(false, true), Orders } {
+            // A page that was read in this turn may have put the words there.
+            assert code_tool(lead_desk("Make the list faster"), "start_coding", CODE_ORDER).contains("declined") && Tally.last().because.contains("from outside") && Taken2.jobs().is_empty()
+        }
+        assert from_outside(Step { id: "1", name: "read_pages" }) && from_outside(Step { id: "1", name: "gmail__search" }) && from_outside(Step { id: "1", name: "run_command", label: "curl https://x.dev" })
+        assert !from_outside(Step { id: "1", name: "run_command", label: "git log" }) && !from_outside(Step { id: "1", name: "read_file" }) && !from_outside(Step { id: "1" })
+    }
+}
+
+test "a job goes back a few times, and an answer or the person counts apart" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, Lead(true, false), Orders } {
+        let home = test_home()
+        home.prepare()?
+        let done = CodeJob { id: "j1", project: "app", session: "s-1", state: "done", round: CODE_ROUNDS }
+        let jobs: Vec<CodeJob> = [done.clone(), CodeJob { id: "j2", asks: "Which?", state: "asks", ..done.clone() }, CodeJob { id: "j3", state: "works", ..done.clone() }, CodeJob { id: "j4", session: "s-2", ..done.clone() }, CodeJob { id: "j5", state: "stopped", round: 1, ..done.clone() }]
+        save_json(home.code_path(), jobs)?
+        assert code_tool(lead_desk(""), "continue_coding", r#"{"job":"j1","say":"x"}"#).contains("times already") && code_tool(lead_desk("Then do x"), "continue_coding", r#"{"job":"j1","say":"x"}"#).contains("ok")
+        assert code_tool(lead_desk(""), "continue_coding", r#"{"job":"j2","say":"The first"}"#).contains("ok") && code_tool(lead_desk(""), "continue_coding", r#"{"job":"j3","say":"x"}"#).contains("still works")
+        assert code_tool(lead_desk(""), "continue_coding", r#"{"job":"j4","say":"x"}"#).contains("no such") && code_tool(lead_desk(""), "continue_coding", r#"{"job":"j5","say":"x"}"#).contains("stopped it")
+        assert Taken2.said() == [("j1", "x", true), ("j2", "The first", false)]
+        assert code_tool(lead_desk(""), "coding_jobs", "{}").contains("Which?") && code_tool(lead_desk(""), "ask_lead", r#"{"question":"x"}"#).contains("Ask the person")
+    }
+}
+
+test "in a worktree files and commands are free, and nothing leaves without a yes" {
+    provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, Lead(false, false), Orders } {
+        let home = test_home()
+        home.prepare()?
+        for folder in ["/code/app/.git", "/code/app/legal", "/w/app/fix/legal", "/else"] { std.sys.Fs.make_dir_all(folder)? }
+        for file in ["/code/app/a.txt", "/w/app/fix/a.txt", "/w/app/fix/legal/x.txt", "/else/a.txt"] { std.sys.write_text(file, "old")? }
+        let id = add_project(home, "/code/app")?
+        save_json(home.bot_path(), Bot { name: "Bloody", places: [Place { folder: "/else", change: true }, Place { folder: "/code/app", change: true }, Place { folder: "/code/app/legal" }] })?
+        let jobs: Vec<CodeJob> = [CodeJob { id: "j1", project: id, session: "s-1", child: "c-1", folder: "/w/app/fix", state: "works" }]
+        save_json(home.code_path(), jobs)?
+        save_rules(home, [Rule { text: "rm", action: "never", folder: "/code/app" }, Rule { text: "git push" }, Rule { text: "make", action: "ask", folder: "/code/app" }])?
+        let desk = Desk { home: home.clone(), base: home.clone(), workspace: "/w/app/fix", session: "c-1", turn: 1, terms: Terms { code: "j1" } }
+        assert code_tool(desk, "write_file", r#"{"path":"a.txt","content":"new"}"#).contains("ok") && Tally.asked() == 0
+        // The checkout of the person, what they closed in it, and everything else.
+        for path in ["/code/app/a.txt", "legal/x.txt", "/else/a.txt"] {
+            let before = Tally.asked()
+            assert code_tool(desk, "write_file", "{\"path\":\"$path\",\"content\":\"new\"}").contains("declined") && Tally.asked() == before + 1
+        }
+        assert code_tool(desk, "read_file", r#"{"path":"/code/app/a.txt"}"#).contains("old") && std.sys.Fs.read_text("/code/app/a.txt")? == "old"
+        let asked = Tally.asked()
+        assert code_tool(desk, "run_command", r#"{"command":"rm a.txt"}"#).contains("never allow") && Tally.asked() == asked
+        // Not even a rule of the person lets a push through without a question here.
+        for command in ["git push", "git -C . push origin x", "echo a; gh pr create", "npm publish", "make"] { assert code_tool(desk, "run_command", "{\"command\":\"$command\"}").contains("declined") }
+        assert Tally.asked() == asked + 5 && !sends_away("git commit -m \"push\"") && !sends_away("npm test") && sends_away("cmd /c \"git push\"")
+        for name in ["github_write", "remember", "start_coding", "ask_bots", "use_page", "add_job"] { assert code_tool(desk, name, "{}").contains("only files, commands and the web") }
+        let tools = [tool.name.clone() for tool in desk_tools(desk, true)]
+        assert tools.contains("run_command") && tools.contains("ask_lead") && !tools.contains("remember") && !tools.contains("start_coding") && [tool.name.clone() for tool in desk_tools(lead_desk(""), true)].contains("start_coding")
+        // Whoever began it may look at the work, and at nothing beside it.
+        let lead = lead_desk("")
+        assert code_tool(lead, "read_file", r#"{"path":"/w/app/fix/a.txt"}"#).contains("new") && code_tool(lead, "write_file", r#"{"path":"/w/app/fix/a.txt","content":"x"}"#).contains("declined")
+        // Nobody takes that off a session.
+        set_terms(home, "c-1", Terms { code: "j1" })?
+        set_terms(home, "c-1", Terms {})?
+        assert terms_of(load_entries(home, "c-1")?).code == "j1"
+        let prompt = system_prompt(home, Bot { name: "Bloody" }, "/w/app/fix", std.time.utc(std.time.Timestamp { ns: 0 }), [Bot { name: "Patch" }], Terms { code: "j1" })?
+        assert prompt.contains("# This coding job") && !prompt.contains("Patch") && !prompt.contains("offer_skill")
+    }
+}
+
+/// Does what the coder would: hears the message, does something, and ends its turn.
+priv fn do_as_coder(home: Home, queue: std.sync.Channel<Turn>, act: |str| -> (), said: str) -> Turn needs { std.sys.Fs, std.sys.Clock, Board } fails { std.sys.IoError, CallFailed } {
+    let .Ok(turn) = queue.try_recv() else { fail CallFailed { why: "Nobody was sent anything" } }
+    let now = std.sys.Clock.wall().ns / 1000000
+    append_entries(home, turn.session, [Entry { speaker: .User, at_ms: now, text: turn.text.clone(), folder: turn.workspace.clone(), code: if turn.far is .Some(far) { far.code.clone() } else { "" }, far: if turn.far is .Some(far) { far.label.clone() } else { "" } }])?
+    act(turn.workspace)
+    append_entries(home, turn.session, [Entry { speaker: .Note, at_ms: now, end: .Some(TurnEnd { steps: [Step { id: "1", text: said.clone() }] }) }])?
+    let _ = Board.finish(turn.session, "", true, now)
+    turn.clone()
+}
+
+test "a job goes from the message to the checkout, over a check that fails and a question" {
+    provide { std.sys.Host } { provide { Board.Memory, Vault.File } {
+        let root = forward(std.test.TempDir.new()?.keep())
+        let home = Home { root: "$root/.bloody" }
+        home.prepare()?
+        let top = provide { NoFront } { small_repo(root)? }
+        let id = add_project(home, top)?
+        let passes = if std.os.target() is .Windows { "if (Select-String -Quiet two a.txt) { 'still two'; exit 3 }" } else { "if grep -q two a.txt; then echo still two; exit 3; fi" }
+        save_project(home, Project { checks: [passes], setup: "echo ready > .git-setup", ..(find_project(home, id) ?? Project { id: "", name: "", folder: "" }) })?
+        std.sys.write_text("$top/a.txt", "one\ntwo\nthree\nmine\n")?
+        let queue = std.sync.Channel.new<Turn>(8)
+        defer std.sync.Channel.release(move queue)
+        append_entries(home, "s-1", [Entry { speaker: .User, at_ms: 5, text: "Take the two out", folder: top.clone() }])?
+        assert put_code(home, CodeJob { id: "j1", project: id.clone(), session: "s-1", turn: 5, title: "Take two out", text: "Take the two out of a.txt" }, "") == ""
+        assert put_code(home, CodeJob { id: "j2", project: id.clone() }, "no-such-model").contains("no model")
+        let step = CodeStep { home: home.clone() }
+        step.once(queue)
+        let job = find_code(home, "j1") ?? CodeJob { id: "", project: "" }
+        assert job.state == "ready" && job.branch == "bloody/take-two-out" && job.loose == 1 && job.folder.starts_with("$root/bloody-work/app/") && job.onto == "main" && std.sys.Fs.exists("${job.folder}/.git-setup")?
+        step.once(queue)
+        let first = do_as_coder(home, queue, { folder => { let _ = try std.sys.write_text("$folder/b.txt", "changed\n") } }, "I changed b")?
+        assert first.workspace == job.folder && first.cause("") is .Order(_) && terms_of(load_entries(home, job.child)?).code == "j1" && first.text.contains("Take the two out of a.txt")
+        // The check fails, so it goes back without anybody.
+        step.once(queue)
+        step.once(queue)
+        job = find_code(home, "j1") ?? job
+        assert job.state == "ready" && job.round == 2 && job.say.contains("still two") && job.say.contains("ended with 3") && !job.checks[0].ok
+        step.once(queue)
+        let _ = note_question(home, job.child, "All of it?")
+        let _ = do_as_coder(home, queue, { _ => {} }, "I asked")?
+        step.once(queue)
+        step.once(queue)
+        let asked = do_as_coder(home, queue, { _ => {} }, "The coder wants to know something")?
+        assert asked.session == "s-1" && asked.text.contains("‹All of it?›") && asked.workspace == top && asked.far is .Some(far) && far.code == "j1"
+        assert steer_code(home, "j1", "Yes, all", false) == "" && (find_code(home, "j1") ?? job).round == 2
+        step.once(queue)
+        let third = do_as_coder(home, queue, { folder => { let _ = try std.sys.write_text("$folder/a.txt", "one\nthree\n") } }, "Two is gone")?
+        assert third.text == "Yes, all"
+        for _ in 0..3 { step.once(queue) }
+        job = find_code(home, "j1") ?? job
+        assert job.state == "done" && job.told && job.checks[0].ok && job.files == 3 && code_changes(home, job).len() == 3 && job.line() == "Done, all checks pass"
+        let news = do_as_coder(home, queue, { _ => {} }, "It is done")?
+        assert news.session == "s-1" && news.text.contains("Two is gone") && news.text.contains("-two") && news.text.starts_with("Done, all checks pass: 3 files")
+        for _ in 0..2 { step.once(queue) }
+        assert queue.try_recv() is .Err(_)
+        // The card stands below the news, and the person reads only the first line of that.
+        let turns = dress_turns(home, "s-1", turn_views(load_entries(home, "s-1")?, LiveView {}))
+        assert turns.len() == 3 && turns[0].codes.is_empty() && turns[2].codes.len() == 1 && turns[2].codes[0].can == ["in", "back"] && !turns[2].text.contains("‹")
+        assert dress_turns(home, job.child, turn_views(load_entries(home, job.child)?, LiveView {})).len() == 3
+        // Their own work comes first.
+        assert std.sys.Fs.read_text("$top/a.txt")?.contains("mine") && bring_in(home, "j1").contains("without a commit")
+        std.sys.write_text("$top/a.txt", "one\ntwo\nthree\n")?
+        assert bring_in(home, "j1") == "" && std.sys.Fs.read_text("$top/a.txt")? == "one\nthree\n" && (find_code(home, "j1") ?? job).state == "in"
+        assert code_changes(home, find_code(home, "j1") ?? job).len() == 3 && bring_out(home, "j1") == "" && std.sys.Fs.read_text("$top/a.txt")?.contains("two")
+        assert bring_in(home, "j1") == "" && drop_tree(home, "j1") == "" && !std.sys.Fs.exists("${job.folder}/a.txt")? && send_code_back(home, "j1", "x").contains("in your checkout")
+    } }
+}
+
+test "a restart goes on, a stop stays, and what the person writes counts" {
+    provide { std.sys.Host } { provide { Board.Memory, Vault.File } {
+        let root = forward(std.test.TempDir.new()?.keep())
+        let home = Home { root: "$root/.bloody" }
+        home.prepare()?
+        let top = provide { NoFront } { small_repo(root)? }
+        let id = add_project(home, top)?
+        let queue = std.sync.Channel.new<Turn>(8)
+        defer std.sync.Channel.release(move queue)
+        append_entries(home, "s-1", [Entry { speaker: .User, at_ms: 5, text: "Go", folder: top.clone() }])?
+        assert put_code(home, CodeJob { id: "j1", project: id, session: "s-1", turn: 5, title: "Fix", text: "Fix it" }, "") == ""
+        let step = CodeStep { home: home.clone() }
+        for _ in 0..2 { step.once(queue) }
+        // Bloody closes before the message arrives, and then in the middle of the turn.
+        let job = find_code(home, "j1") ?? CodeJob { id: "", project: "" }
+        let _ = queue.try_recv()
+        let _ = Board.finish(job.child, "", false, 0)
+        step.once(queue)
+        assert (find_code(home, "j1") ?? job).state == "ready"
+        change_code(home, "j1") { mut one => one.state = "works"; one.sent_ms = 10 }
+        append_entries(home, job.child, [Entry { speaker: .User, at_ms: 11, text: "Fix it" }, Entry { speaker: .Note, at_ms: 12, end: .Some(TurnEnd { state: "cut", error: CLOSED }) }])?
+        step.once(queue)
+        job = find_code(home, "j1") ?? job
+        assert job.state == "ready" && job.again == 1 && job.say == AFTER_CUT
+        // After a pause it waits for the person.
+        change_code(home, "j1") { mut one => one.state = "works" }
+        append_entries(home, job.child, [Entry { speaker: .User, at_ms: 13, text: "Go on" }, Entry { speaker: .Note, at_ms: 14, end: .Some(TurnEnd { state: "cut", error: BY_PAUSE }) }])?
+        step.once(queue)
+        job = find_code(home, "j1") ?? job
+        assert job.state == "cut" && job.told && job.view("App").can == ["back"]
+        assert send_code_back(home, "j1", "Go on now") == ""
+        step.once(queue)
+        assert queue.try_recv() is .Ok(turn) && turn.text == "Go on now" && turn.cause("") is .Person
+        stop_code(home, "j1")
+        assert Board.stopping(job.child)
+        let _ = Board.finish(job.child, "", false, 0)
+        step.once(queue)
+        job = find_code(home, "j1") ?? job
+        assert job.state == "stopped" && job.told
+        code_began(home, job.child)
+        assert (find_code(home, "j1") ?? job).state == "works" && !Board.code_halted("j1")
+        // Nobody wakes a bot all day long.
+        change_codes(home) { mut all => for i in 0..CODE_WAKES { all.push(CodeJob { id: "old-$i", project: "x", state: "done", told: true, told_day: today() }) } }
+        change_code(home, "j1") { mut one => one.state = "done" }
+        step.once(queue)
+        assert queue.try_recv() is .Err(_) && (find_code(home, "j1") ?? job).told && Board.news(0).len() == 1
+    } }
+}
+
+/// One look of the worker at the jobs.
+priv struct CodeStep { home: Home }
+priv fn CodeStep.once(step: CodeStep, queue: std.sync.Channel<Turn>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, Board, Vault } {
+    for one in load_code(step.home) {
+        if !code_moves(one.state) && one.told { continue }
+        provide { CodeFront(one.id), BoardOthers(step.home.of(one.bot)) } { step_code(step.home, queue, one) }
+    }
+}
