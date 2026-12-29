@@ -315,15 +315,14 @@ if (who === "agy") {
     const reply = (result) => say({ jsonrpc: "2.0", id: one.id, result });
     const refuse = (error) => say({ jsonrpc: "2.0", id: one.id, error });
     const p = one.params;
-    if (one.method === "initialize") return reply({ protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} }, _meta: { antigravity: { systemPrompt: { append: true } } } }, authMethods: [] });
+    if (one.method === "initialize") return reply({ protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } }, authMethods: [] });
     if (mode() === "out") return refuse({ code: -32000, message: "Authentication required" });
     if (one.method === "session/new" || one.method === "session/resume") {
       const all = sessions();
       if (p.sessionId && !all[p.sessionId]) return refuse({ code: -32002, message: "Session not found" });
       session = p.sessionId ?? `session-${process.pid}`; cwd = p.cwd; servers = p.mcpServers;
       all[session] ??= []; writeFileSync(kept, JSON.stringify(all));
-      const told = p._meta?.antigravity?.systemPrompt?.append;
-      note(`${one.method} in ${cwd}${told ? ` with instructions ${told.replaceAll("\n", " | ").slice(0, 300)}` : ""}`);
+      note(`${one.method} in ${cwd}`);
       return reply(state());
     }
     if (one.method === "session/set_model") { note(`model ${p.modelId}`); return /^(gemini|claude)-/.test(p.modelId) ? reply({}) : refuse({ code: -32602, message: "Unknown model" }); }
