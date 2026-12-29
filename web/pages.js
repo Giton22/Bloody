@@ -1,6 +1,6 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ALT, CTRL, ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { yours, shadesOf, skinFor, capOf, mayUse, checkPlans, tendPlan, pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, deleteSkill, settleCheaper, disconnect, farTime, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, loadSettings, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, shutToast, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock, thatPlace } from "/app.js";
+import { yours, shadesOf, skinFor, capOf, mayUse, checkPlans, tendPlan, pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, chat, inChat, chooseAssistant, sessionsOf, configOf, connect, copyText, deleteJob, deleteSkill, settleCheaper, disconnect, farTime, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, loadSettings, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, shutToast, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock, thatPlace } from "/app.js";
 import { hubCard } from "/hub.js";
 import { eventsPage, lookCard, openRule, ruleLines } from "/events.js";
 import { inbox, inboxRow } from "/inbox.js";
@@ -14,7 +14,7 @@ import { addedCards } from "/adding.js";
 import { alertRows } from "/alerts.js";
 import { askCard, serverPage } from "/far.js";
 import { shownDialog } from "/shown.js";
-import { approvalsName, approvalsNote, chip, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
+import { approvalsName, approvalsNote, chatRow, chip, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
 
 const search = () => { S.drawer = false; S.palette = { text: "", at: 0, hits: [], notes: [] }; render(); };
 const enter = (act) => (event) => { if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); act(); } };
@@ -34,7 +34,7 @@ function showOpen(list, fresh) {
   if (row.contains(list.querySelector("button"))) list.scrollTop = 0; else if (above < 0) list.scrollTop += above; else if (below > 0) list.scrollTop += below;
 }
 function botRow(row) {
-  const { bot, sessions } = row, on = bot.id === S.route.bot && S.route.page !== "settings" && S.route.page !== "waiting", mood = moodOf(row), turn = S.running.find((one) => one.bot === bot.id), more = (event) => openMenu(event, { kind: "bot", id: bot.id });
+  const { bot, sessions } = row, on = bot.id === S.route.bot && !inChat() && S.route.page !== "settings" && S.route.page !== "waiting", mood = moodOf(row), turn = S.running.find((one) => one.bot === bot.id), more = (event) => openMenu(event, { kind: "bot", id: bot.id });
   return h("div.row.bot-row", { key: bot.id, class: on ? "on" : "", oncontextmenu: more }, button({ class: "open", "aria-current": on ? "true" : undefined, onclick: () => goBot(bot.id) }, face(bot.shape, 30, mood), h("span.about", {}, h("b.cut", {}, bot.name), bot.job && h("span.cut", {}, bot.job)), h("small", { class: mood === "asks" ? "asks" : "" }, mood === "asks" ? "Asks" : turn ? lasts(turn.began_ms) : sessions[0] && ago(sessions[0].updated_ms))),
     button({ class: "sign more", "aria-label": `More about ${bot.name}`, title: `More about ${bot.name}`, onclick: more }, icon("dots", 16)));
 }
@@ -50,13 +50,13 @@ function sidebar() {
   const row = mate(S.route.bot);
   return h("nav.sidebar", { key: "side", "aria-label": "Bots and sessions" },
     h("div.side-head", {}, phone() ? button({ class: "name", onclick: () => go("/") }, "Bloody") : h("span.name", {}, "Bloody"), h("span.grow"), iconButton("search", `Search, ${CTRL} K`, search), phone() ? iconButton("x", "Close", () => { S.drawer = false; render(); }) : iconButton("side", `Hide the sidebar, ${CTRL} B`, hideSide)),
-    inboxRow(goWaiting),
+    inboxRow(goWaiting), chatRow(),
     h("div.group", {}, h("span.grow", {}, S.home.paused ? "Bots, paused" : "Bots"), S.home.paused > 0 && button({ class: "small resume", onclick: () => pauseAll(false) }, "Resume"), iconButton("plus", "New bot", newBot, 15)),
     h("div.bots", { ref: showOpen }, bots().map(botRow)),
     h("div.group.second", {}, h("span.cut.grow", {}, `${row.bot.name}’s sessions`), button({ class: "word", "aria-label": `Manage ${row.bot.name}`, onclick: () => goPage(row.bot.id) }, "Manage")),
     button({ class: "row-item", onclick: () => { S.drawer = false; fresh(); } }, icon("plus", 16), h("span.grow", {}, "New session"), !phone() && h("kbd", {}, `${ALT} N`)),
     h("div.sessions", {}, helps(row.bot.id).map(([turn, owner, about]) => h("div.row.session-row", { key: `help-${turn.session}` }, button({ class: "open", title: about, onclick: () => goSession(owner.id, turn.session) }, h("span.cut.grow", {}, `For ${owner.name}`), h("i.dot"), h("small", { class: turn.asks ? "asks" : "" }, turn.asks ? "Asks" : lasts(turn.began_ms))))),
-      row.sessions.length || helps(row.bot.id).length ? row.sessions.map((one) => sessionRow(one, row.bot.id)) : h("p", {}, "Nothing yet")),
+      sessionsOf(row).length || helps(row.bot.id).length ? sessionsOf(row).map((one) => sessionRow(one, row.bot.id)) : h("p", {}, "Nothing yet")),
     button({ class: `row-item ${S.route.page === "settings" ? "on" : ""}`, onclick: () => goSettings() }, icon("gear", 16), "Settings"));
 }
 
@@ -151,6 +151,7 @@ const choices = (bot) => {
   const config = configOf(bot), all = S.bot.skills, on = all.filter((skill) => !bot.skills_off.includes(skill.name)), browser = browserOf(bot);
   return [["Model", bot.model ? "Its own, whatever the others use" : "The same as new bots", modelName(config, config.model), { kind: "model", whose: "bot" }], ["Permissions", approvalsNote(config.approvals), approvalsName(config.approvals), { kind: "mode", whose: "bot" }],
     ["Limits", limitsOf(config.limits).note + (bot.day_tokens ? `, and after ${S.home.day_limits.find((one) => one.tokens === bot.day_tokens)?.title ?? `${bot.day_tokens} tokens in a day`}` : ""), limitsOf(config.limits).title, { kind: "limits", whose: "bot" }],
+    ["Your assistant", chat()?.bot === bot.id ? "One chat that goes on for good, above your bots" : chat() ? `That is ${mate(chat().bot).bot.name} now` : "Gives you one chat that goes on for good", "", undefined, toggle("Your assistant", chat()?.bot === bot.id, () => chooseAssistant(chat()?.bot === bot.id ? "" : bot.id))],
     ["Background notifications", callsOf(bot.calls).note, callsOf(bot.calls).title, { kind: "calls" }],
     ["Works in", "Where new sessions start", bot.folder ? folderName(bot.folder) : "The last one", { kind: "folder", whose: "bot" }], ["Skills", !all.length ? "Bots save one when something worked and may come up again" : on.length ? on.map((skill) => skill.title).join(", ") : "It uses none of them", all.length ? `${on.length} of ${all.length}` : "None yet", all.length ? { kind: "skills" } : undefined],
     isOff("web") ? offRow("Web search") : ["Web search", mate(bot.id).web, "", undefined, h("div.with-switch", {}, !bot.no_web && picker(S.bot.searches.find((one) => one.name === (bot.search ?? ""))?.title ?? bot.search, (event) => openMenu(event, { kind: "seek" })), toggle("Can search the web", !bot.no_web, () => saveBot(bot.id, { no_web: !bot.no_web })))],
@@ -363,7 +364,7 @@ function connections() {
     searches(label, row, picker), h("p.hint.ask", {}, "Ask a bot for something new, such as “Add Kagi as a search” or “Make me a look in dark green”")];
 }
 
-const PAGES = { models, permissions, connections, memory, skills, general, look, web, server: () => serverPage(title, label, row, toggle), copies: () => copiesPage(title, label, row, word), projects: () => projectsPage(title, label, row, word), deleted };
+const PAGES = { models, permissions, connections, memory, skills, general, look, web, server: () => serverPage(title, label, row, toggle), copies: () => copiesPage(title, label, row, word), projects: () => projectsPage(title, label, row, word, toggle), deleted };
 /** The pages under their headings: [heading, its pages]. */
 const tabGroups = () => [...new Set(tabs().map(([, , , group]) => group))].map((name) => [name, tabs().filter(([, , , group]) => group === name)]);
 function settings() {

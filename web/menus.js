@@ -1,6 +1,6 @@
 // Menus, the search over everything, and the picker for a folder. On a phone they come up from the lower edge.
 import { ALT, CTRL, ago, face, focused, folderName, h, icon, small } from "/kit.js";
-import { agentOf, setAgentFolder, capOf, goMemory, dropGoal, goalOf, writeGoal, S, act, pauseAll, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, dropPlace, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, openSource, phone, readAs, remind, render, sameChoice, serviceName, saveBot, saveRules, search, setPlace, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
+import { chat, goChat, inChat, agentOf, setAgentFolder, capOf, goMemory, dropGoal, goalOf, writeGoal, S, act, pauseAll, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, dropPlace, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, openSource, phone, readAs, remind, render, sameChoice, serviceName, saveBot, saveRules, search, setPlace, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
 import { settleSearch } from "/plugins.js";
 import { codeModel } from "/coding.js";
 import { whoItems } from "/adding.js";
@@ -11,7 +11,7 @@ import { approvalsName, approvalsNote, name, request } from "/talk.js";
 /** The pages of the settings, and the heading that each one stands under, like `tabs` and `tab_group` in the window. */
 export const TABS = [["models", "cpu", "Models", "Bots"], ["permissions", "shield", "Permissions", "Bots"], ["memory", "note", "Shared memory", "Bots"], ["skills", "skill", "Skills", "Bots"], ["connections", "link", "Connections", "Bots"], ["projects", "fork", "Projects", "Coding"], ["general", "gear", "General", "App"], ["look", "sun", "Look", "App"], ["web", "globe", "Web access", "Devices"], ["server", "home", "Home server", "Devices"], ["copies", "copy", "Backups", "Data"], ["deleted", "bin", "Recently deleted", "Data"]];
 /** A home server has no other home server. */
-export const tabs = () => TABS.filter(([id]) => !["server", "projects"].includes(id) || !S.home?.server);
+export const tabs = () => TABS.filter(([id]) => id !== "server" || !S.home?.server);
 /** What a bot may do on GitHub, like `hub_choices` in the core. */
 export const HUB = { off: ["Off", "Does nothing there"], look: ["Look", "Searches and reads, and never writes"], write: ["Look and write", "Shows you every text before it goes out"] };
 /** What a bot does on GitHub, with what it writes there after an event. */
@@ -293,13 +293,13 @@ export const momentWords = (ms) => { const at = new Date(ms), clock = `at ${Stri
 
 function paletteItems() {
   const query = S.palette.text.trim(), bot = openBot(), dark = document.documentElement.dataset.theme === "dark";
-  const sessions = bots().flatMap((row) => row.sessions.map((one) => ({ one, bot: row.bot }))).sort((a, b) => b.one.updated_ms - a.one.updated_ms)
+  const sessions = bots().flatMap((row) => row.sessions.filter((one) => !inChat(one.id) || one.id === chat().session).map((one) => ({ one, bot: row.bot }))).sort((a, b) => b.one.updated_ms - a.one.updated_ms)
     .map(({ one, bot: whose }) => { const turn = turnOf(one.id); return { found: one.title, group: query ? "Sessions" : "Recent", id: one.id, icon: "note", title: one.title, note: whose.name, session: true, side: turn ? (turn.asks ? "Asks" : "Running") : ago(one.updated_ms), act: () => goSession(whose.id, one.id) }; });
   const mode = hasModel() && S.home ? configOf(bot).approvals : "ask", todo = [
-    { icon: "check", title: "Waiting on you", side: matters().length ? String(matters().length) : "", act: goWaiting }, { icon: "plus", title: "New session", side: phone() ? "" : `${ALT} N`, act: fresh }, S.home?.paused ? { icon: "right", title: "Resume all bots", act: () => pauseAll(false) } : { icon: "clock", title: "Pause all bots", note: S.running.length ? `${S.running.length} ${S.running.length === 1 ? "works" : "work"}` : "", act: () => pauseAll(true) }, { icon: "plus", title: "New bot", act: newBot },
+    { icon: "check", title: "Waiting on you", side: matters().length ? String(matters().length) : "", act: goWaiting }, chat() && { icon: "note", title: "Chat with your assistant", act: goChat }, { icon: "plus", title: "New session", side: phone() ? "" : `${ALT} N`, act: fresh }, S.home?.paused ? { icon: "right", title: "Resume all bots", act: () => pauseAll(false) } : { icon: "clock", title: "Pause all bots", note: S.running.length ? `${S.running.length} ${S.running.length === 1 ? "works" : "work"}` : "", act: () => pauseAll(true) }, { icon: "plus", title: "New bot", act: newBot },
     S.route.page === "talk" && S.route.id && { icon: "search", title: "Find in this session", side: phone() ? "" : `${CTRL} F`, act: findHere },
     S.route.id && !agentOf() && goalOf(S.route.id)?.goal.state !== "done" && { icon: "flag", title: ["open", "aside"].includes(goalOf(S.route.id)?.goal.state) ? "Change the goal" : "Keep this as a goal", act: () => writeGoal(S.route.bot, S.route.id) },
-    S.route.id && S.talk?.changed.length && { icon: "file", title: "See this session’s changes", act: () => { S.showChanges = true; loadChanges(); } },
+    S.route.id && S.talk?.changed.length && { icon: "file", title: "See this session’s changes", act: () => { S.farJob = ""; S.showChanges = true; loadChanges(); } },
     { icon: "gear", title: `Manage ${bot.name}`, act: () => goPage(bot.id) },
     !agentOf() && mode !== "auto" && { icon: "shield", title: `Never ask in ${bot.name}’s sessions`, act: () => setMode("bot", "auto") }, !agentOf() && mode !== "ask" && { icon: "shield", title: `Ask first in ${bot.name}’s sessions`, act: () => setMode("bot", "ask") },
     { icon: "sun", title: dark ? "Use the light look" : "Use the dark look", act: () => setting("theme", dark ? "light" : "dark") },

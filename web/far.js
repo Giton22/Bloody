@@ -35,7 +35,7 @@ function connectCard() {
 }
 
 export function serverPage(title, label, row, toggle) {
-  const { server, since_ms, now, allowed, answers } = S.settings.link, mine = form();
+  const { server, since_ms, now, allowed, answers, notes: knows } = S.settings.link, mine = form();
   const about = title("Home server", "A Bloody that runs all the time, such as on a NAS. Connected with it, this computer can ask you on your phone, and the bots there can ask the ones here.");
   if (!server) return [about, connectCard(), h("p.hint", {}, "This computer calls the server. Nothing is opened here.")];
   const top = h("div.card", { key: "server" }, h("div.setting.place", {}, icon("home", 18), h("div.about", {}, h("b.cut", {}, server), h("span", { class: now.problem ? "plain" : "" }, now.problem ? `${now.problem}` : now.up ? `Connected ${agoWords(since_ms)}` : "Calling it")), small(S.sure === "server" ? "Really?" : "Disconnect", () => tend("drop"))), mine.problem && !now.lost && h("p.bad", { role: "alert" }, `${mine.problem}.`));
@@ -45,6 +45,9 @@ export function serverPage(title, label, row, toggle) {
     h("div.card", {}, now.phones.length ? now.phones.map((one) => row(one.name, `${allowed.includes(one.id) ? "Sees what waits on you here, and can answer" : "Sees nothing of this computer"} · on the server ${agoWords(one.seen_ms)}`, toggle(one.name, allowed.includes(one.id), () => tend(allowed.includes(one.id) ? "no-phone" : "phone", one.id))))
       : h("p.none", {}, now.up ? "No phone is paired with your server yet" : "Your phones show up here once the server answers")),
     h("p.hint", {}, "A yes from a phone counts once. Whoever controls your home server could then also allow things on this computer."),
+    label("Your assistant there"),
+    h("div.card", {}, row("Knows your shared memory", knows ? "It gets the notes about you and your work from here" : "It knows only what you tell it there", toggle("Knows your shared memory", knows, () => tend(knows ? "no-notes" : "notes")))),
+    h("p.hint", {}, "Which projects it can work in, you choose in Projects"),
     label("Bots that may be asked"),
     askCard(server, S.settings.link.asks, toggle, (choice, id) => tend(choice, id)),
     h("p.hint", {}, "For errands from the bots there. They start without your notes and old chats, and can use only files and commands. Open folders for them on the page of a bot, under Places"),

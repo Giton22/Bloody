@@ -6,7 +6,7 @@ import { loadEvents } from "/events.js";
 import { askFolder, menuShut } from "/menus.js";
 import { step as showNext } from "/shown.js";
 import { openCopies } from "/copies.js";
-import { chooseCodeModel, openProjects, ownJob } from "/coding.js";
+import { chooseCodeModel, loadFarChanges, openProjects, ownJob } from "/coding.js";
 import { saveAction } from "/making.js";
 import { lookAround } from "/servers.js";
 import { onlyFirst } from "/slide.js";
@@ -37,6 +37,8 @@ export const S = {
   /** What this server is called, and how often something was changed in it. */
   began: 0, touches: undefined,
   changes: undefined, showChanges: false, openedChanges: false, file: "",
+  /** The coding job whose changes are open, if its session is on another computer. */
+  farJob: "",
   /** Whether the page in the browser of the bot is shown: "asked", or "aside" if only there is room. The session where the person closed it, and its picture. */
   showPage: false, shutPage: "", sight: undefined,
   bot: undefined, settings: undefined,
@@ -217,6 +219,13 @@ export function go(path, replace) {
   arrive();
 }
 export const goBot = (id) => go(`/${id}`);
+/** The chat with the assistant, which is one session after another. */
+export const chat = () => (S.home?.chat?.bot ? S.home.chat : undefined);
+export const inChat = (id = S.route.id) => Boolean(id && chat()?.parts.includes(id));
+/** The sessions of a bot without the chat, which has a row of its own. */
+export const sessionsOf = (row) => row.sessions.filter((one) => !inChat(one.id));
+export const goChat = () => goSession(chat().bot, chat().session);
+export async function chooseAssistant(bot) { if (await act("assistant", { bot })) { await loadHome(); tell(bot ? `${mate(bot).bot.name} is your assistant. The chat is at the top` : "Nobody is your assistant now. What you said stays in the sessions"); } }
 export const goSession = (bot, id) => go(`/${bot}/s/${id}`);
 export const goPage = (id, part = "") => go(`/${id}/page${part ? `/${part}` : ""}`);
 export const goSettings = (tab = phone() ? "" : "models") => go(`/settings${tab ? `/${tab}` : ""}`);
@@ -286,7 +295,7 @@ function arrive() {
       const typed = !was.id && next.id && S.sent?.id === next.id ? { text: S.text, files: S.files } : {};
       if (typed.text !== undefined) saveDraft(draftKey(was), nothing);
       const draft = draftOf(draftKey(next)) ?? nothing;
-      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: draft.instead ?? "", changes: undefined, showChanges: false, showPage: false, sight: undefined, file: "", files: begun && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: opens(draft.folder) || pickFolder(next), remarks: draft.remarks ?? [], remark: undefined, terms: typed.text !== undefined ? S.terms : !next.id && draft.brief ? { brief: true } : {}, redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
+      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: draft.instead ?? "", changes: undefined, farJob: "", showChanges: false, showPage: false, sight: undefined, file: "", files: begun && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: opens(draft.folder) || pickFolder(next), remarks: draft.remarks ?? [], remark: undefined, terms: typed.text !== undefined ? S.terms : !next.id && draft.brief ? { brief: true } : {}, redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
       soon = undefined;
       redos.delete(next.id);
       S.unfolded.clear();
@@ -508,7 +517,7 @@ export async function loadTalk(from) {
       // What it asks must not lie under the page.
       if (!roomy()) S.showPage = false;
       navigator.vibrate?.(30);
-      if (ask.question.diff.lines.length && roomy()) { S.openedChanges ||= !S.showChanges; S.showChanges = true; S.file = ""; }
+      if (ask.question.diff.lines.length && roomy()) { S.openedChanges ||= !S.showChanges; S.farJob = ""; S.showChanges = true; S.file = ""; }
       // Who writes a message right now goes on with it. Everybody else can answer in words at once.
       S.typing ||= known && !phone() && field?.id === "write" && Boolean(S.text.trim());
       if (!phone() && !S.typing && !S.palette && !S.menu && (field === document.body || field?.id === "write")) requestAnimationFrame(() => requestAnimationFrame(() => document.getElementById("instead")?.focus({ preventScroll: true })));
@@ -517,7 +526,7 @@ export async function loadTalk(from) {
     if (S.openedChanges && !next.busy) S.openedChanges = S.showChanges = false;
     if (S.showChanges) loadChanges();
     seePage(next.page);
-    if (!next.changed.length && !ask && !ownJob()) S.showChanges = false;
+    if (!next.changed.length && !ask && !ownJob() && !S.farJob) S.showChanges = false;
     offerBack();
     takeUntold();
     render();
@@ -575,7 +584,7 @@ function gone(bot, id, { text, files, folder } = S.redo && !S.redo.waited ? S.re
   loadHome().catch(() => {});
   tell("This session was deleted on another device", async () => { if (await act("restore-session", { bot, session: id })) { await loadHome(); goSession(bot, id); } });
 }
-export async function loadChanges() { const { bot, id } = S.route; try { const next = await call(`/api/bots/${bot}/sessions/${id}/changes`); if (S.route.id === id) { S.changes = next; render(); } } catch { /* the next look tries again */ } }
+export async function loadChanges() { const { bot, id } = S.route; if (S.farJob) { loadFarChanges(); return; } try { const next = await call(`/api/bots/${bot}/sessions/${id}/changes`); if (S.route.id === id) { S.changes = next; render(); } } catch { /* the next look tries again */ } }
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 let since = 0;
@@ -668,7 +677,8 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
   if (!text && !files.length) return false;
   if (!hasModel()) return false;
   if (agentOf() && !folder) { askAgentFolder(); return false; }
-  const { bot, id } = S.route, waits = busy(), redo = own ? S.redo : undefined, { talk } = S;
+  // On the first page of a phone the field belongs to the chat.
+  const toChat = S.route.page === "home" && chat(), { bot, id } = toChat ? { bot: toChat.bot, id: toChat.session } : S.route, waits = busy(), redo = own ? S.redo : undefined, { talk } = S;
   again ||= Boolean(redo && !redo.waited);
   // It takes the place of this message and of everything after it.
   const from = again && talk ? (redo?.turn ?? talk.turns.at(-1)?.at_ms) : 0, back = again && !waits ? filesSince(from) : [];
@@ -683,7 +693,7 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
   try { done = await call("/api/do/send", { bot, session: id, text, files: plain(files), folder, number: redo?.waited ?? 0, held: rests, again, now, turn: from, terms: id ? undefined : S.terms }); }
   catch (problem) {
     S.sent = undefined;
-    if (S.route.id !== id || S.route.bot !== bot) { complain(problem.message); return false; }
+    if (!toChat && (S.route.id !== id || S.route.bot !== bot)) { complain(problem.message); return false; }
     if (again && talk) S.talk = talk;
     if (own) { S.text = written; S.files = files; S.redo = redo; if (remarks.length) S.remarks = remarks; S.folder = folder; }
     if (problem.status === 410) gone(bot, id, { text, files, folder }); else complain(problem.message);
@@ -694,7 +704,10 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
   if (now && waits) telling.push({ id, text });
   if (S.sent) S.sent.id = done.id;
   if (back.length) tell(`Put ${some(back)} back first`);
-  if (!id && S.route.bot === bot && !S.route.id) go(`/${bot}/s/${done.id}`); else loadTalk();
+  if (toChat ? S.route.page === "home" : !id && S.route.bot === bot && !S.route.id) go(`/${bot}/s/${done.id}`);
+  // The chat went on in its next part.
+  else if (id && done.id !== id && S.route.id === id) { await loadHome().catch(() => {}); goSession(bot, done.id); }
+  else loadTalk();
   loadHome().catch(() => {});
   return true;
 }
@@ -733,7 +746,7 @@ export function keepRemark(moves = true) {
 }
 export function dropRemark(line) { S.remarks = S.remarks.filter((one) => !sameLine(one, line)); render(); }
 /** The same as `with_remarks` in core/remarks.blood. */
-function withRemarks(text, remarks) {
+export function withRemarks(text, remarks) {
   const lines = remarks.map(({ label, line, mark, code, text: said }) => {
     const about = [...code.trim().replace(/\s+/g, " ")].slice(0, 160).join("");
     return `${label}:${line}${about ? ` “${about}”${mark === "-" ? ", which is gone" : ""}` : ""}: ${said.trim()}`;
@@ -866,7 +879,7 @@ export async function fork(turn) {
 /** Shows every step of a turn, and what it changed. */
 export function review(turn) {
   S.unfolded.add(`${turn.id}-work`);
-  if (S.talk.changed.some((file) => file.turns.includes(turn.at_ms))) { S.showChanges = true; S.openedChanges = false; S.file = ""; loadChanges(); }
+  if (S.talk.changed.some((file) => file.turns.includes(turn.at_ms))) { S.farJob = ""; S.showChanges = true; S.openedChanges = false; S.file = ""; loadChanges(); }
   S.follow = false;
   render();
 }

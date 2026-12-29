@@ -1,6 +1,6 @@
 // Coding jobs: the card below an answer, and the page with the projects, like desktop/coding.blood.
 import { button, folderName, h, icon, lasts, small } from "/kit.js";
-import { S, call, complain, goSession, loadChanges, loadTalk, modelName, render, tell } from "/app.js";
+import { S, call, complain, goSession, keepRemark, loadChanges, loadTalk, modelName, render, tell, withRemarks } from "/app.js";
 import { askFolder, openMenu } from "/menus.js";
 
 const page = () => (S.code ??= { state: undefined, busy: "", edit: undefined, back: "", words: "" });
@@ -27,33 +27,52 @@ export function openProjects() { const p = page(); p.edit = undefined; tendCode(
 
 /** The job that the open session is about, if it is one. */
 export const ownJob = () => (S.talk?.turns ?? []).flatMap((turn) => turn.codes ?? []).find((one) => one.child === S.route.id);
-const showChanges = () => { S.showChanges = true; S.openedChanges = false; S.file = ""; loadChanges(); render(); };
+/** The changes of a job on another computer. They come from there, so the first look may be too early. */
+let looking;
+export async function loadFarChanges() {
+  const id = S.farJob;
+  clearTimeout(looking);
+  try {
+    const { code } = await call("/api/do/code", { code: { what: "changes", id } });
+    if (S.farJob !== id) return;
+    S.farWaits = code.waits;
+    if (!code.waits || code.changes.length) S.changes = code.changes;
+    if (code.waits && S.showChanges) looking = setTimeout(loadFarChanges, 1500);
+    render();
+  } catch { /* the next look tries again */ }
+}
+const showFar = (id) => { S.farJob = id; S.farWaits = true; S.showChanges = true; S.openedChanges = false; S.changes = undefined; S.file = ""; loadChanges(); render(); };
+const showChanges = () => { S.farJob = ""; S.showChanges = true; S.openedChanges = false; S.file = ""; loadChanges(); render(); };
 
 /** How a job stands, with what the person can do now. */
 export function codeCard(one) {
   const p = page(), busy = p.busy.endsWith(` ${one.id}`), inside = one.child === S.route.id, name = `“${one.title}”`;
-  const bring = async () => { if (await tendCode("in", { id: one.id })) tell(`${name} is in your checkout`, takeOut); };
-  const takeOut = async () => { if (await tendCode("out", { id: one.id })) tell("Your checkout is as it was before"); };
-  const back = async () => { if (p.words.trim() && await tendCode("back", { id: one.id, text: p.words })) { p.back = p.words = ""; render(); } };
-  const see = () => { if (inside) showChanges(); else { goSession(one.bot, one.child); showChanges(); } };
+  const bring = async () => { if (await tendCode("in", { id: one.id })) { if (one.place) tell(`${name} goes into your checkout now`); else tell(`${name} is in your checkout`, takeOut); }; };
+  const takeOut = async () => { if (await tendCode("out", { id: one.id })) tell(one.place ? `${name} comes out of your checkout now` : "Your checkout is as it was before"); };
+  // What was said about its lines goes along.
+  const lines = () => (S.farJob === one.id || inside ? S.remarks : []);
+  const back = async () => { keepRemark(false); const text = withRemarks(p.words.trim(), lines()), own = lines().length > 0; if (text && await tendCode("back", { id: one.id, text })) { p.back = p.words = ""; if (own) S.remarks = []; render(); } };
+  const see = () => { if (one.place) showFar(one.id); else if (inside) showChanges(); else { goSession(one.bot, one.child); showChanges(); } };
   const act = (key, text, run, main) => button({ key, class: `small ${main ? "main" : ""}`, disabled: busy, onclick: run }, text);
   return h("section.offer.code-job", { key: `code-${one.id}`, "aria-label": one.title },
     h("div.top", {}, icon("fork", 16), h("h3.grow", {}, one.title), h("small", {}, one.project)),
     h("p.stands", { class: one.asks ? "asks" : "" }, one.line, one.busy && h("small", {}, lasts(one.at_ms)), one.files > 0 && h("small", {}, `${one.files} ${one.files === 1 ? "file" : "files"}`, h("i.add", {}, `+${one.added}`), one.removed > 0 && h("i.del", {}, `−${one.removed}`))),
     one.checks.map((ran, i) => h("div.check", { key: i, class: ran.ok ? "" : "bad" }, icon(ran.ok ? "check" : "x", 13), h("code.cut", { title: ran.command }, ran.command), h("span", {}, ran.ok ? ran.ms < 9950 ? `${(ran.ms / 1000).toFixed(1)}s` : lasts(Date.now() - ran.ms) : "Fails"))),
     one.notes.map((text, i) => h("p.note", { key: `note-${i}` }, text)),
-    p.back === one.id && h("form.words", { onsubmit: (event) => { event.preventDefault(); back(); } }, h("input.field", { value: p.words, placeholder: one.asks ? "Your answer" : "What should be different?", "aria-label": one.asks ? "Your answer" : "What should be different?", autocomplete: "off", ref: (node, fresh) => { if (fresh) node.focus(); }, oninput: (event) => { p.words = event.target.value; render(); }, onkeydown: enter(back) }), button({ class: "small main", disabled: busy || !p.words.trim(), onclick: back }, "Send")),
-    (one.can.length > 0 || one.files > 0 || one.busy || !inside) && h("div.acts", {}, one.can.includes("in") && act("in", busy ? "Bringing it in" : "Bring it in", bring, true), one.can.includes("out") && act("out", "Take it out again", takeOut), (one.files > 0 || one.busy) && one.child && !(inside && S.showChanges) && small("See changes", see),
-      one.can.includes("back") && act("back", one.asks ? "Answer" : "Send it back", () => { p.back = p.back === one.id ? "" : one.id; p.words = ""; render(); }), one.can.includes("stop") && act("stop", "Stop", () => tendCode("stop", { id: one.id })), !inside && one.child && small("Open", () => goSession(one.bot, one.child))));
+    p.back === one.id && h("form.words", { onsubmit: (event) => { event.preventDefault(); back(); } }, h("input.field", { value: p.words, placeholder: one.asks ? "Your answer" : "What should be different?", "aria-label": one.asks ? "Your answer" : "What should be different?", autocomplete: "off", ref: (node, fresh) => { if (fresh) node.focus(); }, oninput: (event) => { p.words = event.target.value; render(); }, onkeydown: enter(back) }), button({ class: "small main", disabled: busy || !(p.words.trim() || lines().length || (S.remark && (inside || S.farJob === one.id))), onclick: back }, "Send")),
+    (one.can.length > 0 || one.files > 0 || one.busy || !inside) && h("div.acts", {}, one.can.includes("in") && act("in", busy ? "Bringing it in" : "Bring it in", bring, true), one.can.includes("out") && act("out", "Take it out again", takeOut), (one.files > 0 || one.busy) && one.child && !(S.showChanges && (inside || S.farJob === one.id)) && small("See changes", see),
+      one.can.includes("back") && act("back", one.asks ? "Answer" : "Send it back", () => { p.back = p.back === one.id ? "" : one.id; p.words = ""; render(); }), one.can.includes("stop") && act("stop", "Stop", () => tendCode("stop", { id: one.id })), !inside && one.child && !one.place && small("Open", () => goSession(one.bot, one.child))));
 }
 
 // ---------- The page with the projects
 
-export function projectsPage(title, label, row, word) {
+export function projectsPage(title, label, row, word, toggle) {
   const p = page(), { state } = p;
   if (!state) return [title("Projects"), h("div.card", {}, h("p.none", {}, "Looking"))];
-  if (p.edit) return projectForm(p, title, label, row);
+  if (p.edit) return projectForm(p, title, label, row, toggle);
   const add = () => askFolder(S.folder, async (text) => { const got = await tendCode("add", { text }); if (got) edit(got.projects.find((one) => one.id === got.id)); }, "Open this project for coding");
+  // A server has none of its own. It shows those that the computers opened for it.
+  if (S.home.server) return [title("Projects", "Tell your assistant “fix this in …”, and your computer does it in a copy of its own. You can see the changes here and bring them in."), h("div.card", {}, state.projects.length ? state.projects.map((one) => h("div.setting", { key: one.id }, h("div.about", {}, h("b", {}, one.name)))) : h("p.none", {}, "No computer opened one yet")), h("p.hint", {}, "Open them in Bloody on your computer: Settings, Projects, then “Open for your home server”")];
   return [title("Projects", "Tell a bot “fix this in …”, and it works in a copy of its own until you bring the result in. Only projects in this list are open to that."),
     label("Open for coding", word("Add a project", undefined, add)),
     h("div.card", {}, state.projects.length ? state.projects.map((one) => h("div.setting", { key: one.id }, h("div.about", {}, h("b", {}, one.name), h("span.cut", { title: one.folder }, `${one.folder}${one.off ? ". Look at it once before it is open again" : ""}`)), small(one.off ? "Look at it" : "Change", () => edit(one), one.off))) : h("p.none", {}, "None yet")),
@@ -62,7 +81,7 @@ export function projectsPage(title, label, row, word) {
 }
 function edit(one) { if (one) page().edit = { ...one, checks: [...one.checks], single: one.single.join(", ") }; render(); }
 
-function projectForm(p, title, label, row) {
+function projectForm(p, title, label, row, toggle) {
   const e = p.edit, shut = () => { p.edit = undefined; S.sure = ""; render(); };
   const field = (name, props, change) => h("input.field", { autocomplete: "off", spellcheck: "false", "aria-label": name, ...props, oninput: (event) => { change(event.target.value); render(); } });
   const save = async () => { const checks = e.checks.map((one) => one.trim()).filter(Boolean); if (await tendCode("save", { id: e.id, project: { ...e, checks, off: false, single: e.single.split(",").map((one) => one.trim()).filter(Boolean) } })) { p.edit = undefined; tell("Saved. Tell a bot what to change in it"); } };
@@ -73,7 +92,9 @@ function projectForm(p, title, label, row) {
       label("Runs first in every new copy"), field("Runs first in every new copy", { value: e.setup, placeholder: "Nothing, or a command such as npm ci" }, (text) => { e.setup = text; }),
       label("Checks after the work"), [...e.checks, ""].map((one, i) => h("div", { key: `check-${i}` }, field(`Check ${i + 1}`, { value: one, placeholder: i ? "Another one" : "A command that ends with 0 if all is well" }, (text) => { e.checks[i] = text; }))),
       label("Only one of these at a time"), field("Only one of these at a time", { value: e.single, placeholder: "Nothing, or how such commands begin: cargo, blood" }, (text) => { e.single = text; })),
-    h("div.card", {}, row("Does the work", "You can name another one in your message", model("coder", e.model)), row("Reads larger changes", "From 300 changed lines on. Best one that did not write them", model("reader", e.reader_model))),
+    h("div.card", {}, row("Does the work", "You can name another one in your message", model("coder", e.model)), row("Reads larger changes", "From 300 changed lines on. Best one that did not write them", model("reader", e.reader_model)),
+      S.settings?.link.server && row("Open for your home server", "Your assistant there can start work here, also while you are out", toggle("Open for your home server", e.far, () => { e.far = !e.far; render(); }))),
+    S.settings?.link.server && e.far && h("p.hint", {}, `Whoever takes over ${S.settings.link.server} can then run commands on this computer, because the work here runs commands without asking.`),
     h("p.hint", {}, "In its copy a bot changes files and runs commands without asking. Your rules with “never” count there too, and sending work away always asks. A copy keeps work apart, but it is no wall: a command can reach your other files"),
     h("div.bring", {}, button({ class: "small main", disabled: Boolean(p.busy) || !e.name.trim(), onclick: save }, "Save"), small("Back", shut), h("span.grow"), button({ class: "word", onclick: drop }, S.sure === `drop-${e.id}` ? "Really close it for bots?" : "Close it for bots"))];
 }

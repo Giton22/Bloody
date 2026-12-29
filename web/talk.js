@@ -3,7 +3,7 @@ import { ends, slide } from "/slide.js";
 import { ALT, CTRL, ago, agoWords, area, bleeding, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
 import { asker } from "/far.js";
 import { eventInTalk } from "/events.js";
-import { tell, ownReply, refuse, agentOf, askAgentFolder, goOnLater, signIn, toBook, go, settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goConnection, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
+import { chat, goChat, inChat, isUnseen, sessionsOf, tell, ownReply, refuse, agentOf, askAgentFolder, goOnLater, signIn, toBook, go, settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goConnection, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu, pickHere } from "/menus.js";
 import { isShown, shot, shots } from "/shown.js";
@@ -132,7 +132,7 @@ const toWrite = (event) => { if (!event.target.closest("button, a, input, textar
 function composer(tall) {
   const bot = openBot(), config = configOf(bot), works = busy(), narrow = phone(), slim = narrow && S.route.id;
   const said = !asksAboutLines() && remarkChips(), ready = Boolean(S.text.trim() || S.files.length || said);
-  const hint = works ? (narrow ? "Add something" : "Add something, for now or for later") : S.route.id ? `Reply to ${bot.name}` : narrow ? `Ask ${bot.name}` : `Ask ${bot.name} to do something`;
+  const hint = works ? (narrow ? "Add something" : "Add something, for now or for later") : S.route.page === "home" && chat() ? `Message ${mate(chat().bot).bot.name}` : S.route.id ? `Reply to ${bot.name}` : narrow ? `Ask ${bot.name}` : `Ask ${bot.name} to do something`;
   const round = works
     ? button({ class: "round lit", "aria-label": "Stop", title: "Stop, Esc", onclick: stop }, h("i.square"))
     : button({ class: `round ${ready ? "lit" : ""}`, disabled: !ready, "aria-label": "Send", title: "Send, Enter", onclick: () => send() }, icon("up", narrow ? 19 : 17, { heavy: true }));
@@ -186,7 +186,7 @@ function pickUp(row, most, told = []) {
   const others = helps(row.bot.id), goals = (row.goals ?? []).filter((one) => one.goal.state === "open"), goalIn = (id) => goals.find((one) => one.goal.session === id);
   const bare = S.home.bare.some((one) => one.toLowerCase() === S.folder.toLowerCase());
   if (!row.sessions.length && !others.length) return h("div.again", {}, h("div.over", {}, h("span.grow", {}, "Something to begin with"), bare && button({ class: "word", onclick: pickHere }, "Pick a folder to work in")), (bare ? row.bare_ideas : row.ideas).map((idea) => button({ class: "pick", onclick: () => suggest(idea) }, h("b", {}, idea))));
-  const steps = row.days.reduce((a, b) => a + b, 0), fresh = row.sessions.filter((one) => !told.includes(one.id)), quietOnes = fresh.filter((one) => !turnOf(one.id)), order = [...fresh.filter((one) => turnOf(one.id)), ...goals.map(({ goal }) => quietOnes.find((one) => one.id === goal.session)).filter(Boolean), ...quietOnes.filter((one) => !goalIn(one.id))];
+  const steps = row.days.reduce((a, b) => a + b, 0), fresh = sessionsOf(row).filter((one) => !told.includes(one.id)), quietOnes = fresh.filter((one) => !turnOf(one.id)), order = [...fresh.filter((one) => turnOf(one.id)), ...goals.map(({ goal }) => quietOnes.find((one) => one.id === goal.session)).filter(Boolean), ...quietOnes.filter((one) => !goalIn(one.id))];
   if (!order.length && !others.length) return undefined;
   return h("div.again", {}, h("div.over", {}, h("span.grow", {}, "Pick up again"), steps > 0 && `28 days, ${count(steps, "step")}`),
     others.map(([turn, owner, title]) => button({ key: `help-${turn.session}`, class: `pick ${turn.asks ? "asks" : ""}`, onclick: () => goSession(owner.id, turn.session) }, h("b.cut", {}, `For ${owner.name}`), h("span.what.cut", {}, turn.asks || title), h("i.dot"), h("small", {}, turn.asks ? "Asks" : lasts(turn.began_ms)))),
@@ -208,9 +208,9 @@ export function phoneHome() {
   const row = mate(S.route.bot), days = row.days.reduce((a, b) => a + b, 0) ? row.days.slice(-12) : quiet(12, 7);
   if (!Math.max(...days)) days.splice(0, 12, ...quiet(12, 7));
   return h("div.phone-start", { key: "home" }, drips(S.wide, Math.min(178, S.high * 0.21), days, { shape: row.bot.shape, mood: "idle", size: 76, solid: 50, bar: 96, key: `drips-${row.bot.id}` }),
-    h("div.scroll", {}, h("h1", {}, "What needs doing?"), matters().length > 0 && inboxRow(goWaiting),
+    h("div.scroll", {}, h("h1", {}, "What needs doing?"), matters().length > 0 && inboxRow(goWaiting), chatRow("phone"),
       bots().map((one) => {
-        const last = one.sessions.find((s) => turnOf(s.id)) ?? one.sessions[0], turn = S.running.find((t) => t.bot === one.bot.id), mood = moodOf(one), now = last && gist(last);
+        const own = sessionsOf(one), last = own.find((s) => turnOf(s.id)) ?? own[0], turn = S.running.find((t) => t.bot === one.bot.id && !inChat(t.session)), mood = moodOf(one), now = last && gist(last);
         return button({ key: one.bot.id, class: "who", onclick: () => (turn ? goSession(info(turn.session)?.bot ?? one.bot.id, turn.session) : goBot(one.bot.id)) }, face(one.bot.shape, 40, mood),
           h("span.about", {}, h("b.cut", {}, one.bot.name), h("span.cut", {}, turn ? turn.asks || `Works on ${info(turn.session)?.title ?? "it"}` : now ? now.what : one.bot.job || "Nothing to do yet")), h("small", { class: mood === "asks" ? "asks" : "" }, turn?.asks ? "Asks" : turn ? lasts(turn.began_ms) : now?.note));
       }),
@@ -302,7 +302,7 @@ function did(one) {
   const no = one.state === "declined", more = no ? "" : one.output.trim(), there = !more && one.path && S.talk?.changed.some((file) => file.path === one.path), live = one.state === "live" || one.state === "asks", open = more && (live || S.unfolded.has(one.id)), folds = more && !live, bad = one.state === "failed";
   const lines = open ? more.replaceAll("\r", "").split("\n") : [];
   return [
-    h(folds || there ? "button" : "div", { key: one.id, class: `step ${live ? "live" : ""} ${bad ? "bad" : ""} ${no ? "no" : ""} ${folds ? "more" : there ? "there" : ""}`, type: folds || there ? "button" : undefined, title: there ? "Show the change" : undefined, "aria-expanded": folds ? String(open) : undefined, onclick: folds ? () => unfold(one.id) : there ? () => { S.showChanges = true; S.openedChanges = false; S.file = one.path; loadChanges(); render(); } : undefined },
+    h(folds || there ? "button" : "div", { key: one.id, class: `step ${live ? "live" : ""} ${bad ? "bad" : ""} ${no ? "no" : ""} ${folds ? "more" : there ? "there" : ""}`, type: folds || there ? "button" : undefined, title: there ? "Show the change" : undefined, "aria-expanded": folds ? String(open) : undefined, onclick: folds ? () => unfold(one.id) : there ? () => { S.farJob = ""; S.showChanges = true; S.openedChanges = false; S.file = one.path; loadChanges(); render(); } : undefined },
       h("span.pic", {}, icon(bad || no ? "x" : TOOL[one.tool] ?? (one.tool.includes("__") ? "link" : "file"), 15), folds && icon(open ? "down" : "right", 15, { class: "fold" })), h("b", {}, one.tool === "told" ? `Told ${openBot().name}` : one.title), h("span.what-for.cut", { class: one.tool === "told" ? "said-it" : "" }, one.label), one.instead && h("span.said-no.cut", {}, `“${one.instead}”`), one.waited && h("small.waited", {}, one.waited), h("small", {}, one.added + one.removed > 0 ? [h("span.add", {}, `+${one.added}`), one.removed > 0 && h("span.del", {}, ` −${one.removed}`)] : live ? lasts(one.at_ms) : one.time)),
     open && h("pre.output", { key: `${one.id}-output` }, lines.slice(0, 200).map((line, i) => [i > 0 && "\n", /error|failed|cannot find/i.test(line) ? h("span.del", {}, line) : line]), lines.length > 200 && h("span.dim", {}, `\n… and ${lines.length - 200} more lines`)),
   ];
@@ -531,7 +531,7 @@ function askCard(ask) {
   return h("section.ask", { key: `ask-${ask.id}`, "aria-label": q.title }, !q.bot && h("i.thread"), h("div.asker", {}, face(who.shape, narrow ? 48 : 36, "asks")),
     h("h2", {}, h("span.grow", {}, q.bot ? `${who.name}: ${q.title}` : q.title), S.talk.asks.length > 1 && h("small", {}, `1 of ${S.talk.asks.length}`)), q.why && h("p", {}, q.why),
     h("div.about-it", {}, q.items.length ? itemList(q) : q.detail && !diff && h("pre", {}, q.detail), inside && diffView(q.diff),
-    h("div.facts", {}, diff ? [h("span.add", {}, `+${q.diff.added}`), q.diff.removed > 0 && h("span.del", {}, `−${q.diff.removed}`), S.showChanges && !inside ? "Shown on the right" : button({ class: "word", onclick: () => { S.showChanges = true; S.file = ""; loadChanges(); render(); } }, inside ? "Show it larger" : "Show the change")]
+    h("div.facts", {}, diff ? [h("span.add", {}, `+${q.diff.added}`), q.diff.removed > 0 && h("span.del", {}, `−${q.diff.removed}`), S.showChanges && !inside ? "Shown on the right" : button({ class: "word", onclick: () => { S.farJob = ""; S.showChanges = true; S.file = ""; loadChanges(); render(); } }, inside ? "Show it larger" : "Show the change")]
       : [q.sum && h("span.sum", {}, q.sum), q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), q.note && h("span", {}, icon(["hand", "press"].includes(q.kind) ? "globe" : "undo", 14), q.note), run && q.shell && h("span", {}, icon("term", 14), `${q.shell}${q.timeout_s ? `, stops after ${span(q.timeout_s)}` : ""}`)], q.because && h("span.because", {}, icon("shield", 14), q.because))),
     narrow ? [h("div.acts", {}, ends(q) && slide({ id: ask.id, question: q, act: () => decide(ask.id, "once") }), button({ class: "big", onclick: () => refuse(ask) }, no), !ends(q) && button({ class: "big yes", onclick: agree }, yes)), ways, always, instead]
       : [h("div.acts", {}, button({ class: "big yes", onclick: agree }, yes, (own || !saysInstead()) && h("kbd", {}, `${CTRL} Enter`)), ways.filter((_, i) => near(q.ways[i])), button({ class: "big", onclick: () => refuse(ask) }, no, h("kbd", {}, "Esc")), h("span.grow"), ways.filter((_, i) => !near(q.ways[i])), always), instead]);
@@ -564,10 +564,10 @@ const pathOf = (text) => h("span.path.cut", {}, h("bdi", { dir: "ltr" }, text));
 function changesPanel() {
   const ask = S.talk.asks[0]?.question, waits = ask?.diff.lines.length ? ask : undefined;
   const files = [waits && { path: waits.path, label: waits.path.replaceAll("\\", "/").replace(`${(S.talk.folder || "").replaceAll("\\", "/")}/`, ""), note: "Waits for you", diff: waits.diff, waits: true }, ...(S.changes ?? []).filter((one) => one.path !== waits?.path).map((one) => ({ ...one, note: { new: "New", gone: "Gone", moved: one.to?.includes("/") ? "Moved" : "Renamed", deleted: "Deleted", unreadable: "Cannot be read" }[one.state] ?? "Changed" }))].filter(Boolean);
-  const open = files.find((file) => file.path === S.file) ?? files[0], covers = !roomy(), shut = () => { S.showChanges = S.openedChanges = false; render(); };
+  const open = files.find((file) => file.path === S.file) ?? files[0], covers = !roomy(), shut = () => { S.farJob = ""; S.showChanges = S.openedChanges = false; render(); };
   const plain = open?.about && !open.diff.lines.length;
   const yes = (key) => button({ class: "big yes", onclick: () => decide(S.talk.asks[0].id, "once") }, answers(S.talk.asks[0]), key), no = button({ class: "big", onclick: () => decide(S.talk.asks[0].id, "no") }, saysInstead() ? "Tell it" : "Don’t");
-  return h("aside.changes", { key: "changes", class: `${covers ? "covers" : ""} ${plain ? "plain" : ""}`, "aria-label": "Changes" }, h("header", {}, h("b", {}, "Changes"), h("span.grow", {}, countOf(files)), S.talk.changed.some((file) => !file.locked) && button({ class: "word", onclick: () => undo() }, icon("undo", 14), S.sure === "undo" ? "Undo all of them?" : "Undo all"), iconButton("x", "Close the changes", shut, phone() ? 18 : 14)),
+  return h("aside.changes", { key: "changes", class: `${covers ? "covers" : ""} ${plain ? "plain" : ""}`, "aria-label": "Changes" }, h("header", {}, h("b", {}, "Changes"), h("span.grow", {}, S.farJob && !files.length ? S.farWaits ? "On their way from your computer" : "Nothing changed" : countOf(files)), !S.farJob && S.talk.changed.some((file) => !file.locked) && button({ class: "word", onclick: () => undo() }, icon("undo", 14), S.sure === "undo" ? "Undo all of them?" : "Undo all"), iconButton("x", "Close the changes", shut, phone() ? 18 : 14)),
     h("div.names", {}, files.map((file) => h("div.name", { key: file.path, class: `${file === open ? "on" : ""} ${file.to ? "moves" : ""}` }, button({ class: "open", onclick: () => { S.file = file.path; render(); } }, file.waits ? h("i.dot") : icon("check", 13), file.to ? h("span.both", {}, pathOf(file.label), pathOf(`→ ${file.to}`)) : pathOf(file.label), h("span", {}, file.note), file.diff.added > 0 && h("small.add", {}, `+${file.diff.added}`), file.diff.removed > 0 && h("small.del", {}, `−${file.diff.removed}`)), !file.waits && !file.locked && iconButton("undo", `Undo ${file.label}`, () => undo(file.path), 14)))),
     open && h("div.lines", { key: open.path }, plain ? h("p.about", {}, open.about) : diffView(open.diff, open)),
     // The question lies below, so its answers come along.
@@ -593,7 +593,7 @@ function head() {
   const sum = (key) => files.reduce((all, file) => all + file[key], 0);
   const job = ownJob();
   if (job && !files.length && (job.files || job.busy)) files.push({ added: job.added, removed: job.removed, state: "" });
-  const changes = files.length > 0 && !(S.showChanges && roomy()) && button({ class: "changed", onclick: () => { S.showChanges = true; S.openedChanges = false; loadChanges(); render(); } }, job ? (job.files ? `${job.files} ${job.files === 1 ? "file" : "files"}` : "Changes") : countOf(files), sum("added") > 0 && h("small.add", {}, `+${sum("added")}`), sum("removed") > 0 && h("small.del", {}, `−${sum("removed")}`));
+  const changes = files.length > 0 && !(S.showChanges && roomy()) && button({ class: "changed", onclick: () => { S.farJob = ""; S.showChanges = true; S.openedChanges = false; loadChanges(); render(); } }, job ? (job.files ? `${job.files} ${job.files === 1 ? "file" : "files"}` : "Changes") : countOf(files), sum("added") > 0 && h("small.add", {}, `+${sum("added")}`), sum("removed") > 0 && h("small.del", {}, `−${sum("removed")}`));
   const page = turn?.page?.whose && !(pageShows() && roomy()) && !(phone() && changes) && button({ class: "changed", title: "Show the page in its browser", onclick: openPage }, icon("globe", 14), !phone() && h("span.cut", {}, turn.page.site || "Its browser"));
   if (phone()) return h("header.head", {}, iconButton("menu", "Bots and sessions", () => { S.drawer = true; render(); }, 20), button({ class: "whose", onclick: () => goPage(bot.id) }, h("b.cut", {}, bot.name), h("span.cut", {}, title)), page, changes, !turn?.trial && iconButton("dots", "More", (event) => openMenu(event, { kind: "session", id: S.route.id, bot: bot.id }), 20));
   return h("header.head", {}, !docked() && iconButton("side", `Show the sidebar, ${CTRL} B`, showSide), button({ class: "bot", title: `Manage ${bot.name}`, onclick: () => goPage(bot.id) }, face(bot.shape, 24, mood), bot.name), h("span.title.cut", {}, title), h("span.grow"), page, changes);
@@ -613,13 +613,28 @@ function findBar() {
 }
 
 
+/** The chat goes from one session to the next. */
+const partBefore = () => (inChat() ? chat().parts[chat().parts.indexOf(S.route.id) - 1] : undefined);
+/** The way back from an older part of the chat to where it goes on. */
+const partNow = () => inChat() && chat().session !== S.route.id && h("div.earlier", {}, small("Go to where the chat is now", goChat));
+/** The chat with the assistant as a row, above everything else. */
+export function chatRow(kind) {
+  const now = chat(), row = now && bots().find((one) => one.bot.id === now.bot);
+  if (!row) return undefined;
+  const turn = turnOf(now.session), mood = turn ? (turn.asks ? "asks" : "live") : "idle", on = S.route.id === now.session, one = info(now.session), last = one && gist(one), says = turn?.asks || (turn ? "Works" : last?.what || "Ask it anything, or give it work");
+  const side = h("small", { class: mood === "asks" ? "asks" : "" }, mood === "asks" ? "Asks" : turn ? lasts(turn.began_ms) : isUnseen(now.session) ? h("i.dot") : last?.note);
+  if (kind === "phone") return button({ key: "chat", class: "who chat-row", onclick: goChat }, face(row.bot.shape, 40, mood), h("span.about", {}, h("b.cut", {}, "Chat"), h("span.cut", {}, says)), side);
+  return h("div.row.bot-row.chat-row", { key: "chat", class: on ? "on" : "" }, button({ class: "open", "aria-current": on ? "true" : undefined, onclick: goChat }, face(row.bot.shape, 30, mood), h("span.about", {}, h("b.cut", {}, "Chat"), h("span.cut", {}, says)), side));
+}
 export function session() {
   const talk = S.talk, turns = [...(talk?.turns ?? [])], ask = talk?.asks[0], goal = goalOf(S.route.id), writes = S.edit?.kind === "goal" && S.edit.id === S.route.id;
   if (S.sent && S.sent.id === S.route.id) turns.push({ id: `turn-${(talk?.from ?? 0) + turns.length}`, text: S.sent.text, files: S.sent.files, at_ms: S.sent.at_ms, work: [], answer: [], state: "live", took: "", error: "" });
   return h("div.session", { key: `session-${S.route.id}` },
     h("div.main", {}, head(),
       h("div.log", { id: "log", key: "log", class: `${ask ? "asked" : ""} ${S.find ? "sought" : ""}`, tabindex: "-1", onscroll: (event) => scrolled(event.target) }, h("div.column", {},
+        talk && !talk.from && partBefore() && h("div.earlier", {}, small("Show what came before", () => goSession(S.route.bot, partBefore()))),
         talk?.from > 0 && h("div.earlier", {}, small(`Show ${Math.min(talk.from, 30)} earlier messages`, earlier)), turns.map((turn, i) => turnView(turn, i === turns.length - 1)), talk && !busy() && (writes ? goalForm() : goal && goal.goal.state !== "offered" && goalCard(goal, turns.at(-1)?.ended_ms ?? 0)),
+        talk && partNow(),
         !busy() && eventInTalk(talk?.event),
         !busy() && (talk?.far ?? []).map((line, i) => h("p.far-wait", { key: `far-${i}`, role: "status" }, icon("home", 14), line)))),
       findBar(),
