@@ -171,6 +171,11 @@ final class Wire {
         catch (android.content.ActivityNotFoundException e) { tell(NOTICE, "There is no browser on this phone"); }
     }
 
+    /** Puts words on the clipboard. Android itself shows what was copied. */
+    private static synchronized void copy(String text) {
+        if (owner != null) owner.getSystemService(android.content.ClipboardManager.class).setPrimaryClip(android.content.ClipData.newPlainText("Bloody", text));
+    }
+
     /** Called by Blood on the thread of the view. */
     static void ask(byte[] text) {
         try {
@@ -217,6 +222,7 @@ final class Wire {
                 case "choose": order(from, "/api/do/choose-model", ask.optString("body"), CHOSEN, bad); break;
                 case "retry": order(from, "/api/do/retry", ask.optString("body"), RETRIED, bad); break;
                 case "web": browse(ask.optString("body")); break;
+                case "copy": copy(ask.optString("body")); break;
                 case "leave": leave(); break;
             }
         } catch (java.net.SocketTimeoutException e) { answer(from, bad, bad == UNTENDED ? "Your server did not answer. Look whether it got through before you try again" : "No connection to your server"); }
