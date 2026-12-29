@@ -30,18 +30,68 @@ test "what the server says is drawn once, and a yes that nobody takes back needs
     let asked = app.out.len()
     assert app.hear(MISSED, "No connection to your server", 0) && app.out.len() == asked + 1 && !app.out[asked].body.contains("\"mark\":\"a\"")
     assert app.hear(SAID, std.json.encode(says), 0) && app.view.says.live.asks.len() == 1
-    // Words that did not get through go back into the field, in front of what stands there by now. A look that comes in
-    // between says nothing about them.
+    // Words that did not get through stay by themselves, and what stands in the field by now is not touched. A look that comes
+    // in between says nothing about them.
     app.entry.set("Hello", 5, 5)
     app.act(.Send)
     app.entry.set("And this", 0, 0)
     let _ = app.hear(SAID, std.json.encode(bloody.ChatSays { mark: "a", same: true }), 0)
     let _ = app.hear(TROUBLE, "No connection to your server", 0)
-    assert app.entry.value == "And this" && app.hear(MISSED, "No connection to your server", 0) && app.entry.value == "Hello\n\nAnd this" && !app.busy
+    assert app.entry.value == "And this" && app.hear(MISSED, "No connection to your server", 0) && app.entry.value == "And this" && app.adrift.len() == 1 && app.adrift[0].ask.text == "Hello" && !app.adrift[0].no && !app.busy
     // Two orders on their way have an answer each.
     app.act(.Send)
     app.act(.Stop)
-    assert app.hear(HEARD, std.json.encode(bloody.ChatSays { mark: "a", same: true }), 0) && app.busy && app.hear(MISSED, "No connection to your server", 0) && !app.busy && app.entry.value.is_empty()
+    assert app.hear(HEARD, std.json.encode(bloody.ChatSays { mark: "a", same: true }), 0) && app.busy && app.hear(MISSED, "No connection to your server", 0) && !app.busy && app.entry.value.is_empty() && app.adrift.len() == 1
     // A line that breaks says so, and the chat stays on the screen.
     assert app.hear(TROUBLE, "The line broke", 0) && app.lost && app.view.there() && app.paired()
+}
+
+test "two messages of which nobody knows keep their order and their keys, also after a new start" {
+    let app = App.new()
+    let _ = app.hear(HELLO, "{\"address\":\"home.example.ts.net\",\"now_ms\":5000}", 1000)
+    let _ = app.hear(SAID, std.json.encode(bloody.ChatSays { mark: "a", bot: "bloody" }), 0)
+    for one in ["First", "Second"] { app.entry.set(one.clone(), 0, 0); app.act(.Send) }
+    let keys = [ask.key.clone() for ask in app.pending]
+    app.entry.set("Half a third", 0, 0)
+    // Android ends the app before any answer came.
+    let next = App.new()
+    next.bring_back(app.save())
+    assert next.entry.value == "Half a third" && [one.ask.text.clone() for one in next.adrift] == ["First", "Second"] && [one.ask.key.clone() for one in next.adrift] == keys && keys[0] != keys[1]
+    // The same if the line broke, and nothing goes out by itself.
+    for _ in 0..2 { let _ = app.hear(MISSED, "No connection to your server", 0) }
+    app.out = []
+    let _ = app.hear(SAID, std.json.encode(bloody.ChatSays { mark: "b", bot: "bloody" }), 0)
+    assert [one.ask.key.clone() for one in app.adrift] == keys && !app.out.any({ ask => ask.what == "chat" })
+    app.act(.Again { at: 0 })
+    assert app.adrift.len() == 1 && app.pending[0].key == keys[0] && app.pending[0].text == "First"
+    // In the field it is still the same message, as long as nobody changes it.
+    app.entry.set("", 0, 0)
+    app.act(.Edit { at: 0 })
+    app.act(.Send)
+    assert app.adrift.is_empty() && app.pending[1].key == keys[1]
+    // The server said no, so it is not there, and the person can drop it.
+    let _ = app.hear(HEARD, std.json.encode(bloody.ChatSays { mark: "b", same: true, problem: "Another bot is the assistant now." }), 0)
+    assert app.adrift.len() == 1 && app.adrift[0].no && app.trouble.contains("Another bot")
+    app.act(.Drop { at: 0 })
+    assert app.adrift.is_empty()
+}
+
+test "a waiting message that is taken back joins what stands in the field" {
+    let app = App.new()
+    let says = bloody.ChatSays { mark: "a", bot: "bloody", live: bloody.LiveView { busy: true, queue: [bloody.Waiting { id: 3, text: "Later" }] } }
+    let _ = app.hear(SAID, std.json.encode(says), 0)
+    app.entry.set("New words", 0, 0)
+    app.act(.Unqueue { id: 3 })
+    assert app.entry.value == "Later\n\nNew words"
+}
+
+test "a phone without a browser says so, and no order counts as answered" {
+    let app = App.new()
+    app.doing = Doing { what: "in", id: "j1" }
+    assert app.hear(NOTICE, "There is no browser on this phone", 0) && app.doing.what == "in" && app.trouble.contains("browser") && !app.lost
+    // Neither does an answer that belongs to a look at changes, or one that names no job.
+    app.looks = 1
+    let _ = app.hear(SEEN, "{}", 0)
+    assert app.doing.what == "in" && app.looks == 0
+    assert app.hear(TENDED, "{\"id\":\"\"}", 0) && app.doing.what.is_empty() && app.trouble.contains("another version")
 }

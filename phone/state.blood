@@ -39,6 +39,10 @@ pub enum Msg {
     /// The person says something else than yes or no.
     Instead { id: u64, about: str }
     Post, Back
+    /// What to do with words that did not get through: send them again, put them into the field, or drop them.
+    Again { at: u64 }
+    Edit { at: u64 }
+    Drop { at: u64 }
 }
 
 pub struct Phone {
@@ -87,12 +91,11 @@ pub struct App {
     pub doing: Doing = Doing {},
     /// Looks at changes that nobody answered yet.
     pub looks: u64 = 0,
-    pub rest: Rest = Rest {},
+    pub rests: Vec<Rest> = [],
+    /// Words that did not get through, the oldest first. Only the person sends them again.
+    pub adrift: Vec<Adrift> = [],
     pub title: ui.android.Editor = ui.android.Editor {},
     pub words: ui.android.Editor = ui.android.Editor {},
-    /// An answer in own words that did not get through, and to which question.
-    pub reply: str = "",
-    pub reply_to: str = "",
 }
 
 priv fn no_edges() -> ui.android.Edges { let none = ui.android.Insets.zero(); ui.android.Edges { status: none, navigation: none, cutout: none, ime: none } }
@@ -132,16 +135,16 @@ pub fn App.order(mut app: App, ask: bloody.ChatAsk) {
     app.pending.push(ask.clone())
 }
 
-/// An order did not work out, or nobody knows. Words go back into the field, and the next look brings back what went away when
-/// the person pressed.
+/// An order did not work out, or nobody knows. Its words stay below the chat, and the next look brings back what went away
+/// when the person pressed.
 priv fn App.missed(mut app: App, refused: bool) {
     let .Some(ask) = app.answered() else { return }
     app.stale = true
-    app.view.missed(ask)
-    // The server says no to an answer when the question is gone, so its words would never show again there.
-    if ask.what == "decide" && !ask.text.is_empty() && !refused { app.reply = ask.text.clone(); app.reply_to = ask.about.clone() }
-    else if ask.what == "send" || ask.what == "decide" { let all = joined(ask.text, app.entry.value); let end = all.len(); app.entry.set(move all, end, end) }
+    if ask.what == "send" && app.view.sent == ask.text { app.view.sent = "" }
+    if has_words(ask) { app.adrift.push(Adrift { ask: ask.clone(), no: refused }) }
 }
+/// Exactly this question is open again, so its answer can go to it.
+pub fn App.can_answer(app: App, ask: bloody.ChatAsk) -> bool { ask.what == "decide" && app.asks(ask.number, ask.about) }
 /// Exactly this question is still open.
 pub fn App.asks(app: App, id: u64, about: str) -> bool { app.view.says.live.asks.any({ ask => ask.id == id && bloody.ask_mark(ask) == about }) }
 /// Java carries one order after another, so an answer is always about the oldest.
@@ -173,7 +176,7 @@ pub fn App.hear(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
             let new = !says.same || !says.problem.is_empty() || code == HEARD
             if !says.problem.is_empty() { app.trouble = says.problem.clone(); if code == HEARD { app.missed(true) } } else if !says.same { app.trouble = "" }
             if code == HEARD && says.problem.is_empty() { let _ = app.answered() }
-            if !says.same { app.view.take(says); app.stale = false }
+            if !says.same { app.view.take(says); app.stale = false; app.mind_rests() }
             app.mind_desk()
             app.look(if app.view.live().busy { 600 } else { 2500 })
             new
@@ -196,6 +199,8 @@ pub fn App.hear(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
         5 => app.tended(data),
         6 => app.untended(data),
         8 => app.unseen(data),
+        11 => app.seen(data),
+        12 => { app.trouble = data.clone(); true },
         // It only stands in the field. Sending is up to the person.
         7 => {
             let had = app.entry.value.trim().clone()
@@ -239,7 +244,7 @@ pub fn App.act(mut app: App, msg: Msg) {
         .Unqueue { id } => {
             let (ask, text) = app.view.unqueue(id)
             app.order(ask)
-            if app.entry.value.trim().is_empty() { let end = text.len(); app.entry.set(move text, end, end) }
+            app.into_entry(text)
         },
         .Code { what, id, tip } => app.press_code(what, id, tip),
         .File { path } => { app.desk.path = path.clone(); app.desk.lines = PAGE },
@@ -250,11 +255,29 @@ pub fn App.act(mut app: App, msg: Msg) {
             app.put_aside()
             app.write(.AboutLine { line: bloody.DiffLine { mark: one.mark.clone(), line: one.line, text: one.code.clone() }, path: one.path.clone(), label: one.label.clone() }, one.text)
         },
-        .Instead { id, about } => for ask in app.view.says.live.asks.clone() { if ask.id == id && bloody.ask_mark(ask) == about { let old = if app.reply_to == about { app.reply.clone() } else { "" }; app.write(.Instead { id, title: ask.question.title.clone(), about: about.clone() }, old) } },
+        .Instead { id, about } => for ask in app.view.says.live.asks.clone() { if ask.id == id && bloody.ask_mark(ask) == about { app.write(.Instead { id, title: ask.question.title.clone(), about: about.clone() }, "") } },
         // Only an order to a job has to wait for the one before it.
         .Post => if app.doing.what.is_empty() || app.desk.letter is .AboutLine { .. } || app.desk.letter is .Instead { .. } { app.send_letter() },
         .Back => app.back(),
-        .Leave => { app.desk = Desk {}; app.kept = []; app.doing = Doing {}; app.rest = Rest {}; app.reply = ""; app.pending = []; app.busy = false; app.looks = 0; app.out.push(Ask { what: "leave" }); app.address = ""; app.view = bloody.ChatView {}; app.trouble = "" },
+        .Again { at } => if at < app.adrift.len() {
+            let ask = app.adrift[at].ask.clone()
+            // Its page opens with these words, and takes them from here.
+            if app.can_answer(ask) { app.act(.Instead { id: ask.number, about: ask.about.clone() }); return }
+            if ask.what != "send" { app.act(.Edit { at }); return }
+            app.drop_adrift(at)
+            // It may be for a bot that is not the assistant any more, and then the server says so.
+            app.order(ask)
+            app.follow = true
+        },
+        .Edit { at } => if at < app.adrift.len() {
+            let ask = app.adrift[at].ask.clone()
+            // The same words go with the same key, so that they do not get there twice.
+            if ask.what == "send" && !app.adrift[at].no && app.entry.value.trim().is_empty() { app.view.lost = ask.text.clone(); app.view.lost_key = ask.key.clone() }
+            app.drop_adrift(at)
+            app.into_entry(ask.text)
+        },
+        .Drop { at } => if at < app.adrift.len() { app.drop_adrift(at) },
+        .Leave => { app.desk = Desk {}; app.kept = []; app.doing = Doing {}; app.rests = []; app.adrift = []; app.pending = []; app.busy = false; app.looks = 0; app.out.push(Ask { what: "leave" }); app.address = ""; app.view = bloody.ChatView {}; app.trouble = "" },
         .Down => app.follow = true,
     }
 }

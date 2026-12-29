@@ -245,8 +245,8 @@ export function goMemory(hit) {
 export const goWaiting = () => { if (S.toast?.bot !== undefined) S.toast = undefined; waiting = []; go("/waiting"); };
 export const fresh = () => go(`/${S.route.bot || "bloody"}`);
 
-/** On the first page of a phone the field belongs to the chat, whichever bot was open last. */
-const draftKey = (r = S.route) => (r.page === "home" && chat() ? "chat/" : `${r.bot}/${r.id}`);
+/** On the first page of a phone the field belongs to the chat, whichever bot was open last. No bot can have "@" in its ID. */
+const draftKey = (r = S.route) => (r.page === "home" && chat() ? "@chat/" : `${r.bot}/${r.id}`);
 /** Drafts for sessions that keep nothing. They are gone with the tab. */
 const briefDrafts = () => { try { return JSON.parse(sessionStorage.getItem("bloody.drafts")) ?? {}; } catch { return {}; } };
 /** What was written and not sent, with its files and the folder that was chosen for it. */
@@ -263,7 +263,6 @@ function saveDraft(key, { text, files, folder, remarks = draftOf(key)?.remarks ?
 /** While a message is being changed, what stood in the field before is the draft. */
 const keepDraft = (key = draftKey()) => saveDraft(key, { ...(S.redo ?? S), remarks: S.remark ? put(S.remarks, S.remark) : S.remarks, instead: S.instead });
 const nothing = { text: "", files: [], folder: "", remarks: [], instead: "" };
-const hasWords = (draft) => Boolean(draft && (draft.text.trim() || draft.files.length));
 export const hasDraft = (bot, id) => Boolean(draftOf(`${bot}/${id}`));
 
 function arrive() {
@@ -705,9 +704,18 @@ export async function send(text = S.text.trim(), files = S.files, again = false,
   catch (problem) {
     S.sent = undefined;
     // Somebody else's field has other words by now, so these wait where they were written.
-    if (S.route.page !== where.page || S.route.id !== where.id || S.route.bot !== where.bot) { if (own && !hasWords(draftOf(key))) saveDraft(key, { text: written, files, folder, remarks }); complain(problem.message); render(); return false; }
+    // What they wrote since stands behind it, wherever they are.
+    const both = (since) => ({ text: joinWords(written, since.text), files: [...files, ...since.files.filter((file) => !files.includes(file))], folder, remarks: (since.remarks ?? []).reduce(put, remarks) });
+    if (S.route.page !== where.page || S.route.id !== where.id || S.route.bot !== where.bot) { if (own) saveDraft(key, both(draftOf(key) ?? nothing)); complain(problem.message); render(); return false; }
     if (again && talk) S.talk = talk;
-    if (own) { S.text = written; S.files = files; S.redo = redo; if (remarks.length) S.remarks = remarks; S.folder = folder; }
+    if (own) {
+      const { text: words, files: some, remarks: said, redo: other } = S;
+      // An older message that was being changed comes back to its field, and the draft from before goes back below it.
+      if (redo && !other) Object.assign(S, { text: written, files, folder, redo: { ...redo, text: words, files: some }, remarks: said.reduce(put, remarks) });
+      else if (other) { S.redo = { ...other, ...both({ text: other.text, files: other.files }), remarks: undefined }; S.remarks = said.reduce(put, remarks); }
+      else Object.assign(S, both({ text: words, files: some, remarks: said }));
+      keepDraft();
+    }
     if (problem.status === 410) gone(bot, id, { text, files, folder }); else complain(problem.message);
     render();
     return false;
@@ -736,6 +744,7 @@ export async function goOnWith(id, helper) {
 // ---------- Remarks about lines of a change
 
 const sameLine = (a, b) => a.path === b.path && a.line === b.line && a.mark === b.mark && a.code === b.code;
+const joinWords = (first, then) => (!then.trim() ? first : !first.trim() ? then : `${first}\n\n${then}`);
 const put = (list, one) => { const rest = list.map((old) => (sameLine(old, one) ? one : old)).filter((old) => old.text.trim()); return rest.includes(one) || !one.text.trim() ? rest : [...rest, one]; };
 export const remarkOn = (line) => S.remarks.find((one) => sameLine(one, line));
 export const isOpenRemark = (line) => Boolean(S.remark && sameLine(S.remark, line));

@@ -35,19 +35,19 @@ test "the changes come in their own time, and those of an older round go away" {
     let app = an_app([a_job(["in", "back"], "abc")])
     app.act(.Code { what: "see", id: "j1", tip: "abc" })
     assert app.deep() && app.out.len() == 1 && app.out[0].body.contains("\"what\":\"changes\"") && app.out[0].body.contains("\"session\":\"c-1\"")
-    assert !app.hear(TENDED, answer(bloody.CodeState { what: "changes", id: "j1", waits: true }), 0)
+    assert !app.hear(SEEN, answer(bloody.CodeState { what: "changes", id: "j1", waits: true }), 0)
     // The next look at the chat asks once more.
     app.out = []
     let _ = app.hear(SAID, std.json.encode(bloody.ChatSays { mark: "a", same: true }), 0)
     assert app.out.any({ ask => ask.what == "changes" })
-    assert app.hear(TENDED, answer(bloody.CodeState { what: "changes", id: "j1", changes: [a_change()] }), 0) && app.desk.changes.len() == 1 && !app.desk.waits
+    assert app.hear(SEEN, answer(bloody.CodeState { what: "changes", id: "j1", changes: [a_change()] }), 0) && app.desk.changes.len() == 1 && !app.desk.waits
     app.out = []
     let _ = app.hear(SAID, std.json.encode(bloody.ChatSays { mark: "a", same: true }), 0)
     assert !app.out.any({ ask => ask.what == "changes" })
     let _ = app.hear(SAID, a_chat([a_job(["in", "back"], "def")], "b"), 0)
     assert app.out.any({ ask => ask.what == "changes" }) && app.desk.tip == "def"
     // What belongs to another job is not shown here.
-    assert !app.hear(TENDED, answer(bloody.CodeState { what: "changes", id: "j2" }), 0) && app.desk.changes.is_empty()
+    assert !app.hear(SEEN, answer(bloody.CodeState { what: "changes", id: "j2" }), 0) && app.desk.changes.is_empty()
     app.act(.Back)
     assert !app.deep()
 }
@@ -55,7 +55,7 @@ test "the changes come in their own time, and those of an older round go away" {
 test "what is said about a line goes back with the job, and stays until it got through" {
     let app = an_app([a_job(["in", "back"], "abc")])
     app.act(.Code { what: "see", id: "j1", tip: "abc" })
-    let _ = app.hear(TENDED, answer(bloody.CodeState { what: "changes", id: "j1", changes: [a_change()] }), 0)
+    let _ = app.hear(SEEN, answer(bloody.CodeState { what: "changes", id: "j1", changes: [a_change()] }), 0)
     app.act(.File { path: "C:/x/pump/core/a.blood" })
     app.act(.Line { at: 1 })
     app.words.set("Name it better", 0, 0)
@@ -93,7 +93,7 @@ test "a pull request is read before it opens, and carries what was read" {
     app.act(.Code { what: "pr", id: "j1", tip: "abc" })
     assert app.out[0].body.contains("\"what\":\"draft\"")
     let draft = bloody.PullDraft { repo: "mona/pump", branch: "bloody/fix", base: "main", title: "Fix the pump", body: "It ran dry", tip: "abc", mark: "m1" }
-    assert app.hear(TENDED, answer(bloody.CodeState { what: "draft", id: "j1", draft: .Some(draft) }), 0) && app.title.value == "Fix the pump" && app.words.value == "It ran dry"
+    assert app.hear(TENDED, answer(bloody.CodeState { what: "draft", id: "j1", draft: .Some(draft.clone()) }), 0) && app.title.value == "Fix the pump" && app.words.value == "It ran dry"
     app.out = []
     app.title.set("", 0, 0)
     app.act(.Post)
@@ -103,6 +103,25 @@ test "a pull request is read before it opens, and carries what was read" {
     assert app.out.len() == 1 && app.out[0].body.contains("\"what\":\"pr\"") && app.out[0].body.contains("Mend the pump") && app.out[0].body.contains("m1")
     let _ = app.hear(TENDED, answer(bloody.CodeState { what: "pr", id: "j1" }), 0)
     assert !app.deep()
+    // What they wrote after the press did not go out, so it stays.
+    for shared in [false, true] {
+        let later = if shared { "It ran dry at noon" } else { "It ran dry at night" }
+        app.act(.Code { what: "pr", id: "j1", tip: "abc" })
+        let _ = app.hear(TENDED, answer(bloody.CodeState { what: "draft", id: "j1", draft: .Some(draft.clone()) }), 0)
+        app.act(.Post)
+        app.words.set(later.clone(), 0, 0)
+        if shared { let _ = app.hear(SHARED, "A link", 0) }
+        let _ = app.hear(TENDED, answer(bloody.CodeState { what: "pr", id: "j1" }), 0)
+        if shared { assert app.rests.len() == 1 && app.rests[0].words == later } else { assert app.deep() && app.words.value == later && app.desk.wrong.contains("only here"); app.act(.Back) }
+    }
+    // The page opens with it, also if the bot wrote something else by now.
+    app.act(.Code { what: "pr", id: "j1", tip: "abc" })
+    let _ = app.hear(TENDED, answer(bloody.CodeState { what: "draft", id: "j1", draft: .Some(bloody.PullDraft { mark: "m2", body: "Another", ..draft.clone() }) }), 0)
+    assert app.words.value == "It ran dry at noon" && app.rests.is_empty()
+    // One that nobody touched is not kept.
+    app.words.set("Another", 0, 0)
+    app.act(.Back)
+    assert app.rests.is_empty()
 }
 
 test "a question takes words instead of a yes, and they come back if the line broke" {
@@ -117,10 +136,14 @@ test "a question takes words instead of a yes, and they come back if the line br
     app.words.set("In the other folder", 0, 0)
     app.act(.Post)
     assert !app.deep() && app.out.len() == 1 && app.out[0].body.contains("\"choice\":\"no\"") && app.out[0].body.contains("In the other folder")
+    // The app may end before the answer comes, and the words are there with their question.
+    let next = App.new()
+    next.bring_back(app.save())
+    assert next.adrift.len() == 1 && next.adrift[0].ask.about == about && next.adrift[0].ask.text == "In the other folder"
     let _ = app.hear(MISSED, "No connection to your server", 0)
     let _ = app.hear(SAID, std.json.encode(says), 0)
-    app.act(.Instead { id: 7, about: about.clone() })
-    assert app.words.value == "In the other folder"
+    app.act(.Again { at: 0 })
+    assert app.words.value == "In the other folder" && app.desk.letter is .Instead { .. } && app.adrift.is_empty()
     // Somebody answered it elsewhere by now, so the words stay where they can be copied.
     // The server began again and gives its number to another question.
     says.mark = "r"
@@ -130,12 +153,26 @@ test "a question takes words instead of a yes, and they come back if the line br
     app.act(.Decide { id: 7, choice: "once", about: about.clone() })
     app.act(.Post)
     assert app.out.is_empty() && app.deep() && !app.desk.wrong.is_empty()
+    // Closing the page keeps them, and as the question is gone they can go as a message.
+    app.act(.Back)
+    says.mark = "s"
+    let _ = app.hear(SAID, std.json.encode(says), 0)
+    assert app.rests.is_empty() && app.adrift.len() == 1 && !app.can_answer(app.adrift[0].ask)
+    app.act(.Again { at: 0 })
+    assert app.entry.value == "In the other folder" && app.adrift.is_empty()
+}
+
+test "what an older version kept is found, wherever it stood" {
+    let app = App.new()
+    app.bring_back(r#"{"entry":"A message","kept":[{"id":"j1","remarks":[{"path":"a","label":"a","line":4,"mark":"+","code":"x","text":"Name it better"}],"draft":"For the job"}],"id":"j2","open":true,"path":"","letter":{"Instead":{"id":7,"title":"Create it?"}},"at":"","title":"","words":"In the other folder","reply":"An answer","reply_to":7,"rest":{"letter":"None","title":"","words":"Half a remark"}}"#)
+    for one in ["A message", "In the other folder", "An answer", "Half a remark"] { assert app.entry.value.contains(one) }
+    assert app.kept.len() == 1 && app.kept[0].draft == "For the job" && app.kept[0].remarks.len() == 1 && !app.deep()
 }
 
 test "a page that closes keeps its words, also when another app shares something" {
     let app = an_app([a_job(["in", "back", "pr"], "abc")])
     app.act(.Code { what: "see", id: "j1", tip: "abc" })
-    let _ = app.hear(TENDED, answer(bloody.CodeState { what: "changes", id: "j1", changes: [a_change()] }), 0)
+    let _ = app.hear(SEEN, answer(bloody.CodeState { what: "changes", id: "j1", changes: [a_change()] }), 0)
     app.act(.Line { at: 1 })
     app.words.set("Half a thought", 0, 0)
     assert app.hear(SHARED, "A link", 0) && !app.deep() && app.entry.value == "A link"
@@ -144,17 +181,25 @@ test "a page that closes keeps its words, also when another app shares something
     let _ = next.hear(HELLO, "{\"address\":\"home.example.ts.net\"}", 0)
     let _ = next.hear(SAID, a_chat([a_job(["in", "back", "pr"], "abc")], "a"), 0)
     next.act(.Code { what: "see", id: "j1", tip: "abc" })
-    let _ = next.hear(TENDED, answer(bloody.CodeState { what: "changes", id: "j1", changes: [a_change()] }), 0)
-    // Another line has nothing of it.
+    let _ = next.hear(SEEN, answer(bloody.CodeState { what: "changes", id: "j1", changes: [a_change()] }), 0)
+    // Another line has nothing of it, and a look at that one takes nothing away.
+    next.act(.File { path: "C:/x/pump/core/a.blood" })
     next.act(.Line { at: 0 })
-    assert next.words.value.is_empty()
+    assert next.desk.letter is .AboutLine { .. } && next.words.value.is_empty()
     next.act(.Back)
+    next.act(.Line { at: 1 })
+    assert next.words.value == "Half a thought"
+    next.act(.Back)
+    next.act(.Line { at: 0 })
+    next.words.set("Another half", 0, 0)
+    next.act(.Back)
+    assert next.rests.len() == 2
     app.act(.Code { what: "see", id: "j1", tip: "abc" })
     app.act(.File { path: "C:/x/pump/core/a.blood" })
     app.act(.Line { at: 1 })
     assert app.words.value == "Half a thought"
     // Another round took the file away while they wrote. The remark still counts.
-    let _ = app.hear(TENDED, answer(bloody.CodeState { what: "changes", id: "j1" }), 0)
+    let _ = app.hear(SEEN, answer(bloody.CodeState { what: "changes", id: "j1" }), 0)
     app.act(.Post)
     assert app.desk.remarks.len() == 1 && app.desk.remarks[0].label == "core/a.blood" && app.desk.path == ""
     // Nothing on the pages leads to that line any more, but the page to write on does.
@@ -181,19 +226,19 @@ test "what is too large to keep loses only its end" {
 test "changes of an older round are not shown, and a late answer does not bring them back" {
     let app = an_app([a_job(["in", "back"], "abc")])
     app.act(.Code { what: "see", id: "j1", tip: "abc" })
-    let _ = app.hear(TENDED, answer(bloody.CodeState { what: "changes", id: "j1", changes: [a_change()] }), 0)
+    let _ = app.hear(SEEN, answer(bloody.CodeState { what: "changes", id: "j1", changes: [a_change()] }), 0)
     let _ = app.hear(SAID, a_chat([a_job(["in", "back"], "def")], "b"), 0)
     assert app.desk.changes.is_empty() && app.desk.waits
     let _ = app.hear(SAID, a_chat([a_job(["in", "back"], "ghi")], "c"), 0)
-    assert !app.hear(TENDED, answer(bloody.CodeState { what: "changes", id: "j1", changes: [a_change()] }), 0) && app.desk.changes.is_empty()
-    assert app.hear(TENDED, answer(bloody.CodeState { what: "changes", id: "j1", changes: [a_change()] }), 0) && app.desk.changes.len() == 1
+    assert !app.hear(SEEN, answer(bloody.CodeState { what: "changes", id: "j1", changes: [a_change()] }), 0) && app.desk.changes.is_empty()
+    assert app.hear(SEEN, answer(bloody.CodeState { what: "changes", id: "j1", changes: [a_change()] }), 0) && app.desk.changes.len() == 1
 }
 
 test "what the person says while an order is on its way is not taken as said" {
     let other = bloody.CodeView { id: "j2", title: "Paint it", ..a_job(["in", "back"], "x") }
     let app = an_app([a_job(["in", "back"], "abc"), other])
     app.act(.Code { what: "see", id: "j1", tip: "abc" })
-    let _ = app.hear(TENDED, answer(bloody.CodeState { what: "changes", id: "j1", changes: [a_change()] }), 0)
+    let _ = app.hear(SEEN, answer(bloody.CodeState { what: "changes", id: "j1", changes: [a_change()] }), 0)
     app.act(.Line { at: 1 })
     app.words.set("First", 0, 0)
     app.act(.Post)
@@ -233,7 +278,7 @@ test "what was typed and not sent survives a new start of the page" {
     let app = an_app([a_job(["in", "back"], "abc")])
     app.entry.set("Half a message", 0, 0)
     app.act(.Code { what: "see", id: "j1", tip: "abc" })
-    let _ = app.hear(TENDED, answer(bloody.CodeState { what: "changes", id: "j1", changes: [a_change()] }), 0)
+    let _ = app.hear(SEEN, answer(bloody.CodeState { what: "changes", id: "j1", changes: [a_change()] }), 0)
     app.act(.Line { at: 1 })
     app.words.set("Name it better", 0, 0)
     app.act(.Post)

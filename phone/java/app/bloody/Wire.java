@@ -29,7 +29,7 @@ import org.json.JSONObject;
 /** The line to the server, and the key for it. What to ask and what the answers mean is up to Blood. */
 final class Wire {
     // The codes that phone/state.blood knows.
-    private static final int HELLO = 1, SAID = 2, PAIRED = 3, TROUBLE = 4, TENDED = 5, UNTENDED = 6, SHARED = 7, UNSEEN = 8, HEARD = 9, MISSED = 10;
+    private static final int HELLO = 1, SAID = 2, PAIRED = 3, TROUBLE = 4, TENDED = 5, UNTENDED = 6, SHARED = 7, UNSEEN = 8, HEARD = 9, MISSED = 10, SEEN = 11, NOTICE = 12;
     private static final String COOKIE = "__Host-bloody";
     private static final int MOST = 8 << 20;
 
@@ -95,7 +95,7 @@ final class Wire {
         android.net.Uri page = android.net.Uri.parse(address);
         if (owner == null || !"https".equals(page.getScheme())) return;
         try { owner.startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW, page).addCategory(android.content.Intent.CATEGORY_BROWSABLE)); }
-        catch (android.content.ActivityNotFoundException e) { tell(UNTENDED, "There is no browser on this phone"); }
+        catch (android.content.ActivityNotFoundException e) { tell(NOTICE, "There is no browser on this phone"); }
     }
 
     /** Called by Blood on the thread of the view. */
@@ -118,13 +118,14 @@ final class Wire {
     private static void carry(JSONObject ask) {
         // Each order has an answer of its own, so that a look in between does not count as one.
         String what = ask.optString("what");
-        int bad = what.equals("code") ? UNTENDED : what.equals("changes") ? UNSEEN : what.equals("chat") ? MISSED : TROUBLE;
+        int bad = what.equals("code") ? UNTENDED : what.equals("changes") ? UNSEEN : what.equals("chat") ? MISSED : what.equals("web") ? NOTICE : TROUBLE;
         try {
             switch (what) {
                 case "pair": pair(ask.optString("address"), ask.optString("code")); break;
                 case "look": order("/api/link/chat", ask.optString("body"), SAID, bad); break;
                 case "chat": order("/api/link/chat", ask.optString("body"), HEARD, bad); break;
-                case "changes": case "code": order("/api/do/code", ask.optString("body"), TENDED, bad); break;
+                case "changes": order("/api/do/code", ask.optString("body"), SEEN, bad); break;
+                case "code": order("/api/do/code", ask.optString("body"), TENDED, bad); break;
                 case "web": browse(ask.optString("body")); break;
                 case "leave": kept.edit().clear().commit(); break;
             }

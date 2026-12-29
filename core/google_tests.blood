@@ -78,6 +78,9 @@ test "Bloody asks Google for reading and drafts only, and keeps no pass that can
         // Somebody left out a tick on the page of Google.
         let (_, less) = provide { Google("${GOOGLE_RIGHT}gmail.readonly") } { sign_there(home, "gmail") }
         assert less == "gmail" && mail(home).login.state == "more" && mail(home).login.client == CLIENT
+        // They did not agree to it, so a renewed pass must not have it either.
+        let grew = provide { Google("${GOOGLE_RIGHT}gmail.readonly ${GOOGLE_RIGHT}gmail.drafts") } { try { service_pass(home, "gmail", true, 5)? } catch { LoginTrouble { why, .. } => why } }
+        assert grew.contains("gave more rights") && mail(home).login.state == "again" && (get_key(home, server_key("gmail", ACCESS)) ?? "").is_empty()
         // The same counts each time that a pass is renewed.
         let (_, back) = provide { Google("${GOOGLE_RIGHT}gmail.readonly ${GOOGLE_RIGHT}gmail.drafts") } { sign_there(home, "gmail") }
         assert back == "gmail" && mail(home).login.state == "in"
@@ -97,10 +100,39 @@ test "without an assistant nobody has the mail, however its address was written"
         let _ = change_server(home, one.id) { mut one => one.on = true }?
         keep_tools(home, one.id, [ServerTool { name: "search_threads", schema: "{}" }], 5)?
         assert linked_for(home, Bot { id: "bloody" }).is_empty() && linked_for(home, Bot { id: "scout" }).is_empty()
-        // The first assistant gets it, and the next one does not.
+        // It goes with the place of the assistant, and nobody who had that place before keeps it.
         write_bot(home, Bot { id: FIRST_BOT, name: "Bloody" })?
         choose_assistant(home, FIRST_BOT)?
         assert load_connections(home).servers[0].only == FIRST_BOT
+        let _ = make_bot(home, Bot { name: "Scout", shape: "puddle", job: "Looks" }, "Look.", 5)?
+        choose_assistant(home, "scout")?
+        assert linked_for(home, Bot { id: "bloody" }).is_empty() && linked_for(home, Bot { id: "scout" }).len() == 1
+        // A new bot with the name of a deleted one gets nothing, and the deleted one has it again when it comes back.
+        let place = delete_bot(home, "scout", 9)?
+        assert linked_for(home, Bot { id: "scout" }).is_empty()
+        restore_bot(home, "scout", place)?
+        assert linked_for(home, Bot { id: "scout" }).len() == 1
+        choose_assistant(home, "")?
+        assert load_connections(home).servers[0].only == NO_BOT && linked_for(home, Bot { id: "scout" }).is_empty()
+        // What the person gave to another bot stays there.
+        let _ = change_server(home, one.id) { mut one => one.only = "scout" }?
+        choose_assistant(home, FIRST_BOT)?
+        assert linked_for(home, Bot { id: "scout" }).len() == 1 && linked_for(home, Bot { id: "bloody" }).is_empty()
+    }
+}
+
+test "a connection from before Bloody knew the service gets the same limits" {
+    provide { std.sys.MemFs, Vault.File, Board.Memory, std.sys.Clock.Fixed } {
+        let home = google_home()?
+        let old = Server { id: "mail", name: "Mail", address: "https://GMAILMCP.googleapis.com:443/mcp/v1", on: true, tools: [ServerTool { name: "search_threads", schema: "{}", choice: "ask" }, ServerTool { name: "send_message", choice: "allow" }], login: Login { state: "in", scopes: "https://mail.google.com/" } }
+        save_json(home.connections_path(), Connections { servers: [old.clone(), Server { id: "other", address: "https://mcp.example.com/", on: true, tools: [ServerTool { name: "send_message" }] }] })?
+        let now = load_connections(home).servers
+        assert now[0].kind == "gmail" && now[0].only == NO_BOT && [tool.name.clone() for tool in now[0].tools] == ["search_threads"] && now[0].tools[0].choice == "ask" && now[0].login.state == "again"
+        assert now[1].kind.is_empty() && now[1].only.is_empty() && now[1].tools.len() == 1
+        assert [one.server.clone() for one in linked_for(home, Bot { id: "bloody" })] == ["other"]
+        // A pass that can do no more than Bloody asks for goes on.
+        assert as_known(home, Server { login: Login { state: "in", scopes: "${GOOGLE_RIGHT}gmail.readonly" }, ..old.clone() }).login.state == "in"
+        assert as_known(home, Server { login: Login { state: "in" }, ..old.clone() }).login.state == "again"
     }
 }
 

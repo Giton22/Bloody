@@ -69,7 +69,15 @@ export function codeCard(one) {
   const takeOut = async () => { if (await tendCode("out", { id: one.id, tip: one.tip })) tell(one.place ? `${name} comes out of your checkout now` : "Your checkout is as it was before"); };
   // What was said about its lines goes along.
   const lines = () => (S.farJob === one.id || inside ? S.remarks : []);
-  const back = async () => { keepRemark(false); const text = withRemarks(p.words.trim(), lines()), own = lines().length > 0, here = stillHere(); if (text && await tendCode("back", { id: one.id, text, tip: one.tip })) { if (p.back === one.id) p.back = p.words = ""; if (own && here()) S.remarks = []; render(); } };
+  const back = async () => {
+    keepRemark(false);
+    const words = p.words, said = lines(), text = withRemarks(words.trim(), said), here = stillHere();
+    if (!text || !await tendCode("back", { id: one.id, text, tip: one.tip })) return;
+    // What they wrote while it was on its way did not go along.
+    if (p.back === one.id && p.words === words) p.back = p.words = "";
+    if (said.length && here()) S.remarks = S.remarks.filter((line) => !said.includes(line));
+    render();
+  };
   const see = () => { if (one.place) showFar(one.id); else if (inside) showChanges(); else { goSession(one.bot, one.child); showChanges(); } };
   const act = (key, text, run, main) => button({ key, class: `small ${main ? "main" : ""}`, disabled: busy, onclick: run }, text);
   return h("section.offer.code-job", { key: `code-${one.id}`, "aria-label": one.title },

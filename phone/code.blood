@@ -2,13 +2,16 @@
 /// all of it with the same orders as for the browser.
 namespace bloody.phone
 
-/// The answers to "code" from Java.
+/// The answers to "code" from Java. The changes of a job have codes of their own, so they never count as the answer to an order.
 pub const TENDED: i32 = 5
 pub const UNTENDED: i32 = 6
 /// Words that another app shared.
 pub const SHARED: i32 = 7
 /// The changes of a job could not be fetched.
 pub const UNSEEN: i32 = 8
+pub const SEEN: i32 = 11
+/// Something about this phone that has nothing to do with any order.
+pub const NOTICE: i32 = 12
 
 /// So many lines of a file at once.
 pub const PAGE: u64 = 160
@@ -17,7 +20,7 @@ pub const PAGE: u64 = 160
 priv struct CodeAsk { code: bloody.CodeOrder }
 /// Of the whole answer only this part is for us.
 @derive(std.Json)
-priv struct CodeSaid { code: bloody.CodeState = bloody.CodeState {} }
+priv struct CodeSaid { code: Option<bloody.CodeState> = .None }
 
 /// What the person writes on a page of its own.
 @derive(std.Json, Eq)
@@ -57,18 +60,34 @@ pub struct Desk {
 }
 
 /// The order about a job that nobody answered yet: "in" or another one, which job, and which words went along.
-pub struct Doing { pub what: str = "", pub id: str = "", pub remarks: Vec<bloody.Remark> = [], pub words: str = "" }
+pub struct Doing { pub what: str = "", pub id: str = "", pub remarks: Vec<bloody.Remark> = [], pub title: str = "", pub words: str = "" }
 
-/// A page that closed before its words were sent. They stand there again when the same page opens.
+/// A page that closed before its words were sent: which one, for which job, and what stood there. It opens with them again.
 @derive(std.Json)
-pub struct Rest { pub letter: Letter = .None, pub title: str = "", pub words: str = "" }
+pub struct Rest { pub id: str = "", pub letter: Letter = .None, pub title: str = "", pub words: str = "" }
+
+/// Words that went out and did not get through, or nobody knows. Each stays by itself with its key, so that one which is there
+/// already does not get there twice. `no` is true if the server refused them.
+@derive(std.Json)
+pub struct Adrift { pub ask: bloody.ChatAsk, pub no: bool = false }
+
+/// Which page this is, however often its words changed.
+pub fn page_key(id: str, letter: Letter) -> str {
+    match letter {
+        .None => "",
+        .ToJob => "job\n$id",
+        .AboutLine { line, path, .. } => "line\n$id\n$path\n${line.mark}\n${line.line}\n${line.text}",
+        .Instead { about, .. } => "ask\n$about",
+        .Pull { .. } => "pull\n$id",
+    }
+}
 
 /// What the person wrote for another job, until they come back to it.
 @derive(std.Json)
 pub struct Kept { pub id: str, pub remarks: Vec<bloody.Remark>, pub draft: str }
 
 /// What has to survive when Android starts the page again, such as after a change to the dark look: all that was typed and not
-/// sent, and where the person was.
+/// sent, and where the person was. If a field changes its type, `salvage` still finds the words of an older version.
 @derive(std.Json)
 priv struct Saved {
     entry: str = "",
@@ -80,10 +99,9 @@ priv struct Saved {
     at: str = "",
     title: str = "",
     words: str = "",
-    reply: str = "",
-    reply_to: str = "",
-    rest: Rest = Rest {},
-    /// A message that nobody knows about, with its key, so that it cannot get there twice.
+    rests: Vec<Rest> = [],
+    adrift: Vec<Adrift> = [],
+    /// A message that the person took back into the field, with its key.
     lost: str = "",
     lost_key: str = "",
 }
@@ -91,36 +109,74 @@ priv struct Saved {
 pub fn App.save(app: App) -> str {
     let kept = [Kept { id: one.id.clone(), remarks: one.remarks.clone(), draft: one.draft.clone() } for one in app.kept if one.id != app.desk.id]
     kept.push(Kept { id: app.desk.id.clone(), remarks: app.desk.remarks.clone(), draft: app.desk.draft.clone() })
-    let saved = Saved { rest: Rest { letter: app.rest.letter.clone(), title: app.rest.title.clone(), words: app.rest.words.clone() }, lost: app.view.lost.clone(), lost_key: app.view.lost_key.clone(), entry: app.entry.value.clone(), kept, id: app.desk.id.clone(), open: app.desk.open, path: app.desk.path.clone(), letter: app.desk.letter.clone(), at: app.desk.at.clone(), title: app.title.value.clone(), words: app.words.value.clone(), reply: app.reply.clone(), reply_to: app.reply_to.clone() }
-    for ask in app.pending { if ask.what == "send" { saved.entry = joined(ask.text, saved.entry); saved.lost = ask.text.clone(); saved.lost_key = ask.key.clone() } }
+    let adrift = [Adrift { ask: one.ask.clone(), no: one.no } for one in app.adrift]
+    // Nobody will hear the answer to what is still on its way.
+    for ask in app.pending { if has_words(ask) { adrift.push(Adrift { ask: ask.clone() }) } }
+    let saved = Saved { rests: [one.clone() for one in app.rests], adrift, lost: app.view.lost.clone(), lost_key: app.view.lost_key.clone(), entry: app.entry.value.clone(), kept, id: app.desk.id.clone(), open: app.desk.open, path: app.desk.path.clone(), letter: app.desk.letter.clone(), at: app.desk.at.clone(), title: app.title.value.clone(), words: app.words.value.clone() }
     // Android keeps nothing at all of what is too large, so the open page and the newest remarks go before the rest.
     let text = std.json.encode(saved)
     while text.len() > SAVED_MOST && saved.kept.len() > 1 { saved.kept = [Kept { id: saved.kept[i].id.clone(), remarks: saved.kept[i].remarks.clone(), draft: saved.kept[i].draft.clone() } for i in 1..saved.kept.len()]; text = std.json.encode(saved) }
-    if text.len() <= SAVED_MOST { return text }
     let part = SAVED_MOST / 12
-    std.json.encode(Saved { entry: bloody.clip(saved.entry, part), id: saved.id.clone(), open: saved.open, path: saved.path.clone(), letter: saved.letter.clone(), at: saved.at.clone(), title: bloody.clip(saved.title, part), words: bloody.clip(saved.words, part), reply: bloody.clip(saved.reply, part), reply_to: saved.reply_to.clone(), kept: [Kept { id: one.id.clone(), remarks: [], draft: bloody.clip(one.draft, part) } for one in saved.kept] })
+    while text.len() > SAVED_MOST && part > 100 {
+        // A message that lost its end is another one, so it gets no key.
+        text = std.json.encode(Saved {
+            entry: bloody.clip(saved.entry, part), id: saved.id.clone(), open: saved.open, path: saved.path.clone(), letter: saved.letter.clone(), at: saved.at.clone(), title: bloody.clip(saved.title, part), words: bloody.clip(saved.words, part)
+            kept: [Kept { id: one.id.clone(), remarks: [], draft: bloody.clip(one.draft, part) } for one in saved.kept]
+            rests: [Rest { words: bloody.clip(one.words, part), title: bloody.clip(one.title, part), ..one.clone() } for one in saved.rests]
+            adrift: [Adrift { ask: if one.ask.text.len() > part { bloody.ChatAsk { text: bloody.clip(one.ask.text, part), key: "", ..one.ask.clone() } } else { one.ask.clone() }, no: one.no } for one in saved.adrift]
+        })
+        part /= 2
+    }
+    text
 }
 priv const SAVED_MOST: u64 = 480000
 
 /// Words that come back stand in front of those that the person typed since.
 pub fn joined(first: str, then: str) -> str { if then.trim().is_empty() { first.clone() } else if first.trim().is_empty() { then.clone() } else { "$first\n\n$then" } }
 
+/// Puts words into the field for messages, in front of what stands there.
+pub fn App.into_entry(mut app: App, text: str) { let all = joined(text, app.entry.value); let end = all.len(); app.entry.set(move all, end, end) }
+
+/// Everything that was typed, out of what another version wrote. Where it belongs is not certain there, so it stands in the
+/// field for messages. Only the words to a job go back to their job.
+priv fn salvage(text: str) -> Saved {
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return Saved { entry: text.clone() } }
+    if root.get_view("entry") is .None { return Saved { entry: text.clone() } }
+    let found = Saved { entry: said_at(root, "entry") }
+    for part in list_at(root, "kept") {
+        let one = Kept { id: said_at(part, "id"), remarks: [], draft: said_at(part, "draft") }
+        for raw in list_at(part, "remarks") {
+            if (try std.json.decode<bloody.Remark>(std.json.encode(raw))) is .Ok(remark) { one.remarks.push(remark) } else { found.entry = joined(found.entry, said_at(raw, "text")) }
+        }
+        found.kept.push(one)
+    }
+    let loose: Vec<str> = [said_at(root, "title"), said_at(root, "words"), said_at(root, "reply"), said_at(root.get("rest") ?? .Null, "title"), said_at(root.get("rest") ?? .Null, "words")]
+    for part in list_at(root, "rests") { loose.push(said_at(part, "title")); loose.push(said_at(part, "words")) }
+    for part in list_at(root, "adrift") { loose.push(said_at(part.get("ask") ?? .Null, "text")) }
+    for one in loose { if !one.trim().is_empty() { found.entry = joined(found.entry, one) } }
+    found
+}
+priv fn list_at(at: std.json.Value, name: str) -> Vec<std.json.Value> { if (at.get(name) ?? .Null) is .List(items) { [items[i].clone() for i in 0..items.len()] } else { [] } }
+priv fn said_at(at: std.json.Value, name: str) -> str { (at.get(name) ?? .Null).as_str() ?? "" }
+
 pub fn App.bring_back(mut app: App, text: str) {
     if text.is_empty() { return }
     // An older version kept only the words of the message.
-    let old = std.json.decode<Saved>(text) catch { _ => if text.starts_with("{\"entry\":") { Saved {} } else { Saved { entry: text.clone() } } }
+    let old = if !text.starts_with("{\"entry\":") { Saved { entry: text.clone() } } else { std.json.decode<Saved>(text) catch { _ => salvage(text) } }
     app.entry.set(old.entry.clone(), old.entry.len(), old.entry.len())
     app.title.set(old.title.clone(), old.title.len(), old.title.len())
     app.words.set(old.words.clone(), old.words.len(), old.words.len())
-    app.reply = old.reply.clone()
-    app.reply_to = old.reply_to.clone()
-    app.rest = Rest { letter: old.rest.letter.clone(), title: old.rest.title.clone(), words: old.rest.words.clone() }
+    app.rests = [one.clone() for one in old.rests]
+    app.adrift = [Adrift { ask: one.ask.clone(), no: one.no } for one in old.adrift]
     app.view.lost = old.lost.clone()
     app.view.lost_key = old.lost_key.clone()
     // The changes themselves come from the server again.
     app.desk = Desk { id: old.id.clone(), open: old.open, path: old.path.clone(), letter: old.letter.clone(), at: old.at.clone(), waits: true }
     for one in old.kept { if one.id == old.id { app.desk.remarks = one.remarks.clone(); app.desk.draft = one.draft.clone() } else { app.kept.push(Kept { id: one.id.clone(), remarks: one.remarks.clone(), draft: one.draft.clone() }) } }
 }
+
+/// Whether the person typed something that goes with this order.
+pub fn has_words(ask: bloody.ChatAsk) -> bool { (ask.what == "send" || ask.what == "decide") && !ask.text.trim().is_empty() }
 
 /// The job on the newest card of it.
 pub fn App.job(app: App, id: str) -> Option<bloody.CodeView> {
@@ -172,10 +228,12 @@ pub fn App.mind_desk(mut app: App) {
 }
 
 pub fn App.write(mut app: App, letter: Letter, text: str) {
-    // Words of the same page that nobody sent come back.
-    let again = app.rest.letter == letter && letter != .None
-    let words = if again { app.rest.words.clone() } else { text.clone() }
-    if again { let title = app.rest.title.clone(); app.title.set(title.clone(), title.len(), title.len()); app.rest = Rest {} }
+    // Words of the same page that nobody sent come back, also an answer of which nobody knows whether it got through.
+    let key = page_key(app.desk.id, letter)
+    let words = text.clone()
+    for i in 0..app.adrift.len() { if app.adrift[i].ask.what == "decide" && key == "ask\n${app.adrift[i].ask.about}" { words = app.adrift[i].ask.text.clone(); app.drop_adrift(i); break } }
+    for one in app.rests { if page_key(one.id, one.letter) == key { words = one.words.clone(); if letter is .Pull { .. } { let title = one.title.clone(); app.title.set(title.clone(), title.len(), title.len()) } } }
+    app.drop_rest(key)
     app.desk.letter = letter.clone()
     app.desk.wrong = ""
     app.words.set(words.clone(), words.len(), words.len())
@@ -185,13 +243,29 @@ pub fn App.write(mut app: App, letter: Letter, text: str) {
 /// Closes the page to write on, and keeps what stands there.
 pub fn App.put_aside(mut app: App) {
     let words = app.words.value.clone()
-    match app.desk.letter.clone() {
-        .None => {},
-        .ToJob => app.desk.draft = words.clone(),
-        .Instead { about, .. } => if !words.trim().is_empty() { app.reply = words.clone(); app.reply_to = about.clone() } else if app.reply_to == about { app.reply = "" },
-        _ => app.rest = Rest { letter: app.desk.letter.clone(), title: app.title.value.clone(), words: words.clone() },
+    app.drop_rest(page_key(app.desk.id, app.desk.letter))
+    // A page on which nobody wrote anything is not worth keeping.
+    let wrote = match app.desk.letter.clone() {
+        .None => false,
+        .ToJob => { app.desk.draft = words.clone(); false },
+        .Pull { draft } => words != draft.body || app.title.value != draft.title,
+        .AboutLine { line, path, .. } => !words.trim().is_empty() && words != app.remark_on(path, line),
+        .Instead { .. } => !words.trim().is_empty(),
     }
+    if wrote { app.rests.push(Rest { id: app.desk.id.clone(), letter: app.desk.letter.clone(), title: app.title.value.clone(), words: words.clone() }) }
     app.desk.letter = .None
+}
+
+priv fn App.drop_rest(mut app: App, key: str) { app.rests = [one.clone() for one in app.rests if page_key(one.id, one.letter) != key] }
+pub fn App.drop_adrift(mut app: App, at: u64) { app.adrift = [Adrift { ask: app.adrift[i].ask.clone(), no: app.adrift[i].no } for i in 0..app.adrift.len() if i != at] }
+
+/// An answer in own words is typed for one question. If that is gone, the words must not go with it.
+pub fn App.mind_rests(mut app: App) {
+    for one in app.rests {
+        if one.letter is .Instead { about, .. } { if !app.view.says.live.asks.any({ ask => bloody.ask_mark(ask) == about }) { app.adrift.push(Adrift { ask: bloody.ChatAsk { what: "decide", text: one.words.clone(), about: about.clone() }, no: true }) } }
+    }
+    let open = [bloody.ask_mark(ask) for ask in app.view.says.live.asks]
+    app.rests = [one.clone() for one in app.rests if !(one.letter is .Instead { about, .. } && !open.contains(about))]
 }
 
 /// Says why an order did not work, on the card that it was for.
@@ -205,7 +279,8 @@ pub fn App.do_code(mut app: App, what: str, id: str, text: str, tip: str = "") {
     if !app.doing.what.is_empty() { return }
     app.take_desk(id)
     app.doing = Doing { what: what.clone(), id: id.clone() }
-    if what == "back" { app.doing.remarks = app.desk.remarks.clone(); app.doing.words = app.words.value.clone() }
+    if what == "back" { app.doing.remarks = app.desk.remarks.clone() }
+    if what == "back" || what == "pr" { app.doing.words = app.words.value.clone(); app.doing.title = app.title.value.clone() }
     app.tend(bloody.CodeOrder { what: what.clone(), id: id.clone(), text: text.clone(), tip: tip.clone() })
 }
 
@@ -226,29 +301,38 @@ pub fn App.press_code(mut app: App, what: str, id: str, tip: str) {
     }
 }
 
+priv const OTHER_VERSION: str = "Your server has another version of Bloody"
+priv fn said_of(data: str) -> Option<bloody.CodeState> { let said = std.json.decode<CodeSaid>(data) catch { _ => return .None }; said.code.clone() }
+
+/// The changes of a job came. Whether there is something new to draw.
+pub fn App.seen(mut app: App, data: str) -> bool {
+    let .Some(code) = said_of(data) else { return app.unseen(OTHER_VERSION) }
+    if code.what != "changes" { return app.unseen(OTHER_VERSION) }
+    // An answer to a look before the last one is about an older round.
+    if app.looks > 0 { app.looks -= 1 }
+    if app.looks > 0 { return false }
+    // Somebody may look at another job by now.
+    if !app.desk.open || code.id != app.desk.id { return false }
+    let had = app.desk.waits
+    let blind = !app.desk.blind.is_empty()
+    app.desk.waits = code.waits
+    app.desk.blind = ""
+    if code.waits { return blind }
+    let new = app.desk.changes != code.changes
+    // One file needs no list.
+    if had && app.desk.changes.is_empty() && code.changes.len() == 1 && app.desk.path.is_empty() { app.desk.path = code.changes[0].path.clone() }
+    app.desk.changes = code.changes.clone()
+    // The next round may not have the file that is open.
+    if app.file() is .None { app.desk.path = "" }
+    had || new || blind
+}
+
 /// What an order brought. Whether there is something new to draw.
 pub fn App.tended(mut app: App, data: str) -> bool {
-    let said = std.json.decode<CodeSaid>(data) catch { _ => return app.untended("Your server has another version of Bloody") }
-    let code = said.code
-    if code.what == "changes" {
-        // An answer to a look before the last one is about an older round.
-        if app.looks > 0 { app.looks -= 1 }
-        if app.looks > 0 { return false }
-        // Somebody may look at another job by now.
-        if !app.desk.open || (code.id != app.desk.id && !code.id.is_empty()) { return false }
-        let had = app.desk.waits
-        let blind = !app.desk.blind.is_empty()
-        app.desk.waits = code.waits
-        app.desk.blind = ""
-        if code.waits { return blind }
-        let new = app.desk.changes != code.changes
-        // One file needs no list.
-        if had && app.desk.changes.is_empty() && code.changes.len() == 1 && app.desk.path.is_empty() { app.desk.path = code.changes[0].path.clone() }
-        app.desk.changes = code.changes.clone()
-        // The next round may not have the file that is open.
-        if app.file() is .None { app.desk.path = "" }
-        return had || new || blind
-    }
+    // Only an answer that names the order counts for it.
+    let .Some(code) = said_of(data) else { return app.untended(OTHER_VERSION) }
+    if app.doing.what.is_empty() { if !code.problem.is_empty() { app.went_wrong(code.id, code.problem) }; app.look(0); return true }
+    if code.what != app.doing.what || code.id != app.doing.id { return app.untended(OTHER_VERSION) }
     let did = std.mem.replace(mut app.doing, Doing {})
     if !code.problem.is_empty() { app.went_wrong(did.id, code.problem); app.look(0); return true }
     if code.draft is .Some(draft) {
@@ -269,8 +353,12 @@ pub fn App.tended(mut app: App, data: str) -> bool {
         }
     }
     if did.what == "pr" {
-        if app.desk.id == did.id && app.desk.letter is .Pull { .. } { app.desk.letter = .None }
-        if app.rest.letter is .Pull { .. } { app.rest = Rest {} }
+        // Only what went out is done here too. Words that they changed since stay.
+        if app.desk.id == did.id && app.desk.letter is .Pull { .. } {
+            if app.words.value == did.words && app.title.value == did.title { app.desk.letter = .None } else { app.desk.wrong = "It went out as it was when you pressed. What you wrote since is only here" }
+        }
+        let key = "pull\n${did.id}"
+        app.rests = [one.clone() for one in app.rests if page_key(one.id, one.letter) != key || one.words != did.words || one.title != did.title]
     }
     app.look(0)
     true
@@ -316,7 +404,6 @@ pub fn App.send_letter(mut app: App) {
             if text.is_empty() { app.desk.wrong = "Say what to do instead"; return }
             if !app.asks(id, about) { app.desk.wrong = "This question is not open any more"; return }
             app.desk.letter = .None
-            if app.reply_to == about { app.reply = "" }
             let ask = app.view.answer(id, "no", text)
             app.order(ask)
         },
