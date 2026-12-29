@@ -1,17 +1,26 @@
 package app.bloody;
 
+import android.Manifest;
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.view.WindowInsetsController;
 import java.util.ArrayList;
 import org.bloodlang.ui.BloodView;
 
 /** The one page of the app. Blood draws all of it. */
 public final class Main extends Activity {
+    static final String NO_MIC = "Android does not let Bloody use the microphone. You can change that in its settings";
+    private static final int CALLS = 1, EAR = 2;
+    /** The person wanted notifications, and Android said no. */
+    static boolean refused;
     private BloodView view;
 
     static { System.loadLibrary("bloody"); }
@@ -64,11 +73,50 @@ public final class Main extends Activity {
         } catch (RuntimeException e) { /* Another app can put anything into an intent, and this was nothing to share. */ }
     }
 
+    /** A press that needs something from Android. It asks the person itself, and only when they switch that thing on. */
+    void press(String what, String how) {
+        if (what.equals("ear")) {
+            if (!how.equals("on")) Ear.stop();
+            else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) Ear.listen(this);
+            else requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, EAR);
+            return;
+        }
+        try {
+            switch (how) {
+                case "on":
+                    if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, CALLS);
+                    else turnOn();
+                    return;
+                case "off": Calls.want(this, false); break;
+                case "sleep": startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()))); break;
+                case "settings": startActivity(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName())); break;
+            }
+        } catch (ActivityNotFoundException e) { /* This Android has no such page. */ }
+        Wire.phone();
+    }
+
+    private void turnOn() {
+        refused = !Calls.allowed(this);
+        if (!refused) Calls.want(this, true);
+        Wire.phone();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int which, String[] names, int[] said) {
+        super.onRequestPermissionsResult(which, names, said);
+        boolean yes = said.length > 0 && said[0] == PackageManager.PERMISSION_GRANTED;
+        if (which == CALLS) { if (yes) turnOn(); else { refused = true; Wire.phone(); } }
+        else if (which == EAR) { if (yes) Ear.listen(this); else Wire.heard(false, "", NO_MIC); }
+    }
+
+    /** Back from a page of Android, where something may have changed. */
+    @Override protected void onResume() { super.onResume(); Wire.phone(); }
+
     private boolean isDark() {
         return (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_NO;
     }
 
     @Override protected void onStart() { super.onStart(); Wire.shown(true); }
     @Override protected void onStop() { Wire.shown(false); super.onStop(); }
-    @Override protected void onDestroy() { Wire.close(this); super.onDestroy(); }
+    @Override protected void onDestroy() { Ear.leave(); Wire.close(this); super.onDestroy(); }
 }

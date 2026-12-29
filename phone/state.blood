@@ -10,15 +10,29 @@ pub const TROUBLE: i32 = 4
 /// The answers to an order to the chat. Those to a look come in between and say nothing about an order.
 pub const HEARD: i32 = 9
 pub const MISSED: i32 = 10
+/// What Android allows, and what the microphone hears.
+pub const PHONE: i32 = 14
+pub const EAR: i32 = 15
 
 /// What Java does for us. "pair" sends a code to an address, "look" asks for the chat, "chat" is an order to it, "code" one
 /// about a coding job, "changes" asks for the changes of one, "web" opens a page in the browser, "leave" forgets the server.
+/// "calls" is about notifications, with "on", "off", "sleep" to let the line stay open while the phone sleeps, or "settings"
+/// for the page of Android, and "ear" turns the microphone "on" or "off".
 @derive(std.Json)
 pub struct Ask { pub what: str, pub address: str = "", pub code: str = "", pub body: str = "", pub wait_ms: u64 = 0 }
 
 /// The first thing that Java says, and again whenever the app comes back.
 @derive(std.Json)
-pub struct Hello { pub address: str = "", pub now_ms: i64 = 0, pub zone_ms: i64 = 0, pub dark: bool = true }
+pub struct Hello { pub address: str = "", pub now_ms: i64 = 0, pub zone_ms: i64 = 0, pub dark: bool = true, pub calls: bool = false, pub held: bool = false, pub denied: bool = false, pub hears: bool = false }
+
+/// Whether the app stays connected to tell of news, and what Android does about it: `held` means that it may cut the line
+/// while the phone sleeps, `denied` that it shows nothing. `hears` is whether the phone can write down speech by itself.
+@derive(std.Json, Eq)
+pub struct Allowed { pub calls: bool = false, pub held: bool = false, pub denied: bool = false, pub hears: bool = false }
+
+/// The microphone. While it is on, `said` is what it heard so far, and the last time it is all of it.
+@derive(std.Json, Eq)
+pub struct Heard { pub on: bool = false, pub said: str = "", pub why: str = "" }
 
 pub enum Msg {
     Pair, Send, Stop, More
@@ -32,6 +46,11 @@ pub enum Msg {
     Sure { about: str }
     Unqueue { id: u64 }
     Leave, Down
+    /// The page about this phone, and what is switched there.
+    Setup
+    Calls { how: str }
+    /// Begins to listen, or ends it.
+    Mic
     /// A button on the card of a coding job.
     Code { what: str, id: str, tip: str }
     File { path: str }
@@ -72,6 +91,10 @@ pub struct App {
     pub holds: Option<Vec<str>> = .None,
     /// The server did not answer the last time.
     pub lost: bool = false,
+    pub allowed: Allowed = Allowed {},
+    pub ear: Heard = Heard {},
+    /// The page about this phone is open.
+    pub setup: bool = false,
     pub where: ui.android.Editor = ui.android.Editor {},
     pub code: ui.android.Editor = ui.android.Editor {},
     pub entry: ui.android.Editor = ui.android.Editor {},
@@ -140,7 +163,7 @@ pub fn App.ink(app: App) -> Ink { if app.dark { DARK } else { LIGHT } }
 
 /// Asks the server for the chat. A look waits a little, and an order goes at once.
 pub fn App.look(mut app: App, wait_ms: u64) {
-    let ask = bloody.ChatAsk { count: app.view.count, mark: if app.stale { "" } else { app.view.says.mark.clone() } }
+    let ask = bloody.ChatAsk { count: app.view.count, mark: if app.stale { "" } else { app.view.says.mark.clone() }, seen: !app.deep() }
     app.out.push(Ask { what: "look", body: std.json.encode(ask), wait_ms })
 }
 pub fn App.order(mut app: App, ask: bloody.ChatAsk) {
@@ -189,6 +212,7 @@ priv fn App.take_in(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
             app.since_ms = hello.now_ms - at_ms
             app.now_ms = hello.now_ms
             app.dark = hello.dark
+            app.allowed = Allowed { calls: hello.calls, held: hello.held, denied: hello.denied, hears: hello.hears }
             if app.paired() { app.look(0) }
             true
         },
@@ -205,6 +229,7 @@ priv fn App.take_in(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
         },
         3 => {
             app.busy = false
+            app.setup = false
             app.address = data.clone()
             app.trouble = ""
             app.code.set("", 0, 0)
@@ -222,6 +247,26 @@ priv fn App.take_in(mut app: App, code: i32, data: str, at_ms: i64) -> bool {
         6 => app.untended(data),
         8 => app.unseen(data),
         11 => app.seen(data),
+        14 => {
+            let now = std.json.decode<Allowed>(data) catch { _ => return false }
+            let new = now != app.allowed
+            app.allowed = move now
+            new
+        },
+        // What was said only stands in the field, behind what is there. Sending is up to the person.
+        15 => {
+            let now = std.json.decode<Heard>(data) catch { _ => return false }
+            if !now.on && !now.said.trim().is_empty() {
+                let had = app.entry.value.clone()
+                let all = if had.is_empty() || had.ends_with(" ") || had.ends_with("\n") { "$had${now.said.trim()}" } else { "$had ${now.said.trim()}" }
+                let end = all.len()
+                app.entry.set(move all, end, end)
+                app.mind_room()
+                now.said = ""
+            }
+            app.ear = move now
+            true
+        },
         // One at a time. Sending is up to the person here too.
         13 => app.take_file(data),
         12 => { app.trouble = data.clone(); true },
@@ -331,8 +376,11 @@ priv fn App.do_press(mut app: App, msg: Msg) {
             app.into_entry(ask.text)
         },
         .Drop { at } => if at < app.adrift.len() { app.drop_adrift(at) },
-        .Leave => { app.desk = Desk {}; app.kept = []; app.doing = Doing {}; app.rests = []; app.adrift = []; app.picks = []; app.pending = []; app.busy = false; app.looks = 0; app.out.push(Ask { what: "leave" }); app.address = ""; app.view = bloody.ChatView {}; app.trouble = "" },
+        .Leave => { app.setup = false; app.sure = ""; app.desk = Desk {}; app.kept = []; app.doing = Doing {}; app.rests = []; app.adrift = []; app.picks = []; app.pending = []; app.busy = false; app.looks = 0; app.out.push(Ask { what: "leave" }); app.address = ""; app.view = bloody.ChatView {}; app.trouble = "" },
         .Down => app.follow = true,
+        .Setup => { app.setup = true; app.sure = "" },
+        .Calls { how } => app.out.push(Ask { what: "calls", body: how.clone() }),
+        .Mic => { app.ear.why = ""; app.out.push(Ask { what: "ear", body: if app.ear.on { "off" } else { "on" } }) },
     }
 }
 

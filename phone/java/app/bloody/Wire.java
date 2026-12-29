@@ -29,7 +29,7 @@ import org.json.JSONObject;
 /** The line to the server, and the key for it. What to ask and what the answers mean is up to Blood. */
 final class Wire {
     // The codes that phone/state.blood knows.
-    private static final int HELLO = 1, SAID = 2, PAIRED = 3, TROUBLE = 4, TENDED = 5, UNTENDED = 6, SHARED = 7, UNSEEN = 8, HEARD = 9, MISSED = 10, SEEN = 11, NOTICE = 12, FILED = 13;
+    private static final int HELLO = 1, SAID = 2, PAIRED = 3, TROUBLE = 4, TENDED = 5, UNTENDED = 6, SHARED = 7, UNSEEN = 8, HEARD = 9, MISSED = 10, SEEN = 11, NOTICE = 12, FILED = 13, PHONE = 14, EAR = 15;
     private static final String COOKIE = "__Host-bloody";
     private static final int MOST = 8 << 20;
 
@@ -48,7 +48,40 @@ final class Wire {
         view = to;
         dark = isDark;
         Clips.open(main);
-        kept = main.getApplicationContext().getSharedPreferences("server", Context.MODE_PRIVATE);
+        kept(main);
+    }
+
+    /** Also without the page: the service that stays connected starts by itself after the phone did. */
+    static synchronized SharedPreferences kept(Context at) {
+        if (kept == null) kept = at.getApplicationContext().getSharedPreferences("server", Context.MODE_PRIVATE);
+        return kept;
+    }
+    static String key(Context at) { kept(at); return key(); }
+    static synchronized boolean onScreen() { return shown; }
+
+    /** A line that the server keeps open. */
+    static HttpURLConnection watch(Context at, int patience) throws IOException {
+        String key = key(at), address = kept.getString("address", "");
+        if (address.isEmpty() || key.isEmpty()) throw new IOException("not connected");
+        return post(address, "/api/link/watch", key, "{}", patience);
+    }
+
+    /** The server does not know the key any more. */
+    static void forgotten(Context at) { kept(at).edit().remove("key").commit(); tell(PAIRED, ""); }
+
+    /** What Android allows and what the person switched on. */
+    private static JSONObject phone(JSONObject say) throws org.json.JSONException {
+        boolean on = Calls.wanted(owner);
+        return say.put("calls", on).put("held", Calls.held(owner)).put("denied", (on || Main.refused) && !Calls.allowed(owner)).put("hears", Ear.there(owner));
+    }
+    static synchronized void phone() {
+        if (owner == null) return;
+        try { tell(PHONE, phone(new JSONObject()).toString()); } catch (org.json.JSONException e) { throw new IllegalStateException(e); }
+    }
+
+    /** What the microphone heard: `said` so far while it is on, and in the end all of it. */
+    static void heard(boolean on, String said, String why) {
+        try { tell(EAR, new JSONObject().put("on", on).put("said", said).put("why", why).toString()); } catch (org.json.JSONException e) { throw new IllegalStateException(e); }
     }
 
     static synchronized void close(Main main) {
@@ -69,14 +102,17 @@ final class Wire {
         shown = now;
         if (look != null) look.cancel(false);
         look = null;
-        if (now) view.post(Wire::hello);
+        if (!now) { Ear.leave(); return; }
+        view.post(Wire::hello);
+        Calls.seen(owner);
+        Calls.start(owner);
     }
 
     private static synchronized void hello() {
         if (view == null) return;
         long now = System.currentTimeMillis();
         try {
-            JSONObject say = new JSONObject().put("address", key().isEmpty() ? "" : kept.getString("address", "")).put("now_ms", now)
+            JSONObject say = phone(new JSONObject()).put("address", key().isEmpty() ? "" : kept.getString("address", "")).put("now_ms", now)
                 .put("zone_ms", TimeZone.getDefault().getOffset(now)).put("dark", dark);
             // A view that is not on the screen yet takes no event.
             if (!view.postEvent(HELLO, say.toString().getBytes(StandardCharsets.UTF_8))) { view.postDelayed(Wire::hello, 30); return; }
@@ -110,6 +146,8 @@ final class Wire {
             if (ask.optString("what").equals("took")) { Clips.took(ask.optString("body")); return; }
             // At once, because Blood says which files it still needs, and a later one is not in that list.
             if (ask.optString("what").equals("keep")) { Clips.keep(new org.json.JSONArray(ask.optString("body"))); return; }
+            // These need the page, and Android wants them on its thread.
+            if (ask.optString("what").equals("calls") || ask.optString("what").equals("ear")) { Main at = owner; if (at != null) at.runOnUiThread(() -> at.press(ask.optString("what"), ask.optString("body"))); return; }
             long wait = ask.optLong("wait_ms");
             BloodView from;
             synchronized (Wire.class) {
@@ -138,12 +176,20 @@ final class Wire {
                 case "changes": order(from, "/api/do/code", ask.optString("body"), SEEN, bad); break;
                 case "code": order(from, "/api/do/code", ask.optString("body"), TENDED, bad); break;
                 case "web": browse(ask.optString("body")); break;
-                case "leave": kept.edit().clear().commit(); break;
+                case "leave": leave(); break;
             }
         } catch (java.net.SocketTimeoutException e) { answer(from, bad, bad == UNTENDED ? "Your server did not answer. Look whether it got through before you try again" : "No connection to your server"); }
         catch (Clips.Refused e) { answer(from, bad, e.getMessage()); }
         catch (IOException e) { answer(from, bad, "No connection to your server"); }
         catch (Exception e) { answer(from, bad, "Something went wrong in the app"); }
+    }
+
+    private static void leave() {
+        Main at;
+        synchronized (Wire.class) { at = owner; }
+        if (at != null) Calls.want(at, false);
+        kept.edit().clear().commit();
+        phone();
     }
 
     private static void pair(String address, String code) throws Exception {
@@ -157,6 +203,9 @@ final class Wire {
             if (found.isEmpty()) { tell(TROUBLE, "This is not a Bloody server"); return; }
             kept.edit().putString("address", address).putString("key", seal(found)).commit();
             tell(PAIRED, address);
+            Main at;
+            synchronized (Wire.class) { at = owner; }
+            if (at != null) Calls.start(at);
         } finally { to.disconnect(); }
     }
 
@@ -203,8 +252,9 @@ final class Wire {
         return say.toString();
     }
 
-    private static HttpURLConnection post(String address, String path, String key, String body) throws IOException {
-        HttpURLConnection to = open(address, path, key, "application/json", 20000);
+    private static HttpURLConnection post(String address, String path, String key, String body) throws IOException { return post(address, path, key, body, 20000); }
+    private static HttpURLConnection post(String address, String path, String key, String body, int patience) throws IOException {
+        HttpURLConnection to = open(address, path, key, "application/json", patience);
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         to.setFixedLengthStreamingMode(bytes.length);
         to.getOutputStream().write(bytes);
@@ -222,6 +272,8 @@ final class Wire {
         to.setDoOutput(true);
         to.setRequestProperty("Content-Type", type);
         to.setRequestProperty("Origin", start);
+        // What is packed on the way would come in lumps.
+        if (path.endsWith("/watch")) to.setRequestProperty("Accept-Encoding", "identity");
         if (!key.isEmpty()) to.setRequestProperty("Cookie", COOKIE + "=" + key);
         return to;
     }
