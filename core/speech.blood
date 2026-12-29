@@ -58,8 +58,16 @@ struct Speech {
     /// Why the maker did not let it in.
     trouble: str = "",
     // For a program that stays itself.
+    /// The message that it writes, by its ID.
+    message: str = "",
     /// How it should work, and what it can choose from.
-    mode: str = "", mode_now: str = "", modes: Vec<Offer> = [],
+    mode: str = "", mode_now: str = "", modes: Vec<Offer> = [], model_now: str = "",
+    /// What can be chosen there, and how many of these things were looked at.
+    knobs: Vec<Knob> = [], tuned: u64 = 0,
+    /// It has a way of its own for messages in between, and these are on it.
+    steers: bool = false, steering: Vec<(str, Vec<Block>)> = [],
+    /// What only this talk and our extension know, see pi.blood.
+    mark: str = "",
     /// How many messages have no answer yet, and whether the one that began the turn has it.
     open: u64 = 0, quiet: bool = false,
     /// It said something already, and the person stopped it.
@@ -83,16 +91,20 @@ priv fn raw_at(value: std.json.Value, path: str) -> str { deep(value, path).enco
 fn Speech.offers(s: Speech, tool: str) -> bool { s.tools.any({ one => one.name == tool }) }
 
 /// What a new talk hears first.
-priv fn hello(mut s: Speech) -> Vec<str> { match s.maker.engine { .Codex => codex_hello(), .Acp => acp_hello(mut s), _ => claude_hello() } }
+priv fn hello(mut s: Speech) -> Vec<str> { match s.maker.engine { .Codex => codex_hello(), .Acp => acp_hello(mut s), .Pi => pi_hello(), _ => claude_hello() } }
 priv fn understand(mut s: Speech, line: str) -> Vec<Said> {
     let value = std.json.Value.parse(line) catch { std.json.Bad { .. } => return [] }
-    match s.maker.engine { .Codex => codex_said(mut s, value), .Acp => acp_said(mut s, value), _ => claude_said(mut s, value) }
+    match s.maker.engine { .Codex => codex_said(mut s, value), .Acp => acp_said(mut s, value), .Pi => pi_said(mut s, value), _ => claude_said(mut s, value) }
 }
-priv fn message_line(mut s: Speech, id: str, blocks: Vec<Block>) -> str { match s.maker.engine { .Codex => codex_message(s, id, blocks), .Acp => acp_message(mut s, blocks), _ => claude_message(mut s, id, blocks) } }
+priv fn message_line(mut s: Speech, id: str, blocks: Vec<Block>) -> str { match s.maker.engine { .Codex => codex_message(s, id, blocks), .Acp => acp_message(mut s, blocks), .Pi => pi_message(mut s, blocks), _ => claude_message(mut s, id, blocks) } }
 /// A message in the middle of a turn.
-priv fn aside_line(mut s: Speech, id: str, blocks: Vec<Block>) -> str { match s.maker.engine { .Codex => codex_aside(s, id, blocks), .Acp => acp_aside(mut s, id, blocks), _ => claude_aside(id, blocks) } }
+priv fn aside_line(mut s: Speech, id: str, blocks: Vec<Block>) -> str { match s.maker.engine { .Codex => codex_aside(s, id, blocks), .Acp => acp_aside(mut s, id, blocks), .Pi => pi_aside(id, blocks), _ => claude_aside(id, blocks) } }
 priv fn result_line(s: Speech, ask: str, blocks: Vec<Block>, failed: bool) -> str { match s.maker.engine { .Codex => codex_result(ask, blocks, failed), _ => claude_result(ask, blocks, failed) } }
-priv fn stop_line(mut s: Speech) -> str { match s.maker.engine { .Codex => codex_stop(s), .Acp => acp_stop(mut s), _ => claude_stop() } }
+priv fn stop_line(mut s: Speech) -> str { match s.maker.engine { .Codex => codex_stop(s), .Acp => acp_stop(mut s), .Pi => pi_stop(mut s), _ => claude_stop() } }
+/// The answer to one of its questions. Without an offer nothing was chosen, which counts as a no.
+priv fn choice_line(s: Speech, ask: str, offer: str) -> str { match s.maker.engine { .Pi => pi_choice(ask, offer), _ => acp_choice(ask, offer) } }
+/// It says when it took in what comes in between. Others only say that they are done with it.
+priv fn Speech.confirms(s: Speech) -> bool { !(s.maker.engine is .Acp) }
 
 /// An ID that programs take for one of their own kind, always the same for the same words.
 priv fn uuid_of(text: str) -> str {
@@ -195,6 +207,13 @@ priv fn new_start(home: Home, ask: Asking, key: str, id: str) -> TalkStart needs
     let args = match ask.maker.engine {
         .Codex => codex_args(),
         .Acp => ask.maker.args.clone(),
+        .Pi => {
+            let gate = "$folder/${std.enc.hex_32(std.hash.blake3(std.bytes.of_str(id)))[0..16]}.ts"
+            // It starts the server with our tools right away, so they have to be there before.
+            std.sys.write_text(gate, pi_gate(id, ask.mode, lay_bridge(home, id, ask.tools)?))?
+            files.push(gate.clone())
+            pi_args(gate)
+        },
         _ => {
             // Windows would read a part of these words as an order if they stood in the command.
             let (words, tools) = ("$folder/${std.enc.hex_32(std.hash.blake3(std.bytes.of_str(id)))[0..16]}.md", "$folder/claude-tools.json")
@@ -204,7 +223,16 @@ priv fn new_start(home: Home, ask: Asking, key: str, id: str) -> TalkStart needs
             claude_args(ask.model, words, tools)
         },
     }
-    TalkStart { id: id.clone(), key: key.clone(), program: ask.maker.file.clone(), args, env: ask.maker.surroundings(ask.as_it_is), cwd, files, folder: if ask.maker.itself { bridge_folder(home, id) } else { "" } }
+    let env = ask.maker.surroundings(ask.as_it_is)
+    let more = whole_env(ask.maker, ask.mode, if ask.tools.is_empty() || !ask.maker.itself { "" } else { name_of(bridge_folder(home, id)) })
+    if !more.is_empty() {
+        let all = env ?? ["${one.0}=${one.1}" for one in std.sys.Env.vars()]
+        all = [line.clone() for line in all if !more.any({ one => std.text.ascii_upper_str(line).starts_with("${one.0}=") })]
+        for one in more { all.push("${one.0}=${one.1}") }
+        env = .Some(all)
+    }
+    let there = if ask.maker.starts_there && !ask.folder.is_empty() { native(real_path(ask.folder)) } else { cwd }
+    TalkStart { id: id.clone(), key: key.clone(), program: ask.maker.file.clone(), args, env, cwd: there, files, folder: if ask.maker.itself { bridge_folder(home, id) } else { "" } }
 }
 
 // ---------- The turn
@@ -325,12 +353,17 @@ priv fn have_turn(desk: Desk, ask: Asking, mut s: Speech, fresh: bool, who: str)
                     show_deed(desk, mut s, mut far, deed)
                     let (choice, instead, refused) = put_question(desk, s, deed, offers)
                     if !refused.is_empty() { if s.deeds.lookup(deed.id) is .Some(known) { s.deeds.insert(deed.id.clone(), Deed { refused, ..known }) } }
-                    Lines.say(acp_choice(which, choice))
-                    if !instead.is_empty() { Lines.say(acp_aside(mut s, "instead", [.Words("I did not allow that. Do this instead: $instead")])) }
+                    Lines.say(choice_line(s, which, choice))
+                    if !instead.is_empty() { Lines.say(aside_line(mut s, "instead", [.Words("I did not allow that. Do this instead: $instead")])) }
                     quiet_since = std.sys.Clock.wall().ns / 1000000000
                 },
                 .Done { kind, why, back_ms } => {
-                    if s.maker.itself && kind.is_empty() { return end_turn(desk, mut s, mut far) }
+                    if s.maker.itself && kind.is_empty() {
+                        let made = end_turn(desk, mut s, mut far)
+                        for (_, number, _) in far.asides { Front.heard(number, false) }
+                        if !far.asides.is_empty() { Others.talk_end(who) }
+                        return made
+                    }
                     // Whatever it writes at the end is the answer to all that was said.
                     far.put_due()
                     far.put_text()
@@ -371,8 +404,7 @@ priv fn pass_on(desk: Desk, mut s: Speech, mut far: Sofar) needs { std.sys.Fs, s
         let told = told_message(desk, message)
         let id = uuid_of("${desk.session} ${desk.turn} ${message.id}")
         Lines.say(aside_line(mut s, id, blocks_in(told)))
-        // Such a program never says that it heard something, only that it is done with it.
-        if s.maker.itself { far.due.push(message.text.clone()); Front.heard(message.id, true) } else { far.asides.push((id.clone(), message.id, message.text.clone())) }
+        if !s.confirms() { far.due.push(message.text.clone()); Front.heard(message.id, true) } else { far.asides.push((id.clone(), message.id, message.text.clone())) }
     }
     let near = limit_hint(desk)
     if near.is_empty() { return }

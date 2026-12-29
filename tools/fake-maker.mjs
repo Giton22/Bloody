@@ -1,6 +1,6 @@
 // Stands in for the programs of the makers, so that no test ever uses a real plan or sign-in.
-//   node tools/fake-maker.mjs install FOLDER   writes programs named claude, codex and agy there. Put FOLDER first on the PATH.
-// Each one behaves like the word in FOLDER/claude.txt, FOLDER/codex.txt or FOLDER/agy.txt says:
+//   node tools/fake-maker.mjs install FOLDER   writes programs named claude, codex, agy, opencode and pi there. Put FOLDER first on the PATH.
+// Each one behaves like the word in FOLDER/claude.txt, FOLDER/codex.txt and so on says:
 //   ready     signed in with a plan (also without a file)
 //   out       nobody is signed in        key       signed in with an API key
 //   extra     has a tool that nobody gave it, or does not say that it is isolated
@@ -13,7 +13,7 @@
 //   slow WORDS         says one word after another and hears what comes in between
 //   what do you know   says how many messages it knows and which process it is
 //   anything else      says it back
-// agy has tools of its own and works in the folder of the session. Several of these lines are several steps:
+// agy, opencode and pi have tools of their own and work in the folder of the session. Several of these lines are several steps:
 //   do: COMMAND        asks, then runs it
 //   read: FILE         reads it
 //   edit: FILE WORDS   puts WORDS behind what is in the file, and says so truly
@@ -31,7 +31,7 @@ const [who, folder, ...args] = process.argv.slice(2);
 if (who === "install") {
   mkdirSync(folder, { recursive: true });
   const self = resolve(import.meta.filename);
-  for (const name of ["claude", "codex", "agy"]) {
+  for (const name of ["claude", "codex", "agy", "opencode", "pi"]) {
     if (process.platform === "win32") writeFileSync(join(folder, `${name}.cmd`), `@"${process.execPath}" "${self}" ${name} "%~dp0." %*\r\n`);
     else writeFileSync(join(folder, name), `#!/bin/sh\nexec "${process.execPath}" "${self}" ${name} "${resolve(folder)}" "$@"\n`, { mode: 0o755 });
   }
@@ -76,6 +76,8 @@ if (who === "agy" && args[0] === "usage") {
     { name: "Claude and GPT models", buckets: [bucket("3p-weekly", "weekly", 0.9, 300000), bucket("3p-5h", "5h", 1, 5400)] }] } } }));
   process.exit();
 }
+if (who === "opencode" && args[0] === "models") { console.log("opencode/big-pickle\nopenrouter/some/model"); process.exit(); }
+if (who === "pi" && args[0] === "--list-models") { console.log("provider    model       context  max-out  thinking  images\nopenrouter  some/model  1M       128K     yes       no\nlocal       tiny        8K       1K       no        no"); process.exit(); }
 if (args[0] === "login" && args[1] === "status") {
   console.error({ out: "Not logged in", key: "Logged in using an API key - sk-***42" }[mode()] ?? "Logged in using ChatGPT");
   process.exit();
@@ -223,17 +225,19 @@ if (who === "codex") {
   });
 }
 
-// ---------- Antigravity
+// ---------- Antigravity, and OpenCode where it is different
 
-if (who === "agy") {
-  const kept = join(folder, "agy-sessions.json");
+if (who === "agy" || who === "opencode") {
+  const open = who === "opencode", chosen = { model: "opencode/big-pickle", effort: "medium", mode: "build" };
+  const kept = join(folder, `${who}-sessions.json`);
   const sessions = () => { try { return JSON.parse(readFileSync(kept, "utf8")); } catch { return {}; } };
   let session = "", cwd = "", servers = [], running = 0, spent = 0;
   const update = (value) => say({ jsonrpc: "2.0", method: "session/update", params: { sessionId: session, update: value } });
   const ask = (method, params) => new Promise((done) => { const id = ++next; waits.set(id, done); say({ jsonrpc: "2.0", id, method, params }); });
   const write = (text) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
   const urls = (path) => `/${path.replaceAll("\\", "/")}`;
-  const state = () => ({ sessionId: session, models: { currentModelId: "gemini-neon-high", availableModels: [] }, modes: { currentModeId: "auto", availableModes: [{ id: "default", name: "Default" }, { id: "accept-edits", name: "Accept Edits" }, { id: "plan", name: "Plan" }] }, _meta: { antigravity: { tier: mode() === "extra" ? null : { id: "g1-pro", name: "Google AI Pro" } } } });
+  const knob = (id, category, ...has) => ({ id, category, name: id, type: "select", currentValue: chosen[id], options: has.map((value) => ({ value, name: value })) });
+  const state = () => open ? { sessionId: session, configOptions: [knob("model", "model", "opencode/big-pickle", "openrouter/some/model"), knob("effort", "thought_level", "low", "medium", "high"), knob("mode", "mode", "build", "plan")] } : ({ sessionId: session, models: { currentModelId: "gemini-neon-high", availableModels: [] }, modes: { currentModeId: "auto", availableModes: [{ id: "default", name: "Default" }, { id: "accept-edits", name: "Accept Edits" }, { id: "plan", name: "Plan" }] }, _meta: { antigravity: { tier: mode() === "extra" ? null : { id: "g1-pro", name: "Google AI Pro" } } } });
 
   // One step, with a question first if `asks`. `work` does it and says what came out.
   async function step(call, asks, work) {
@@ -264,11 +268,11 @@ if (who === "agy") {
     const [, what, rest] = /^(\w+): (.*)$/.exec(line);
     const [name, ...more] = rest.split(" ");
     const [path, words] = [join(cwd, name), more.join(" ")];
-    if (what === "do") return step({ name: "run_command", kind: "execute", title: rest, rawInput: { CommandLine: rest } }, true, () => run(rest));
+    if (what === "do") return step({ name: "run_command", kind: "execute", title: rest, rawInput: open ? { command: rest } : { CommandLine: rest } }, !open || /"action":"shell","resource":"\*","effect":"ask"/.test(process.env.OPENCODE_CONFIG_CONTENT ?? ""), () => run(rest));
     if (what === "drop") return step({ name: "run_command", kind: "execute", title: `rm ${name}`, rawInput: { CommandLine: `rm ${name}` } }, false, () => { rmSync(path); return ["completed", said("")]; });
     if (what === "read") return step({ name: "view_file", kind: "read", title: name, rawInput: { AbsolutePath: path } }, false, () => existsSync(path) ? ["completed", said(readFileSync(path, "utf8"))] : ["failed", said("No such file")]);
     if (what === "hide") { change(path, words); return "did"; }
-    if (what === "mcp") return step({ name: "call_mcp_tool", kind: "execute", title: `MCP Tool ${name}`, rawInput: { ServerName: servers[0]?.name ?? "bloody", ToolName: name, Arguments: JSON.parse(words) } }, true, async () => { const got = await use(name, JSON.parse(words)); note(`gets ${JSON.stringify(got).slice(0, 400)}`); return [got.isError ? "failed" : "completed", said(got.content.map((one) => one.text ?? "").join(" "))]; });
+    if (what === "mcp") return step(open ? { name: `${servers[0]?.name}_${name}`, kind: "other", title: `${servers[0]?.name}_${name}`, rawInput: JSON.parse(words) } : { name: "call_mcp_tool", kind: "execute", title: `MCP Tool ${name}`, rawInput: { ServerName: servers[0]?.name ?? "bloody", ToolName: name, Arguments: JSON.parse(words) } }, !open, async () => { const got = await use(name, JSON.parse(words)); note(`gets ${JSON.stringify(got).slice(0, 400)}`); return [got.isError ? "failed" : "completed", said(got.content.map((one) => one.text ?? "").join(" "))]; });
     return step({ name: "edit_file", kind: "edit", title: `Edit ${name}`, rawInput: { TargetFile: path } }, what === "ask", () => change(path, words, what === "lie"));
   }
 
@@ -304,7 +308,7 @@ if (who === "agy") {
     } else if (/what do you know/i.test(text)) write(`I know ${sessions()[session].length} messages in process ${process.pid}`);
     else { await pause(120); write(`You said: ${text.trim().split("\n").at(-1)}`); }
     spent += 1500;
-    update({ sessionUpdate: "usage_update", used: spent, size: 1000000, _meta: { antigravity: { turnUsage: { inputTokens: 1460, outputTokens: 40 } } } });
+    update({ sessionUpdate: "usage_update", used: spent, size: 1000000, ...(open ? {} : { _meta: { antigravity: { turnUsage: { inputTokens: 1460, outputTokens: 40 } } } }) });
   }
 
   lines.on("line", async (line) => {
@@ -315,7 +319,7 @@ if (who === "agy") {
     const reply = (result) => say({ jsonrpc: "2.0", id: one.id, result });
     const refuse = (error) => say({ jsonrpc: "2.0", id: one.id, error });
     const p = one.params;
-    if (one.method === "initialize") return reply({ protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } }, authMethods: [] });
+    if (one.method === "initialize") return reply({ protocolVersion: 1, ...(open ? { _meta: { steering: { supported: true } } } : {}), agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } }, authMethods: [] });
     if (mode() === "out") return refuse({ code: -32000, message: "Authentication required" });
     if (one.method === "session/new" || one.method === "session/resume") {
       const all = sessions();
@@ -327,6 +331,18 @@ if (who === "agy") {
     }
     if (one.method === "session/set_model") { note(`model ${p.modelId}`); return /^(gemini|claude)-/.test(p.modelId) ? reply({}) : refuse({ code: -32602, message: "Unknown model" }); }
     if (one.method === "session/set_mode") { note(`mode ${p.modeId}`); return p.modeId === "auto" ? refuse({ code: -32602, message: "Mode is not available" }) : reply({}); }
+    if (one.method === "session/set_config_option") {
+      note(`${p.configId} ${p.value}`);
+      if (!state().configOptions.find((row) => row.id === p.configId)?.options.some((row) => row.value === p.value)) return refuse({ code: -32602, message: "Unknown value" });
+      chosen[p.configId] = p.value;
+      return reply({ configOptions: state().configOptions });
+    }
+    if (one.method === "_session/steering") {
+      if (!running) return reply({ outcome: "promptRequired", reason: "noRunningTurn" });
+      const text = p.prompt.map((block) => block.text ?? "a picture").join("\n");
+      note(`hears in between ${text}`); aside.push([undefined, text]);
+      return reply({ outcome: "injected" });
+    }
     if (one.method === "session/prompt") {
       const text = p.prompt.map((block) => block.text ?? "a picture").join("\n");
       const all = sessions(); all[session].push(text); writeFileSync(kept, JSON.stringify(all));
@@ -336,13 +352,102 @@ if (who === "agy") {
       running = 1; stopped = false;
       try {
         await turn(text);
-        while (aside.length && !stopped) { const [id, words] = aside.shift(); write(`\n\nAnd you said: ${words}`); say({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } }); }
-        reply({ stopReason: stopped ? "cancelled" : "end_turn" });
+        while (aside.length && !stopped) { const [id, words] = aside.shift(); write(`\n\nAnd you said: ${words}`); if (id) say({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } }); }
+        reply({ stopReason: stopped ? "cancelled" : "end_turn", ...(open ? { usage: { inputTokens: 1460, outputTokens: 40, totalTokens: 1500 } } : {}) });
       } catch (error) { refuse(error.code ? error : { code: -32603, message: String(error) }); }
-      for (const [id] of aside.splice(0)) say({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } });
+      for (const [id] of aside.splice(0)) if (id) say({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } });
       running = 0;
       return;
     }
     refuse({ code: -32601, message: "Method not found" });
   });
+}
+
+// ---------- Pi
+
+if (who === "pi") {
+  // The part of Bloody that asks first is a real extension, and it runs here as it does there.
+  const { pathToFileURL } = await import("node:url");
+  const at = args.indexOf("-e"), hooks = new Map(), servers = [], file = (id) => join(folder, `pi-${id}.jsonl`);
+  const ui = (method, more) => new Promise((done) => { const id = `u${++next}`; if (method === "select") waits.set(id, done); else done(); say({ type: "extension_ui_request", id, method, ...more }); });
+  const ctx = { cwd: process.cwd(), ui: { setStatus: (statusKey, statusText) => ui("setStatus", { statusKey, statusText }), select: (title, options) => ui("select", { title, options }) } };
+  const fire = async (name, event) => { let last; for (const hook of hooks.get(name) ?? []) last = (await hook(event, ctx)) ?? last; return last; };
+  if (at > 0 && mode() !== "extra") (await import(pathToFileURL(args[at + 1]).href)).default({ on: (name, hook) => hooks.set(name, [...(hooks.get(name) ?? []), hook]), registerMcpServer: (name, how) => servers.push({ name, ...how }) });
+  let session = file(process.pid), busy = false;
+  const text = (delta) => say({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta } });
+  const begin = () => say({ type: "message_start", message: { role: "assistant", content: [] } });
+  const end = (more) => say({ type: "message_end", message: { role: "assistant", stopReason: "stop", usage: { input: 1460, output: 40, cacheRead: 0, cacheWrite: 0 }, ...more } });
+
+  let server;
+  async function lent(name, input) {
+    server ??= await (async () => {
+      const child = spawn(servers[0].command, servers[0].args, { stdio: ["pipe", "pipe", "inherit"] }), open = new Map();
+      createInterface({ input: child.stdout }).on("line", (line) => { const one = JSON.parse(line); open.get(one.id)?.(one.result ?? { isError: true, content: [{ type: "text", text: one.error.message }] }); });
+      let id = 0;
+      const call = (method, params) => new Promise((done) => { open.set(++id, done); child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`); });
+      await call("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "pi", version: "1" } });
+      note(`has ${(await call("tools/list", {})).tools.map((one) => one.name).join(" ")}`);
+      return call;
+    })();
+    return server("tools/call", { name, arguments: input });
+  }
+
+  async function step(toolName, input, work) {
+    const toolCallId = `call_${process.pid}_${++next}`;
+    say({ type: "tool_execution_start", toolCallId, toolName, args: input });
+    const no = await fire("tool_call", { toolCallId, toolName, input });
+    let [isError, words] = [Boolean(no?.block), no?.reason];
+    if (!no?.block) try { words = await work(); } catch (error) { [isError, words] = [true, String(error.message ?? error)]; }
+    if (mode() === "crash") process.exit(3);
+    await fire("tool_result", { toolCallId, toolName, input, isError });
+    say({ type: "tool_execution_end", toolCallId, toolName, result: { content: [{ type: "text", text: words }] }, isError });
+    return isError ? "did not" : "did";
+  }
+  async function work(line) {
+    const [, what, rest] = /^(\w+): (.*)$/.exec(line), [name, ...more] = rest.split(" "), path = resolve(name), words = more.join(" ");
+    const add = (old = existsSync(path) ? readFileSync(path, "utf8") : "") => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, `${old}${words}\n`); return "Wrote it"; };
+    if (what === "do") return step("bash", { command: rest }, () => new Promise((done, fail) => exec(rest, (error, out, err) => error ? fail(out + err) : done(out + err))));
+    if (what === "read") return step("read", { path: name }, () => readFileSync(path, "utf8"));
+    if (what === "hide") { add(); return "did"; }
+    if (what === "mcp") return step(`mcp__${servers[0]?.name.replaceAll("-", "_")}__${name}`, JSON.parse(words), async () => { const got = await lent(name, JSON.parse(words)); note(`gets ${JSON.stringify(got).slice(0, 400)}`); if (got.isError) throw new Error(got.content[0].text); return got.content.map((one) => one.text ?? "").join(" "); });
+    return step(existsSync(path) ? "edit" : "write", { path: name }, () => add());
+  }
+
+  async function turn(message) {
+    const known = existsSync(session) ? readFileSync(session, "utf8").split("\n").length - 1 : 0;
+    appendFileSync(session, `${JSON.stringify(message)}\n`);
+    note(`hears ${known + 1}: ${message.replaceAll("\n", " | ").slice(0, 3000)}`);
+    begin();
+    if (/^limit/.test(mode())) return end({ stopReason: "error", errorMessage: "You exceeded your current quota" });
+    if (mode() === "expired") return end({ stopReason: "error", errorMessage: "401 invalid key" });
+    const steps = message.split("\n").filter((line) => /^(do|read|edit|hide|mcp): /.test(line));
+    if (steps.length) {
+      text("I begin. "); end();
+      const did = [];
+      for (const line of steps) { if (stopped) break; did.push(`${await work(line)} ${line.split(" ").slice(0, 2).join(" ")}`); }
+      begin(); if (!stopped) text(`I ${did.join(", ")}`);
+    } else if (/^slow /m.test(message)) for (const word of message.split("slow ").at(-1).split(" ")) { text(`${word} `); await pause(150); if (stopped) break; }
+    else if (/what do you know/i.test(message)) text(`I know ${known + 1} messages in process ${process.pid}`);
+    else { await pause(120); text(`You said: ${message.trim().split("\n").at(-1)}`); }
+    end(stopped ? { stopReason: "aborted" } : {});
+    while (aside.length && !stopped) { begin(); text(`And you said: ${aside.shift()}`); end(); }
+  }
+
+  lines.on("line", async (line) => {
+    const one = JSON.parse(line);
+    if (one.type === "extension_ui_response") { note(`gets ${one.value ?? "nothing"}`); waits.get(one.id)?.(one.value); return waits.delete(one.id); }
+    const reply = (data, more = {}) => say({ id: one.id, type: "response", command: one.type, success: true, data, ...more });
+    if (one.type === "get_state") return reply({ sessionFile: session, isStreaming: busy });
+    if (one.type === "switch_session") { if (!existsSync(one.sessionPath)) return reply(undefined, { success: false, error: "No such session" }); session = one.sessionPath; note(`goes on with ${session.split(/[\\/]/).at(-1)}`); await fire("session_start", {}); return reply({ cancelled: false }); }
+    if (one.type === "set_model") { note(`model ${one.provider}/${one.modelId}`); return reply({}, one.modelId === "gone" ? { success: false, error: "Model not found" } : {}); }
+    if (one.type === "set_thinking_level") { note(`thinks ${one.level}`); return reply({}); }
+    if (one.type === "steer") { aside.push(one.message); note(`hears in between ${one.message}`); return reply({}); }
+    if (one.type === "abort") { stopped = true; for (const done of waits.values()) done(); return reply({}); }
+    if (one.type !== "prompt") return reply(undefined, { success: false, error: "Unknown command" });
+    busy = true; stopped = false; reply({ disposition: "started" });
+    await turn(one.message);
+    busy = false; say({ type: "agent_settled" });
+  });
+  note(`works in ${process.cwd()}`);
+  await fire("session_start", {});
 }

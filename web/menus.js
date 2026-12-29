@@ -62,8 +62,9 @@ const take = (item) => { if (!item.stays) S.menu = undefined; item.act(); render
 
 // ---------- What the menus offer
 
-const ready = () => (S.home?.catalogs ?? []).filter((one) => one.models.length);
-export const countModels = () => ready().reduce((all, one) => all + one.models.length, 0);
+/** The services whose models can be picked here. A program that is a bot of its own only does coding jobs besides. */
+const ready = (whose) => (S.home?.catalogs ?? []).filter((one) => one.models.length && (!serviceName(one.choice).itself || whose === "coder" && serviceName(one.choice).codes));
+export const countModels = (whose) => ready(whose).reduce((all, one) => all + one.models.length, 0);
 
 /** The model that somebody uses: [where from, its ID]. */
 export function chosen(whose) {
@@ -99,14 +100,14 @@ function modelItems({ whose, search: text }) {
     }
   }
   let exact = false, all = [];
-  for (const from of ready()) {
+  for (const from of ready(whose)) {
     const { title: group } = serviceName(from.choice), here = from.models, mine = (one) => one.id === model && sameChoice(from.choice, choice);
     exact ||= here.some((one) => one.id === query);
     // The one in use comes first, so that it is easy to find.
     for (const one of [...here.filter(mine), ...here.filter((other) => !mine(other))]) all.push({ found: `${one.name} ${one.id}`, group, title: one.name, side: one.context, on: mine(one), act: () => chooseModel(whose, from.choice, one.id) });
   }
   list.push(...(query ? best(S.menu, query, all) : all));
-  if (query && !exact && !/\s/.test(query)) for (const from of ready()) list.push({ group: "Use this ID", title: query, side: serviceName(from.choice).name, act: () => chooseModel(whose, from.choice, query) });
+  if (query && !exact && !/\s/.test(query)) for (const from of ready(whose)) list.push({ group: "Use this ID", title: query, side: serviceName(from.choice).name, act: () => chooseModel(whose, from.choice, query) });
   if (whose === "bot" && ["talk", "home"].includes(S.route.page) && !query) list.push({ group: " ", icon: "globe", title: "Where this goes", side: serviceName(configOf(openBot())).here ? "This computer" : serviceName(configOf(openBot())).name, stays: true, act: () => { S.menu = { ...S.menu, kind: "goes", at: -1 }; loadGoes(); } });
   list.push({ group: " ", icon: "gear", title: "Providers and keys", act: () => goSettings("models") });
   return list;
@@ -279,7 +280,7 @@ export function menu() {
     h("div.menu", { key: `menu-${kind}`, role: "menu", "aria-label": S.menu.title ?? TITLE[kind] ?? "Menu", "aria-describedby": scoped ? "menu-scope" : undefined, ref: (node) => { place(node); requestAnimationFrame(() => { if (node.isConnected && S.menu) place(node); }); } },
       sheet && h("div.grip", {}, h("b", {}, S.menu.title ?? TITLE[kind] ?? (kind === "bot" ? bots().find((row) => row.bot.id === S.menu.id)?.bot.name : info(S.menu.id)?.title) ?? "")),
       scoped && h("p.scope.cut", { id: "menu-scope" }, `For all of ${openBot().name}’s sessions`),
-      kind === "model" && h("label.find", {}, icon("search", 16), h("input", { value: S.menu.search, placeholder: `Search ${agent ? agent.models.length - 1 : countModels()} models`, "aria-label": "Search models", "aria-describedby": scoped ? "menu-scope" : undefined, autocomplete: "off", ref: phone() ? undefined : focused, oninput: (event) => { S.menu.search = event.target.value; S.menu.at = event.target.value ? 0 : -1; render(); } })),
+      kind === "model" && h("label.find", {}, icon("search", 16), h("input", { value: S.menu.search, placeholder: `Search ${agent ? agent.models.length - 1 : countModels(S.menu.whose)} models`, "aria-label": "Search models", "aria-describedby": scoped ? "menu-scope" : undefined, autocomplete: "off", ref: phone() ? undefined : focused, oninput: (event) => { S.menu.search = event.target.value; S.menu.at = event.target.value ? 0 : -1; render(); } })),
       kind === "goes" && !sheet && h("b.about", {}, TITLE.goes), kind === "goes" && goesLines(),
       h("div.list", {}, itemList(list, S.menu.at, kind === "model" ? S.menu.search.trim() : "", TALL.has(kind), take)),
       usage.length > 0 && h("div.usage", {}, usage.map(usageBar))));
