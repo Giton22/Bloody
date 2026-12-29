@@ -6,8 +6,6 @@ import { loadEvents } from "/events.js";
 import { askFolder, menuShut } from "/menus.js";
 import { step as showNext } from "/shown.js";
 import { openCopies } from "/copies.js";
-import { openSkill, tendTrial } from "/trials.js";
-import { later, offers } from "/adding.js";
 import { saveAction } from "/making.js";
 import { lookAround } from "/servers.js";
 import { onlyFirst } from "/slide.js";
@@ -187,7 +185,7 @@ export const busy = () => Boolean(S.talk?.busy || (S.sent && S.route.id));
  * its own for it. `held` says that we are on such a step, `leaving` that we are on the way off it.
  */
 let held = Boolean(history.state?.over), leaving = 0, after_leaving;
-const over = () => phone() && Boolean((S.menu && S.menu.kind !== "mention") || S.palette || S.ask || S.draft || S.skill || S.quick || S.share || S.source || S.shown || S.rewind || S.drawer || S.edit?.kind === "rename" || (S.showChanges && S.route.id));
+const over = () => phone() && Boolean((S.menu && S.menu.kind !== "mention") || S.palette || S.ask || S.draft || S.skill || S.quick || S.source || S.shown || S.rewind || S.drawer || S.edit?.kind === "rename" || (S.showChanges && S.route.id));
 function hold() {
   if (leaving || S.locked) return;
   if (over() && !held) { history.pushState({ over: true }, "", location.hash); held = true; }
@@ -206,7 +204,7 @@ function popped() {
 function clear() {
   S.menu = S.palette = S.ask = undefined;
   if (S.draft) closeDraft();
-  S.skill = S.quick = S.share = S.source = S.shown = S.rewind = undefined;
+  S.skill = S.quick = S.source = S.shown = S.rewind = undefined;
 }
 
 export function go(path, replace) {
@@ -558,8 +556,6 @@ function offerBack() {
 /** The open session was deleted on another device. What was being written stays. */
 function gone(bot, id, { text, files, folder } = S.redo && !S.redo.waited ? S.redo : S) {
   if (S.route.id !== id) return;
-  // Another trial of the same skill took its place.
-  if (S.talk?.trial) { go(`/settings/skills/${S.talk.trial}`, true); return; }
   S.redo = undefined;
   Object.assign(S, { text: "", files: [] });
   const there = draftOf(`${bot}/`) ?? nothing;
@@ -589,7 +585,7 @@ async function pulse() {
   S.began = next.began; S.touches = next.touches;
   const first = !since;
   since = Date.now();
-  // The trial of a skill is in no list, so once is enough.
+  // One that is in no list yet is asked for once.
   let stale = next.running.length !== S.running.length || next.running.some((turn) => !info(turn.session) && !strange.has(turn.session) && strange.add(turn.session));
   // A question that came or went changes the list of what waits.
   if (next.running.map((turn) => turn.session + turn.asks).join() !== S.running.map((turn) => turn.session + turn.asks).join()) stale = true;
@@ -614,7 +610,7 @@ async function pulse() {
 async function sync() {
   await loadHome();
   if (S.route.page === "bot") await loadBot();
-  if (S.route.page === "settings") { await loadSettings(true); if (S.route.tab === "skills" && S.route.part) await tendTrial(); }
+  if (S.route.page === "settings") { await loadSettings(true); if (S.route.tab === "skills" && S.route.part) await openSkill(S.route.part); }
   // The first screen has the plans too.
   else if (S.settings && !hasModel()) await loadSettings(true);
   if (S.route.id) await loadTalk(S.talk?.from);
@@ -1229,15 +1225,21 @@ export async function forget(book, note, bot = S.route.bot) {
   await reloadNotes();
   tell("Forgotten", async () => { await act("save-note", { bot, choice: book, text: note.text, day: note.day }); reloadNotes(); });
 }
+/** Reads the skill whose page is open. */
+export async function openSkill(name) {
+  if (S.shelf?.skill !== name) S.shelf = { skill: name };
+  try { const { skill } = await call("/api/do/skill", { text: name }); if (S.shelf.skill === name) S.shelf = { ...skill, read: true }; } catch (problem) { complain(problem.message); }
+  render();
+}
 /** Saves the skill that a bot offered, as it is or as the person changed it. */
 export async function takeOffer(offer, { name, description, body } = offer) {
   try {
     const done = await call("/api/do/take-offer", { bot: S.route.bot, old: offer.name, skill: { ...offer, name, description, body } });
     const { saved } = S.skill ?? {};
     S.skill = undefined;
-    if (saved) { tell("Skill saved"); render(); tendTrial(); return; }
+    if (saved) { tell("Skill saved"); openSkill(done.id); return; }
     const bot = S.route.bot;
-    tell(`Saved the skill ${done.id}${done.now ? ", with a sample to try it again" : ""}`, done.text ? undefined : async () => { await act("delete-skill", { text: done.id }); await act("put-offer", { bot, skill: { ...offer, name: offer.name, description, body } }); loadTalk(S.talk?.from); });
+    tell(`Saved the skill ${done.id}`, done.text ? undefined : async () => { await act("delete-skill", { text: done.id }); await act("put-offer", { bot, skill: { ...offer, name: offer.name, description, body } }); loadTalk(S.talk?.from); });
     loadTalk(S.talk?.from);
   } catch (problem) { if (S.skill) { S.skill.problem = problem.message; render(); } else complain(problem.message); }
 }
@@ -1378,7 +1380,6 @@ function closeTop() {
   else if (S.rewind) S.rewind = undefined;
   else if (S.skill) S.skill = undefined;
   else if (S.quick) S.quick = undefined;
-  else if (S.share) S.share = undefined;
   else if (S.edit) S.edit = undefined;
   else if (S.remark) S.remark = undefined;
   else if (S.drawer) S.drawer = false;
@@ -1394,7 +1395,6 @@ export function back() {
   if (closeTop()) { /* one thing at a time */ }
   else if (S.account?.change || S.account?.another) Object.assign(S.account, { change: false, another: false, key: "", problem: "" });
   else if (S.route.tab === "plugins" && S.seek?.open) S.seek = undefined;
-  else if (S.route.tab === "plugins" && offers()) later();
   else if (S.route.tab === "connections" && S.hub?.open) Object.assign(S.hub, { open: "", token: "", problem: "", go: "", until: 0 });
   else if (S.route.page === "bot" || S.route.page === "settings" || S.route.page === "waiting") { history.length > 1 ? history.back() : fresh(); return true; }
   else if (S.talk?.asks.length) refuse(S.talk.asks[0]);
@@ -1405,7 +1405,7 @@ export function back() {
   else return false;
   render();
   // What lies over the page keeps the keyboard, and a field that opened a menu gets it back.
-  if (S.route.page === "talk" && !phone() && !menu && !S.draft && !S.skill && !S.quick && !S.share && !S.ask && !S.source && !S.shown && !S.rewind) (document.getElementById("instead") ?? document.getElementById("write"))?.focus();
+  if (S.route.page === "talk" && !phone() && !menu && !S.draft && !S.skill && !S.quick && !S.ask && !S.source && !S.shown && !S.rewind) (document.getElementById("instead") ?? document.getElementById("write"))?.focus();
   return true;
 }
 
@@ -1465,7 +1465,7 @@ function keys(event) {
   if (S.locked || event.isComposing) return;
   if (mod && key === "k") { event.preventDefault(); S.menu = undefined; S.palette = S.palette ? undefined : { text: "", at: 0, hits: [], notes: [] }; render(); return; }
   // The browser itself finds nothing in messages that are not here yet. In our own field Ctrl F is the browser's again.
-  if (mod && key === "f" && !event.shiftKey && !event.altKey && S.route.page === "talk" && S.route.id && ![S.menu, S.palette, S.ask, S.draft, S.skill, S.quick, S.share, S.source, S.shown, S.rewind].some(Boolean) && document.activeElement?.id !== "find") { event.preventDefault(); findHere(); return; }
+  if (mod && key === "f" && !event.shiftKey && !event.altKey && S.route.page === "talk" && S.route.id && ![S.menu, S.palette, S.ask, S.draft, S.skill, S.quick, S.source, S.shown, S.rewind].some(Boolean) && document.activeElement?.id !== "find") { event.preventDefault(); findHere(); return; }
   if (mod && key === "g" && S.find) { event.preventDefault(); findNext(event.shiftKey ? -1 : 1); return; }
   if (mod && key === "b" && !phone()) { event.preventDefault(); if (S.wide < 960 ? S.drawer : S.side) hideSide(); else showSide(); return; }
   // With Option a Mac writes another letter.
@@ -1486,14 +1486,14 @@ function keys(event) {
       if (one && one.ask.id === top.id && Date.now() - top.since > 700 && !onlyFirst(one.ask)) answerMatter(one, "once");
       return;
     }
-    if (S.draft) { event.preventDefault(); makeBot(); } else if (S.skill) { event.preventDefault(); S.skill.fold ? saveFold() : takeOffer(S.skill.offer, S.skill); } else if (S.quick) { event.preventDefault(); saveAction(); } else if (S.share) event.preventDefault(); else if (ask && !S.palette && !S.menu && !S.ask && !S.source && !S.rewind && !S.drawer) { event.preventDefault(); if (saysInstead()) decide(ask.id, "no"); else if (!onlyFirst(ask)) decide(ask.id, "once"); }
+    if (S.draft) { event.preventDefault(); makeBot(); } else if (S.skill) { event.preventDefault(); S.skill.fold ? saveFold() : takeOffer(S.skill.offer, S.skill); } else if (S.quick) { event.preventDefault(); saveAction(); } else if (ask && !S.palette && !S.menu && !S.ask && !S.source && !S.rewind && !S.drawer) { event.preventDefault(); if (saysInstead()) decide(ask.id, "no"); else if (!onlyFirst(ask)) decide(ask.id, "once"); }
     else if (S.route.page === "talk" && S.talk?.turns.at(-1)?.unfinished && !busy() && !S.text.trim() && !S.files.length && !S.remarks.length && !S.remark && !S.palette && !S.menu && !S.ask && !S.drawer) { event.preventDefault(); send("Go on.", []); }
     return;
   }
   // With nothing written, Ctrl Z is about what was just deleted.
   if (mod && key === "z" && !event.shiftKey && S.toast?.undo && !document.activeElement?.value) { event.preventDefault(); const { undo } = S.toast; shutToast(); undo(); return; }
   // Typing anywhere goes to the field for messages.
-  if (!mod && !event.altKey && event.key.length === 1 && event.key !== " " && S.route.page === "talk" && !S.menu && !S.palette && !S.draft && !S.skill && !S.quick && !S.share && !S.source && !S.shown && !S.rewind && !S.ask && !/^(input|textarea|select)$/i.test(document.activeElement?.tagName ?? "")) document.getElementById("write")?.focus();
+  if (!mod && !event.altKey && event.key.length === 1 && event.key !== " " && S.route.page === "talk" && !S.menu && !S.palette && !S.draft && !S.skill && !S.quick && !S.source && !S.shown && !S.rewind && !S.ask && !/^(input|textarea|select)$/i.test(document.activeElement?.tagName ?? "")) document.getElementById("write")?.focus();
 }
 
 /** What this is, for the list of devices. */

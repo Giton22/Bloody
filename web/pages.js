@@ -1,15 +1,13 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ALT, CTRL, ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { yours, shadesOf, skinFor, capOf, mayUse, checkPlans, tendPlan, pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, settleCheaper, disconnect, farTime, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, loadSettings, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, shutToast, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock, thatPlace } from "/app.js";
-import { chatCard } from "/discord.js";
+import { yours, shadesOf, skinFor, capOf, mayUse, checkPlans, tendPlan, pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, configOf, connect, copyText, deleteJob, deleteSkill, settleCheaper, disconnect, farTime, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, loadSettings, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, shutToast, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock, thatPlace } from "/app.js";
 import { hubCard } from "/hub.js";
 import { eventsPage, lookCard, openRule, ruleLines } from "/events.js";
 import { inbox, inboxRow } from "/inbox.js";
 import { DAYS, HUB, hubNote, TABS, tabs, askFolder, browserOf, chosen, countModels, dayAfter, folderDialog, callsOf, limitsOf, menu, newBot, openMenu, palette, usageBar } from "/menus.js";
 import { goTools, serverCards, sourceCard, toolsLine } from "/servers.js";
 import { copiesPage, moverLine } from "/copies.js";
-import { skillPage } from "/trials.js";
-import { actionCards, actionDialog, shareDialog } from "/making.js";
+import { actionCards, actionDialog } from "/making.js";
 import { OFF, asleep, isOff, offRow, plugins } from "/plugins.js";
 import { alertRows } from "/alerts.js";
 import { askCard, serverPage } from "/far.js";
@@ -114,7 +112,7 @@ function jobs() {
     (list.length > 0 || edit !== undefined) && farTime() && h("p.hint", {}, farTime())];
 }
 
-const events = () => h("div.card", { key: "events" }, S.bot.events.length ? ruleLines(S.bot.events, openRule) : h("p.none", {}, "Nothing. Something on GitHub or Discord can start it"));
+const events = () => h("div.card", { key: "events" }, S.bot.events.length ? ruleLines(S.bot.events, openRule) : h("p.none", {}, "Nothing. Something on GitHub can start it"));
 
 async function saveSoul() { const { bot } = S.route, { text } = S.edit; if (!(await act("save-soul", { bot, text }))) return; S.edit = undefined; await loadBot(); tell("Saved"); }
 function soul() {
@@ -305,8 +303,15 @@ function memory() {
   const user = notes("user", S.settings.user_notes, "Nothing yet. For example: Prefers short answers"), work = notes("work", S.settings.work_notes, "Nothing yet. For example: The app uses PostgreSQL 18");
   return [title("Shared memory", "What every bot knows about you. Each bot also has its own memory, on its page."), label("About you", word("Add", "plus", () => user.open())), user.card, label("About your work", word("Add", "plus", () => work.open())), work.card, moverLine(word, () => goSettings("copies")), h("p.hint", {}, `Plain text in ${S.settings.home}/memory`)];
 }
-const skills = () => S.route.part ? skillPage(title, label, word, !phone()) : [title("Skills", "Ways to do something that worked before. A bot reads one when a task fits, and saves new ones itself."),
-  h("div.card", {}, S.settings.skills.length ? S.settings.skills.map((skill) => button({ class: "setting open", key: skill.name, onclick: () => go(`/settings/skills/${skill.name}`) }, h("span.about", {}, h("b", {}, skill.name), h("span", {}, skill.description), phone() && skill.tried && h("span", { class: "tried-line" }, skill.tried)), !phone() && skill.tried && h("small", {}, skill.tried), icon("right", 15))) : h("p.none", {}, "None yet. Ask a bot to save how it did something")), h("p.hint", {}, `A folder with a SKILL.md in ${S.settings.home}/skills is a skill`), moverLine(word, () => goSettings("copies")), actionCards(label, word)];
+function skillPage() {
+  const v = S.shelf, back = !phone() && h("div.back-line", {}, word("All skills", "left", () => go("/settings/skills")));
+  if (!v?.read) return [back, title(S.route.part)];
+  if (!v.text) return [back, title(v.skill || S.route.part), h("div.card", {}, h("p.none", {}, "This skill is gone"))];
+  const edit = () => { S.skill = { offer: { name: v.skill, session: "", turn: 0 }, saved: true, name: v.skill, description: v.description, body: v.text }; render(); };
+  return [back, title(v.skill, v.description), label("What it says", word("Delete", undefined, () => deleteSkill(v.skill)), word("Edit", "pen", edit)), h("div.card.told.work", {}, h("div.said", {}, passages(v.body)))];
+}
+const skills = () => S.route.part ? skillPage() : [title("Skills", "Ways to do something that worked before. A bot reads one when a task fits, and saves new ones itself."),
+  h("div.card", {}, S.settings.skills.length ? S.settings.skills.map((skill) => button({ class: "setting open", key: skill.name, onclick: () => go(`/settings/skills/${skill.name}`) }, h("span.about", {}, h("b", {}, skill.name), h("span", {}, skill.description)), icon("right", 15))) : h("p.none", {}, "None yet. Ask a bot to save how it did something")), h("p.hint", {}, `A folder with a SKILL.md in ${S.settings.home}/skills is a skill`), moverLine(word, () => goSettings("copies")), actionCards(label, word)];
 
 /** Puts a look on, with what it sets besides the colours. While Bloody follows the system it is the one for its half of the day. */
 export function wear(one) {
@@ -350,7 +355,7 @@ const deleted = () => [title("Recently deleted", "Bots, sessions and skills stay
 
 /** What the bots can reach outside of that computer, and when they last could. */
 function connections() {
-  return [title("Connections", "What your bots can reach, and when they last could."), asleep(row), sourceCard(), hubCard(label, row, picker, word, [lookCard(), chatCard()]), serverCards(), h("div.known-links", { key: "known-links" }, word(S.known ? "Close" : "What each one can do", undefined, () => { S.known = !S.known; render(); }),
+  return [title("Connections", "What your bots can reach, and when they last could."), asleep(row), sourceCard(), hubCard(label, row, picker, word, [lookCard()]), serverCards(), h("div.known-links", { key: "known-links" }, word(S.known ? "Close" : "What each one can do", undefined, () => { S.known = !S.known; render(); }),
     S.known && h("div.card", {}, S.settings.known.map((one) => h("div.setting.known-link", { key: one.name }, h("b", {}, one.name), h("dl", {}, [["Reads", one.reads], ["Changes", one.changes], ["Events", one.events], ["Sign-in", one.signs]].map(([what, text]) => [h("dt", {}, what), h("dd", {}, text)]))))))];
 }
 
@@ -466,7 +471,7 @@ function toast() {
 export function page() {
   if (S.locked) return locked();
   if (!S.home) return h("div.wait", { key: "wait" }, S.away && h("p", {}, "Cannot reach Bloody. Is it still open on your computer?"));
-  const small = phone(), { page: which, id } = S.route, top = [renameDialog(), rewindDialog(), draft(), skillDialog(), actionDialog(), shareDialog(), sourceDialog(), shownDialog(), folderDialog(), palette(), menu(), toast(), S.away && h("div.toast.away", { key: "away", role: "status" }, h("i.dot"), "Cannot reach Bloody. Trying again")];
+  const small = phone(), { page: which, id } = S.route, top = [renameDialog(), rewindDialog(), draft(), skillDialog(), actionDialog(), sourceDialog(), shownDialog(), folderDialog(), palette(), menu(), toast(), S.away && h("div.toast.away", { key: "away", role: "status" }, h("i.dot"), "Cannot reach Bloody. Trying again")];
   if (!hasModel()) { if (!S.settings || !S.account) import("/app.js").then((app) => { if (!S.asking) { S.asking = true; app.loadSettings().finally(() => { S.asking = false; }); } }); return [h("main.panel.alone", { key: "panel" }, setup()), ...top]; }
   const inner = which === "waiting" ? inbox() : which === "settings" ? settings() : which === "bot" ? botPage() : which === "home" ? phoneHome() : id ? session() : small ? phoneBotStart() : start();
   return [docked() && sidebar(), S.wide < 960 && S.drawer && h("div.drawer", { key: "drawer" }, h("div.veil.dim", { onclick: () => { S.drawer = false; render(); } }), sidebar()), h("main.panel", { key: "panel", class: !small && !docked() ? "alone" : "" }, inner, which === "bot" && !small && !docked() && h("div.show-side.plain", { key: "show-side" }, iconButton("side", `Show the sidebar, ${CTRL} B`, showSide))), ...top];

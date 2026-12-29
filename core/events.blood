@@ -1,27 +1,23 @@
-/// Events: when this happens on GitHub or on Discord, a bot does that. A person writes the rules, the service tells what
-/// happened, and each of it that a rule waits for becomes an arrival. This file keeps both and says who may start what. What a bot may do
-/// then is in `eventdesk.blood`, and what moves the line along is in `eventline.blood`.
+/// Events: when this happens on GitHub, a bot does that. A person writes the rules, GitHub tells what happened, and each
+/// of it that a rule waits for becomes an arrival. This file keeps both and says who may start what. What a bot may do then is in `eventdesk.blood`, and what moves the line along is in `eventline.blood`.
 namespace bloody
 
-/// Somebody on GitHub, or on Discord, where the number is the `key`. It stays when they change their name, and somebody
-/// else can take the old name then.
+/// Somebody on GitHub. The number stays when they change their name, and somebody else can take the old name then.
 @derive(std.Json, Eq)
-pub struct HubPerson { pub id: u64 = 0, pub key: str = "", pub name: str = "" }
+pub struct HubPerson { pub id: u64 = 0, pub name: str = "" }
 
-fn HubPerson.same(one: HubPerson, other: HubPerson) -> bool { one.id == other.id && one.key == other.key && (one.id != 0 || !one.key.is_empty()) }
+fn HubPerson.same(one: HubPerson, other: HubPerson) -> bool { one.id == other.id && one.id != 0 }
 
 /// "When this happens there, ask this bot to do that."
 @derive(std.Json, Eq)
 pub struct EventRule {
     pub id: str = "",
     pub bot: str = "",
-    /// "opened" or "updated" for a pull request, "issue", "label", "checks" when they fail, "call" when somebody writes
-    /// the name of the bot of the person there, or "message" for every message in a channel.
+    /// "opened" or "updated" for a pull request, "issue", "label", "checks" when they fail, or "call" when somebody
+    /// writes the name of the bot of the person there.
     pub kind: str = "opened",
     pub repo_id: u64 = 0,
     pub repo: str = "",
-    /// The channel, if it is about Discord. Then there is no repository.
-    pub chat: ChatSpot = ChatSpot {},
     /// Which label, for "label".
     pub label: str = "",
     /// What to do, in the words of the person. Nobody there can change it.
@@ -70,8 +66,6 @@ pub struct HubEvent {
     pub delivery: str = "",
     /// The rule as it was then.
     pub rule: EventRule = EventRule {},
-    /// The message, if it is about Discord.
-    pub chat: ChatSpot = ChatSpot {},
     pub repo: str = "",
     /// Everybody can read this repository.
     pub open: bool = false,
@@ -128,17 +122,22 @@ priv const ARRIVALS_SHOWN: u64 = 20
 priv fn events_path(home: Home) -> str { "${home.root}/events.json" }
 priv fn arrivals_path(home: Home) -> str { "${home.root}/arrivals.json" }
 
-pub fn load_events(home: Home) -> EventBook needs { std.sys.Fs } { std.json.decode<EventBook>(read_or_empty(events_path(home)) ?? "") ?? EventBook {} }
+/// Rules without a repository were about Discord, which older versions had.
+pub fn load_events(home: Home) -> EventBook needs { std.sys.Fs } {
+    let book = std.json.decode<EventBook>(read_or_empty(events_path(home)) ?? "") ?? EventBook {}
+    book.rules = [rule.clone() for rule in book.rules if rule.repo_id != 0]
+    book
+}
 
 /// A bot that writes on GitHub when something happens there: "posts" if it does so by itself, else "drafts".
 @derive(std.Json, Eq)
 pub struct HubAfter { pub bot: str, pub way: str }
 
-/// Bots with a rule for GitHub that is on, whatever they may do there otherwise.
+/// Bots with a rule that is on, whatever they may do there otherwise.
 pub fn hub_after(home: Home) -> Vec<HubAfter> needs { std.sys.Fs } {
     let all: Vec<HubAfter> = []
     for rule in load_events(home).rules {
-        if !rule.on || rule.chat.on() { continue }
+        if !rule.on { continue }
         let at = 0u64
         while at < all.len() && all[at].bot != rule.bot { at += 1 }
         if at == all.len() { all.push(HubAfter { bot: rule.bot.clone(), way: "drafts" }) }
@@ -147,7 +146,7 @@ pub fn hub_after(home: Home) -> Vec<HubAfter> needs { std.sys.Fs } {
     all
 }
 
-pub fn load_arrivals(home: Home) -> Vec<HubEvent> needs { std.sys.Fs } { std.json.decode<Vec<HubEvent>>(read_or_empty(arrivals_path(home)) ?? "") ?? [] }
+pub fn load_arrivals(home: Home) -> Vec<HubEvent> needs { std.sys.Fs } { [one.clone() for one in std.json.decode<Vec<HubEvent>>(read_or_empty(arrivals_path(home)) ?? "") ?? [] if !one.repo.is_empty()] }
 
 priv fn change_events(home: Home, change: |mut EventBook| -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.with_lock("${events_path(home)}.lock", .Exclusive) {
@@ -181,28 +180,19 @@ pub fn find_arrival(home: Home, id: str) -> Option<HubEvent> needs { std.sys.Fs 
 
 fn HubEvent.is_over(one: HubEvent) -> bool { !one_of(["new", "waits", "asks", "runs", "draft"][..], one.state) }
 /// "#142 Faster session list", or how many it is about.
-/// On Discord it is "lisa in #pump".
-pub fn HubEvent.name(one: HubEvent) -> str { if one.chat.on() { if one.many.is_empty() { "${if one.mine { "you" } else { one.who.name.clone() }} in ${one.chat.name}" } else { "${one.many.len()} messages in ${one.chat.name}" } } else if !one.many.is_empty() { "${one.many.len()} at once in ${one.repo}" } else { "#${one.number} ${one.title}" } }
-pub fn HubEvent.page(one: HubEvent) -> str { if one.chat.on() { one.chat.page(one.chat.message) } else if one.number == 0 { "https://github.com/${one.repo}" } else { "https://github.com/${one.repo}/${if one.pull { "pull" } else { "issues" }}/${one.number}" } }
-
-/// Where it happened, for a sentence.
-fn HubEvent.site(one: HubEvent) -> str { if one.chat.on() { "Discord" } else { "GitHub" } }
-/// What the session of it is called.
-fn HubEvent.title(one: HubEvent) -> str { if one.chat.on() && one.many.is_empty() { one_line(one.said, 80) } else { one.name() } }
+pub fn HubEvent.name(one: HubEvent) -> str { if !one.many.is_empty() { "${one.many.len()} at once in ${one.repo}" } else { "#${one.number} ${one.title}" } }
+pub fn HubEvent.page(one: HubEvent) -> str { if one.number == 0 { "https://github.com/${one.repo}" } else { "https://github.com/${one.repo}/${if one.pull { "pull" } else { "issues" }}/${one.number}" } }
 
 // ---------- The words of a rule
 
 /// What can happen, with the words behind "When".
-pub fn event_kinds() -> Vec<(str, str)> { [("opened", "a pull request is opened"), ("updated", "a pull request is opened or updated"), ("issue", "an issue is opened"), ("label", "a label is added"), ("checks", "checks fail"), ("call", "somebody calls it"), ("message", "a message is written")] }
-/// Whether this kind can happen in a repository, and in a channel.
-priv fn on_hub_kind(kind: str) -> bool { kind != "message" }
-priv fn on_chat_kind(kind: str) -> bool { kind == "call" || kind == "message" }
+pub fn event_kinds() -> Vec<(str, str)> { [("opened", "a pull request is opened"), ("updated", "a pull request is opened or updated"), ("issue", "an issue is opened"), ("label", "a label is added"), ("checks", "checks fail"), ("call", "somebody calls it")] }
 pub fn event_whos() -> Vec<(str, str)> { [("write", "People who can write"), ("me", "Only me"), ("chosen", "Chosen people"), ("anyone", "Anyone")] }
 
 priv fn words_for(all: Vec<(str, str)>, id: str) -> str { for (one, words) in all { if one == id { return words.clone() } }; "" }
 
 /// "When a pull request is opened in mona/pump".
-pub fn EventRule.when(rule: EventRule) -> str { "When ${if rule.kind == "label" { "the label “${rule.label}” is added" } else { words_for(event_kinds(), rule.kind) }} in ${if rule.chat.on() { rule.chat.name.clone() } else { rule.repo.clone() }}" }
+pub fn EventRule.when(rule: EventRule) -> str { "When ${if rule.kind == "label" { "the label “${rule.label}” is added" } else { words_for(event_kinds(), rule.kind) }} in ${rule.repo}" }
 
 /// A task to begin with.
 pub fn event_task(kind: str) -> str {
@@ -211,17 +201,12 @@ pub fn event_task(kind: str) -> str {
         "label" => "Look into it and say what to do next.",
         "checks" => "Find out why the checks fail and say how to fix it.",
         "call" => "Help with what they ask.",
-        "message" => "If it is a question, answer it. Otherwise say nothing.",
         _ => "Review it. Say what could break and what is missing.",
     }
 }
 
 /// Who may start it, in one sentence, with what pays for it. `payer` is empty for a key or a model of the person's own.
 pub fn rule_terms(rule: EventRule, payer: Payer) -> str {
-    if rule.chat.on() {
-        let who = match rule.who { "chosen" => "You and the people you chose", "anyone" => "Everybody who can write in ${rule.chat.name}", _ => "Only you" }
-        return if payer.id.is_empty() { "$who may start this." } else { "$who may start this. What you write uses ${payer.words}.${if rule.who == "me" { "" } else { " For the others you get a card first." }}" }
-    }
     let place = if rule.repo.is_empty() { "the repository" } else { name_of(rule.repo) }
     let who = match rule.who { "me" => "Only you", "chosen" => "Only the people you chose", "anyone" => "Everybody", _ => "People who can write to $place" }
     if !payer.id.is_empty() { return if rule.who == "me" { "$who may start this. It uses ${payer.words}." } else { "$who may start this. What you start uses ${payer.words}. For the others you get a card first." } }
@@ -232,33 +217,21 @@ pub fn rule_terms(rule: EventRule, payer: Payer) -> str {
 pub fn rule_problem(home: Home, rule: EventRule) -> str needs { std.sys.Fs } {
     let all = load_connections(home)
     let link = all.github
-    let chat = all.discord
-    let off = rule_off(rule, all)
+    let off = rule_off(all)
     if !off.is_empty() { return off }
     let .Some(bot) = load_bot(home.of(rule.bot)) else { return "There is no such bot" }
     if bot.itself() is .Some(_) { return "${bot.name} only works when you ask it yourself" }
-    if !rule.chat.on() && bot.github == "off" { return "${bot.name} may not look at GitHub. Allow it under Settings, Connections" }
+    if bot.github == "off" { return "${bot.name} may not look at GitHub. Allow it under Settings, Connections" }
     if words_for(event_kinds(), rule.kind).is_empty() || words_for(event_whos(), rule.who).is_empty() { return "This is not possible" }
-    if rule.chat.on() {
-        if !on_chat_kind(rule.kind) || rule.who == "write" { return "This is not possible" }
-        let .Some(room) = chat.room(rule.chat) else { return "Your bot does not see ${if rule.chat.name.is_empty() { "this channel" } else { rule.chat.name.clone() }} any more" }
-        if !room.writes { return "Your bot may not write in ${room.name}. Change that on Discord" }
-        if rule.kind == "message" && !chat.reads { return "Your bot only hears who calls it. Let it read along under Settings, Connections" }
-        if rule.who == "me" && chat.owner.is_empty() { return "Your Discord bot belongs to a team, so choose people instead" }
-    }
-    else if !on_hub_kind(rule.kind) || !link.bot.repos().any({ repo => repo.id == rule.repo_id }) { return "Choose a repository" }
-    if !rule.chat.on() && rule.who == "me" && link.bot.org { return "Your GitHub bot belongs to an organization, so choose people instead" }
+    if !link.bot.repos().any({ repo => repo.id == rule.repo_id }) { return "Choose a repository" }
+    if rule.who == "me" && link.bot.org { return "Your GitHub bot belongs to an organization, so choose people instead" }
     words_problem(home, rule)
 }
 
-/// Why this rule cannot hear of anything at all, or "". It waits until that is connected again, and can still be changed.
-priv fn rule_off(rule: EventRule, all: Connections) -> str {
-    if !rule.chat.on() && all.github.way != "bot" { return "Make your own GitHub bot first, under Settings, Connections" }
-    if rule.chat.on() && !all.discord.on() { return "Discord is not connected any more" }
-    ""
-}
+/// Why no rule can hear of anything at all, or "". They wait until that is connected again, and can still be changed.
+priv fn rule_off(all: Connections) -> str { if all.github.way != "bot" { "Make your own GitHub bot first, under Settings, Connections" } else { "" } }
 
-/// What is wrong with the words and the limits of a rule, wherever it happens.
+/// What is wrong with the words and the limits of a rule.
 priv fn words_problem(home: Home, rule: EventRule) -> str needs { std.sys.Fs } {
     if rule.kind == "label" && rule.label.trim().is_empty() { return "Say which label" }
     if rule.task.trim().is_empty() { return "Say what to do" }
@@ -281,25 +254,22 @@ priv fn payer_for(home: Home, rule: EventRule) -> Option<Maker> needs { std.sys.
 /// Whether that program pays however it is set up.
 priv fn pays_as_it_is(home: Home, rule: EventRule) -> bool needs { std.sys.Fs } { let config = rule_config(home.of(rule.bot), rule) catch { _ => return false }; config.this().as_it_is }
 
-/// Whether a plan of the person would pay for it that comes with a key.
-priv fn plan_for(home: Home, rule: EventRule) -> bool needs { std.sys.Fs } { let config = rule_config(home.of(rule.bot), rule) catch { _ => return true }; config.this().about.plan }
-
 /// The same in words, for the form.
 pub fn rule_payer(home: Home, rule: EventRule) -> Payer needs { std.sys.Fs } {
     let config = rule_config(home.of(rule.bot), rule) catch { _ => return Payer {} }
-    if config.this().maker() is .Some(maker) { maker.payer(config.this().as_it_is) } else if rule.chat.on() && config.this().about.plan { Payer { id: config.this().name.clone(), words: "your plan at ${config.this().name}" } } else { Payer {} }
+    if config.this().maker() is .Some(maker) { maker.payer(config.this().as_it_is) } else { Payer {} }
 }
 
 /// Keeps a rule, and with it the word of the person that this plan may pay. They were just told.
 pub fn save_event_rule(home: Home, rule: EventRule, id: str, now_ms: i64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let all = load_connections(home)
     // One that waits for its connection keeps its place.
-    let waits = !rule_off(rule, all).is_empty() && load_events(home).rules.any({ one => one.id == rule.id && one.kind == rule.kind && one.repo_id == rule.repo_id && one.chat.channel == rule.chat.channel })
+    let waits = !rule_off(all).is_empty() && load_events(home).rules.any({ one => one.id == rule.id && one.kind == rule.kind && one.repo_id == rule.repo_id })
     let wrong = if waits { words_problem(home, rule) } else { rule_problem(home, rule) }
     if !wrong.is_empty() { return wrong }
     let next = EventRule { task: rule.task.trim(), label: rule.label.trim(), plans: if payer_for(home, rule) is .Some(maker) { [maker.payer(pays_as_it_is(home, rule)).id] } else { [] }, ..rule.clone() }
     if next.id.is_empty() { next.id = id.clone() }
-    if next.chat.on() { next.repo = ""; next.repo_id = 0; next.labels = []; if !waits { next.chat = all.discord.spot(next.chat.channel) } } else { for repo in all.github.bot.repos() { if repo.id == next.repo_id { next.repo = repo.name.clone() } } }
+    for repo in all.github.bot.repos() { if repo.id == next.repo_id { next.repo = repo.name.clone() } }
     change_events(home) { mut book =>
         let known = false
         for i in 0..book.rules.len() {
@@ -456,7 +426,7 @@ priv fn bot_called(words: str, names: Vec<(str, str)>) -> str {
 
 /// Whether a rule waits for this. Who may start it is another question.
 fn EventRule.waits_for(rule: EventRule, one: HubNews) -> bool {
-    rule.on && !rule.chat.on() && rule.repo_id == one.repo_id && one.kinds.contains(rule.kind) && (rule.kind != "label" || std.text.ascii_lower_str(rule.label) == std.text.ascii_lower_str(one.label))
+    rule.on && rule.repo_id == one.repo_id && one.kinds.contains(rule.kind) && (rule.kind != "label" || std.text.ascii_lower_str(rule.label) == std.text.ascii_lower_str(one.label))
 }
 
 // ---------- Who may start it
@@ -474,36 +444,26 @@ priv enum Fate {
 
 /// What the rules about plans see of an arrival.
 priv fn guest_of(one: HubEvent) -> Guest {
-    if one.chat.on() { return Guest { place: "chat", who: one.who.name.clone(), what: one.chat.name.clone(), writes: false, program: one.program } }
-    Guest { place: "github", who: if one.who.name.is_empty() { "Somebody" } else { one.who.name.clone() }, what: "#${one.number}", writes: one.writes || one.mine, mine: one.mine, program: one.program, fork: one.fork && one_of(["opened", "updated", "checks"][..], one.rule.kind), open: one.open }
+    Guest { who: if one.who.name.is_empty() { "Somebody" } else { one.who.name.clone() }, what: "#${one.number}", writes: one.writes || one.mine, mine: one.mine, program: one.program, fork: one.fork && one_of(["opened", "updated", "checks"][..], one.rule.kind), open: one.open }
 }
 priv fn guest_rule(one: HubEvent) -> GuestRule { GuestRule { id: one.rule.id.clone(), task: one.rule.task.clone(), plans: one.rule.plans.clone(), a_day: one.rule.a_day, each: if one.mine { one.rule.a_day + 1 } else { (one.rule.a_day + 1) / 2 } } }
 
 /// Whether the rule names them.
-fn HubEvent.may_start(one: HubEvent) -> bool { match one.rule.who { "me" => one.mine, "chosen" => one.mine || one.rule.chosen.any({ person => person.same(one.who) }), "anyone" => true, _ => (one.writes || one.mine) && !one.chat.on() } }
+fn HubEvent.may_start(one: HubEvent) -> bool { match one.rule.who { "me" => one.mine, "chosen" => one.mine || one.rule.chosen.any({ person => person.same(one.who) }), "anyone" => true, _ => one.writes || one.mine } }
 
 /// `today` and `theirs` count what this rule started today already, for everybody and for this person.
-/// `plan` says that a plan pays which comes with a key, and `as_it_is` that the program pays however it is set up.
-priv fn fate_of(one: HubEvent, maker: Option<Maker>, plan: bool, today: u64, theirs: u64, as_it_is: bool = false) -> Fate {
+/// `as_it_is` says that the program pays however it is set up.
+priv fn fate_of(one: HubEvent, maker: Option<Maker>, today: u64, theirs: u64, as_it_is: bool = false) -> Fate {
     let rule = one.rule
     let who = if one.who.name.is_empty() { "Somebody" } else { one.who.name.clone() }
     if one.program { return .Ignored { why: "Programs start nothing here" } }
-    if one.chat.on() {
-        if !one.may_start() { return .Ignored { why: "$who may not start this" } }
-        // What the person writes there is their own word. For the others no plan of theirs pays without one.
-        return match entrance(guest_rule(one), guest_of(one), if one.mine { .None } else { maker.clone() }, plan && !one.mine, today, if one.mine { 0 } else { theirs }) {
-            .Stays { why } => .Held { why: why.clone() },
-            .Asks { .. } => .Asks { why: "${if maker is .Some(program) { "Your ${program.name} plan" } else { "Your plan" }} only works for you, so it waits for your word" },
-            .Goes => .Runs,
-        }
-    }
     let writes = one.writes || one.mine
     // Whoever calls the bot asks for it, wherever the changes come from.
     let fork = one.fork && one_of(["opened", "updated", "checks"][..], rule.kind)
     let let_in = one.may_start()
     let place = name_of(one.repo)
     if !let_in && (rule.who != "write" || rule.kind == "call") { return .Ignored { why: "$who may not start this" } }
-    match entrance(guest_rule(one), guest_of(one), maker.clone(), true, today, if one.mine { 0 } else { theirs }, as_it_is) {
+    match entrance(guest_rule(one), guest_of(one), maker.clone(), today, if one.mine { 0 } else { theirs }, as_it_is) {
         .Stays { why } => .Held { why: why.clone() },
         .Asks { .. } => .Asks { why: if !writes { "Not somebody who can write to $place, so it waits for you" } else if fork { "The changes come from a copy of $place, so it waits for you" } else if maker is .Some(program) { if !one.mine { "${if as_it_is { program.runs.clone() } else { "Your ${program.name} plan" }} only works for you, so it waits for your word" } else if rule.plans.contains(program.payer(as_it_is).id) { "In a public repository ${program.runs} only starts with your word" } else { "You have not let ${program.payer(as_it_is).words} pay for this yet" } } else { "It waits for you" } },
         .Goes => if !let_in { .Asks { why: "Not somebody who can write to $place, so it waits for you" } } else if fork && !writes && rule.who == "write" { .Asks { why: "The changes come from a copy of $place, so it waits for you" } } else { .Runs },
@@ -513,7 +473,6 @@ priv fn fate_of(one: HubEvent, maker: Option<Maker>, plan: bool, today: u64, the
 /// What a card asks, and the word for yes.
 pub fn HubEvent.question(one: HubEvent) -> (str, str) {
     if one.trial { return ("Trial with ${one.name()}", "Try again") }
-    if one.chat.on() { return ("${if one.mine { "You" } else { one.who.name.clone() }} in ${one.chat.name}: “${one_line(one.said, 90)}”", "Answer it") }
     let who = if one.mine { "You" } else if one.writes { one.who.name.clone() } else { "A stranger" }
     match one.rule.kind {
         "opened" => ("$who opened ${one.name()}", "Review it"),

@@ -1,4 +1,4 @@
-// Events: when this happens on GitHub or Discord, a bot does that. The page of a bot for it, its cards, and the row that
+// Events: when this happens on GitHub, a bot does that. The page of a bot for it, its cards, and the row that
 // says how it goes. See events.blood and eventpage.blood in the core.
 import { ago, agoWords, area, button, count, face, focused, h, icon, iconButton, seen, small, toggle } from "/kit.js";
 import { S, bots, call, complain, goPage, goSession, goSettings, loadBot, loadHome, loadSettings, mate, phone, render, tell } from "/app.js";
@@ -54,7 +54,7 @@ async function save() {
   const { rule } = page(), fresh = !rule.id, { bot } = mate(S.route.bot);
   if (!(await order("save"))) return;
   shut();
-  tell(!fresh ? "Saved" : page().data.live ? `${bot.name} waits for it now` : rule.chat?.channel ? "Saved. Discord is not on the line yet" : "Saved. GitHub does not answer yet");
+  tell(!fresh ? "Saved" : page().data.live ? `${bot.name} waits for it now` : "Saved. GitHub does not answer yet");
   loadBot();
 }
 async function tryIt() {
@@ -74,7 +74,7 @@ async function drop(rule) {
 const answered = async () => { await loadHome().catch(() => {}); if (S.route.page === "bot" && S.route.part === "events") await loadEvents(); render(); };
 async function start(row) {
   const next = await askEvents("run", { id: row.id }, row.bot);
-  if (next && !next.problem) tell(`${mate(row.bot).bot.name} looks at ${row.site === "Discord" ? "it" : row.short}. You see the draft before it is posted`);
+  if (next && !next.problem) tell(`${mate(row.bot).bot.name} looks at ${row.short}. You see the draft before it is posted`);
   answered();
 }
 async function leave(row) {
@@ -101,7 +101,7 @@ async function post(row) {
   S.posting = row.id; render();
   const next = await askEvents("post", mine ? { id: row.id, text: mine.text, at_ms: mine.at_ms } : { id: row.id }, row.bot);
   S.posting = "";
-  if (next?.problem) complain(next.problem); else if (next) tell(row.site === "Discord" ? `Answered ${row.short} as ${S.home.discord.link.name}` : `Posted on ${row.short} as ${S.home.github.account}`);
+  if (next?.problem) complain(next.problem); else if (next) tell(`Posted on ${row.short} as ${S.home.github.account}`);
   if (S.route.page === "talk") S.talk = S.talk && { ...S.talk, event: S.talk.event && { ...S.talk.event, state: next?.problem ? "draft" : "posted", posts: S.talk.event.posts.map((one) => (next?.problem ? one : { ...one, state: "posted" })) } };
   answered();
 }
@@ -117,10 +117,10 @@ function wanted(row, one, among) {
     among && one.state === "posted" && h("small.went", {}, icon("check", 13), "Posted"), one.why && one.state !== "posted" && h("small.why", {}, one.why));
 }
 const open = (row) => row.posts.filter((one) => ["waits", "failed", "unclear"].includes(one.state));
-const onSite = (row) => h("a.word", { href: row.posts.find((one) => one.state === "posted" && one.url)?.url || row.page, target: "_blank", rel: "noopener noreferrer" }, `On ${row.site}`);
+const onSite = (row) => h("a.word", { href: row.posts.find((one) => one.state === "posted" && one.url)?.url || row.page, target: "_blank", rel: "noopener noreferrer" }, "On GitHub");
 
-/** "Draft for #142" or "Answered lisa", or what became of it. */
-const draftTitle = (row) => { const chat = row.site === "Discord", there = row.posts.some((one) => one.state === "posted"); return `${open(row).length ? "Draft for" : chat ? (there ? "Answered" : "No answer for") : there ? "Posted on" : "Not posted on"} ${row.short}`; };
+/** "Draft for #142", or what became of it. */
+const draftTitle = (row) => { const there = row.posts.some((one) => one.state === "posted"); return `${open(row).length ? "Draft for" : there ? "Posted on" : "Not posted on"} ${row.short}`; };
 
 /** A draft with its buttons. */
 export function draftOf(row, more) {
@@ -138,13 +138,13 @@ export function eventMatter(one) {
   const row = one.event, { bot } = mate(one.bot), draft = row.state === "draft", crowd = row.many > 0;
   const go = () => goPage(row.bot, "events");
   return h("article.matter.event", { key: `event-${row.id}` }, h("div.sign-of", {}, face(bot.shape, 30, draft ? "done" : "asks")), h("div.inside", {},
-    h("header", {}, h("h3.cut", {}, draft ? `${bot.name} wrote something for ${row.name}` : row.asked && row.site === "Discord" ? row.name : row.title), h("small.cut", {}, [row.repo, ago(row.at_ms)].join(" · "))), asked(row.asked),
+    h("header", {}, h("h3.cut", {}, draft ? `${bot.name} wrote something for ${row.name}` : row.title), h("small.cut", {}, [row.repo, ago(row.at_ms)].join(" · "))), asked(row.asked),
     draft ? draftOf(row, button({ class: "word open", onclick: () => goSession(row.bot, row.session) }, "Open", icon("right", 13)))
       : [h("p", {}, row.note), h("div.acts", {}, crowd ? [small("Sum them up", () => sumUp(row), true), small("Leave them", () => leaveAll(row)), word("Look at each", go)] : [button({ class: "small yes", onclick: () => start(row) }, row.yes), small("Leave it", () => leave(row))], h("span.grow"), !crowd && onSite(row))]));
 }
 
 /** Under the answer in a session that an event began. */
-export const eventInTalk = (row) => row && row.posts.length > 0 && h("div.event-draft", { key: "event-draft" }, h("div.about-draft", {}, icon(row.site === "Discord" ? "chat" : "branch", 15), h("b", {}, draftTitle(row)), open(row).length > 0 && open(row).every((one) => one.state !== "unclear") && h("small", {}, "Nothing is posted yet")), draftOf(row));
+export const eventInTalk = (row) => row && row.posts.length > 0 && h("div.event-draft", { key: "event-draft" }, h("div.about-draft", {}, icon("branch", 15), h("b", {}, draftTitle(row)), open(row).length > 0 && open(row).every((one) => one.state !== "unclear") && h("small", {}, "Nothing is posted yet")), draftOf(row));
 
 // ---------- The page
 
@@ -152,12 +152,12 @@ const pickSlot = (text, choose, name) => button({ class: "slot", "aria-label": n
 const choose = (title, list) => (event) => openMenu(event, { kind: "list", title, list });
 
 function sentence(data, rule, bot) {
-  const kind = data.kinds.find((one) => one.id === rule.kind)?.title ?? "", spot = data.spots.find((one) => one.on)?.title ?? (rule.chat?.name || rule.repo || "a place");
+  const kind = data.kinds.find((one) => one.id === rule.kind)?.title ?? "", spot = data.spots.find((one) => one.on)?.title ?? (rule.repo || "a place");
   // With nothing connected there is nothing to choose from.
   const slot = data.spots.length ? pickSlot : (text) => h("b", {}, text);
   return h("div.sentence", {}, h("p", {}, "When ", slot(kind, choose("When", () => data.kinds.map((one) => ({ title: one.title[0].toUpperCase() + one.title.slice(1), on: one.id === rule.kind, act: () => change({ kind: one.id }) }))), "What happens"),
       rule.kind === "label" && ["called ", field({ class: "slot-text", value: rule.label ?? "", placeholder: "bug", "aria-label": "Which label", oninput: (event) => { rule.label = event.target.value; } })], rule.kind === "label" ? " in " : " in ",
-      slot(spot.split("/").pop(), choose("Where", () => data.spots.map((one) => ({ title: one.title, side: one.side, on: one.on, act: () => change({ repo_id: one.repo_id, chat: { channel: one.channel } }) }))), "Where")),
+      slot(spot.split("/").pop(), choose("Where", () => data.spots.map((one) => ({ title: one.title, side: one.side, on: one.on, act: () => change({ repo_id: one.repo_id }) }))), "Where")),
     h("p", {}, "ask ", h("b", {}, bot.name)),
     area({ class: "task", value: rule.task, placeholder: "What should it do?", "aria-label": `What ${bot.name} does then`, maxlength: 4000, oninput: (event) => { rule.task = event.target.value; render(); } }),
     data.hint && h("p.hint-line", {}, data.hint));
@@ -166,15 +166,15 @@ function sentence(data, rule, bot) {
 const names = (text) => text.split(",").map((one) => one.trim()).filter(Boolean);
 function form(data, parts) {
   const now = page(), { rule } = now, { bot } = mate(now.bot), { row, picker, segments } = parts, busy = Boolean(now.busy && now.busy !== "draft"), who = data.whos.find((one) => one.id === rule.who)?.title;
-  const chat = Boolean(rule.chat?.channel), site = chat ? "Discord" : "GitHub", trial = now.trial && data.trial;
+  const trial = now.trial && data.trial;
   return [h("div.card.event-form", { key: "form" }, sentence(data, rule, bot),
       row("Who may start it", data.terms, picker(who, choose("Who may start it", () => data.whos.map((one) => ({ title: one.title, on: one.id === rule.who, act: () => change({ who: one.id }) }))))),
-      rule.who === "chosen" && h("div.setting.people", { key: "people" }, field({ value: now.people, placeholder: `Names on ${site}, with commas between them`, "aria-label": `Names on ${site}`, oninput: (event) => { now.people = event.target.value; } })),
-      row("When it is done", rule.posts ? (chat ? "Up to 10 times an hour, only in that channel" : "Up to 10 times an hour, only on that one. What a stranger began still asks you") : "You read it and decide, here or on your phone", segments("When it is done", [[false, "Ask before posting"], [true, "Post by itself"]], Boolean(rule.posts), (posts) => change({ posts }))),
-      rule.posts && !chat && h("div.setting.people", { key: "labels" }, h("div.about", {}, h("b", {}, "Labels that it may add")), field({ value: (rule.labels ?? []).join(", "), placeholder: "None", "aria-label": "Labels that it may add", oninput: (event) => { rule.labels = names(event.target.value); } })),
+      rule.who === "chosen" && h("div.setting.people", { key: "people" }, field({ value: now.people, placeholder: "Names on GitHub, with commas between them", "aria-label": "Names on GitHub", oninput: (event) => { now.people = event.target.value; } })),
+      row("When it is done", rule.posts ? "Up to 10 times an hour, only on that one. What a stranger began still asks you" : "You read it and decide, here or on your phone", segments("When it is done", [[false, "Ask before posting"], [true, "Post by itself"]], Boolean(rule.posts), (posts) => change({ posts }))),
+      rule.posts && h("div.setting.people", { key: "labels" }, h("div.about", {}, h("b", {}, "Labels that it may add")), field({ value: (rule.labels ?? []).join(", "), placeholder: "None", "aria-label": "Labels that it may add", oninput: (event) => { rule.labels = names(event.target.value); } })),
       row("Runs in", data.models.find((one) => same(one.once, rule.model))?.note ?? "", picker(data.runs, choose("Runs in", () => data.models.map((one) => ({ title: one.title, note: one.note, on: same(one.once, rule.model), act: () => change({ model: one.once }) }))), "wide-one")),
       row("At most", "For everybody together, and half of it for one person", segments("At most", [[5, "5 a day"], [10, "10"], [20, "20"]], rule.a_day, (a_day) => change({ a_day }))),
-      h("div.setting.event-acts", { key: "acts" }, !data.off && small(now.busy === "try" ? "Looking" : chat ? "Try it with the latest message" : rule.kind === "issue" ? "Try it with the latest issue" : "Try it with the latest", () => !busy && tryIt(), !trial), small(rule.id ? "Save" : "Turn on", () => !busy && save(), Boolean(trial) || data.off), h("span.grow"), rule.id && word("Delete", () => drop(rule)), data.rules.length > 0 && word("Cancel", shut)),
+      h("div.setting.event-acts", { key: "acts" }, !data.off && small(now.busy === "try" ? "Looking" : rule.kind === "issue" ? "Try it with the latest issue" : "Try it with the latest", () => !busy && tryIt(), !trial), small(rule.id ? "Save" : "Turn on", () => !busy && save(), Boolean(trial) || data.off), h("span.grow"), rule.id && word("Delete", () => drop(rule)), data.rules.length > 0 && word("Cancel", shut)),
       now.problem && h("p.bad", { role: "alert" }, now.problem)),
     trial && h("div.card.trial-event", { key: `trial-${trial.posts.length > 0}`, ref: seen }, h("div.about-draft", {}, face(bot.shape, 24, { runs: "live", waits: "live", draft: "done" }[trial.state] ?? "idle"), h("b", {}, trial.posts.length ? draftTitle(trial) : trial.name), h("small", {}, trial.posts.length ? (open(trial).length ? "Nothing is posted" : "") : { waits: "Begins in a moment", runs: `${bot.name} reads it. Nothing is posted` }[trial.state] ?? trial.note), h("span.grow"), trial.session && word("Open", () => goSession(trial.bot, trial.session))), trial.posts.length > 0 && draftOf(trial))];
 }
@@ -187,7 +187,7 @@ const can = { asks: 1, held: 1, failed: 1, left: 1, closed: 0 };
 function lastEvents(data, { label }) {
   const held = data.last.find((one) => one.state === "held" || one.state === "asks"), many = held && (data.rules.find((one) => one.rule.id === held.rule)?.waits ?? 0);
   return [label("Last events", many > 2 && button({ class: "word-button", onclick: () => sumUp(held) }, `Sum up the ${many} that wait`)), h("div.card", { key: "last" }, data.last.length ? data.last.map((one) => h("div.entry.event-line", { key: one.id }, h("div.open", { class: one.session ? "" : "still", role: one.session ? "button" : undefined, tabindex: one.session ? "0" : undefined, onclick: one.session ? () => goSession(one.bot, one.session) : undefined, onkeydown: one.session ? (event) => { if (event.key === "Enter") goSession(one.bot, one.session); } : undefined }, h("span.cut", {}, one.title), h("small", {}, [one.note, agoWords(one.at_ms)].filter(Boolean).join(" · "))),
-      one.state === "draft" ? small("Read it", () => goSession(one.bot, one.session)) : can[one.state] && !one.posts.some((post) => post.state === "posted") ? small(one.state === "failed" ? "Try again" : one.yes || "Run it", () => start(one)) : h("a.sign", { href: one.page, target: "_blank", rel: "noopener noreferrer", "aria-label": `On ${one.site}`, title: `On ${one.site}` }, icon("right", 15))))
+      one.state === "draft" ? small("Read it", () => goSession(one.bot, one.session)) : can[one.state] && !one.posts.some((post) => post.state === "posted") ? small(one.state === "failed" ? "Try again" : one.yes || "Run it", () => start(one)) : h("a.sign", { href: one.page, target: "_blank", rel: "noopener noreferrer", "aria-label": "On GitHub", title: "On GitHub" }, icon("right", 15))))
     : h("p.none", {}, "Nothing yet. What happens there shows up here, also what is ignored"))];
 }
 

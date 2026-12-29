@@ -302,7 +302,7 @@ export function passages(all, lead, acts) {
   });
 }
 
-const TOOL = { write_calendar: "pen", write_spreadsheet: "pen", open_page: "globe", use_page: "globe", hand_over: "globe", github_search: "branch", github_read: "branch", github_mine: "branch", github_write: "branch", discord_read: "chat", discord_write: "chat", run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_notes: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", look_at_pictures: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note", held: "shield", told: "up", check_work: "check" };
+const TOOL = { write_calendar: "pen", write_spreadsheet: "pen", open_page: "globe", use_page: "globe", hand_over: "globe", github_search: "branch", github_read: "branch", github_mine: "branch", github_write: "branch", run_command: "term", read_document: "file", offer_date: "clock", search_files: "search", search_notes: "search", search_sessions: "search", write_file: "pen", edit_file: "pen", photo_details: "image", look_at_pictures: "image", delete_files: "bin", move_files: "arrow", search_web: "globe", read_pages: "globe", remember: "note", forget: "note", read_skill: "skill", save_skill: "skill", add_job: "clock", fold: "note", held: "shield", told: "up", check_work: "check" };
 
 function did(one) {
   const no = one.state === "declined", more = no ? "" : one.output.trim(), there = !more && one.path && S.talk?.changed.some((file) => file.path === one.path), live = one.state === "live" || one.state === "asks", open = more && (live || S.unfolded.has(one.id)), folds = more && !live, bad = one.state === "failed";
@@ -343,7 +343,7 @@ function mine(turn) {
   const free = !busy(), tool = (name, text, does) => button({ class: "tool", onclick: () => { S.tapped = ""; does(turn); } }, icon(name, 14), text);
   // A mouse finds these by moving over the message, a finger by a tap on it.
   const tools = turn.at_ms > 0 && (free || !S.sent) && h("div.tools-of", { role: "group", "aria-label": "This message" }, free && tool("pen", "Edit", edit), free && tool("undo", "Rewind to here", (one) => rewind(one)), tool("fork", "Fork from here", fork));
-  return h("div.mine", { class: S.tapped === turn.id ? "tapped" : "", onclick: (event) => { if (matchMedia("(hover: none)").matches && !event.target.closest("button, a")) { S.tapped = S.tapped === turn.id ? "" : turn.id; render(); } } }, turn.by_itself && !turn.event && h("small", {}, "Did this by itself"), turn.asked_by && h("small", {}, `Asked by ${mate(turn.asked_by).bot.name}`), turn.far && h("small.from-far", {}, icon("home", 12), turn.far), turn.event && h("small.from-far", {}, icon(turn.event.includes(" in #") ? "chat" : "branch", 12), turn.event), sentShots(turn.files.filter(isShown)), fileChips(turn.files.filter((file) => !isShown(file))), h("div.bubble", {}, h("div", { class: long && !open ? "folded" : "" }, turn.said?.length ? spans(turn.said) : named(turn.text)), long && !open && button({ class: "word", onclick: () => unfold(turn.id) }, "Show all of it")), tools);
+  return h("div.mine", { class: S.tapped === turn.id ? "tapped" : "", onclick: (event) => { if (matchMedia("(hover: none)").matches && !event.target.closest("button, a")) { S.tapped = S.tapped === turn.id ? "" : turn.id; render(); } } }, turn.by_itself && !turn.event && h("small", {}, "Did this by itself"), turn.asked_by && h("small", {}, `Asked by ${mate(turn.asked_by).bot.name}`), turn.far && h("small.from-far", {}, icon("home", 12), turn.far), turn.event && h("small.from-far", {}, icon("branch", 12), turn.event), sentShots(turn.files.filter(isShown)), fileChips(turn.files.filter((file) => !isShown(file))), h("div.bubble", {}, h("div", { class: long && !open ? "folded" : "" }, turn.said?.length ? spans(turn.said) : named(turn.text)), long && !open && button({ class: "word", onclick: () => unfold(turn.id) }, "Show all of it")), tools);
 }
 
 /** The way back from what one turn changed, if it changed something. */
@@ -358,7 +358,7 @@ export const haltActs = (halt, bot, session, main = true) => halt.kind === "limi
   : halt.kind === "payer" ? small("Open Models", () => goSettings("models"), main) : small("Sign in", () => signIn(halt.plan), main);
 
 function ending(turn, last) {
-  const tries = S.talk?.trial, free = last && !busy() && !tries;
+  const free = last && !busy();
   if (turn.state === "failed" && turn.halt) {
     const halt = turn.halt, did = turn.happened, here = [S.route.bot, S.route.id], config = configOf(openBot());
     // Somebody who picked a model from elsewhere does not want to wait any more.
@@ -374,7 +374,7 @@ function ending(turn, last) {
   }
   if (turn.state === "stopped" || turn.state === "cut") return h("div.stopped", {}, h("p", {}, turn.state === "cut" ? turn.error || "Cut short, because Bloody closed" : turn.error || "Stopped by you"), turn.happened && h("p.so-far", {}, turn.happened), free && turn.unclear.map(unclear), free && !turn.ask && h("div.acts", {}, small("Go on", () => send("Go on.", []), !turn.unclear.length), undoOf(turn)));
   return [turn.error && h("p.quiet", {}, turn.error), turn.unfinished && free && h("div.acts.go-on", {}, small("Go on", () => send("Go on.", []), true), !phone() && h("kbd", {}, `${CTRL} Enter`)), !turn.answer_text && !turn.error && h("p.quiet", {}, "Done, without a word"),
-    h("div.after", {}, iconButton("copy", "Copy the answer", () => copyText(turn.answer_text), 15), free && iconButton("retry", "Try again", again, 15), free && iconButton("pen", "Edit your message", () => edit(turn), 15), last && !tries && !turn.plans.some((one) => one.plan.kind === "reminder") && iconButton("clock", "Follow this up", (event) => openMenu(event, { kind: "later", turn: turn.at_ms }), 15), free && turn.text && iconButton("skill", "Keep for next time", (event) => openMenu(event, { kind: "keep", text: turn.text }), 15), h("small.cut", {}, `${turn.model ? `${modelName(configOf(openBot()), turn.model)}, ` : ""}${turn.spent ? `${turn.spent}, ` : ""}${agoWords(turn.ended_ms)}`))];
+    h("div.after", {}, iconButton("copy", "Copy the answer", () => copyText(turn.answer_text), 15), free && iconButton("retry", "Try again", again, 15), free && iconButton("pen", "Edit your message", () => edit(turn), 15), last && !turn.plans.some((one) => one.plan.kind === "reminder") && iconButton("clock", "Follow this up", (event) => openMenu(event, { kind: "later", turn: turn.at_ms }), 15), free && turn.text && iconButton("skill", "Keep for next time", (event) => openMenu(event, { kind: "keep", text: turn.text }), 15), h("small.cut", {}, `${turn.model ? `${modelName(configOf(openBot()), turn.model)}, ` : ""}${turn.spent ? `${turn.spent}, ` : ""}${agoWords(turn.ended_ms)}`))];
 }
 
 /** What a turn saved to a notebook. */
@@ -616,8 +616,6 @@ function findBar() {
     iconButton("up", "Previous, Shift Enter", () => findNext(-1), 15, few ? "off" : ""), iconButton("down", "Next, Enter", () => findNext(1), 15, few ? "off" : ""), iconButton("x", "Close, Esc", stopFind, 14));
 }
 
-/** A trial is nothing to go on with, so there is no field to write in. */
-const trialBar = (talk) => h("div.trial-bar", { key: "trial" }, icon("skill", 16), h("p.grow", {}, h("b", {}, busy() ? "This is a trial" : "This was a trial"), !phone() && " It works on copies, and sends nothing"), busy() && small("Stop", stop), small("Back to the skill", () => go(`/settings/skills/${talk.trial}`), !busy()));
 
 export function session() {
   const talk = S.talk, turns = [...(talk?.turns ?? [])], ask = talk?.asks[0], goal = goalOf(S.route.id), writes = S.edit?.kind === "goal" && S.edit.id === S.route.id;
@@ -629,6 +627,6 @@ export function session() {
         !busy() && eventInTalk(talk?.event),
         !busy() && (talk?.far ?? []).map((line, i) => h("p.far-wait", { key: `far-${i}`, role: "status" }, icon("home", 14), line)))),
       findBar(),
-      h("div.foot", { key: "foot" }, !S.atEnd && button({ key: "latest", class: "latest", onclick: () => { S.follow = true; render(); } }, busy() ? "Follow along" : "Latest", icon("down", 13)), ask ? [askCard(ask), !phone() && [queue(), S.typing && !talk.trial && composer()]] : talk?.trial ? trialBar(talk) : [queue(), composer()])),
+      h("div.foot", { key: "foot" }, !S.atEnd && button({ key: "latest", class: "latest", onclick: () => { S.follow = true; render(); } }, busy() ? "Follow along" : "Latest", icon("down", 13)), ask ? [askCard(ask), !phone() && [queue(), S.typing && composer()]] : [queue(), composer()])),
     talk && (S.showChanges ? changesPanel() : pageShows() && talk.page.whose && pagePanel()));
 }

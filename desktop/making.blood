@@ -1,19 +1,11 @@
-/// What the person makes for themselves: a plugin that a bot wrote for them, their own quick actions, and a copy for somebody else.
+/// What the person makes for themselves: a plugin that a bot wrote for them, and their own quick actions.
 namespace bloody.desktop
-
-/// The copy that a person looks at before they give it away.
-pub struct ShareForm {
-    pub picks: Vec<str> = [], pub name: str = "", pub by: str = "",
-    /// Every line of it, once Bloody made it.
-    pub view: Option<bloody.ShareView> = .None,
-}
 
 pub enum MakeMove {
     /// What a bot made. `bot` is empty for all bots.
     Keep { hash: str, bot: str, update: bool }, Drop { hash: str, name: str, turn: i64 }, For { hash: str, bot: str }
     /// A new quick action out of a message, one that is there already, and away with the open one.
     Action { text: str }, Change { id: str }, Delete, Save { action: bloody.Action },
-    Share { pick: str }, Flip { id: str }, Name { text: str }, By { text: str }, Zip, Folder, Shut,
 }
 
 priv fn ask_plug(mut s: State, move order: bloody.PluginOrder) { s.wants.push(.Plug(move order)) }
@@ -33,7 +25,7 @@ pub fn save_action(mut s: State, edit: SkillEdit, action: bloody.Action) {
     ask_plug(mut s, bloody.PluginOrder { what: "save-action", action: bloody.Action { name: edit.name.clone(), text: edit.body.text.clone(), ..action.clone() } })
 }
 
-pub fn change_make(mut s: State, what: MakeMove, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, bloody.Vault } {
+pub fn change_make(mut s: State, what: MakeMove, mut cmds: ui.Cmds<Msg>) {
     close_menu(mut s)
     match what {
         .Keep { hash, bot, update } => if s.plug.busy.is_empty() { order_plug(mut s, bloody.PluginOrder { what: if update { "update" } else { "add" }, hash: hash.clone(), bot: bot.clone() }) },
@@ -53,50 +45,12 @@ pub fn change_make(mut s: State, what: MakeMove, mut cmds: ui.Cmds<Msg>) needs {
             s.skill = .None
         } },
         .Save(action) => ask_plug(mut s, bloody.PluginOrder { what: "save-action", action: action.clone() }),
-        .Share(pick) => {
-            s.share = .Some(ShareForm { picks: if pick.is_empty() { [] } else { [pick.clone()] } })
-            look_share(mut s)
-        },
-        .Flip(id) => with_share(mut s) { mut form => if form.picks.contains(id) { form.picks = [one.clone() for one in form.picks if one != id] } else { form.picks.push(id.clone()) } },
-        .Name(text) => with_share(mut s) { mut form => form.name = text.clone() },
-        .By(text) => with_share(mut s) { mut form => form.by = text.clone() },
-        .Zip => if s.share is .Some(form) {
-            let (name, bytes) = bloody.share_zip(s.home, form.picks, form.name, form.by)
-            if bytes.is_empty() { complain(mut s, "This copy cannot be made."); return }
-            s.share = .None
-            s.wants.push(.Keep { name, bytes, opens: false })
-        },
-        .Folder => if s.share is .Some(form) {
-            let path = bloody.share_folder(s.home, form.picks, form.name, form.by, downloads(s)) catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return } }
-            s.share = .None
-            tell(mut s, "The folder ${folder_name(path)} is in Downloads")
-        },
-        .Shut => s.share = .None,
     }
-}
-
-priv fn with_share(mut s: State, change: |mut ShareForm| -> ()) {
-    let .Some(open) = s.share else { return }
-    let form = open.clone()
-    change(mut form)
-    s.share = .Some(move form)
-    look_share(mut s)
-}
-
-/// Bloody makes the copy, and the dialog shows every line of it. Without a choice it only reads what there is.
-priv fn look_share(mut s: State) {
-    let .Some(form) = s.share else { return }
-    ask_plug(mut s, bloody.PluginOrder { what: "share", picks: form.picks.clone(), text: form.name.clone(), by: form.by.clone() })
 }
 
 /// What came of an order from here. Returns false if it was about something else.
 pub fn got_made(mut s: State, what: str, next: bloody.PluginState) -> bool needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
-    if !one_word(["share", "save-action", "drop-action", "drop-made", "undrop-made"][..], what) { return false }
-    s.plug.state.mine = next.mine.clone()
-    if what == "share" {
-        if s.share is .Some(form) { s.share = .Some(ShareForm { view: if form.picks.is_empty() { .None } else { next.share.clone() }, ..form.clone() }) }
-        return true
-    }
+    if !one_word(["save-action", "drop-action", "drop-made", "undrop-made"][..], what) { return false }
     if !next.problem.is_empty() {
         if s.skill is .Some(edit) { if edit.action is .Some(_) && what == "save-action" { s.skill = .Some(SkillEdit { problem: "${next.problem}.", ..edit.clone() }); return true } }
         complain(mut s, "${next.problem}.")
@@ -117,7 +71,7 @@ priv fn one_word(all: [str], word: str) -> bool { for one in all { if one == wor
 
 // ---------- What it looks like
 
-/// What a bot made, below its answer: the same page as for a plugin of somebody else, with what would happen in place of a promise.
+/// What a bot made, below its answer: what it is, and what would happen with it.
 pub fn draw_made(mut v: ui.View<Msg>, s: State, view: bloody.MadeView, turn: i64, t: Ink, wide: f32) {
     let page = view.page
     let key = "made-${page.hash}"
@@ -195,96 +149,6 @@ pub fn draw_actions(mut v: ui.View<Msg>, s: State, t: Ink, room: f32) {
                 }
                 v.space()
                 sign(mut v, "open", .Right, 15.0, t.muted)
-            }
-        }
-    }
-}
-
-/// Below the plugins. Only there when there is something to share.
-pub fn draw_share_line(mut v: ui.View<Msg>, s: State, t: Ink, room: f32) {
-    if s.plug.state.mine.is_empty() { return }
-    label(mut v, "share-label", "Share", t, room) { _ => {} }
-    v.row("share", ui.Box { h: .Fixed(64.0), gap: 12.0, align: .Center, style: v.style(card(t, 14.0, sides(20.0, 0.0))) }) { mut v =>
-        v.col("about", ui.Box { w: .Fixed(room - 180.0) }) { mut v =>
-            v.text("name", "Something you made", v.style(words(15.0, MEDIUM, t.ink)))
-            line(mut v, "note", "A quick action, a skill or a bot, without anything that is only yours", words(13.5, REGULAR, t.muted), room - 180.0)
-        }
-        v.space()
-        small_button(mut v, "open", "Share a copy", t, false, .Make(.Share("")))
-    }
-    gap(mut v, "gap-share", 24.0)
-}
-
-/// Every line of a copy, before it is saved.
-pub fn draw_share(mut v: ui.View<Msg>, s: State, t: Ink) {
-    let .Some(form) = s.share else { return }
-    let page = v.vp()
-    let wide = std.num.min(640.0, page.w - 32.0)
-    let left = ((page.w - wide) / 2.0).round()
-    let inner = wide - 48.0
-    let mine = s.plug.state.mine
-    // It stays where it is while it grows, so that nothing moves away below the pointer.
-    let top = std.num.max((page.h - 720.0) / 2.0, 24.0)
-    v.stack("share", ui.Box { h: .Fill }) { mut v =>
-        draw_veil(mut v, t, true, .Make(.Shut))
-        v.stack("place", ui.Box { w: .Fixed(left + wide), h: .Hug, pad: around(left, top, 0.0, 0.0) }) { mut v =>
-            draw_floor(mut v)
-            v.col("box", ui.Box { w: .Fixed(wide), style: v.style(ui.Style { blocks_input: true, ..float(t, 20.0, 0.0) }) }) { mut v =>
-                v.scroll("lines", ui.Box { h: .Hug, max_h: page.h - top - 24.0 - 72.0, pad: around(24.0, 24.0, 24.0, 8.0) }) { mut v =>
-                    v.text("title", "Share a copy", v.style(words(19.0, HEAD, t.ink)))
-                    gap(mut v, "gap-1", 6.0)
-                    v.text_box("about", "Bloody makes a file that you can give to others. It leaves out keys, folders, addresses and your name, and nothing goes anywhere by itself", .Fixed(inner), .Hug, v.style(words(14.5, REGULAR, t.second)))
-                    gap(mut v, "gap-2", 10.0)
-                    for one in mine {
-                        let on = form.picks.contains(one.id)
-                        v.row(one.id, ui.Box { h: .Fixed(40.0), gap: 12.0, align: .Center, style: v.style(press(t, .None, t.raise, 9.0, 8.0)) }) { mut v =>
-                            v.on_click(.Make(.Flip(one.id.clone())))
-                            if on { v.describe(ui.SELECTED, "") }
-                            draw_box(mut v, on, t)
-                            line(mut v, "name", one.name, words(15.0, MEDIUM, if on { t.ink } else { t.second }), inner - 260.0)
-                            v.space()
-                            line(mut v, "kind", one.kind, words(13.5, REGULAR, t.muted), 200.0)
-                        }
-                    }
-                    if form.view is .Some(view) { draw_copy(mut v, form, view, t, inner) }
-                }
-                v.row("foot", ui.Box { h: .Fixed(72.0), gap: 8.0, align: .Center, pad: around(24.0, 0.0, 24.0, 0.0) }) { mut v =>
-                    let ready = if form.view is .Some(view) { !view.files.is_empty() } else { false }
-                    v.space()
-                    small_button(mut v, "cancel", "Cancel", t, false, .Make(.Shut))
-                    small_button(mut v, "folder", "Save as folder", t, false, .Make(.Folder), ready)
-                    small_button(mut v, "zip", "Save as zip", t, true, .Make(.Zip), ready)
-                }
-            }
-        }
-    }
-}
-
-priv fn draw_copy(mut v: ui.View<Msg>, form: ShareForm, view: bloody.ShareView, t: Ink, inner: f32) {
-    gap(mut v, "gap-3", 14.0)
-    let half = (inner - 12.0) / 2.0
-    v.row("names", ui.Box { gap: 12.0 }) { mut v =>
-        v.col("name", ui.Box { w: .Fixed(half), gap: 6.0 }) { mut v =>
-            v.text("label", "Name", v.style(words(13.0, REGULAR, t.muted)))
-            entry(mut v, "field", view.id, form.name, t, t.panel, 40.0, 14.5) { move text => Msg.Make(.Name { text }) }
-        }
-        v.col("by", ui.Box { w: .Fixed(half), gap: 6.0 }) { mut v =>
-            v.text("label", "By", v.style(words(13.0, REGULAR, t.muted)))
-            entry(mut v, "field", "Can stay empty", form.by, t, t.panel, 40.0, 14.5) { move text => Msg.Make(.By { text }) }
-        }
-    }
-    if !view.problem.is_empty() { gap(mut v, "gap-4", 12.0); v.text_box("problem", "${view.problem}.", .Fixed(inner), .Hug, v.style(words(13.5, MEDIUM, t.del))) }
-    if view.files.is_empty() { return }
-    gap(mut v, "gap-5", 14.0)
-    v.text_box("hid", if view.hid.is_empty() { "This is every line of it. Look for anything that is only yours" } else { "Taken out: ${std.text.join(view.hid, ", ")}. Look for anything else that is only yours" }, .Fixed(inner), .Hug, v.style(words(14.0, REGULAR, t.second)))
-    for file in view.files {
-        v.col(file.path, ui.Box { pad: around(0.0, 14.0, 0.0, 0.0), gap: 6.0 }) { mut v =>
-            v.text_box("path", file.path, .Fixed(inner), .Hug, v.style(words(12.5, MONO, t.muted)))
-            v.col("lines", ui.Box { style: v.style(ui.Style { bg: .Some(paint(t.panel)), radius: 9.0, border_w: t.edge(), border: .Some(paint(t.line)), pad: sides(12.0, 10.0) }) }) { mut v =>
-                for i in 0..file.lines.len() {
-                    let marked = file.touched.contains(i)
-                    v.col("line-$i", ui.Box { style: v.style(ui.Style { bg: if marked { .Some(paint(t.line)) } else { .None } }) }) { mut v => v.text_box("text", if file.lines[i].is_empty() { " " } else { file.lines[i].clone() }, .Fixed(inner - 24.0), .Hug, v.style(words(13.0, MONO, if marked { t.ink } else { t.second }))) }
-                }
             }
         }
     }
