@@ -36,8 +36,12 @@ function follow(event, act) {
   for (const [name, what] of [["pointermove", move], ["pointerup", end], ["pointercancel", end]]) track.addEventListener(name, what);
 }
 
+/** Whether something that the bot had read really speaks to a bot. Then “Don’t” is the button that stands out, and Ctrl Enter says no yes. A copy of `Question.wary` in the core. */
+export const wary = (question) => Boolean(question.flag?.orders?.length);
+
 /** The same for Ctrl Enter: whether this press was only the first one. */
 export function onlyFirst({ id, question }) {
+  if (wary(question)) return true;
   if (!ends(question) || S.sure === `slide-${id}`) { S.sure = ""; return false; }
   S.sure = `slide-${id}`; render();
   return true;

@@ -10,7 +10,7 @@ import { openCopies } from "/copies.js";
 import { chooseCodeModel, loadFarChanges, openProjects, ownJob, sendPull } from "/coding.js";
 import { saveAction } from "/making.js";
 import { lookAround } from "/servers.js";
-import { onlyFirst } from "/slide.js";
+import { onlyFirst, wary } from "/slide.js";
 import { answerFar, byKeys } from "/far.js";
 import { aboutFiles, wantsBlank } from "/talk.js";
 
@@ -1666,6 +1666,7 @@ function keys(event) {
       const one = matters().find(byKeys);
       if (/^(input|textarea)$/i.test(document.activeElement?.tagName ?? "")) return;
       event.preventDefault();
+      if (one && wary(one.ask.question)) return;
       // What is scrolled away comes back into view first.
       const yes = document.querySelector(".inbox .approval:not(.event) .yes"), place = yes?.getBoundingClientRect();
       if (place && (place.top < 0 || place.bottom > innerHeight)) { yes.closest(".matter").scrollIntoView({ block: "start" }); top.since = Date.now(); return; }

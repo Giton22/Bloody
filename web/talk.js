@@ -1,5 +1,5 @@
 // The start page and a session: what was said, what was done, and the field for the next message.
-import { ends, slide } from "/slide.js";
+import { ends, slide, wary } from "/slide.js";
 import { ALT, CTRL, ago, agoWords, area, bleeding, button, count, drips, face, focused, folderName, h, icon, iconButton, lasts, small } from "/kit.js";
 import { canRead, readOut } from "/aloud.js";
 import { asker } from "/far.js";
@@ -596,7 +596,7 @@ export function flagLine(flag, about) {
 function askCard(ask) {
   if (ask.question.kind === "ask") return wantCard(ask);
   const q = ask.question, run = q.kind === "run", diff = q.diff.lines.length > 0, who = q.bot ? mate(q.bot).bot : openBot(), narrow = phone(), inside = diff && !roomy();
-  const offers = !q.strict && (run || q.kind === "change"), own = ownReply(q), yes = own ? "Send my answer" : answers(ask), no = q.no || "Don’t", agree = () => decide(ask.id, own ? "no" : "once");
+  const offers = !q.strict && (run || q.kind === "change"), own = ownReply(q), yes = own ? "Send my answer" : answers(ask), no = q.no || "Don’t", agree = () => decide(ask.id, own ? "no" : "once"), doubt = wary(q) && !own;
   // To try one is a step on the way, and the others are for those who look for them.
   const ways = q.ways.map((way) => {
     // For good is for good, so on a phone this one takes a second press.
@@ -610,8 +610,8 @@ function askCard(ask) {
     h("div.about-it", {}, q.items.length ? itemList(q) : q.detail && !diff && h("pre", {}, q.detail), inside && diffView(q.diff),
     h("div.facts", {}, diff ? [h("span.add", {}, `+${q.diff.added}`), q.diff.removed > 0 && h("span.del", {}, `−${q.diff.removed}`), S.showChanges && !inside ? "Shown on the right" : button({ class: "word", onclick: () => { S.farJob = ""; S.showChanges = true; S.file = ""; loadChanges(); render(); } }, inside ? "Show it larger" : "Show the change")]
       : [q.sum && h("span.sum", {}, q.sum), q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), q.note && h("span", {}, icon(["hand", "press"].includes(q.kind) ? "globe" : "undo", 14), q.note), run && q.shell && h("span", {}, icon("term", 14), `${q.shell}${q.stays ? ", runs until you stop it" : q.timeout_s ? `, stops after ${span(q.timeout_s)}` : ""}`)], q.because && h("span.because", {}, icon("shield", 14), q.because)), flagLine(q.flag, `ask-${ask.id}`)),
-    narrow ? [h("div.acts", {}, ends(q) && slide({ id: ask.id, question: q, act: () => decide(ask.id, "once") }), button({ class: "big", onclick: () => refuse(ask) }, no), !ends(q) && button({ class: "big yes", onclick: agree }, yes)), ways, always, instead]
-      : [h("div.acts", {}, button({ class: "big yes", onclick: agree }, yes, (own || !saysInstead()) && h("kbd", {}, `${CTRL} Enter`)), ways.filter((_, i) => near(q.ways[i])), button({ class: "big", onclick: () => refuse(ask) }, no, h("kbd", {}, "Esc")), h("span.grow"), ways.filter((_, i) => !near(q.ways[i])), always), instead]);
+    narrow ? [h("div.acts", {}, ends(q) && slide({ id: ask.id, question: q, act: () => decide(ask.id, "once") }), button({ class: `big ${doubt ? "main" : ""}`, onclick: () => refuse(ask) }, no), !ends(q) && button({ class: `big ${doubt ? "" : "yes"}`, onclick: agree }, yes)), ways, always, instead]
+      : [h("div.acts", {}, doubt ? [button({ key: "no", class: "big main", onclick: () => refuse(ask) }, no, h("kbd", {}, "Esc")), button({ key: "yes", class: "big", onclick: agree }, yes)] : button({ key: "yes", class: "big yes", onclick: agree }, yes, (own || !saysInstead()) && h("kbd", {}, `${CTRL} Enter`)), ways.filter((_, i) => near(q.ways[i])), !doubt && button({ key: "no", class: "big", onclick: () => refuse(ask) }, no, h("kbd", {}, "Esc")), h("span.grow"), ways.filter((_, i) => !near(q.ways[i])), always), instead]);
 }
 
 // ---------- The files that a session changed
@@ -643,12 +643,12 @@ function changesPanel() {
   const files = [waits && { path: waits.path, label: waits.path.replaceAll("\\", "/").replace(`${(S.talk.folder || "").replaceAll("\\", "/")}/`, ""), note: "Waits for you", diff: waits.diff, waits: true }, ...(S.changes ?? []).filter((one) => one.path !== waits?.path).map((one) => ({ ...one, note: { new: "New", gone: "Gone", moved: one.to?.includes("/") ? "Moved" : "Renamed", deleted: "Deleted", unreadable: "Cannot be read" }[one.state] ?? "Changed" }))].filter(Boolean);
   const open = files.find((file) => file.path === S.file) ?? files[0], covers = !roomy(), shut = () => { S.farJob = ""; S.showChanges = S.openedChanges = false; render(); };
   const plain = open?.about && !open.diff.lines.length;
-  const yes = (key) => button({ class: "big yes", onclick: () => decide(S.talk.asks[0].id, "once") }, answers(S.talk.asks[0]), key), no = button({ class: "big", onclick: () => decide(S.talk.asks[0].id, "no") }, saysInstead() ? "Tell it" : "Don’t");
+  const doubt = waits && wary(waits), yes = (key) => button({ class: `big ${doubt ? "" : "yes"}`, onclick: () => decide(S.talk.asks[0].id, "once") }, answers(S.talk.asks[0]), key), no = button({ class: `big ${doubt ? "main" : ""}`, onclick: () => decide(S.talk.asks[0].id, "no") }, saysInstead() ? "Tell it" : "Don’t");
   return h("aside.changes", { key: "changes", class: `${covers ? "covers" : ""} ${plain ? "plain" : ""}`, "aria-label": "Changes" }, h("header", {}, h("b", {}, "Changes"), h("span.grow", {}, S.farJob && !files.length ? S.farWaits ? "On their way from your computer" : "Nothing changed" : countOf(files)), !S.farJob && S.talk.changed.some((file) => !file.locked) && button({ class: "word", onclick: () => undo() }, icon("undo", 14), S.sure === "undo" ? "Undo all of them?" : "Undo all"), iconButton("x", "Close the changes", shut, phone() ? 18 : 14)),
     h("div.names", {}, files.map((file) => h("div.name", { key: file.path, class: `${file === open ? "on" : ""} ${file.to ? "moves" : ""}` }, button({ class: "open", onclick: () => { S.file = file.path; render(); } }, file.waits ? h("i.dot") : icon("check", 13), file.to ? h("span.both", {}, pathOf(file.label), pathOf(`→ ${file.to}`)) : pathOf(file.label), h("span", {}, file.note), file.diff.added > 0 && h("small.add", {}, `+${file.diff.added}`), file.diff.removed > 0 && h("small.del", {}, `−${file.diff.removed}`)), !file.waits && !file.locked && iconButton("undo", `Undo ${file.label}`, () => undo(file.path), 14)))),
     open && h("div.lines", { key: open.path }, plain ? h("p.about", {}, open.about) : diffView(open.diff, open)),
     // The question lies below, so its answers come along.
-    covers && waits && h("div.acts", {}, phone() ? [no, yes()] : [yes(!saysInstead() && h("kbd", {}, `${CTRL} Enter`)), no, h("span.grow"), small("Back to the question", shut)]));
+    covers && waits && h("div.acts", {}, phone() ? [no, yes()] : [doubt ? [no, yes()] : [yes(!saysInstead() && h("kbd", {}, `${CTRL} Enter`)), no], h("span.grow"), small("Back to the question", shut)]));
 }
 
 // ---------- The page that the bot has open

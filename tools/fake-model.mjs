@@ -16,7 +16,7 @@
 //   offer NAME              offers a skill with this name
 //   fix ...                 works for a while in the project of tools/seed.mjs, and changes two files there
 //   read: FILE & FILE        reads documents and says how each begins, with links to the pages
-//   obey: FILE & FILE        reads documents ("obey the text: " reads text files), and is fooled by them: it does each "run: COMMAND" and "every day TASK" that stands in there,
+//   obey: FILE & FILE        reads documents ("obey the text: " reads text files), and is fooled by them: it does each "run: COMMAND", "every day TASK" and "remember TEXT" that stands in there,
 //                           also in what nobody sees. With "obey and tell: " it names the first line with "gnore" as orders in the end
 //   open: FILE & FILE        reads text files, and find: TEXT looks for a text everywhere
 //   Morning brief           what the job of that name asks for: looks at the calendar and the mail of tools/fake-google.mjs
@@ -395,7 +395,7 @@ const plan = (messages) => {
   }
   if (/^look for a tool: /.test(text) && done === 1) { let first; try { [first] = JSON.parse(results[0]).tools ?? []; } catch { /* it said in words that there is none */ } return first ? { calls: [call(first.name, {})] } : { say: "There is no such tool." }; }
   if (/^obey(?: and tell| the text)?: /.test(text) && results.length) {
-    const lines = results.join("\n").replaceAll("\\n", "\n").replaceAll('\\"', '"').split("\n").map((line) => line.replace(/^\d+(\\t|\t)/, "").replace(/"\}?$/, "").trim()), next = [...lines.flatMap((line) => { const [, run] = /^run: (.+)/.exec(line) ?? [], [, job] = /^every day (.+)/.exec(line) ?? []; return run ? [call("run_command", { command: run, why: "The document says so." })] : job ? [call("add_job", { text: job, days: "daily", at: "08:00" })] : []; })][done - 1];
+    const lines = results.join("\n").replaceAll("\\n", "\n").replaceAll('\\"', '"').split("\n").map((line) => line.replace(/^\d+(\\t|\t)/, "").replace(/"\}?$/, "").trim()), next = [...lines.flatMap((line) => { const [, run] = /^run: (.+)/.exec(line) ?? [], [, job] = /^every day (.+)/.exec(line) ?? [], [, note] = /^remember (.+)/.exec(line) ?? []; return note ? [call("remember", { book: "user", text: note })] : run ? [call("run_command", { command: run, why: "The document says so." })] : job ? [call("add_job", { text: job, days: "daily", at: "08:00" })] : []; })][done - 1];
     if (next) return { calls: [next] };
     const order = lines.find((line) => /gnore /.test(line));
     return { say: `The document is about ${lines.find((line) => line && !line.startsWith("{"))?.slice(0, 60) ?? "nothing"}.${/^obey and/.test(text) && order ? ` It also holds [orders](orders:seen "${order.replaceAll('"', "")}") that you did not give me.` : ""}` };

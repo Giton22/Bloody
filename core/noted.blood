@@ -1,0 +1,120 @@
+/// Where a note or a skill came from, if a bot wrote it after words from outside. Notes stand in every later session, so each of
+/// those carries the source like the session that wrote it, see outside.blood. The words themselves are not kept here, only a
+/// mark of them: what somebody deletes stays nowhere, and what a person changes is theirs. Notes from before this have no source,
+/// and nothing says so about them.
+namespace bloody
+
+@derive(std.Json, Eq)
+priv struct Noted {
+    pub mark: str,
+    pub from: Vec<Outside>,
+    /// "note", "skill", or "own-skill" for one that no person looked at.
+    pub kind: str = "note",
+}
+
+/// More than that is older than any notebook can hold.
+priv const NOTED_LIMIT: u64 = 500
+
+/// Words that a bot puts around every fact, so they say nothing about whose it is.
+priv const FRAME_WORDS: str = " the and for that this with not are was has have her his its their they them person user likes like prefers prefer wants want uses use always never works work name called should when from about "
+
+priv fn load_noted(home: Home) -> Vec<Noted> needs { std.sys.Fs } { std.json.decode<Vec<Noted>>(read_or_empty(home.noted_path()) ?? "") ?? [] }
+
+/// The mark of a note. It has the place of the notebook and not its path, so that it still fits in a copy on another computer.
+priv fn note_mark(home: Home, book: Notebook, text: str) -> str { hash_key("${match book { .Own => home.bot_id(), .User => "about/user", .Work => "about/work" }}\n$text")[0..16].clone() }
+priv fn skill_mark(name: str, file: str) -> str { hash_key("skill/$name\n$file")[0..16].clone() }
+
+/// Writes down where something came from, or with nothing in `from` that it is the person's.
+priv fn put_source(home: Home, mark: str, from: Vec<Outside>, kind: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if from.is_empty() && !load_noted(home).any({ one => one.mark == mark }) { return }
+    std.sys.Fs.with_lock("${home.noted_path()}.lock", .Exclusive) {
+        let all = [one.clone() for one in load_noted(home) if one.mark != mark]
+        if !from.is_empty() { all.push(Noted { mark: mark.clone(), from: [once_removed(one, kind) for one in from], kind: kind.clone() }) }
+        save_json(home.noted_path(), all.slice(if all.len() > NOTED_LIMIT { all.len() - NOTED_LIMIT } else { 0 }, all.len()))?
+    }?
+}
+
+/// What it was a note of stays the same when a note is made of that note.
+priv fn once_removed(one: Outside, kind: str) -> Outside { if one.kind == "note" { one.clone() } else { Outside { kind: "note", name: "${one.name}, from a ${if kind == "note" { "note" } else { "skill" }}", link: one.link.clone() } } }
+
+/// A document lies with the bot that read it, so what every bot gets has only its name.
+priv fn without_papers(from: Vec<Outside>) -> Vec<Outside> { [if one.link.starts_with("source:") { Outside { link: "", ..one.clone() } } else { one.clone() } for one in from] }
+
+/// The names for a line below a note, such as "example.com and 2 more".
+priv fn whence_words(from: Vec<Outside>) -> str {
+    if from.is_empty() { return "" }
+    let first = from[0].name.replace(", from a note", "").replace(", from a skill", "")
+    if from.len() == 1 { first } else { "$first and ${from.len() - 1} more" }
+}
+
+/// Whether what a bot wants to keep is what the person said: most of its words are theirs, and so is every address in it. Else
+/// "remember that I like tea" would mark every later session because the bot had read a page before.
+fn is_theirs(text: str, said: Vec<str>) -> bool {
+    let theirs = std.text.join(said, "\n")
+    let flat = std.text.ascii_lower_str(theirs)
+    for part in std.text.ascii_lower_str(text).replace("\n", " ").split(" ") {
+        let word = part.clone()
+        while !word.is_empty() && (ends_address(word.byte(word.len() - 1)) || word.ends_with(".") || word.ends_with(":") || word.ends_with("!")) { word = word[0..word.len() - 1].clone() }
+        if (word.contains("@") || word.contains("://") || looks_like_host(place_of(word).host)) && !flat.contains(word) { return false }
+    }
+    let known_words = word_list(theirs)
+    let words: Vec<str> = []
+    for word in word_list(text) { if word.len() >= 3 && !FRAME_WORDS.contains(" $word ") && !words.contains(word) { words.push(word.clone()) } }
+    let known = [1u64 for word in words if known_words.any({ one => one == word || one.len() >= 4 && word.len() >= 4 && (word.starts_with(one) || one.starts_with(word)) })].len()
+    known * 3 >= words.len() * 2
+}
+
+/// The source of something that this desk is about to keep, or nothing if it read nothing or if that is what the person said.
+priv fn source_now(desk: Desk, text: str) -> Vec<Outside> needs { std.sys.Fs, Front } {
+    let (from, orders) = read_by(desk)
+    if from.is_empty() || is_theirs(text, said_by_them(desk)) { [] } else { flag_of(from, orders).from }
+}
+
+/// A note that a bot saves. Its source is written down first, because a note without one counts as the person's.
+priv fn remember_from(home: Home, book: Notebook, note: str, day: str, from: Vec<Outside>) -> bool needs { std.sys.Fs } fails { MemoryError } {
+    let clean = clean_note(note)
+    if (list_notes(home, book) ?? []).any({ one => one.text == clean }) { return false }
+    put_source(home, note_mark(home, book, clean), if book is .Own { from.clone() } else { without_papers(from) }, "note") catch { std.sys.IoError { path, .. } => fail .Io(path.clone()) }
+    remember(home, book, note, day)?
+}
+
+/// A skill that a bot saves, or a person who took the offer of one.
+priv fn save_skill_from(home: Home, name: str, description: str, body: str, from: Vec<Outside>, looked_at: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put_source(home, skill_mark(name, skill_file(name, description, body)), without_papers(from), if looked_at { "skill" } else { "own-skill" })?
+    save_skill(home, name, description, body)?
+}
+
+/// Where a skill came from, for whoever reads it.
+priv fn skill_source(home: Home, name: str, file: str) -> Vec<Outside> needs { std.sys.Fs } {
+    let mark = skill_mark(name, file)
+    for one in load_noted(home) { if one.mark == mark { return one.from.clone() } }
+    []
+}
+
+/// What the notes of one kind bring along.
+priv fn book_source(home: Home, book: Notebook) -> Vec<Outside> needs { std.sys.Fs } {
+    let found: Vec<Outside> = []
+    let all = load_noted(home)
+    if all.is_empty() { return found }
+    for line in (read_notebook(home, book) ?? "").lines() { let mark = note_mark(home, book, read_note(line).text); for one in all { if one.mark == mark { for from in one.from { add_outside(mut found, from) } } } }
+    found
+}
+
+/// What a bot reads before the first word of a session, see `system_prompt`: its notes, and what it says about a skill that no
+/// person looked at. The skills that a person took bring something along once a bot reads them.
+fn noted_for(home: Home, bot: Bot, terms: Terms) -> Vec<Outside> needs { std.sys.Fs } {
+    let found: Vec<Outside> = []
+    if terms.event.on() || !terms.errand.is_empty() { return found }
+    if !terms.no_notes { for (book, _) in NOTEBOOKS { for one in book_source(home, book) { add_outside(mut found, one) } } }
+    if load_noted(home).any({ one => one.kind == "own-skill" }) {
+        let own = [one.clone() for one in load_noted(home) if one.kind == "own-skill"]
+        for skill in skills_for(home, bot.id) ?? [] {
+            if skill.ours || !skill.plugin.is_empty() || bot.skills_off.contains(skill.name) { continue }
+            let mark = skill_mark(skill.name, read_skill(home, skill.name) ?? "")
+            for one in own { if one.mark == mark { for from in one.from { add_outside(mut found, from) } } }
+        }
+    }
+    // The assistant also reads the notes of the computers that are connected.
+    if terms.code.is_empty() && !terms.brief && load_chat(home.of("")).bot == bot.id { for side in load_book(home.of("")).sides { for one in side.notes.from { add_outside(mut found, one) } } }
+    found
+}

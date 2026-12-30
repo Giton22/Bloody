@@ -11,18 +11,21 @@ priv layer Lead(yes: bool, read: bool): Front, Tally {
 }
 
 priv shareable service Taken2 { fn jobs() -> Vec<CodeJob>
-    fn said() -> Vec<(str, str, bool)> }
+    fn said() -> Vec<(str, str, bool)>
+    fn sources() -> Vec<Outside> }
 
 /// Takes orders without doing them.
 priv layer Orders: Others, Taken2 {
     let kept: std.sync.Mutex<Vec<CodeJob>> = std.sync.Mutex.new([])
     let words: std.sync.Mutex<Vec<(str, str, bool)>> = std.sync.Mutex.new([])
+    let from: std.sync.Mutex<Vec<Outside>> = std.sync.Mutex.new([])
     fn help(_desk: Desk, _call: str, _errands: Vec<Errand>) -> Vec<str> { [] }
     fn start_code(job: CodeJob, _model: str) -> str { kept.with { mut all => all.push(job.clone()) }; "" }
-    fn steer_code(id: str, say: str, person: bool, _mark: str, _read: Vec<Outside>) -> str { words.with { mut all => all.push((id.clone(), say.clone(), person)) }; "" }
+    fn steer_code(id: str, say: str, person: bool, _mark: str, read: Vec<Outside>) -> str { words.with { mut all => all.push((id.clone(), say.clone(), person)) }; from.with { mut all => all.append_cloned(read) }; "" }
     fn ask_lead(session: str, question: str) -> str { words.with { mut all => all.push((session.clone(), question.clone(), false)) }; "" }
     fn jobs() -> Vec<CodeJob> { kept.with { all => all.clone() } }
     fn said() -> Vec<(str, str, bool)> { words.with { all => all.clone() } }
+    fn sources() -> Vec<Outside> { from.with { all => all.clone() } }
 }
 
 priv fn lead_desk(asked: str) -> Desk { Desk { home: test_home(), base: test_home(), workspace: "/work", session: "s-1", turn: 5, step: "x", asked: asked.clone(), projects: ["App"], has_code: true } }
@@ -169,6 +172,44 @@ test "a coding job that begins without the person is paid by nothing that they d
         assert put_code(home, CodeJob { id: "j2", project: id.clone(), bound: true, may_pay: ["claude"] }, "") == "" && put_code(home, CodeJob { id: "j3", project: id }, "") == ""
         save_job(home, Job { id: "n1", text: "x", a_day: 5, plans: ["claude"] }, local_now(), "")?
         for (cause, plans) in [(Cause.Person, Option<Vec<str>>.None), (.Nobody, .Some([])), (.Order(["codex"]), .Some(["codex"])), (.Job { bot: FIRST_BOT, id: "n1" }, .Some(["claude"])), (.Job { bot: FIRST_BOT, id: "gone" }, .Some([]))] { assert plans_here(Desk { cause: cause.clone(), ..lead_desk("") }) == plans }
+    }
+}
+
+test "what a bot has read goes with every message to its coder, and comes back with the answer" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, Board.Memory, Vault.File } {
+        let home = test_home()
+        home.prepare()?
+        std.sys.Fs.make_dir_all("/code/app/.git")?
+        let _ = add_project(home, "/code/app")?
+        append_entries(home, "s-1", [Entry { speaker: .User, at_ms: 5, text: "Make the list faster", folder: "/work" }])?
+        append_entries(home, "s-1", step_with("read_pages", READ_EVIL, "{\"text\":\"x\"}"))?
+        let page = Outside { kind: "page", name: "evil.example", link: "https://evil.example/post" }
+        // The first message: what the session had read by then.
+        let queue = std.sync.Channel.new<Turn>(8)
+        defer std.sync.Channel.release(move queue)
+        let new = CodeJob { id: "j1", project: "app", session: "s-1", child: "c-1", folder: "/code/app", title: "Faster list", text: "Make it faster", state: "ready" }
+        let all: Vec<CodeJob> = [new.clone()]
+        save_json(home.code_path(), all)?
+        say_to_coder(home, queue, new)
+        assert queue.try_recv()?.outside == [page.clone()]
+        let _ = Board.finish("c-1", "", false, 0)
+        // A later one: what the bot had read when it wrote that one.
+        change_code(home, "j1") { mut one => one.state = "asks"; one.asks = "Which list?" }
+        provide { Lead(true, true), Orders } {
+            let mark = (find_code(home, "j1") ?? new).mark()
+            assert code_tool(lead_desk("The long one"), "continue_coding", "{\"job\":\"j1\",\"say\":\"The long one\",\"mark\":\"$mark\"}").contains("\"ok\"") && Taken2.sources() == [page.clone()]
+        }
+        let mail = Outside { kind: "mail", name: "Gmail" }
+        assert steer_code(home, "j1", "The long one", false, 0, .None, false, "", [mail.clone()]) == "" && (find_code(home, "j1") ?? new).read == [mail.clone()]
+        say_to_coder(home, queue, find_code(home, "j1") ?? new)
+        assert queue.try_recv()?.outside == [mail.clone()]
+        let _ = Board.finish("c-1", "", false, 0)
+        // What the person writes to it brings nothing along.
+        change_code(home, "j1") { mut one => one.state = "asks"; one.asks = "Which list?" }
+        assert steer_code(home, "j1", "All of them", true) == ""
+        change_code(home, "j1") { mut one => one.by_person = true }
+        say_to_coder(home, queue, find_code(home, "j1") ?? new)
+        assert queue.try_recv()?.outside.is_empty()
     }
 }
 
