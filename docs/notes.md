@@ -6,7 +6,7 @@ Bots that work on your computer. Each one has its own instructions, memory, mode
 - **An assistant on your home server.** One chat that never ends, on every device, with a morning brief, and coding jobs that run on your PC.
 - **Gmail and Google Calendar.** Your assistant reads them and writes drafts. It never sends.
 - **An app for Android**, as a trial. It has the chat with the assistant, its questions and its coding jobs.
-- **More programs as bots of their own**: Claude Code, Codex, OpenCode and Pi.
+- **Other programs in your chats.** A new chat with any bot can work with Codex, OpenCode, Pi or Antigravity, with their own tools. Claude Code is a bot of its own.
 - **Steadier turns.** A bot goes on after a broken connection, asks you short questions with answers to tap, keeps a list of its steps, and can come back to a session by itself.
 - **A terminal of your own** below a session, answers read out loud, and Undo for what a command changed.
 - The Discord bot is gone, and plugins come only from your own bots.

@@ -117,15 +117,18 @@ The first start asks for a plan or a key. In a terminal, `bloody setup` asks for
 | --- | --- |
 | Claude | [Claude Code](https://code.claude.com/docs/en/setup) |
 | ChatGPT | [Codex](https://developers.openai.com/codex/cli) |
-| Google | [Antigravity](https://antigravity.google/download), as a bot of its own |
-| Claude or ChatGPT | Claude Code or Codex once more, each as a bot of its own |
-| Whatever you set up there | [OpenCode](https://opencode.ai/docs) or [Pi](https://pi.dev), each as a bot of its own |
+| Google | [Antigravity](https://antigravity.google/download), in single chats |
+| ChatGPT | Codex once more, with its own tools, in single chats |
+| Claude | Claude Code once more, with its own tools, as a bot of its own |
+| Whatever you set up there | [OpenCode](https://opencode.ai/docs) or [Pi](https://pi.dev), in single chats |
 
 Bloody starts the maker's own program and talks to it. You sign in there, in the program, and Bloody never sees, copies or keeps that sign-in. The program gets the tools of Bloody and none of its own, so your permissions, the list of changes and Undo work like with any other model. Before the first message Bloody checks that it is really your plan that pays. If the program would use an API key instead, or has a tool that Bloody did not give it, nothing is sent and Bloody says why. "Use it as it is set up" is there for people who want the program to pay in another way.
 
-Antigravity is different: Google allows it only as itself, so it keeps its own tools and settings. "New chat" makes a bot of it that works in one folder which you choose. It changes files there without asking, its other questions come up in Bloody, also on your phone, and other bots can hand it a whole task. Bloody lends it a few tools for what lies outside of its folder: your notes and documents in the places you add on its page, and GitHub and connected programs, as far as that bot may use them. For those the same permissions count as for any other bot. Undo covers the changes that Bloody could check, and the list says which ones it could not. It never works by itself.
+**A chat can work with another program.** Where a new chat begins, the menu with the models also says who works in it: Bloody with your models, or Codex, OpenCode, Pi or Antigravity with their own tools, skills and settings. If one cannot be chosen, the list says why. The chat stays with your bot, in its list and with its name. The program hears the bot's instructions and can look up its notes, and "Where this goes" says so. Once the chat began that stays, and choosing another one there opens a new chat. A bot can have a first choice for its new chats, on its page. Bots that an older version made out of such a program go on as they are.
 
-Claude Code and Codex can be bots of their own as well, next to the plan that your other bots use. Then they work with their own tools, skills and settings in the folder you choose. They act by themselves like your other bots, or ask in Bloody before a command if you chose that, and Bloody checks that your plan pays. Settings and hooks that lie in a project stay out, because those would run without asking.
+Antigravity is different: Google allows it only as itself, so it keeps its own tools and settings. It works in the folder of the chat. It changes files there without asking, its other questions come up in Bloody, also on your phone, and other bots can hand it a whole task. Bloody lends it a few tools for what lies outside of its folder: your notes and documents in the places you add on the page of the bot, and GitHub and connected programs, as far as that bot may use them. For those the same permissions count as for any other bot. Undo covers the changes that Bloody could check, and the list says which ones it could not. It never works by itself.
+
+Codex in a chat of its own kind, and Claude Code as a bot of its own, work next to the plan that your other bots use, with their own tools, skills and settings in the folder you choose. They act by themselves like your other bots, or ask in Bloody before a command if you chose that, and Bloody checks that your plan pays. Settings and hooks that lie in a project stay out, because those would run without asking.
 
 OpenCode and Pi work the same way, with the models and accounts that you set up in them. They do not say who pays, so Bloody asks you once whether that is fine. If you choose “Asks first”, both ask in Bloody before they run a command or touch something outside of their folder. All four can also do coding jobs in a worktree, where commands run without a question.
 

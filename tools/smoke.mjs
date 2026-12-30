@@ -393,7 +393,10 @@ try {
   await until("it asks", async () => (await talk(publish)).asks.length);
   await idle(dead);
   await order("set", { choice: "approvals", text: "ask" });
-  const agent = (await order("plan", { text: "google", choice: "chat" })).id;
+  // Older versions made a bot out of each such program. Those stay what they are, and nobody makes new ones.
+  const elder = (id, provider) => { mkdirSync(join(home, "bots", id), { recursive: true }); writeFileSync(join(home, "bots", id, "bot.json"), JSON.stringify({ id, name: id === "elder-google" ? "Antigravity" : id, shape: "tile", job: "Works in one folder", provider, model: "own", made_ms: Date.now() })); return id; };
+  assert.equal((await order("plan", { text: "google", choice: "chat" })).id, "bloody", "a chat with it is one of the bot that is open");
+  const agent = elder("elder-google", "google-plan");
   assert.equal((await call("/api/do/send", { bot: agent, text: "read: a.txt", folder: "" })).status, 503, "it works nowhere before somebody chose a folder");
   assert.equal((await call("/api/do/agent-folder", { bot: agent, text: home })).status, 409, "nor where Bloody keeps its things");
   await order("agent-folder", { bot: agent, text: work });
@@ -433,14 +436,17 @@ try {
   console.log("ok  Antigravity works as a bot of its own in one folder, asks, and Undo covers what is true");
 
   for (const [id, model] of [["opencode", "openrouter/some/model"], ["pi", "openrouter/some/model:high"], ["codex", "astra:high"], ["claude-code", "opus:high"]]) {
-    const free = id === "opencode" || id === "pi";
+    const free = id === "opencode" || id === "pi", bots = (await get("home")).bots.length;
     if (id === "claude-code") writeFileSync(join(makers, "claude.txt"), "ready");
     await until(`${id} says that it is there`, async () => (await get("settings")).plans.find((one) => one.id === id).act === (free ? "use-as-it-is" : "chat"));
     if (free) {
-      assert.equal((await call("/api/do/plan", { text: id, choice: "chat" })).status, 400, "it needs a yes to how it is set up");
+      const early = last(await idle(await send("hi", { folder: work, terms: { works: { maker: id } } })));
+      assert.deepEqual([early.state, early.answer_text], ["failed", ""], "it needs a yes to how it is set up");
       await order("plan", { text: id, choice: "use-as-it-is" });
     }
-    const bot = (await order("plan", { text: id, choice: "chat" })).id;
+    const made = await order("plan", { text: id, choice: "chat" });
+    assert.deepEqual([made.id === "bloody", (await get("home")).bots.length - bots], id === "claude-code" ? [false, 1] : [true, 0]);
+    const bot = id === "claude-code" ? made.id : elder(`elder-${id}`, `${id}-program`);
     await order("agent-folder", { bot, text: work });
     await order("save-bot", { made: { ...(await get("home")).bots.find((one) => one.bot.id === bot).bot, model } });
     const did = await send("edit: whole.txt true\nhide: other.txt words\ndo: echo hi", { bot, folder: work });
@@ -459,6 +465,28 @@ try {
     await order("delete-bot", { bot });
   }
   console.log("ok  OpenCode and Pi work as they are set up, after a yes, and Codex and Claude Code with their plan. All ask before a command");
+
+  // Chats of one bot with different programs, at the same time and next to one with its own model.
+  const programs = ["codex", "opencode", "pi", "google"], sum = (await get("home")).bots.length;
+  const rows = (await order("works", { bot: "bloody" })).works;
+  assert.deepEqual(rows.filter((one) => one.can).map((one) => one.id), ["bloody", ...programs]);
+  assert.match(rows.find((one) => one.id === "claude-code").why, /bot of its own/);
+  const goes = (await order("goes", { bot: "bloody", terms: { works: { maker: "codex" } } })).goes.map((one) => one.text + one.to + one.rest);
+  assert(goes.includes("The conversation goes to Codex, with your ChatGPT plan") && goes.some((line) => /^The instructions of/.test(line)), goes.join("\n"));
+  const chats = await Promise.all([...programs, ""].map((maker) => send(maker ? `edit: by-${maker}.txt true` : "hello there", { folder: work, terms: { works: { maker } } })));
+  const answers = await Promise.all(chats.map((one) => idle(one)));
+  assert.deepEqual(answers.map((one) => one.agent?.runs ?? "Bloody"), ["Codex", "OpenCode", "Pi", "Antigravity", "Bloody"]);
+  for (const [i, maker] of programs.entries()) { assert.match(last(answers[i]).answer_text, new RegExp(`did edit: by-${maker}.txt`)); await order("undo", { session: chats[i] }); assert(!existsSync(join(work, `by-${maker}.txt`)), "Undo takes it back"); }
+  // Who works there stays, and the chat goes on where it was.
+  await order("terms", { session: chats[0], terms: { works: { maker: "opencode" } } });
+  await send("what do you know", { session: chats[0], folder: work });
+  const still = await idle(chats[0]);
+  assert.deepEqual([still.agent.runs, last(still).answer_text.split(" in ")[0]], ["Codex", "I know 2 messages"]);
+  // It looks up what the bot noted down, unless the person left that out.
+  await order("save-note", { bot: "bloody", choice: "Own", text: "The landlord is called Kvist" });
+  for (const no_notes of [false, true]) assert.equal(/Kvist/.test(last(await idle(await send('use: search_notes {"query":"landlord"}', { folder: work, terms: { no_notes, works: { maker: "codex" } } }))).answer_text), !no_notes);
+  assert.equal((await get("home")).bots.length, sum);
+  console.log("ok  each chat of a bot can work with another program, and it stays the chat of that bot");
 
   await order("set", { choice: "approvals", text: "auto" });
   const over = last(await until("it goes on without the yes", async () => { const page = await talk(publish); return !page.busy && page; }, 45000));
