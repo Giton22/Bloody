@@ -130,11 +130,18 @@ export function shutToast() {
 export const bots = () => S.home?.bots ?? [];
 export const mate = (id) => bots().find((row) => row.bot.id === id) ?? { bot: { id, name: "Bloody", shape: "drop", job: "", skills_off: [] }, sessions: [], days: [] };
 export const openBot = () => mate(S.route.bot).bot;
-/** A bot that is a program of its own has its own models, modes and one folder that the person chose. */
-export const agentOf = (id = S.route.bot) => mate(id).agent;
+/** A program that works here has its own models and modes: a bot that is one itself, or the one that the open chat was given to. */
+export const agentOf = (id = S.route.bot) => mate(id).agent ?? (id === S.route.bot ? chatAgent() : undefined);
+/** Who works in the open chat, or in the one that begins: `maker` is a program, "bloody", or "" as long as nobody said anything. */
+export const worker = () => terms().works ?? { maker: "" };
+export const chatAgent = () => {
+  if (!["talk", "home"].includes(S.route.page) || mate(S.route.bot).agent) return undefined;
+  if (S.route.id) return S.talk?.id === S.route.id ? S.talk.agent : undefined;
+  return S.route.page === "talk" && S.works?.agent && S.works.bot === S.route.bot && S.works.maker === worker().maker ? S.works.agent : undefined;
+};
 export const turnOf = (id) => S.running.find((turn) => turn.session === id);
 export const info = (id) => { for (const row of bots()) for (const one of row.sessions) if (one.id === id) return { ...one, bot: row.bot.id }; return undefined; };
-export const hasModel = () => !S.home || Boolean(S.home.config.model || openBot().model);
+export const hasModel = () => !S.home || Boolean(S.home.config.model || openBot().model || openBot().first?.maker || chatAgent());
 /** The model and permissions that count for a bot. */
 export function configOf(bot) {
   const every = S.home.config;
@@ -146,6 +153,7 @@ export const serviceName = (choice) => S.home?.services.find((one) => sameChoice
 export function modelName(choice, id) {
   const agent = bots().find((row) => row.bot.provider === choice.provider)?.agent;
   if (agent && (id === "own" || agent.models.find((one) => one.on)?.id === id)) return id === "own" ? agent.models[0].name : agent.model;
+  if (id === "own") return `As set in ${serviceName(choice).name}`;
   for (const catalog of S.home?.catalogs ?? []) if (sameChoice(catalog.choice, choice)) for (const model of catalog.models) if (model.id === id) return model.name;
   return (id ?? "").split("/").pop();
 }
@@ -261,9 +269,11 @@ export function draftOf(key) { const kept = briefDrafts()[key] ?? read("drafts",
 function saveDraft(key, { text, files, folder, remarks = draftOf(key)?.remarks ?? [], instead = draftOf(key)?.instead ?? "", insteadFor = draftOf(key)?.insteadFor, passes }) {
   const id = key.slice(key.indexOf("/") + 1), brief = passes ?? Boolean(id ? keepsNothing(id) || briefDrafts()[key] : key === draftKey() ? S.terms.brief : briefDrafts()[key]);
   const drafts = read("drafts", {}), passing = briefDrafts(), ready = plain(files.filter((file) => !file.loading));
+  // What was chosen for a chat that did not begin yet is part of what somebody wanted there.
+  const works = id ? undefined : key === draftKey() ? S.terms.works : draftOf(key)?.works;
   delete drafts[key];
   delete passing[key];
-  if (text.trim() || ready.length || remarks.length || instead.trim()) (brief ? passing : drafts)[key] = { text, files: ready, folder, remarks, instead, insteadFor: instead.trim() ? insteadFor : undefined, brief };
+  if (text.trim() || ready.length || remarks.length || instead.trim()) (brief ? passing : drafts)[key] = { text, files: ready, folder, remarks, instead, insteadFor: instead.trim() ? insteadFor : undefined, brief, works };
   write("drafts", drafts);
   try { sessionStorage.setItem("bloody.drafts", JSON.stringify(passing)); } catch { /* a private window may refuse */ }
 }
@@ -310,13 +320,13 @@ function arrive() {
       const typed = !was.id && next.id && S.sent?.id === next.id ? { text: S.text, files: S.files } : {};
       if (typed.text !== undefined) { saveDraft(draftKey(was), nothing); for (const one of coming) if (one.key === draftKey(was)) one.key = draftKey(next); }
       const draft = draftOf(draftKey(next)) ?? nothing;
-      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: draft.instead ?? "", insteadFor: draft.insteadFor, changes: undefined, farJob: "", showChanges: false, showPage: false, sight: undefined, file: "", files: begun && writes(was) && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: opens(draft.folder) || pickFolder(next), remarks: draft.remarks ?? [], remark: undefined, terms: typed.text !== undefined ? S.terms : !next.id && draft.brief ? { brief: true } : {}, redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
+      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: draft.instead ?? "", insteadFor: draft.insteadFor, changes: undefined, farJob: "", showChanges: false, showPage: false, sight: undefined, file: "", files: begun && writes(was) && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: opens(draft.folder) || pickFolder(next), remarks: draft.remarks ?? [], remark: undefined, terms: typed.text !== undefined ? S.terms : next.id ? {} : { ...(draft.brief ? { brief: true } : {}), ...(draft.works ? { works: draft.works } : {}) }, redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
       soon = undefined;
       redos.delete(next.id);
       S.unfolded.clear();
       const spot = S.find ? undefined : spots.get(next.id);
       S.back = spot;
-      if (next.id) { see(next.id); loadTalk(spot?.from); }
+      if (next.id) { see(next.id); loadTalk(spot?.from); } else if (S.home && worker().maker) loadWorks();
     } else if (next.id) { see(next.id); loadTalk(); }
   }
   if (next.page !== "bot" || next.part !== "events") S.events = undefined;
@@ -331,7 +341,28 @@ function arrive() {
 /** Stops every bot, or lets them work again. */
 export async function pauseAll(on) { if (await act(on ? "pause" : "resume")) { await loadHome(); if (on) tell("All bots are paused", () => pauseAll(false), "Resume"); } }
 /** What the person chose for the open session: whether memory stays out, and whether anything is kept. */
-export const terms = () => (S.route.id && info(S.route.id)?.terms) || S.terms;
+export const terms = () => (S.route.id && info(S.route.id)?.terms) || (S.route.id || S.terms.works?.maker || !openBot().first?.maker ? S.terms : { ...S.terms, works: openBot().first });
+/** Asks who can work here, and what the program that does so offers. With `use` that one may from now on. */
+export async function loadWorks(use = "", works = worker(), choice = "") {
+  const { bot } = S.route, done = await act("works", { bot, text: use, choice, folder: S.folder, terms: { ...terms(), works } });
+  if (done && S.route.bot === bot) { S.works = { bot, maker: works.maker, rows: done.works, agent: done.agent }; render(); }
+  return done;
+}
+const toBegin = () => S.route.page === "talk" && !S.route.id;
+/** Another one works in this chat. Once it began that takes a new one, with the same bot in the same folder. */
+export async function pickWorks(maker) {
+  const { bot, id } = S.route, { folder } = S, works = { maker, model: "", mode: "" };
+  S.menu = undefined;
+  if (!await loadWorks(maker === "bloody" ? "" : maker, works)) return;
+  if (!toBegin()) { if (S.route.bot !== bot || S.route.id !== id) return; goBot(bot); S.folder = folder; }
+  await setTerms({ works });
+  await loadHome();
+  if (!phone()) focusWrite();
+}
+/** The model or the mode of the program in this chat. */
+export async function tuneWorks(change) { S.menu = undefined; await setTerms({ works: { ...worker(), ...change } }); if (S.route.id) await loadTalk(S.talk?.from); else await loadWorks(); }
+/** Who works in the new chats of a bot. */
+export async function pickFirst(bot, maker) { if (maker === "bloody" || await loadWorks(maker, { maker })) await saveBot(bot, { first: { maker: maker === "bloody" ? "" : maker, model: "", mode: "" } }); else { S.menu = undefined; render(); } }
 export async function setTerms(change) {
   const next = { no_notes: false, brief: false, ...terms(), ...change }, { bot, id } = S.route;
   const key = draftKey(), quiet = next.brief;
@@ -393,7 +424,7 @@ const opens = (path) => (path && S.home?.server && !S.home.folders.some((one) =>
 const pickFolder = (at = S.route) => {
   const own = mate(at.bot).bot.folder, open = at.id && info(at.id)?.folder;
   const latest = bots().flatMap((row) => row.sessions).sort((a, b) => b.updated_ms - a.updated_ms)[0]?.folder;
-  if (agentOf(at.bot)) return (open || agentOf(at.bot).folder).replaceAll("\\", "/");
+  if (mate(at.bot).agent) return (open || mate(at.bot).agent.folder).replaceAll("\\", "/");
   return [open, own, read("folder", ""), latest, S.home?.workspace].map((one) => opens((one || "").replaceAll("\\", "/"))).find(Boolean) ?? "";
 };
 /** The person has seen how the last turn of a session ended, on every device. */
@@ -412,6 +443,7 @@ export async function loadHome() {
   S.running = S.home.running;
   look();
   if (!S.folder) S.folder = pickFolder();
+  if (toBegin() && worker().maker && S.works?.bot !== S.route.bot) loadWorks();
   if (!bots().some((row) => row.bot.id === S.route.bot)) {
     if (begun && S.route.page !== "settings" && S.route.page !== "waiting" && S.route.page !== "home") go(phone() ? "/" : "/bloody", true); else S.route.bot = "bloody";
   }
@@ -423,7 +455,7 @@ function bringJob() {
   brought = "";
   try { const { text: words, days, at, every } = JSON.parse(decodeURIComponent(text)); if (typeof words === "string") editJob({ text: words, days: String(days), at: Number(at) || 0, every: String(every ?? "") }, String(every ?? "")); } catch { complain("This job did not arrive whole."); }
 }
-export async function loadBot() { const { bot } = S.route; try { if (S.route.part === "events") loadEvents(); const page = await call(`/api/bots/${bot}`); if (S.route.bot === bot) { S.bot = { id: bot, ...page }; if (S.edit?.kind === "soul" && S.edit.text === S.edit.was) S.edit.text = S.edit.was = page.soul; if (brought) bringJob(); render(); } } catch (problem) { complain(problem.message); } }
+export async function loadBot() { const { bot } = S.route; try { if (S.route.part === "events") loadEvents(); const page = await call(`/api/bots/${bot}`); if (S.route.bot === bot) { S.bot = { id: bot, ...page }; loadWorks(); if (S.edit?.kind === "soul" && S.edit.text === S.edit.was) S.edit.text = S.edit.was = page.soul; if (brought) bringJob(); render(); } } catch (problem) { complain(problem.message); } }
 /** With `only` it asks for no models. It has to be so for every change that the page hears of, because their answer is one. */
 export async function loadSettings(only = false) {
   try {
@@ -454,9 +486,9 @@ export async function tendPlan(plan, what = plan.act) {
   if (what === "pick") { showProvider(plan.choice, true); wantModels(plan.choice); return; }
   // What the other container of a server needs from the person stands in the row.
   if (what === "how") { S.how = S.how === plan.id ? "" : plan.id; render(); for (let i = 0; i < 200 && S.how === plan.id && (S.route.page === "settings" || !hasModel()) && !["ready", "other"].includes(planOf(plan.id)?.state); i++) { await new Promise((done) => setTimeout(done, 3000)); await checkPlans(); } return; }
-  const done = await act("plan", { text: plan.id, choice: what });
+  const done = await act("plan", { bot: S.route.bot, text: plan.id, choice: what });
   if (!done) return;
-  if (what === "chat") { await loadHome(); goBot(done.id); return; }
+  if (what === "chat") { await loadHome(); goBot(done.id); if (done.first?.maker) await pickWorks(done.first.maker); return; }
   await loadSettings();
   if (what === "know") return;
   if (S.home.server && ["add", "sign-in"].includes(what)) {
@@ -472,7 +504,7 @@ export async function tendPlan(plan, what = plan.act) {
     return;
   }
   if (what === "drop") { tell(`Bots no longer use your ${plan.name} plan`, () => tendPlan(plan, plan.as_it_is ? "use-as-it-is" : "use")); await loadHome(); return; }
-  if (!hasModel()) showProvider(plan.choice, true); else tell(`Bots can use ${plan.name} now. Pick one of its models above`);
+  if (plan.itself) tell(`${plan.runs} can work in your chats now`); else if (!hasModel()) showProvider(plan.choice, true); else tell(`Bots can use ${plan.name} now. Pick one of its models above`);
   wantModels(plan.choice, true);
 }
 export const catalogOf = (choice) => S.home?.catalogs.find((one) => sameChoice(one.choice, choice)) ?? { choice, models: [], usage: [], problem: "", loading: false };
@@ -667,6 +699,8 @@ async function pulse() {
 async function sync() {
   await loadHome();
   if (S.route.page === "bot") await loadBot();
+  // How a program is signed in can be known by now, or be another way.
+  else if (S.menu?.kind === "model" || toBegin() && worker().maker) await loadWorks();
   if (S.route.page === "settings") { await loadSettings(true); if (S.route.tab === "skills" && S.route.part) await openSkill(S.route.part); }
   // The first screen has the plans too.
   else if (S.settings && !hasModel()) await loadSettings(true);
@@ -699,8 +733,8 @@ function ring(item) {
 const plain = (files) => files.map(({ path, name, picture, state = "", about = "", charset = "" }) => ({ path, name, picture, state, about, charset }));
 
 /** Where a program of its own works. The first folder that somebody chooses becomes its own. */
-export async function setAgentFolder(path) { const { bot } = S.route; if (await act("agent-folder", { bot, text: path })) { await loadHome(); if (S.route.bot === bot) { S.folder = path; render(); focusWrite(); } } }
-export const askAgentFolder = () => askFolder(S.folder || S.home.workspace.replaceAll("\\", "/"), setAgentFolder, `Where ${openBot().name} works`);
+export async function setAgentFolder(path) { const { bot } = S.route; if (await act("agent-folder", { bot, text: path })) { await loadHome(); if (S.route.bot === bot) { S.folder = path; if (toBegin() && worker().maker) loadWorks(); render(); focusWrite(); } } }
+export const askAgentFolder = () => askFolder(S.folder || S.home.workspace.replaceAll("\\", "/"), setAgentFolder, `Where ${agentOf()?.runs ?? openBot().name} works`);
 
 /** Whether the message was taken. */
 /** `now` tells it to the bot in the middle of its work. */

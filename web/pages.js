@@ -159,9 +159,11 @@ const linkRows = (bot) => {
   const tools = toolsLine(bot);
   return [...(S.home.github.way ? [isOff("github") ? offRow("GitHub") : ["GitHub", hubNote(bot), HUB[bot.github || "look"][0], { kind: "hub", id: bot.id }]] : []), ...(tools ? [isOff("programs") ? offRow("Connections") : ["Connections", tools[0], tools[1], () => goTools(bot.id)]] : [])];
 };
+/** Who works in its new chats, where there is a choice. */
+const firstRow = (bot) => (S.works?.bot === bot.id && S.works.rows.length > 1 ? [["New chats work with", "You can choose another one where a chat begins", S.works.rows.find((one) => one.id === (bot.first?.maker || "bloody"))?.name ?? "Bloody", { kind: "first" }]] : []);
 const choices = (bot) => {
   const config = configOf(bot), all = S.bot.skills, on = all.filter((skill) => !bot.skills_off.includes(skill.name)), browser = browserOf(bot);
-  return [["Model", bot.model ? "Its own, whatever the others use" : "The same as new bots", modelName(config, config.model), { kind: "model", whose: "bot" }], ["Permissions", approvalsNote(config.approvals), approvalsName(config.approvals), { kind: "mode", whose: "bot" }],
+  return [["Model", bot.model ? "Its own, whatever the others use" : "The same as new bots", modelName(config, config.model), { kind: "model", whose: "bot" }], ...firstRow(bot), ["Permissions", approvalsNote(config.approvals), approvalsName(config.approvals), { kind: "mode", whose: "bot" }],
     ["Limits", limitsOf(config.limits).note + (bot.day_tokens ? `, and after ${S.home.day_limits.find((one) => one.tokens === bot.day_tokens)?.title ?? `${bot.day_tokens} tokens in a day`}` : ""), limitsOf(config.limits).title, { kind: "limits", whose: "bot" }],
     ["Your assistant", chat()?.bot === bot.id ? "One chat that goes on for good, above your bots" : chat() ? `That is ${mate(chat().bot).bot.name} now` : "Gives you one chat that goes on for good", "", undefined, toggle("Your assistant", chat()?.bot === bot.id, () => chooseAssistant(chat()?.bot === bot.id ? "" : bot.id))],
     ["Background notifications", callsOf(bot.calls).note, callsOf(bot.calls).title, { kind: "calls" }],
@@ -247,15 +249,15 @@ const howCard = (one) => h("div.sign-on", {}, h("p", {}, "Open the shell of the 
 function plansCard(itself = false) {
   return h("div.card", { key: itself ? "wholes" : "plans" }, S.settings.plans.filter((one) => one.itself === itself).map((one) => h("div.payer", { key: one.id },
     h("div.setting", {}, h("div.about", {}, h("b", {}, one.name), h("span", {}, one.note)),
-      one.used && one.state === "ready" && !hasModel() ? small("Pick a model", () => tendPlan(one, "pick"), true) : one.act === "get" ? h("a.small", { href: one.page, target: "_blank", rel: "noopener noreferrer" }, one.button) : one.act ? small(one.button, () => tendPlan(one), ["use", "sign-in", "add", "how"].includes(one.act)) : one.used && !one.busy && h("span.side", {}, "Connected")),
+      one.used && one.state === "ready" && !one.itself && !hasModel() ? small("Pick a model", () => tendPlan(one, "pick"), true) : one.act === "get" ? h("a.small", { href: one.page, target: "_blank", rel: "noopener noreferrer" }, one.button) : one.act ? small(one.button, () => tendPlan(one), ["use", "sign-in", "add", "how"].includes(one.act)) : one.used && !one.busy && h("span.side", {}, "Connected")),
     one.trouble && h("p.trouble-line", {}, one.trouble), one.code && codeCard(one), one.act === "how" && S.how === one.id && howCard(one),
     one.used && one.state === "ready" && one.usage.length > 0 && h("div.usage", {}, one.usage.map(usageBar)),
     one.version && one.used && !one.busy && S.route.page === "settings" && h("p.sort-of", {}, `${one.runs} ${one.version}`, word("Look for a newer one", undefined, async () => { await tendPlan(one, "add"); })),
     one.more && one.state === "ready" && h("div.more-cost", {}, h("p", {}, one.more, " ", h("a", { href: one.more_page, target: "_blank", rel: "noopener noreferrer" }, "Look there")), word("Got it", undefined, () => tendPlan(one, "know"))))));
 }
 const annexLine = () => !S.settings.annex && h("p.hint", { key: "annex" }, "Claude Code and Codex can work on this server too, in a container of their own. ", h("a", { href: "https://github.com/Giton22/Bloody/blob/main/docs/homelab.md#claude-code-and-codex", target: "_blank", rel: "noopener noreferrer" }, "How to add it"));
-/** Programs that stay whole, each a bot of its own. A first start only shows those that are there. */
-const wholes = (all) => S.settings.plans.some((one) => one.itself && (all || one.state !== "missing")) && [label("Or as a bot of its own"), plansCard(true)];
+/** Programs that stay whole and work in single chats. A first start only shows those that are there. */
+const wholes = (all) => S.settings.plans.some((one) => one.itself && (all || one.state !== "missing")) && [label("Or a program with its own tools"), plansCard(true)];
 const plansLabel = () => label("Use a plan you already have", word("Check again", undefined, () => checkPlans("check").then(loadSettings)));
 
 function models() {

@@ -1,0 +1,160 @@
+/// Who works in a chat: Bloody with a model, or a whole program of a maker, see agents.blood. That is a choice for one chat,
+/// and the bot stays the bot that it is, with its name, its words and its notes. Whoever wants to know how a bot works in a
+/// chat asks `Bot.within`, and never the bot alone.
+namespace bloody
+
+/// `maker` is the ID of a program, `BY_BLOODY`, or "" as long as nobody said anything. `model` and `mode` are those of the
+/// program, or "" for its usual ones.
+@derive(std.Json, Eq)
+pub struct Worker { pub maker: str = "", pub model: str = "", pub mode: str = "" }
+
+pub const BY_BLOODY: str = "bloody"
+
+/// The program that works there, or `.None` if Bloody does it.
+pub fn Worker.program(worker: Worker) -> Option<Maker> { if find_maker(worker.maker) is .Some(maker) && maker.chats { .Some(maker) } else { .None } }
+
+/// It names something that this Bloody does not have, so nobody knows where the words would go.
+fn Worker.strange(worker: Worker) -> bool { !worker.maker.is_empty() && worker.maker != BY_BLOODY && worker.program() is .None }
+
+/// The bot as it works in one chat. A bot that is a program itself stays that.
+pub fn Bot.within(bot: Bot, terms: Terms) -> Bot {
+    if bot.itself() is .Some(_) { return bot.clone() }
+    let .Some(maker) = terms.works.program() else { return bot.clone() }
+    Bot { provider: maker.provider.clone(), base_url: "", model: if terms.works.model.is_empty() { OWN_MODEL } else { terms.works.model.clone() }, agent_mode: terms.works.mode.clone(), ..bot.clone() }
+}
+
+/// What counts in a session after somebody chose something new. Who works there never gets lost on the way, because an older
+/// Bloody writes these notes without it.
+fn Terms.then(terms: Terms, next: Terms) -> Terms { if next.works.maker.is_empty() { Terms { works: terms.works.clone(), ..next.clone() } } else { next.clone() } }
+
+/// Who works in a session from now on. Once it began that stays, and only the model and the mode can be others.
+priv fn works_on(entries: Vec<Entry>, now: Worker, next: Worker) -> Worker {
+    let began = entries.any({ entry => entry.is_prompt() })
+    if !began { return if next.maker.is_empty() { now.clone() } else { next.clone() } }
+    if now.program() is .Some(_) && now.maker == next.maker { next.clone() } else { now.clone() }
+}
+
+// ---------- The first choice of a bot
+
+/// In a file of its own, because an older Bloody writes the one of the bot anew and knows nothing of this.
+priv fn first_path(own: Home) -> str { "${own.own()}/begins.json" }
+priv fn load_first(own: Home) -> Worker needs { std.sys.Fs } { std.json.decode<Worker>(read_or_empty(first_path(own)) ?? "") ?? Worker {} }
+priv fn save_first(own: Home, first: Worker) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if load_first(own) == first { return }
+    if first == (Worker {}) { std.sys.Fs.remove(first_path(own))?; return }
+    save_json(first_path(own), first)?
+}
+
+/// What a new chat of a bot begins with. On a server none of these programs work.
+pub fn Bot.begins(bot: Bot, server: bool) -> Worker { if server || bot.itself() is .Some(_) || bot.first.program() is .None { Worker {} } else { bot.first.clone() } }
+
+/// The turn with the first choice of its bot, if a person begins a chat with it and nobody said who works there.
+priv fn begins_with(home: Home, turn: Turn) -> Turn needs { std.sys.Fs } {
+    if turn.by_itself || !turn.goes.is_empty() || turn.far is .Some(_) || turn.event is .Some(_) || !turn.terms.works.maker.is_empty() || !turn.terms.code.is_empty() || !turn.terms.errand.is_empty() { return turn.clone() }
+    let own = home.of(turn.bot)
+    let first = (load_bot(own) ?? Bot {}).begins(home.server)
+    if first.maker.is_empty() || has_session(own, turn.session) { return turn.clone() }
+    Turn { terms: Terms { works: first, ..turn.terms.clone() }, ..turn.clone() }
+}
+
+// ---------- What a person can pick
+
+/// One of those that can work in a chat. `why` says why it cannot right now, and then `can` is false.
+@derive(std.Json, Eq)
+pub struct WorkRow { pub id: str = "", pub provider: str = "", pub name: str = "", pub note: str = "", pub on: bool = false, pub can: bool = true, pub why: str = "" }
+
+/// Who can work in a chat with this bot, or nothing if there is no choice: on a server, without any of these programs, and for a
+/// bot that is one itself. With `jobs` it is about coding jobs, which any of those that ask before each command can do.
+pub fn work_rows(home: Home, config: Config, bot: Bot, now: Worker, jobs: bool = false) -> Vec<WorkRow> needs { std.sys.Fs, std.sys.Env, Board } {
+    if home.server || !jobs && bot.itself() is .Some(_) { return [] }
+    let rows: Vec<WorkRow> = []
+    let there = false
+    for maker in makers() {
+        if !maker.itself { continue }
+        let known = Board.signed_in(maker.id) ?? SignedIn { id: maker.id.clone() }
+        // Whether it lies there at all can be seen without asking it anything.
+        let state = if known.state.is_empty() && maker.program().is_empty() { "missing" } else { known.state.clone() }
+        if state != "missing" { there = true }
+        if if jobs { !maker.codes } else { !maker.chats } { if state != "missing" { rows.push(WorkRow { id: maker.id.clone(), provider: maker.provider.clone(), name: maker.runs.clone(), can: false, why: if jobs { "Does no coding jobs yet" } else { "It stays a bot of its own" } }) }; continue }
+        let as_it_is = config.as_it_is.contains(maker.id)
+        let row = WorkRow { id: maker.id.clone(), provider: maker.provider.clone(), name: maker.runs.clone(), on: now.maker == maker.id }
+        match state {
+            "ready" if !as_it_is => row.note = if known.plan.is_empty() { "With your ${maker.name} plan" } else { "With your ${maker.name} ${known.plan} plan" }
+            "ready" | "other" if as_it_is => row.note = "As you set it up there"
+            "missing" => row.why = "Not on this computer"
+            "out" => row.why = "Nobody is signed in there"
+            "other" => row.why = if maker.as_set { "Needs your yes once" } else { "Signed in, but not with a plan" }
+            "" => row.why = "Checking how it is signed in"
+            _ => row.why = "Does not say how it is signed in"
+        }
+        if known.asking && !row.why.is_empty() && state != "missing" { row.why = "Checking how it is signed in" }
+        row.can = row.why.is_empty()
+        rows.push(row)
+    }
+    if !there { return [] }
+    let all = [WorkRow { id: BY_BLOODY.clone(), name: "Bloody", note: if jobs { "With one of your models" } else { "With your models" }, on: !rows.any({ row => row.on }) }]
+    all.append_cloned([row.clone() for row in rows if row.can])
+    all.append_cloned([row.clone() for row in rows if !row.can])
+    all
+}
+
+/// Whether nobody has asked yet how one of these programs is signed in.
+pub fn works_unseen() -> bool needs { Board } { for maker in makers() { if maker.itself && Board.signed_in(maker.id) is .None { return true } }; false }
+
+/// Lets the chats of all bots work with a program, or with `jobs` the coding jobs. Returns one sentence if the person has to do
+/// something first.
+pub fn let_program(home: Home, id: str, jobs: bool = false) -> str needs { std.sys.Fs, std.sys.Env } fails { ConfigError, std.sys.IoError } {
+    if id == BY_BLOODY { return "" }
+    let .Some(maker) = find_maker(id) else { return "There is no such program" }
+    if if jobs { !maker.itself || !maker.codes } else { !maker.chats } { return "${maker.runs} cannot do that" }
+    if home.server { return NOT_SERVED }
+    let config = Config.load(home)?
+    if maker.as_set && !config.as_it_is.contains(id) { return "Say first under Settings, Models that ${maker.runs} may be used as it is set up" }
+    if config.plans.contains(id) { "" } else { use_plan(home, id, true)? }
+}
+
+/// A new chat with a program, for whoever pressed its button in the settings: the bot, and who works there. It stays the bot
+/// that the person has open. Where nothing else can answer, new chats begin with it from now on.
+pub fn chat_by(home: Home, id: str, open: str, now_ms: i64) -> (Bot, Worker) needs { std.sys.Fs, std.sys.Env } fails { BotError, ConfigError, std.sys.IoError } {
+    if (Worker { maker: id.clone() }).program() is .None { return (agent_bot(home, id, now_ms)?, Worker {}) }
+    let wrong = let_program(home, id)?
+    if !wrong.is_empty() { fail BotError.Bad("$wrong.") }
+    let bot = load_bot(home.of(open)) ?? Bot { id: FIRST_BOT.clone(), name: "Bloody" }
+    if bot.itself() is .Some(_) { bot = load_bot(home.of(FIRST_BOT)) ?? Bot { id: FIRST_BOT.clone(), name: "Bloody" } }
+    let works = Worker { maker: id.clone() }
+    if Config.load(home)?.model.is_empty() && bot.model.is_empty() && bot.first.maker.is_empty() { save_first(home.of(bot.id), works)?; bot.first = works.clone() }
+    (bot, works)
+}
+
+/// What a window shows of the program that works in a chat, or `.None` if Bloody does. `folder` is where the chat works, and
+/// `problem` says why it cannot work there.
+pub fn chat_view(home: Home, bot: Bot, terms: Terms, folder: str) -> Option<AgentView> needs { std.sys.Fs, Board } {
+    let one = bot.within(terms)
+    if bot.itself() is .Some(_) || one.itself() is .None { return .None }
+    let catalog = Board.catalog(Choice { provider: one.provider.clone() }) ?? Catalog { choice: Choice {} }
+    agent_view(home, Bot { folder: folder.clone(), ..one.clone() }, [], catalog.models, catalog.usage)
+}
+
+// ---------- What it hears
+
+/// What a program knows of the bot whose chat it works in. It hears this with the first message, once it said who pays.
+priv fn works_words(home: Home, bot: Bot, terms: Terms) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = "You work inside of an app called Bloody, as the bot ${bot.name}.${if bot.job.is_empty() || bot.id == FIRST_BOT { "" } else { " What you are for: ${bot.job}." }} What the person reads there is your last message, and the steps before it are folded away."
+    let soul = soul_text(home)?
+    if !soul.is_empty() { out.push("\n\n# How you work\n$soul") }
+    out.push("\n\n# What you can look up\n${if terms.no_notes { "search_notes finds passages in the documents of the person." } else { "search_notes finds what you noted down about the person and their work, and passages in their documents." }}${if terms.brief { "" } else { " search_sessions finds what was said in other chats." }} Look there before you ask for something that they may have told you or written down.")
+    out
+}
+
+/// The notes of the person and of the bot that fit some words, for a program that has them nowhere else. All of them if they are few.
+priv fn notes_for(home: Home, query: str) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    let size = 0u64
+    for (book, _) in NOTEBOOKS { for note in list_notes(home, book) ?? [] { size += note.text.len(); all.push(note.text.clone()) } }
+    if size <= FEW_NOTES { return all }
+    let wanted = Wanted.of(query)
+    let rated = [(wanted.rate(text), text.clone()) for text in all if wanted.rate(text) > 0]
+    rated.sort_by { a, b => b.0.cmp(a.0) }
+    [rated[i].1.clone() for i in 0..std.num.min(rated.len(), 20)]
+}
+priv const FEW_NOTES: u64 = 3000

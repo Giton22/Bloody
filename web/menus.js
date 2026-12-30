@@ -1,6 +1,6 @@
 // Menus, the search over everything, and the picker for a folder. On a phone they come up from the lower edge.
 import { ALT, CTRL, ago, face, focused, folderName, h, icon, small } from "/kit.js";
-import { chat, goChat, inChat, agentOf, setAgentFolder, capOf, goMemory, dropGoal, goalOf, writeGoal, S, act, pauseAll, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, dropPlace, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, openSource, phone, readAs, remind, render, sameChoice, serviceName, saveBot, saveRules, search, setPlace, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
+import { chat, goChat, inChat, agentOf, chatAgent, loadWorks, pickFirst, pickWorks, tuneWorks, worker, setAgentFolder, capOf, goMemory, dropGoal, goalOf, writeGoal, S, act, pauseAll, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, dropPlace, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, openSource, phone, readAs, remind, render, sameChoice, serviceName, saveBot, saveRules, search, setPlace, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
 import { settleSearch } from "/plugins.js";
 import { codeModel } from "/coding.js";
 import { whoItems } from "/adding.js";
@@ -40,10 +40,16 @@ export function openMenu(event, menu) {
   const from = on === anchor ? before : on;
   S.menu = { at: -1, search: "", ...menu, anchor, from: event.detail && !phone() && writes(from) && from };
   if (menu.kind === "model") wantAllModels();
+  if (menu.kind === "model" || menu.kind === "first") seeWorks(menu.whose);
   if (menu.kind === "goes") loadGoes();
   // The arrow keys go on from what is chosen now.
   if (!phone()) S.menu.at = items().findIndex((item) => item.on);
   render();
+}
+/** Asks who can work there, for the first part of the menu. */
+function seeWorks(whose) {
+  if (whose === "coder") act("works", { bot: S.route.bot, choice: "jobs" }).then((done) => { if (done) { S.jobWorks = { rows: done.works }; render(); } });
+  else if (whose === "bot" || !whose) loadWorks();
 }
 function close() {
   const { anchor, kind } = S.menu ?? {};
@@ -81,17 +87,31 @@ function best(open, query, all) {
   return all.map((item) => ({ ...item, fit: fit(item.found, item.group) })).filter((item) => item.fit).sort((a, b) => a.fit.i - b.fit.i);
 }
 
-/** The models of a program of its own, and how hard the chosen one can think. */
+/** Whether a program works in this chat, which has no goals. */
+const worksIn = (id) => !["", "bloody"].includes(info(id)?.terms?.works?.maker ?? "");
+const inTalk = () => ["talk", "home"].includes(S.route.page);
+/** Who can work in the open chat, as the first part of the menu with the models. A press is a whole choice. */
+function workRows(rows, now, pick, group, begun = false) {
+  return rows.map((one) => { const on = one.id === (rows.some((row) => row.id === now) ? now : "bloody"), own = one.id === "claude-code" && !one.can && bots().find((row) => row.bot.provider === one.provider);
+    return { found: one.name, group, id: one.id, title: one.name, side: one.can ? (begun && !on ? "In a new chat" : one.note) : one.why, on, dim: !one.can && !own, act: () => { if (own) goBot(own.bot.id); else if (!one.can) goSettings("models"); else if (!on) pick(one); } }; });
+}
+const chatRows = () => (!inTalk() || mate(S.route.bot).agent || S.works?.bot !== S.route.bot ? [] : workRows(S.works.rows, worker().maker, (one) => pickWorks(one.id), "This chat works with", Boolean(S.route.id || S.route.page === "home")));
+
+/** The models of a program, and how hard the chosen one can think. */
 function agentModels(agent, text) {
-  const query = text.trim(), pick = (one) => ({ found: `${one.name} ${one.id}`, group: "Model", title: one.name, on: one.on, act: () => saveBot(openBot().id, { model: one.id }) });
+  const own = mate(S.route.bot).agent, query = text.trim(), pick = (one) => ({ found: `${one.name} ${one.id}`, group: "Model", title: one.name, on: one.on, act: () => (own ? saveBot(openBot().id, { model: one.id }) : tuneWorks({ model: one.id })) });
   const all = agent.models.map(pick);
   return query ? best(S.menu, query, all) : [...all, ...agent.efforts.map((one) => ({ ...pick(one), group: "How hard it thinks" }))];
 }
 
 function modelItems({ whose, search: text }) {
-  if (whose === "bot" && agentOf()) return agentModels(agentOf(), text);
-  const [choice, model] = chosen(whose), query = text.trim(), list = [], every = S.home.config;
-  if (!query && every.model) {
+  const rows = whose === "bot" ? chatRows() : whose === "coder" ? jobRows() : [], asked = text.trim().toLowerCase(), first = rows.filter((one) => one.title.toLowerCase().includes(asked));
+  const goes = { group: " ", icon: "globe", title: "Where this goes", side: agentOf()?.runs ?? (serviceName(configOf(openBot())).here ? "This computer" : serviceName(configOf(openBot())).name), stays: true, act: () => { S.menu = { ...S.menu, kind: "goes", at: -1 }; loadGoes(); } };
+  if (whose === "bot" && agentOf()) return [...first, ...agentModels(agentOf(), text), inTalk() && !asked && goes].filter(Boolean);
+  const [choice, model] = chosen(whose), query = text.trim(), list = [...first], every = S.home.config, program = whose === "coder" && model && serviceName(choice).itself;
+  // With a program chosen, only what it offers itself is left to choose.
+  if (program && !query) list.push({ group: "Model", title: modelName(choice, "own"), on: model === "own", act: () => chooseModel(whose, choice, "own") });
+  if (!query && every.model && !program) {
     if (whose === "bot" || whose === "draft") list.push({ title: "The same as new bots", side: modelName(every, every.model), on: !model, act: () => chooseModel(whose, {}, "") });
     if (whose === "coder" || whose === "reader") list.push({ title: "The bot’s own model", side: "Of the bot that you talk to", on: !model, act: () => chooseModel(whose, {}, "") });
     if (whose === "small") {
@@ -100,15 +120,15 @@ function modelItems({ whose, search: text }) {
     }
   }
   let exact = false, all = [];
-  for (const from of ready(whose)) {
+  for (const from of ready(whose).filter((one) => whose !== "coder" || Boolean(serviceName(one.choice).itself) === Boolean(program) && (!program || sameChoice(one.choice, choice)))) {
     const { title: group } = serviceName(from.choice), here = from.models, mine = (one) => one.id === model && sameChoice(from.choice, choice);
     exact ||= here.some((one) => one.id === query);
     // The one in use comes first, so that it is easy to find.
     for (const one of [...here.filter(mine), ...here.filter((other) => !mine(other))]) all.push({ found: `${one.name} ${one.id}`, group, title: one.name, side: one.context, on: mine(one), act: () => chooseModel(whose, from.choice, one.id) });
   }
   list.push(...(query ? best(S.menu, query, all) : all));
-  if (query && !exact && !/\s/.test(query)) for (const from of ready(whose)) list.push({ group: "Use this ID", title: query, side: serviceName(from.choice).name, act: () => chooseModel(whose, from.choice, query) });
-  if (whose === "bot" && ["talk", "home"].includes(S.route.page) && !query) list.push({ group: " ", icon: "globe", title: "Where this goes", side: serviceName(configOf(openBot())).here ? "This computer" : serviceName(configOf(openBot())).name, stays: true, act: () => { S.menu = { ...S.menu, kind: "goes", at: -1 }; loadGoes(); } });
+  if (query && !exact && !/\s/.test(query)) for (const from of ready(whose === "coder" ? "" : whose)) list.push({ group: "Use this ID", title: query, side: serviceName(from.choice).name, act: () => chooseModel(whose, from.choice, query) });
+  if (whose === "bot" && inTalk() && !query) list.push(goes);
   list.push({ group: " ", icon: "gear", title: "Providers and keys", act: () => goSettings("models") });
   return list;
 }
@@ -124,10 +144,14 @@ function goesItems() {
 const GOES = { talk: "cpu", title: "pen", help: "arrow", file: "file", photo: "image", note: "note", web: "globe", key: "shield" };
 const goesLines = () => h("div.goes", {}, S.goes.map((one) => h("div", { key: one.kind }, icon(GOES[one.kind], 14), h("span", {}, one.text, one.to && h("b", {}, one.to), one.rest))));
 
+/** Who can do a coding job, in front of the models for that. */
+const jobRows = () => { const [choice, model] = chosen("coder"), { rows = [] } = S.jobWorks ?? {}; return workRows(rows, model ? rows.find((one) => one.provider === choice.provider)?.id : "bloody", async (one) => { if (one.id === "bloody") chooseModel("coder", {}, ""); else if (await act("works", { bot: S.route.bot, text: one.id, choice: "jobs" })) { await loadHome(); chooseModel("coder", { provider: one.provider, base_url: "" }, "own"); } }, "Works with"); };
+/** Who works in the new chats of the open bot. */
+const firstItems = () => (S.works?.bot === S.route.bot ? workRows(S.works.rows, openBot().first?.maker, (one) => pickFirst(S.route.bot, one.id)) : []);
 const setMode = (whose, mode) => { if (whose === "every") setting("approvals", mode); else if (whose === "draft") S.draft.approvals = mode; else saveBot(openBot().id, { approvals: mode }); };
 function modeItems({ whose }) {
   const agent = whose === "bot" && agentOf();
-  if (agent) return agent.modes.map((one) => ({ title: one.name, note: one.note, on: one.id === agent.mode.id, act: () => saveBot(openBot().id, { agent_mode: one.id }) }));
+  if (agent) return agent.modes.map((one) => ({ title: one.name, note: one.note, on: one.id === agent.mode.id, act: () => (mate(S.route.bot).agent ? saveBot(openBot().id, { agent_mode: one.id }) : tuneWorks({ mode: one.id })) }));
   const own = whose === "bot" ? openBot().approvals : whose === "draft" ? S.draft.approvals : S.home.config.approvals;
   const list = MODES.map((mode) => ({ title: approvalsName(mode), note: approvalsNote(mode), on: mode === own, act: () => setMode(whose, mode) }));
   if (whose !== "every") list.push({ title: "The same as every bot", note: `Now: ${approvalsName(S.home.config.approvals)}`, on: !own, act: () => setMode(whose, "") });
@@ -187,13 +211,13 @@ function alwaysItems({ ask }) {
 function changeRule(at, change) { saveRules(S.settings.rules.map((rule, i) => (i === at ? { ...rule, ...change } : rule))); }
 
 const ITEMS = {
-  model: modelItems, goes: goesItems, mode: modeItems, limits: limitItems, cap: capItems, calls: callItems, browser: browserItems, folder: folderItems, always: alwaysItems, tool: toolItems, whose: whoseItems, only: onlyItems,
+  model: modelItems, first: firstItems, goes: goesItems, mode: modeItems, limits: limitItems, cap: capItems, calls: callItems, browser: browserItems, folder: folderItems, always: alwaysItems, tool: toolItems, whose: whoseItems, only: onlyItems,
   mention: ({ list, from, asks }) => asks ? list.map((one) => ({ id: one.id, title: one.name, note: one.note, aside: true, act: () => request(one, from) })) : list.map(({ bot }) => ({ title: bot.name, note: bot.job, shape: bot.shape, aside: true, act: () => name(bot, from) })),
   session: ({ id, bot }) => [
-    phone() && S.route.id === id && { icon: "cpu", title: "Model", side: agentOf()?.model ?? modelName(configOf(openBot()), configOf(openBot()).model), stays: true, act: () => { S.menu = { ...S.menu, kind: "model", whose: "bot", at: -1, search: "" }; wantAllModels(); } },
+    phone() && S.route.id === id && { icon: "cpu", title: "Model", side: agentOf()?.model ?? modelName(configOf(openBot()), configOf(openBot()).model), stays: true, act: () => { seeWorks("bot"); S.menu = { ...S.menu, kind: "model", whose: "bot", at: -1, search: "" }; wantAllModels(); } },
     phone() && S.route.id === id && { icon: "shield", title: "Permissions", side: agentOf()?.mode.name ?? approvalsName(configOf(openBot()).approvals), stays: true, act: () => { S.menu = { ...S.menu, kind: "mode", whose: "bot", at: -1 }; } },
     S.route.id === id && S.route.page === "talk" && { icon: "search", title: "Find in it", act: () => { S.drawer = false; findHere(); } },
-    { icon: "pen", title: "Rename", act: () => { S.edit = { kind: "rename", id, bot, text: info(id)?.title ?? "" }; S.drawer = phone() ? false : S.drawer; } }, ...(agentOf(bot) ? [] : goalItems(bot, id)), { icon: "bin", title: "Delete", act: () => deleteSession(bot, id) }].filter(Boolean),
+    { icon: "pen", title: "Rename", act: () => { S.edit = { kind: "rename", id, bot, text: info(id)?.title ?? "" }; S.drawer = phone() ? false : S.drawer; } }, ...(agentOf(bot) || worksIn(id) ? [] : goalItems(bot, id)), { icon: "bin", title: "Delete", act: () => deleteSession(bot, id) }].filter(Boolean),
   bot: ({ id }) => [!(S.route.page === "bot" && S.route.bot === id) && { icon: "gear", title: "Manage", act: () => goPage(id) }, { icon: "copy", title: "Copy", act: () => copyBot(id) }, id !== "bloody" && { icon: "bin", title: "Delete", act: () => deleteBot(id) }].filter(Boolean),
   skills: () => {
     const bot = openBot();
@@ -222,8 +246,8 @@ const ITEMS = {
     return [{ title: "Every folder", on: !now, act: () => changeRule(index, { folder: "" }) }, ...folders().map((path) => ({ icon: "folder", title: folderName(path), side: path, on: path === now, act: () => changeRule(index, { folder: path }) }))];
   },
 };
-const WIDTH = { list: 340, cap: 360, model: 340, goes: 420, mode: 456, limits: 456, calls: 480, browser: 420, folder: 420, always: 480, skills: 420, place: 380, hub: 360, seek: 360, instead: 400, tool: 380, whose: 260, "rule-action": 360, "rule-folder": 380, mention: 340, later: 300, keep: 340, letters: 460, days: 180, session: 190, bot: 190 };
-const TITLE = { cap: "How often it may use the plan", model: "Model", goes: "Where this goes", mode: "Permissions", limits: "Limits", calls: "Background notifications", browser: "What it may do in its browser", folder: "Works in", always: "Always allow", skills: "Skills", days: "When", later: "Come back to this", keep: "Keep for next time", made: "Who gets it", plug: "Who gets it", letters: "Which line looks right?", place: "What it may do there", hub: "What it may do on GitHub", seek: "Looks things up with", instead: "If it does not answer", tool: "What a bot may do with it", whose: "Whose choices", "rule-action": "What happens", "rule-folder": "Where it counts" };
+const WIDTH = { first: 340, list: 340, cap: 360, model: 340, goes: 420, mode: 456, limits: 456, calls: 480, browser: 420, folder: 420, always: 480, skills: 420, place: 380, hub: 360, seek: 360, instead: 400, tool: 380, whose: 260, "rule-action": 360, "rule-folder": 380, mention: 340, later: 300, keep: 340, letters: 460, days: 180, session: 190, bot: 190 };
+const TITLE = { first: "New chats work with", cap: "How often it may use the plan", model: "Model", goes: "Where this goes", mode: "Permissions", limits: "Limits", calls: "Background notifications", browser: "What it may do in its browser", folder: "Works in", always: "Always allow", skills: "Skills", days: "When", later: "Come back to this", keep: "Keep for next time", made: "Who gets it", plug: "Who gets it", letters: "Which line looks right?", place: "What it may do there", hub: "What it may do on GitHub", seek: "Looks things up with", instead: "If it does not answer", tool: "What a bot may do with it", whose: "Whose choices", "rule-action": "What happens", "rule-folder": "Where it counts" };
 const TALL = new Set(["calls", "browser", "mode", "limits", "goes", "skills", "place", "hub", "seek", "instead", "tool", "rule-action"]);
 
 const items = () => ITEMS[S.menu.kind]?.(S.menu) ?? [];
@@ -242,7 +266,7 @@ function itemList(list, at, query, tall, choose) {
     const title = item.group && item.group !== group ? (item.group === " " ? h("hr", { key: "cut" }) : h("div.group", { key: `g-${item.group}` }, item.group)) : undefined;
     group = item.group ?? group;
     const high = (tall && !item.icon) || (S.menu?.kind === "list" && item.note) || (phone() && S.menu?.kind === "always" && item.side);
-    return [title, h("button", { key: `${item.group ?? ""}-${item.id ?? item.title}-${item.side ?? ""}`, type: "button", class: `item ${i === at ? "lit" : ""} ${high ? "tall" : ""} ${item.group === " " ? "last" : ""} ${item.icon ? "" : "strong"} ${item.wide ? "wide" : ""} ${item.session ? "found" : ""}`, "aria-current": item.on ? "true" : undefined, tabindex: "-1", ref: i === at ? (node) => { if (node.wasLit !== at) { node.wasLit = at; node.scrollIntoView({ block: "nearest" }); } } : (node) => { node.wasLit = undefined; }, onpointermove: () => { const open = S.menu ?? S.palette; if (open && open.at !== i) { open.at = i; render(); } }, onmousedown: (event) => event.preventDefault(), onclick: () => choose(item) },
+    return [title, h("button", { key: `${item.group ?? ""}-${item.id ?? item.title}-${item.side ?? ""}`, type: "button", class: `item ${i === at ? "lit" : ""} ${high ? "tall" : ""} ${item.group === " " ? "last" : ""} ${item.icon ? "" : "strong"} ${item.wide ? "wide" : ""} ${item.session ? "found" : ""} ${item.dim ? "dim" : ""}`, "aria-current": item.on ? "true" : undefined, tabindex: "-1", ref: i === at ? (node) => { if (node.wasLit !== at) { node.wasLit = at; node.scrollIntoView({ block: "nearest" }); } } : (node) => { node.wasLit = undefined; }, onpointermove: () => { const open = S.menu ?? S.palette; if (open && open.at !== i) { open.at = i; render(); } }, onmousedown: (event) => event.preventDefault(), onclick: () => choose(item) },
       item.shape ? face(item.shape, 22) : item.icon && icon(item.icon, 16),
       high ? h("span.both", {}, h("span.title", {}, item.title), h("span.note", {}, item.note ?? item.side)) : [h("span.title.cut", {}, item.spans ? ["“", item.spans.map((one) => (one.kind ? h("strong", {}, one.text) : one.text)), "”"] : marked(item.title, query)), item.note ? h("span.note.cut", {}, item.note) : h("span.grow"), item.side && h("span.side.cut", {}, item.side)],
       item.on && icon("check", 15))];
@@ -279,7 +303,7 @@ export function menu() {
     kind !== "mention" && h("div.veil", { class: sheet ? "dim" : "", onclick: close, oncontextmenu: (event) => { event.preventDefault(); close(); } }),
     h("div.menu", { key: `menu-${kind}`, role: "menu", "aria-label": S.menu.title ?? TITLE[kind] ?? "Menu", "aria-describedby": scoped ? "menu-scope" : undefined, ref: (node) => { place(node); requestAnimationFrame(() => { if (node.isConnected && S.menu) place(node); }); } },
       sheet && h("div.grip", {}, h("b", {}, S.menu.title ?? TITLE[kind] ?? (kind === "bot" ? bots().find((row) => row.bot.id === S.menu.id)?.bot.name : info(S.menu.id)?.title) ?? "")),
-      scoped && h("p.scope.cut", { id: "menu-scope" }, `For all of ${openBot().name}’s sessions`),
+      scoped && h("p.scope.cut", { id: "menu-scope" }, chatAgent() ? "Only for this chat" : `For all of ${openBot().name}’s sessions`),
       kind === "model" && h("label.find", {}, icon("search", 16), h("input", { value: S.menu.search, placeholder: `Search ${agent ? agent.models.length - 1 : countModels(S.menu.whose)} models`, "aria-label": "Search models", "aria-describedby": scoped ? "menu-scope" : undefined, autocomplete: "off", ref: phone() ? undefined : focused, oninput: (event) => { S.menu.search = event.target.value; S.menu.at = event.target.value ? 0 : -1; render(); } })),
       kind === "goes" && !sheet && h("b.about", {}, TITLE.goes), kind === "goes" && goesLines(),
       h("div.list", {}, itemList(list, S.menu.at, kind === "model" ? S.menu.search.trim() : "", TALL.has(kind), take)),

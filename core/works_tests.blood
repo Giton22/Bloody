@@ -1,0 +1,135 @@
+namespace bloody
+
+priv fn ready(id: str, state: str = "ready") -> SignedIn { SignedIn { id: id.clone(), state: state.clone(), plan: "" } }
+
+test "a chat with a program keeps its bot, and only that chat works with it" {
+    let bot = Bot { id: "patch", name: "Patch", provider: "openai", base_url: "x", model: "m", folder: "/work" }
+    let one = bot.within(Terms { works: Worker { maker: "codex" } })
+    assert one.id == "patch" && one.name == "Patch" && one.folder == "/work" && one.model == OWN_MODEL && one.base_url.is_empty() && one.itself() is .Some(maker) && maker.id == "codex"
+    let more = bot.within(Terms { works: Worker { maker: "opencode", model: "a/b:high", mode: "plan" } })
+    assert more.model == "a/b:high" && more.agent_mode == "plan"
+    // Nobody said anything, or said Bloody. Claude Code is no choice for a chat.
+    for id in ["", BY_BLOODY.clone(), "claude-code", "gone"] { assert bot.within(Terms { works: Worker { maker: id.clone() } }) == bot }
+    // A bot from before stays the program that it is.
+    let old = Bot { id: "o", provider: GOOGLE_PLAN, model: OWN_MODEL, agent_mode: "plan" }
+    assert old.within(Terms { works: Worker { maker: "codex" } }) == old
+}
+
+test "who works in a chat stays once it began, also after an older Bloody wrote there" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let home = test_home()
+        std.sys.Fs.make_dir_all(home.sessions_dir())?
+        let codex = Worker { maker: "codex" }
+        set_terms(home, "s-1", Terms { works: Worker { maker: "pi" } })?
+        set_terms(home, "s-1", Terms { works: codex.clone() })?
+        assert terms_of(load_entries(home, "s-1")?).works == codex
+        append_entries(home, "s-1", [Entry { speaker: .User, text: "Go", at_ms: 5 }])?
+        for next in [Worker { maker: "opencode" }, Worker { maker: BY_BLOODY.clone() }, Worker {}] { set_terms(home, "s-1", Terms { no_notes: true, works: next.clone() })? }
+        let now = terms_of(load_entries(home, "s-1")?)
+        assert now.works == codex && now.no_notes
+        set_terms(home, "s-1", Terms { works: Worker { maker: "codex", model: "c/d", mode: "plan" } })?
+        // Notes of an older version know nothing of it.
+        append_entries(home, "s-1", [Entry { speaker: .Note, terms: .Some(Terms { no_notes: true }) }])?
+        assert terms_of(load_entries(home, "s-1")?).works == (Worker { maker: "codex", model: "c/d", mode: "plan" }) && describe("s-1", load_entries(home, "s-1")?).terms.works.model == "c/d"
+        // An ordinary chat does not become one either.
+        append_entries(home, "s-2", [Entry { speaker: .User, text: "Go", at_ms: 5 }])?
+        set_terms(home, "s-2", Terms { works: codex.clone() })?
+        assert terms_of(load_entries(home, "s-2")?).works == (Worker {})
+    }
+}
+
+test "the line of an older Bloody in the list of sessions is read once more" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let home = test_home()
+        std.sys.Fs.make_dir_all(home.sessions_dir())?
+        append_entries(home, "s-1", [Entry { speaker: .Note, terms: .Some(Terms { works: Worker { maker: "codex" } }) }, Entry { speaker: .User, text: "Go", at_ms: 5 }])?
+        let info = list_sessions(home)?[0].clone()
+        let older: Vec<SessionInfo> = [SessionInfo { reader: 0, terms: Terms {}, ..info.clone() }]
+        save_json(index_path(home), older)?
+        assert list_sessions(home)?[0].terms.works.maker == "codex"
+    }
+}
+
+test "a bot can have a first choice, which an older Bloody does not lose" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let home = test_home()
+        std.sys.Fs.make_dir_all(home.root)?
+        let bot = make_bot(home, Bot { name: "Patch" }, "", 5)?
+        let own = home.of(bot.id)
+        save_bot(home, Bot { first: Worker { maker: "codex" }, ..bot.clone() })?
+        assert !std.sys.Fs.read_text(own.bot_path())?.contains("codex")
+        // An older Bloody writes the file of the bot without it.
+        std.sys.write_text(own.bot_path(), std.json.encode(Bot { job: "Fixes things", ..bot.clone() }))?
+        let now = load_bot(own) ?? Bot {}
+        assert now.first.maker == "codex" && now.job == "Fixes things" && now.begins(false).maker == "codex" && now.begins(true) == (Worker {})
+        assert (try save_bot(home, Bot { first: Worker { maker: "claude-code" }, ..bot.clone() })) is .Err(_)
+        let turn = Turn { bot: bot.id.clone(), session: "s-1", text: "Go", workspace: "/work" }
+        assert begins_with(home, turn).terms.works.maker == "codex"
+        // Only for new chats of a person who said nothing else.
+        for other in [Turn { by_itself: true, ..turn.clone() }, Turn { terms: Terms { works: Worker { maker: BY_BLOODY.clone() } }, ..turn.clone() }, Turn { terms: Terms { code: "j1" }, ..turn.clone() }] { assert begins_with(home, other) == other }
+        std.sys.Fs.make_dir_all(own.sessions_dir())?
+        append_entries(own, "s-1", [Entry { speaker: .User, text: "Go", at_ms: 5 }])?
+        assert begins_with(home, turn) == turn
+        save_bot(home, Bot { first: Worker {}, ..now.clone() })?
+        assert (load_bot(own) ?? Bot {}).first == (Worker {}) && !std.sys.Fs.exists(first_path(own))?
+    }
+}
+
+test "the list says plainly who can work in a chat, and why another one cannot" {
+    provide { std.sys.MemFs, std.sys.Env.Test, Board.Memory } {
+        let home = test_home()
+        std.sys.Fs.make_dir_all(home.root)?
+        let bot = Bot { id: "patch", name: "Patch" }
+        assert work_rows(home, Config {}, bot, Worker {}).is_empty()
+        for one in [ready("codex"), ready("opencode", "other"), ready("pi", "missing"), ready("google", "out"), ready("claude-code")] { Board.set_signed_in(one) }
+        let rows = work_rows(home, Config {}, bot, Worker { maker: "codex" })
+        let said = [(row.name.clone(), row.can, if row.can { row.note.clone() } else { row.why.clone() }) for row in rows]
+        assert said.contains(("Bloody", true, "With your models")) && said.contains(("OpenCode", false, "Needs your yes once")) && said.contains(("Pi", false, "Not on this computer")) && said.contains(("Antigravity", false, "Nobody is signed in there")) && said.contains(("Claude Code", false, "It stays a bot of its own"))
+        assert [row.id.clone() for row in rows if row.on] == ["codex"] && rows.any({ row => row.id == "codex" && row.can && row.note.contains("plan") })
+        assert work_rows(home, Config { as_it_is: ["opencode"] }, bot, Worker {}).any({ row => row.id == "opencode" && row.can && row.note == "As you set it up there" })
+        // A coding job has the same list, with Claude Code and without Antigravity.
+        let jobs = work_rows(home, Config {}, bot, Worker { maker: "claude-code" }, true)
+        assert jobs.any({ row => row.id == "claude-code" && row.can && row.on && row.provider == "claude-program" }) && jobs.any({ row => row.id == "google" && !row.can && row.why == "Does no coding jobs yet" })
+        // Where none can work there is nothing to choose.
+        assert work_rows(Home { server: true, ..home.clone() }, Config {}, bot, Worker {}).is_empty() && work_rows(home, Config {}, Bot { provider: GOOGLE_PLAN, model: OWN_MODEL, ..bot.clone() }, Worker {}).is_empty()
+    }
+}
+
+test "such a chat is refused where its program must not work, and nothing else answers for it" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let home = test_home()
+        for folder in [home.root.clone(), "/work"] { std.sys.Fs.make_dir_all(folder)? }
+        let bot = make_bot(home, Bot { name: "Patch" }, "", 5)?
+        let turn = Turn { bot: bot.id.clone(), session: "s-1", text: "Go", workspace: "/work", terms: Terms { works: Worker { maker: "codex" } } }
+        assert agent_send_problem(home, turn) == "" && agent_send_problem(home, Turn { workspace: "", ..turn.clone() }).starts_with("Choose the folder") && agent_send_problem(home, Turn { workspace: home.root.clone(), ..turn.clone() }).contains("its own things")
+        assert agent_send_problem(home, Turn { by_itself: true, ..turn.clone() }).contains("yourself")
+        assert agent_send_problem(home, Turn { terms: Terms { works: Worker { maker: "next-year" } }, ..turn.clone() }).contains("does not know what works")
+        assert agent_send_problem(Home { server: true, ..home.clone() }, turn).starts_with(NOT_SERVED)
+        // What stands in the chat counts, whatever a front end sends along.
+        let own = home.of(bot.id)
+        std.sys.Fs.make_dir_all(own.sessions_dir())?
+        append_entries(own, "s-1", [Entry { speaker: .Note, terms: .Some(turn.terms.clone()) }, Entry { speaker: .User, text: "Go", at_ms: 5 }])?
+        assert agent_send_problem(home, Turn { workspace: "", terms: Terms {}, ..turn.clone() }).starts_with("Choose the folder")
+    }
+}
+
+test "where it goes says that the words of the bot and its notes go to the maker" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let home = test_home()
+        std.sys.Fs.make_dir_all(home.root)?
+        let bot = make_bot(home, Bot { name: "Patch" }, "Be kind.", 5)?
+        let own = home.of(bot.id)
+        remember(own, .Own, "The rent is due on Friday", "2026-12-30")?
+        let codex = Terms { works: Worker { maker: "codex" } }
+        let lines = ["${one.text}${one.to}${one.rest}" for one in where_it_goes(home, bot, [], codex)]
+        assert lines.any({ line => line == "The conversation goes to Codex, with your ChatGPT plan" }) && lines.contains("The instructions of Patch go along") && lines.contains("Notes go along when it looks them up, 1 in all")
+        let less = ["${one.text}${one.to}${one.rest}" for one in where_it_goes(home, bot, [], Terms { no_notes: true, ..codex.clone() })]
+        assert less.contains("Memory is left out") && !less.any({ line => line.contains("Notes go along") })
+        assert !["${one.text}" for one in where_it_goes(home, bot, [], Terms {})].any({ line => line.contains("instructions of Patch") })
+        // It hears who it is and where it can look, and the notes themselves only when it asks.
+        let words = works_words(own, bot, codex)?
+        assert words.contains("as the bot Patch") && words.contains("Be kind.") && words.contains("what you noted down") && !words.contains("Friday")
+        assert !works_words(own, bot, Terms { no_notes: true, ..codex.clone() })?.contains("noted down")
+        assert notes_for(own, "rent") == ["The rent is due on Friday"]
+    }
+}

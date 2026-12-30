@@ -70,8 +70,9 @@ priv fn start(site: Site, order: Order) -> Outcome needs { std.sys.Fs, std.sys.C
     if text.is_empty() && !order.files.is_empty() { text = "Look at ${if order.files.len() == 1 { "this file" } else { "these files" }}." }
     if text.is_empty() { fail Refused { why: "The message is empty." } }
     if text.len() > MESSAGE_LIMIT { fail Refused { why: "The message is too long.", status: 413 } }
-    // A program that is a bot of its own works nowhere that nobody chose, and `send` says so.
-    let itself = (bloody.load_bot(site.home.of(order.bot)) ?? bloody.Bot {}).itself() is .Some(_)
+    // A program works nowhere that nobody chose, and `send` says so.
+    let past = bloody.load_entries(site.home.of(order.bot), order.session) ?? []
+    let itself = (bloody.load_bot(site.home.of(order.bot)) ?? bloody.Bot {}).within(if past.is_empty() { order.terms.clone() } else { bloody.terms_of(past) }).itself() is .Some(_)
     let folder = if order.follows && order.folder.trim().is_empty() && bloody.Board.view(order.session).busy { "" } else if order.folder.trim().is_empty() && !itself { site.workspace.clone() } else { order.folder.trim() }
     let closed = site.home.closed_to(order.bot, folder, [])
     if !closed.is_empty() { fail Refused { why: closed } }
@@ -104,6 +105,24 @@ priv fn go_from(site: Site, what: str, order: Order) -> Outcome needs { std.sys.
     }
     let done = bloody.go_back(own, order.session, order.turn, now_ms(), true)?
     Outcome { id: done.copy.clone(), text: done.text.clone(), files: done.files.clone(), folder: done.folder.clone(), restored: done.restored.clone(), left: done.stayed.clone() }
+}
+
+/// Who can work in a chat or on a coding job, and what the program that does so offers.
+priv fn works_here(site: Site, own: bloody.Home, order: Order) -> Outcome needs { std.sys.Fs, std.sys.Env, bloody.Board, Turns } fails { Refused, std.sys.IoError } {
+    let jobs = order.choice == "jobs"
+    if !order.text.is_empty() {
+        let wrong = bloody.let_program(site.home, order.text, jobs) catch { std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }, e => fail Refused { why: e.explain() } }
+        if !wrong.is_empty() { fail Refused { why: "$wrong.", status: 409 } }
+    }
+    let bot = bloody.load_bot(own) ?? bloody.Bot { id: order.bot.clone() }
+    let config = bloody.Config.load(site.home) ?? bloody.Config {}
+    let now = bot.within(order.terms)
+    let folder = if order.folder.is_empty() { site.workspace.clone() } else { order.folder.clone() }
+    let works = bloody.work_rows(site.home, config, bot, order.terms.works, jobs)
+    // How they are signed in is asked once, and the page hears of it by itself.
+    if !works.is_empty() && bloody.works_unseen() { Turns.look_at_plans(false) }
+    for row in works { if row.can && !row.provider.is_empty() && bloody.Board.catalog(bloody.Choice { provider: row.provider.clone() }) is .None && (jobs || now.provider == row.provider) { Turns.look(bloody.Choice { provider: row.provider.clone() }) } }
+    Outcome { works, agent: bloody.chat_view(site.home, bot, order.terms, folder) }
 }
 
 /// Changes one setting that every bot shares.
@@ -241,6 +260,8 @@ pub fn carry_out(site: Site, what: str, order: Order) -> Outcome
         },
         "fold" => bloody.correct_fold(own, order.session, order.text, bloody.Board.view(order.session).busy)?,
         "goes" => return Outcome { goes: bloody.where_it_goes(site.home, bloody.load_bot(own) ?? bloody.Bot { id: order.bot.clone() }, order.files, order.terms, order.folder) },
+        // Who can work in a chat with this bot, or with "jobs" on a coding job. With `text` that program may from now on.
+        "works" => return works_here(site, own, order)?,
         "terms" => bloody.set_terms(own, order.session, order.terms)?,
         // It stays if somebody keeps it by now, or if it works.
         "leave" => return Outcome { id: if bloody.leave_session(own, order.session)? { order.session.clone() } else { "" } },
@@ -367,9 +388,9 @@ pub fn carry_out(site: Site, what: str, order: Order) -> Outcome
             if !wrong.is_empty() { fail Refused { why: "$wrong.", status: 409 } }
         },
         "plan" if order.choice == "chat" => {
-            let bot = bloody.agent_bot(site.home, order.text, now_ms()) catch { std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }, bloody.BotError.Bad { why } => fail Refused { why }, _ => fail Refused { why: "Could not make a bot for it." } }
-            Turns.look(bloody.Choice { provider: bot.provider.clone() })
-            return Outcome { id: bot.id.clone() }
+            let (bot, first) = bloody.chat_by(site.home, order.text, order.bot, now_ms()) catch { std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }, bloody.BotError.Bad { why } => fail Refused { why }, _ => fail Refused { why: "Could not make a bot for it." } }
+            Turns.look(bloody.Choice { provider: bot.within(bloody.Terms { works: first.clone() }).provider })
+            return Outcome { id: bot.id.clone(), first }
         },
         "plan" => {
             let wrong = match order.choice {

@@ -231,13 +231,6 @@ pub fn ready_choices(s: State) -> Vec<bloody.Choice> {
     choices
 }
 
-/// The same for the model of a coding job, which can also be a program that is a bot of its own.
-pub fn coder_choices(s: State) -> Vec<bloody.Choice> {
-    let choices = ready_choices(s)
-    for catalog in s.catalogs { if !catalog.models.is_empty() && s.config.service(catalog.choice).codes() && !choices.contains(catalog.choice) { choices.push(catalog.choice.clone()) } }
-    choices
-}
-
 priv fn take_catalogs(mut s: State) needs { std.sys.Fs, std.sys.Env, bloody.Board, bloody.Vault } {
     let next: Vec<bloody.Catalog> = []
     let wanted: Vec<bloody.Choice> = [one.choice.clone() for one in s.config.in_use(s.all_bots())]
@@ -271,7 +264,7 @@ pub fn composer_id(s: State) -> ui.Id {
 priv fn unsent_now(s: State) -> bloody.Unsent {
     let remarks = s.remarks.clone()
     if s.remark is .Some(open) { bloody.put_remark(mut remarks, open) }
-    bloody.Unsent { remarks, instead: s.instead.clone(), instead_for: if s.instead.trim().is_empty() { 0 } else { s.instead_for }, bot: s.bot.clone(), session: s.session.clone(), text: s.composer.text.clone(), files: s.files.clone(), folder: s.folder.clone(), redo: s.redo.clone(), brief: s.terms.brief }
+    bloody.Unsent { remarks, instead: s.instead.clone(), instead_for: if s.instead.trim().is_empty() { 0 } else { s.instead_for }, bot: s.bot.clone(), session: s.session.clone(), text: s.composer.text.clone(), files: s.files.clone(), folder: s.folder.clone(), redo: s.redo.clone(), brief: s.terms.brief, works: if s.session.is_empty() { s.terms.works.clone() } else { bloody.Worker {} } }
 }
 
 pub fn keep_unsent(mut s: State) { let now = unsent_now(s); bloody.put_unsent(mut s.unsent, now) }
@@ -287,6 +280,7 @@ pub fn take_unsent(mut s: State) {
     if !kept.folder.is_empty() { s.folder = kept.folder.clone() }
     // What was typed for a session that keeps nothing never ends up in one that does.
     if kept.brief && s.session.is_empty() { s.terms.brief = true }
+    if s.session.is_empty() && !kept.works.maker.is_empty() && !kept.is_blank() { s.terms.works = kept.works.clone() }
     write_down(mut s, kept.text, kept.files)
     s.redo = kept.redo.clone()
     s.remarks = kept.remarks.clone()
@@ -477,7 +471,7 @@ pub fn go_talk(mut s: State, bot: str, session: str, mut cmds: ui.Cmds<Msg>) nee
     else if folder.is_empty() { folder = if !own.is_empty() { own.clone() } else if !s.folders.is_empty() { s.folders[0].clone() } else { s.started_in.clone() } }
     s.folder = move folder
     look(mut s)
-    s.terms = if s.info(session) is .Some(info) { info.terms.clone() } else { bloody.Terms {} }
+    s.terms = if s.info(session) is .Some(info) { info.terms.clone() } else { bloody.Terms { works: s.open_bot().begins(false) } }
     load_session(mut s)
     take_unsent(mut s)
     mind_agent(mut s)
@@ -582,27 +576,62 @@ pub fn checked(mut s: State, files: Vec<bloody.Attached>) {
 
 /// Looks whether a bot that is a program of its own can work where the session is.
 fn mind_agent(mut s: State) needs { std.sys.Fs } {
-    s.agent_problem = if s.open_bot().itself() is .Some(maker) { bloody.agent_folder_problem(s.home, s.folder, maker.runs) } else { "" }
+    s.agent_problem = if s.here().itself() is .Some(maker) { bloody.agent_folder_problem(s.home, s.folder, maker.runs) } else { "" }
     s.bare_folder = s.mate(s.bot).sessions.is_empty() && bloody.is_bare(s.folder)
 }
 
-/// Opens a new chat with a program that is a bot of its own.
+/// Who can work in the open chat, in the new chats of the open bot, or on a coding job.
+fn load_works(mut s: State, looks: std.sync.Channel<bloody.Look>) needs { std.sys.Fs, std.sys.Env, bloody.Board } {
+    let jobs = s.menu is .Some(.Model(.Coder))
+    let now = if s.page == .Talk { s.terms.works.clone() } else { s.open_bot().first }
+    if jobs { now = bloody.Worker {}; let (choice, model) = s.chosen(.Coder); if !model.is_empty() { if s.config.service(choice).maker() is .Some(maker) { now.maker = maker.id.clone() } } }
+    s.works = if s.is_far() { [] } else { bloody.work_rows(s.home, s.config, s.open_bot(), now, jobs) }
+    if !s.works.is_empty() && bloody.works_unseen() { bloody.want_plans(looks) }
+}
+
+/// Lets a program work, and asks for its models. False if the person has to do something first.
+priv fn let_work(mut s: State, id: str, jobs: bool, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>) -> bool needs { std.sys.Fs, std.sys.Env, bloody.Board, bloody.Vault } {
+    if id == bloody.BY_BLOODY { return true }
+    let wrong = try { bloody.let_program(s.home, id, jobs)? } catch { std.sys.IoError { path, .. } => "Could not write $path", e => e.explain() }
+    if !wrong.is_empty() { complain(mut s, "$wrong."); return false }
+    s.config = bloody.Config.load(s.home) ?? s.config.clone()
+    if bloody.find_maker(id) is .Some(maker) { want_models(mut s, bloody.Choice { provider: maker.provider.clone() }, false, queue, looks) }
+    true
+}
+
+/// Another one works in the open chat. Once it began that takes a new one, with the same bot in the same folder.
+priv fn put_works(mut s: State, works: bloody.Worker, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.Board } {
+    if !s.session.is_empty() { let folder = s.folder.clone(); go_talk(mut s, s.bot.clone(), "", mut cmds); s.folder = move folder }
+    s.terms.works = works.clone()
+    mind_agent(mut s)
+    keep_unsent(mut s)
+    cmds.focus(composer_id(s))
+}
+
+/// The model or the mode of the program in the open chat.
+priv fn tune_works(mut s: State, works: bloody.Worker) needs { std.sys.Fs } {
+    s.terms.works = works.clone()
+    if !s.session.is_empty() { bloody.set_terms(s.own(), s.session, s.terms) catch { std.sys.IoError { path, .. } => complain(mut s, "Could not write $path.") }; load_mates(mut s) }
+}
+
+/// Opens a new chat with a program that works by itself.
 fn chat_with(mut s: State, id: str, queue: std.sync.Channel<bloody.Turn>, looks: std.sync.Channel<bloody.Look>, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, bloody.Board, bloody.Vault } {
-    let bot = bloody.agent_bot(s.home, id, s.now_ms) catch { bloody.BotError.Bad { why } => { complain(mut s, why); return }, _ => { complain(mut s, "Could not make a bot for it."); return } }
+    let (bot, works) = bloody.chat_by(s.home, id, s.bot, s.now_ms) catch { bloody.BotError.Bad { why } => { complain(mut s, why); return }, _ => { complain(mut s, "Could not make a bot for it."); return } }
     s.config = bloody.Config.load(s.home) ?? s.config.clone()
     load_mates(mut s)
-    want_models(mut s, bloody.Choice { provider: bot.provider.clone() }, false, queue, looks)
+    want_models(mut s, bloody.Choice { provider: bot.within(bloody.Terms { works: works.clone() }).provider }, false, queue, looks)
     touch(mut s)
     go_talk(mut s, bot.id, "", mut cmds)
+    if !works.maker.is_empty() { put_works(mut s, works, mut cmds) }
 }
 
 pub fn pick_folder(mut s: State, path: str, whose: Works) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
-    if s.open_bot().itself() is .Some(maker) && (whose == .Here || whose == .Bot && !path.is_empty()) {
+    if s.here().itself() is .Some(maker) && (whose == .Here || whose == .Bot && !path.is_empty()) {
         if path == s.started_in { let _ = try std.sys.Fs.make_dir_all(path) }
         let wrong = bloody.agent_folder_problem(s.home, path, maker.runs)
         if !wrong.is_empty() { complain(mut s, "$wrong."); return }
         s.toast = .None
-        if s.open_bot().folder.is_empty() { change_bot(mut s) { mut open => open.folder = path.clone() } }
+        if s.open_bot().folder.is_empty() && !s.lent() { change_bot(mut s) { mut open => open.folder = path.clone() } }
     }
     match whose {
         .Here => { if path == s.started_in { let _ = try std.sys.Fs.make_dir_all(path) }; s.folder = path.clone(); mind_agent(mut s); keep_folder(mut s, path) },
@@ -722,7 +751,7 @@ priv fn disconnect(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: st
 priv fn pick_model(mut s: State, whose: Whose, choice: bloody.Choice, id: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
     let first = !s.has_model()
     match whose {
-        .Open => change_bot(mut s) { mut bot => bot.provider = choice.provider.clone(); bot.base_url = choice.base_url.clone(); bot.model = id.clone() },
+        .Open => if s.lent() { tune_works(mut s, bloody.Worker { model: id.clone(), ..s.terms.works.clone() }) } else { change_bot(mut s) { mut bot => bot.provider = choice.provider.clone(); bot.base_url = choice.base_url.clone(); bot.model = id.clone() } },
         .Every => {
             try { s.config = bloody.choose_model(s.home, choice, id)? } catch {
                 std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return },
@@ -1097,7 +1126,7 @@ priv fn tick(mut s: State, queue: std.sync.Channel<bloody.Turn>, looks: std.sync
     }
     if read_news(mut s) { fresh = true }
     let touches = bloody.Board.touches()
-    if touches != s.touches { s.touches = touches; fresh = true; read_again(mut s); if !s.has_model() { load_plans(mut s) }; load_matters(mut s) }
+    if touches != s.touches { s.touches = touches; fresh = true; read_again(mut s); if s.menu is .Some(.Model { .. }) || s.menu is .Some(.First) || s.page == .Bot { load_works(mut s, looks) }; if !s.has_model() { load_plans(mut s) }; load_matters(mut s) }
     mind_plans(mut s, looks)
     mind_events(mut s)
     if next != s.live {
@@ -1229,6 +1258,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             load_bot_page(mut s)
             s.seek = SeekForm { state: bloody.search_state(s.home) }
             s.page = .Bot
+            load_works(mut s, looks)
         },
         .GoSettings(tab) => {
             close_menu(mut s)
@@ -1458,6 +1488,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
                 if menu is .Goes { load_goes(mut s) }
                 if menu is .Model { .. } { want_all_models(mut s, queue, looks) }
                 open_menu(mut s, menu, at)
+                if menu is .Model { .. } || menu is .First { load_works(mut s, looks) }
                 if menu is .Model { .. } { cmds.focus(ui.key("root").child("menu").child("place").child("box").child("top").child("search")) }
             }
         },
@@ -1470,6 +1501,15 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
             save_drafts(mut s)
             load_goes(mut s)
         },
+        .PickWorks(maker) => { close_menu(mut s); if let_work(mut s, maker, false, queue, looks) { put_works(mut s, bloody.Worker { maker: maker.clone() }, mut cmds); touch(mut s) } },
+        .PickFirst(maker) => {
+            close_menu(mut s)
+            if let_work(mut s, maker, false, queue, looks) { change_bot(mut s) { mut bot => bot.first = if maker == bloody.BY_BLOODY { bloody.Worker {} } else { bloody.Worker { maker: maker.clone() } } }; load_works(mut s, looks); touch(mut s) }
+        },
+        .PickJobs(maker) => if let_work(mut s, maker, true, queue, looks) {
+            let choice = if bloody.find_maker(maker) is .Some(one) { bloody.Choice { provider: one.provider.clone() } } else { bloody.Choice {} }
+            pick_model(mut s, .Coder, choice, if maker == bloody.BY_BLOODY { "" } else { bloody.OWN_MODEL }, mut cmds)
+        } else { close_menu(mut s) },
         .NoTitles => {
             let (choice, id) = s.chosen(.Small)
             pick_model(mut s, .Small, bloody.Choice {}, "", mut cmds)
@@ -1483,7 +1523,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .PickModel { whose, choice, id } => { pick_model(mut s, whose, choice, id, mut cmds); load_mates(mut s) },
         .PickMode { whose, mode } => {
             match whose {
-                .Open => { let own = s.open_bot().itself() is .Some(_); change_bot(mut s) { mut bot => if own { bot.agent_mode = mode.clone() } else { bot.approvals = mode.clone() } } },
+                .Open => if s.lent() { tune_works(mut s, bloody.Worker { mode: mode.clone(), ..s.terms.works.clone() }) } else { let own = s.open_bot().itself() is .Some(_); change_bot(mut s) { mut bot => if own { bot.agent_mode = mode.clone() } else { bot.approvals = mode.clone() } } },
                 .Draft => if s.draft is .Some(draft) { s.draft = .Some(Draft { approvals: mode.clone(), ..draft.clone() }) },
                 _ => change_config(mut s) { mut config => { config.approvals = mode.clone(); config.acts_news = false } },
             }

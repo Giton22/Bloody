@@ -35,11 +35,28 @@ pub fn State.chosen(s: State, whose: Whose) -> (bloody.Choice, str) {
         .Draft => if s.draft is .Some(draft) { (draft.choice.clone(), draft.model.clone()) } else { (bloody.Choice {}, "") },
         .Coder => if s.code.edit is .Some(one) { (one.choice.clone(), one.model.clone()) } else { (bloody.Choice {}, "") },
         .Reader => if s.code.edit is .Some(one) { (one.reader.clone(), one.reader_model.clone()) } else { (bloody.Choice {}, "") },
-        .Open => { let bot = s.open_bot(); (bloody.Choice { provider: bot.provider.clone(), base_url: bot.base_url.clone() }, bot.model.clone()) },
+        .Open => { let bot = s.here(); (bloody.Choice { provider: bot.provider.clone(), base_url: bot.base_url.clone() }, bot.model.clone()) },
     }
 }
 
-/// The models of a program that is a bot of its own, and how hard the chosen one can think.
+/// Who can work somewhere, as the first part of a menu. A press is a whole choice.
+priv fn work_items(s: State, group: str, began: bool, pick: |str| -> Msg) -> Vec<Item> {
+    let asked = std.text.ascii_lower_str(s.search.trim())
+    let list: Vec<Item> = []
+    for one in s.works {
+        if !std.text.ascii_lower_str(one.name).contains(asked) { continue }
+        // Claude Code stays a bot of its own, and a press opens a chat with it.
+        let own = ""
+        if !one.can && one.id == "claude-code" { for mate in s.mates { if own.is_empty() && mate.bot.provider == one.provider { own = mate.bot.id.clone() } } }
+        list.push(Item {
+            group: group.clone(), title: one.name.clone(), side: if !one.can { one.why.clone() } else if began && !one.on { "In a new chat" } else { one.note.clone() }, on: one.on, dim: !one.can && own.is_empty()
+            msg: if !own.is_empty() { Msg.GoBot(own) } else if !one.can { Msg.GoSettings(.Models) } else if one.on { Msg.CloseMenu } else { pick(one.id) }
+        })
+    }
+    list
+}
+
+/// The models of a program that works by itself, and how hard the chosen one can think.
 priv fn agent_model_items(s: State, maker: bloody.Maker) -> Vec<Item> {
     let (choice, now) = s.chosen(.Open)
     let models = s.catalog(choice).models
@@ -53,11 +70,19 @@ priv fn agent_model_items(s: State, maker: bloody.Maker) -> Vec<Item> {
 }
 
 priv fn model_items(s: State, whose: Whose) -> Vec<Item> {
-    if whose == .Open && s.open_bot().itself() is .Some(maker) { return agent_model_items(s, maker) }
     let (choice, model) = s.chosen(whose)
-    let list: Vec<Item> = []
+    let list: Vec<Item> = if whose == .Open && s.page == .Talk { work_items(s, "This chat works with", !s.session.is_empty()) { id => .PickWorks(id.clone()) } } else if whose == .Coder { work_items(s, "Works with", false) { id => .PickJobs(id.clone()) } } else { [] }
     let query = s.search.trim()
-    if query.is_empty() && !s.config.model.is_empty() {
+    let goes = Item { group: " ", sign: .Some(.Globe), title: "Where this goes", side: { let to = s.config_of(s.here()).this(); if to.is_here() { "This computer" } else { to.name.clone() } }, msg: .ShowGoes }
+    if whose == .Open && s.here().itself() is .Some(maker) {
+        list.append_move(agent_model_items(s, maker))
+        if s.page == .Talk && query.is_empty() { list.push(goes) }
+        return list
+    }
+    // With a program chosen for a coding job, only what it offers itself is left to choose.
+    let program = whose == .Coder && !model.is_empty() && s.config.service(choice).itself()
+    if program && query.is_empty() { if s.config.service(choice).maker() is .Some(maker) { list.push(Item { group: "Model", title: bloody.agent_model_name(maker, [], bloody.OWN_MODEL), on: model == bloody.OWN_MODEL, msg: .PickModel { whose, choice: choice.clone(), id: bloody.OWN_MODEL.clone() } }) } }
+    if query.is_empty() && !s.config.model.is_empty() && !program {
         if whose == .Open || whose == .Draft {
             list.push(Item { title: "The same as new bots", side: s.model_name(s.config.choice(), s.config.model), on: model.is_empty(), msg: .PickModel { whose, choice: bloody.Choice {}, id: "" } })
         }
@@ -70,7 +95,8 @@ priv fn model_items(s: State, whose: Whose) -> Vec<Item> {
             }
         }
     }
-    let from_all = if whose == .Coder { coder_choices(s) } else { ready_choices(s) }
+    let one: Vec<bloody.Choice> = [choice.clone()]
+    let from_all = if program { one } else { ready_choices(s) }
     let exact = false
     let named: Vec<(str, Item)> = []
     for from in from_all {
@@ -87,7 +113,7 @@ priv fn model_items(s: State, whose: Whose) -> Vec<Item> {
     }
     for (_, item) in best_items(query, named) { list.push(item.clone()) }
     if !query.is_empty() && !exact { for from in from_all { if !s.search.contains(" ") { list.push(Item { group: "Use this ID", title: query.clone(), side: s.service_name(from), msg: .PickModel { whose, choice: from.clone(), id: query.clone() } }) } } }
-    if whose == .Open && s.page == .Talk && query.is_empty() { list.push(Item { group: " ", sign: .Some(.Globe), title: "Where this goes", side: { let to = s.config_of(s.open_bot()).this(); if to.is_here() { "This computer" } else { to.name.clone() } }, msg: .ShowGoes }) }
+    if whose == .Open && s.page == .Talk && query.is_empty() { list.push(goes) }
     list.push(Item { group: " ", sign: .Some(.Gear), title: "Providers and keys", msg: .GoSettings(.Models) })
     list
 }
@@ -95,16 +121,16 @@ priv fn model_items(s: State, whose: Whose) -> Vec<Item> {
 /// What a person can keep out of a session, below the lines that say where it goes.
 priv fn goes_items(s: State) -> Vec<Item> {
     let now = s.terms
-    let list: Vec<Item> = [Item { title: "Leave out memory", note: "The bot does not see your notes in this session", on: now.no_notes, msg: .SetTerms(bloody.Terms { no_notes: !now.no_notes, brief: now.brief }) }]
+    let list: Vec<Item> = [Item { title: "Leave out memory", note: "The bot does not see your notes in this session", on: now.no_notes, msg: .SetTerms(bloody.Terms { no_notes: !now.no_notes, ..now.clone() }) }]
     if !s.config.small_model.is_empty() { list.push(Item { title: "Titles from your first line", note: "For every bot, and no other model writes them", msg: .NoTitles }) }
     // Turning this on in the middle would take away what is there already.
-    if s.session.is_empty() || now.brief { list.push(Item { title: "Keep nothing", note: "Gone when you leave it, and no notes are saved", on: now.brief, msg: .SetTerms(bloody.Terms { no_notes: now.no_notes, brief: !now.brief }) }) }
+    if s.session.is_empty() || now.brief { list.push(Item { title: "Keep nothing", note: "Gone when you leave it, and no notes are saved", on: now.brief, msg: .SetTerms(bloody.Terms { brief: !now.brief, ..now.clone() }) }) }
     list
 }
 
 priv fn mode_items(s: State, whose: Whose) -> Vec<Item> {
-    if whose == .Open && s.open_bot().itself() is .Some(maker) {
-        let now = bloody.agent_mode(maker, s.open_bot().agent_mode).id
+    if whose == .Open && s.here().itself() is .Some(maker) {
+        let now = bloody.agent_mode(maker, s.here().agent_mode).id
         return [Item { title: one.name.clone(), note: one.note.clone(), on: one.id == now, msg: .PickMode { whose, mode: one.id.clone() } } for one in bloody.agent_modes(maker)]
     }
     let own = match whose { .Open => s.open_bot().approvals, .Draft => if s.draft is .Some(draft) { draft.approvals.clone() } else { "" }, _ => s.config.approvals.clone() }
@@ -216,7 +242,7 @@ priv fn palette_items(s: State) -> Vec<Item> {
     ]
     if s.bare { todo.push(Item { group: "Do", sign: .Some(.Pen), title: "Ask from any program", side: if s.quick.taken { "" } else { bloody.capture_keys(s.config.capture) }, msg: .Quick }) }
     if s.page == .Talk && !s.session.is_empty() { todo.push(Item { group: "Do", sign: .Some(.Search), title: "Find in this session", side: "$CTRL F", msg: .FindHere }) }
-    let agent = s.open_bot().itself() is .Some(_)
+    let agent = s.here().itself() is .Some(_)
     if !s.session.is_empty() && !agent {
         let state = if s.goal_in(s.session) is .Some(view) { view.goal.state.clone() } else { "offered" }
         if state == "offered" { todo.push(Item { group: "Do", sign: .Some(.Flag), title: "Keep this as a goal", msg: .WriteGoal(s.session.clone()) }) }
@@ -289,7 +315,7 @@ pub fn tab_group(tab: Tab) -> str {
 
 /// What a menu changes, if that is more than the session it was opened from, or "".
 pub fn menu_scope(s: State, menu: Menu) -> str {
-    if menu is .Model(.Open) || menu is .Mode(.Open) { "For all of ${s.open_bot().name}’s sessions" } else { "" }
+    if (menu is .Model(.Open) || menu is .Mode(.Open)) && s.lent() { "Only for this chat" } else if menu is .Model(.Open) || menu is .Mode(.Open) { "For all of ${s.open_bot().name}’s sessions" } else { "" }
 }
 
 pub fn items(s: State) -> Vec<Item> {
@@ -298,6 +324,7 @@ pub fn items(s: State) -> Vec<Item> {
     match menu {
         .Model(whose) => model_items(s, whose),
         .Goes => goes_items(s),
+        .First => work_items(s, "New chats work with", false) { id => .PickFirst(id.clone()) },
         .Mode(whose) => mode_items(s, whose),
         .Folder(whose) => folder_items(s, whose),
         .Always(id) => always_items(s, id),
