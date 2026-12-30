@@ -57,6 +57,43 @@ priv fn begins_with(home: Home, turn: Turn) -> Turn needs { std.sys.Fs } {
     Turn { terms: Terms { works: first, ..turn.terms.clone() }, ..turn.clone() }
 }
 
+// ---------- What an older Bloody loses
+
+/// Who works in which chat, once more next to the chats: when somebody goes back in one with an older Bloody, that writes the
+/// session anew without it. A chat that keeps nothing does not stand here.
+@derive(std.Json, Eq)
+priv struct WorksIn { session: str = "", works: Worker = Worker {} }
+
+priv fn works_path(own: Home) -> str { "${own.own()}/works.json" }
+priv fn load_works_in(own: Home) -> Vec<WorksIn> needs { std.sys.Fs } { std.json.decode<Vec<WorksIn>>(read_or_empty(works_path(own)) ?? "") ?? [] }
+
+priv fn note_works(own: Home, session: str, works: Worker) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = load_works_in(own)
+    let one = WorksIn { session: session.clone(), works: works.clone() }
+    if works.program() is .None || all.contains(one) { return }
+    let next = [was.clone() for was in all if was.session != session]
+    next.push(one)
+    save_json(works_path(own), next)?
+}
+
+/// Puts it back where it got lost, before anything goes to a chat.
+priv fn mend_works(home: Home) needs { std.sys.Fs } {
+    for bot in list_bots(home) {
+        let own = home.of(bot.id)
+        let all = load_works_in(own)
+        let next: Vec<WorksIn> = []
+        for one in all {
+            let entries = load_entries(own, one.session) ?? []
+            if entries.is_empty() { continue }
+            let terms = terms_of(entries)
+            if terms.works.maker.is_empty() { if (try append_entries(own, one.session, [Entry { speaker: .Note, terms: .Some(Terms { works: one.works.clone(), ..terms.clone() }) }])) is .Err(_) { next.push(one.clone()); continue } }
+            next.push(WorksIn { session: one.session.clone(), works: if terms.works.maker.is_empty() { one.works.clone() } else { terms.works.clone() } })
+        }
+        for info in list_sessions(own) ?? [] { if info.terms.works.program() is .Some(_) && !info.terms.brief && !next.any({ one => one.session == info.id }) { next.push(WorksIn { session: info.id.clone(), works: info.terms.works.clone() }) } }
+        if next != all { let _ = try save_json(works_path(own), next) }
+    }
+}
+
 // ---------- What a person can pick
 
 /// One of those that can work in a chat. `why` says why it cannot right now, and then `can` is false.
@@ -95,7 +132,8 @@ pub fn work_rows(home: Home, config: Config, bot: Bot, now: Worker, jobs: bool =
         row.can = row.why.is_empty()
         if state == "missing" { gone.push(row) } else { rows.push(row) }
     }
-    if !there { return [] }
+    // One that was chosen before and is gone still shows, so that the person can choose another one.
+    if !there && now.program() is .None && bot.first.program() is .None { return [] }
     let list = [WorkRow { id: BY_BLOODY.clone(), name: "Bloody", note: if jobs { "With one of your models" } else { "With your models" }, on: !rows.any({ row => row.on }) }]
     list.append_cloned(rows)
     list.append_cloned(gone)
@@ -147,6 +185,23 @@ pub fn chat_view(home: Home, bot: Bot, terms: Terms, folder: str) -> Option<Agen
 }
 
 // ---------- What it hears
+
+/// What was said before, without the notes that a program looked up, for a person who left them out since then.
+priv fn forget_lookups(entries: Vec<Entry>) -> Vec<Entry> {
+    let all: Vec<Entry> = []
+    for entry in entries {
+        let one = entry.clone()
+        for i in 0..one.results.len() {
+            let json = one.results[i].json.clone()
+            if !json.contains("your_notes") { continue }
+            let value = std.json.Value.parse(json) ?? .Null
+            if value.get_view("your_notes") is .Some(notes) { let part = "\"your_notes\":${notes.encode()}"; json = json.replace("$part,", "").replace(part, "") }
+            one.results[i].json = if json.contains("your_notes") { "{\"left_out\":\"The person left the notes out of this chat\"}" } else { json }
+        }
+        all.push(one)
+    }
+    all
+}
 
 /// What a program knows of the bot whose chat it works in. It hears this with the first message, once it said who pays.
 priv fn works_words(home: Home, bot: Bot, terms: Terms) -> str needs { std.sys.Fs } fails { std.sys.IoError } {

@@ -90,6 +90,9 @@ test "the list says plainly who can work in a chat, and why another one cannot" 
         // A coding job has the same list, with Claude Code and without Antigravity.
         let jobs = work_rows(home, Config {}, bot, Worker { maker: "claude-code" }, true)
         assert jobs.any({ row => row.id == "claude-code" && row.can && row.on && row.provider == "claude-program" }) && jobs.any({ row => row.id == "google" && !row.can && row.why == "Does no coding jobs yet" })
+        // One that was chosen before and is gone still shows.
+        let lost = work_rows(home, Config {}, Bot { first: Worker { maker: "pi" }, ..bot.clone() }, Worker { maker: "pi" })
+        assert lost.any({ row => row.id == BY_BLOODY && row.can }) && lost.any({ row => row.id == "pi" && row.on })
         // Where none can work there is nothing to choose.
         assert work_rows(Home { server: true, ..home.clone() }, Config {}, bot, Worker {}).is_empty() && work_rows(home, Config {}, Bot { provider: GOOGLE_PLAN, model: OWN_MODEL, ..bot.clone() }, Worker {}).is_empty()
     }
@@ -128,6 +131,67 @@ test "nothing that comes by itself goes to a program that only works when somebo
         assert again_turn(home, bot, Job { into: "s-codex", kind: AGAIN_KIND, ..job.clone() }, "/work") is .Some(turn) && turn.session != "s-codex"
         // After a restart only a program goes on that asks before what cannot be taken back.
         assert arrange_back(home, "s-codex", CLOSED_KIND, 2000) && arrange_back(home, "s-bot", CLOSED_KIND, 2000) && !arrange_back(home, "s-google", CLOSED_KIND, 2000)
+    }
+}
+
+test "going back, returning and trying another way keep what the person chose last" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = test_home()
+        home.prepare()?
+        set_terms(home, "s-1", Terms { works: Worker { maker: "codex" } })?
+        for at in [1i64, 3] { append_entries(home, "s-1", [Entry { speaker: .User, at_ms: at, text: "Go", folder: "/work" }, Entry { speaker: .Agent, at_ms: at + 1, text: "Did it." }])? }
+        let careful = Terms { no_notes: true, works: Worker { maker: "codex", mode: "plan" } }
+        set_terms(home, "s-1", careful)?
+        assert fork_session(home, "s-1", 3, "s-2")? && terms_of(load_entries(home, "s-2")?) == careful
+        let done = go_back(home, "s-1", 3, 90, true)?
+        assert terms_of(load_entries(home, "s-1")?) == careful
+        set_terms(home, "s-1", Terms { no_notes: true, works: Worker { maker: "codex", mode: "ask" } })?
+        assert return_from(home, "s-1", done.copy)? is .Some(_) && terms_of(load_entries(home, "s-1")?).works.mode == "ask"
+        let _ = go_back(home, "s-1", 1, 95, false)?
+        assert terms_of(load_entries(home, "s-1")?).no_notes && terms_of(load_entries(home, "s-1")?).works.maker == "codex"
+    }
+}
+
+test "who works in a chat comes back if an older Bloody wrote it anew, and what keeps nothing stands nowhere" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = test_home()
+        home.prepare()?
+        let codex = Terms { works: Worker { maker: "codex", mode: "plan" } }
+        let said = Entry { speaker: .User, at_ms: 5, text: "Go", folder: "/work" }
+        set_terms(home, "s-1", codex)?
+        append_entries(home, "s-1", [said.clone()])?
+        // This one came from a copy, so only the session itself says it.
+        append_entries(home, "s-2", [Entry { speaker: .Note, terms: .Some(codex.clone()) }, said.clone()])?
+        set_terms(home, "s-3", Terms { brief: true, ..codex.clone() })?
+        append_entries(home, "s-3", [said.clone()])?
+        append_entries(home, "s-4", [said.clone()])?
+        mend_works(home)
+        assert std.text.join([one.session.clone() for one in load_works_in(home)], " ") == "s-1 s-2"
+        for id in ["s-1", "s-2"] { write_entries(home, id, [Entry { speaker: .Note, terms: .Some(Terms { no_notes: true }) }, said.clone()])? }
+        mend_works(home)
+        for id in ["s-1", "s-2"] { assert terms_of(load_entries(home, id)?) == Terms { no_notes: true, ..codex.clone() } }
+        assert terms_of(load_entries(home, "s-4")?).works.maker.is_empty()
+        // Once a chat is gone, nothing of it stays here.
+        std.sys.Fs.remove(session_path(home, "s-1")?)?
+        mend_works(home)
+        assert load_works_in(home).len() == 1
+    }
+}
+
+test "notes that a program looked up do not go along once the person left them out" {
+    let gave: Vec<Entry> = [Entry { speaker: .Agent, results: [SavedResult { id: "c1", name: "search_notes", json: "{\"your_notes\":\"The \\\"rent\\\", on Friday\",\"passages\":0,\"text\":\"\"}" }, SavedResult { id: "c2", name: "read_document", json: "{\"text\":\"Lease\"}" }, SavedResult { id: "c3", name: "x", json: "your_notes cut of" }] }]
+    let left = forget_lookups(gave)[0].results
+    assert left[0].json == "{\"passages\":0,\"text\":\"\"}" && left[1].json == gave[0].results[1].json && !left[2].json.contains("cut of")
+}
+
+test "a chat that keeps nothing is found by no other one, and only the programs of the chats go on by themselves" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = test_home()
+        home.prepare()?
+        for (id, brief) in [("s-1", false), ("s-2", true)] { append_entries(home, id, [Entry { speaker: .Note, terms: .Some(Terms { brief }) }, Entry { speaker: .User, at_ms: 5, text: "The blue teapot" }])? }
+        assert std.text.join([hit.session.clone() for hit in search_sessions(home, "teapot", 9)?], " ") == "s-1"
+        let on: Vec<str> = [maker.id.clone() for maker in makers() if maker.itself && maker.goes_on()]
+        assert std.text.join(on, " ") == "opencode pi codex"
     }
 }
 
