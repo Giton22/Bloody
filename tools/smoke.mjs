@@ -1,6 +1,7 @@
 // Runs the built gateway against the fake model, in throwaway folders.
 // Usage: node tools/smoke.mjs dist/bloody-gateway.exe
 import { spawn, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { randomBytes } from "node:crypto";
@@ -20,7 +21,23 @@ const home = mkdtempSync(join(tmpdir(), "bloody-home-"));
 const work = mkdtempSync(join(tmpdir(), "bloody-work-"));
 const port = 20000 + Math.floor(Math.random() * 20000);
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
-writeFileSync(join(home, "config.json"), JSON.stringify({ port, acts: 1, approvals: "ask" }));
+// A plan with a key, which has nothing left at 100. `keys` are those of the calls that it answered or refused.
+const GO_KEY = `stand-in-${randomBytes(6).toString("hex")}`, go = { percent: 0, keys: [] };
+const plan = createServer((ask, answer) => {
+  const json = (status, body) => answer.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+  ask.resume().on("end", () => {
+    if (ask.url === "/inference/go/v1/models") return json(200, { data: [{ id: "m", name: "M", type: "chat", go: { monthly_usage: { go: 10 }, featured: true } }] });
+    if (ask.url === "/inference/go/v1/usage") return json(200, { usage: { rolling: { percent: go.percent }, weekly: { percent: 9 } } });
+    if (ask.url !== "/inference/go/openai/v1/chat/completions") return json(404, {});
+    go.keys.push(ask.headers.authorization?.replace("Bearer ", ""));
+    if (go.percent >= 100) return json(429, { error: { message: "Too many requests" } });
+    answer.writeHead(200, { "content-type": "text/event-stream" });
+    answer.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "It goes on." }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+  });
+}).listen(0, "127.0.0.1");
+await new Promise((done) => plan.once("listening", done));
+const own_services = [{ id: "own-1", name: "Go", like: "opencode-go", address: `http://127.0.0.1:${plan.address().port}/inference/go/openai/v1` }];
+writeFileSync(join(home, "config.json"), JSON.stringify({ port, acts: 1, approvals: "ask", own_services }));
 
 const model = spawn(process.execPath, [join(root, "tools/fake-model.mjs"), String(port + 1)], { stdio: "ignore" });
 // Keys that lie around on this computer belong to somebody.
@@ -480,6 +497,44 @@ try {
   assert.deepEqual([last(resumed).state, last(resumed).went], ["done", "Went on by itself once the plan worked again"]);
   console.log("ok  a used up plan says when it works again, and the run goes on by itself then");
 
+  {
+    // A plan with a key does not say when it works again. Nobody has to press anything, and nothing else ever pays for it.
+    const later = async (session) => {
+      const file = join(home, "goes_on.json"), all = JSON.parse(readFileSync(file, "utf8")), one = all.find((row) => row.session === session);
+      assert.ok(one?.at_ms > Date.now() + 25 * 60000, "it looks again after half an hour");
+      writeFileSync(file, JSON.stringify([...all.filter((row) => row !== one), { ...one, at_ms: Date.now() - 1000 }]));
+      return until("it tries again", async () => { const page = await talk(session); return page.turns.length > 1 && !page.busy && page; }, 60000);
+    };
+    const change = (name, next) => { const file = join(home, name); writeFileSync(file, JSON.stringify(next(existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {}))); };
+    // The address is a part of the name of a key.
+    const connect = (key, address = own_services[0].address) => {
+      change("keys.json", (all) => ({ ...all, [`own-1 ${address}`]: key }));
+      change("config.json", (all) => ({ ...all, own_services: [{ ...own_services[0], address }] }));
+    };
+    const spend = async (words) => {
+      connect(GO_KEY);
+      go.percent = 100;
+      const id = await send(words, { provider: "own-1", model: "m" });
+      // Nobody looked at the page with the usage, so it asked there.
+      const { state, halt } = last(await idle(id));
+      assert.deepEqual([state, halt?.kind, halt?.waits], ["failed", "limit", true]);
+      go.percent = 3;
+      go.keys.length = 0;
+      return id;
+    };
+    const comes = await spend("Sort the list");
+    const back = await later(comes);
+    assert.deepEqual([last(back).state, last(back).answer_text, go.keys], ["done", "It goes on.", [GO_KEY]]);
+    for (const [key, address] of [[`${GO_KEY}-2`], [GO_KEY, own_services[0].address.replace("127.0.0.1", "localhost")]]) {
+      const other = await spend("Sort the other list");
+      connect(key, address);
+      const kept = last(await later(other));
+      assert.match(kept.error, /^Something else would pay/);
+      assert.deepEqual([kept.state, go.keys], ["failed", []], "another key or address pays for nothing that it did not begin");
+    }
+    console.log("ok  a used up plan with a key goes on by itself, and only with the same key at the same address");
+  }
+
   assert.equal((await call("/api/bots/bloody/sessions/no-such-session")).status, 404);
   // The HTTP library refuses an encoded slash before Bloody sees it.
   assert.equal((await call("/api/bots/bloody/sessions/..%2f..%2fconfig")).status, 400);
@@ -514,6 +569,8 @@ try {
   console.log("ok  a message that waited comes back after a crash, and is not sent by itself");
 } finally {
   gateway.kill();
+  plan.closeAllConnections();
+  plan.close();
   model.kill();
   await pause(300);
   for (const folder of [home, work]) rmSync(folder, { recursive: true, force: true, maxRetries: 5 });

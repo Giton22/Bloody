@@ -5,7 +5,7 @@ import { S, act, bots, call, copyText, goSettings, loadHome, mate, render, tell,
 import { openMenu } from "/menus.js";
 
 /** Like `choice_title` and `choice_note` in the core. */
-export const CHOICE = { away: ["Always", "Without a question, also while you are away"], allow: ["Allow", "Without a question while you are there"], ask: ["Like the bot", "As freely as the bot works. What reaches other people, costs money or goes out for everybody asks you"], get like() { return this.ask; }, each: ["Ask", "Shows you what goes out before every use"], off: ["Off", "Bots do not know that it is there"] };
+export const CHOICE = { away: ["Always", "Without a question, also while you are away"], allow: ["Allow", "Without a question while you are there"], ask: ["Like the bot", "As freely as the bot works. What reaches other people, costs money, goes out for everybody or is gone for good asks you"], get like() { return this.ask; }, each: ["Ask", "Shows you what goes out before every use"], off: ["Off", "Bots do not know that it is there"] };
 /** How many tools a card shows before somebody asks for the rest. */
 const FIRST = 7;
 

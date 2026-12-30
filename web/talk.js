@@ -207,7 +207,7 @@ export function start() {
 }
 
 /** Says once that the bots of this home stopped asking. The words are the ones of core/config.blood. */
-const actsNews = () => S.home.config.acts_news && h("section.plan.acts-news", { key: "acts-news", "aria-label": "Bots act by themselves now" }, h("div.grow", {}, h("b", {}, "Bots act by themselves now"), h("p", {}, "They work without asking first, with all of your rights, for as long as it takes, and stop when several tries bring nothing new. Messages to others, payments and releases still wait for your yes.")),
+const actsNews = () => S.home.config.acts_news && h("section.plan.acts-news", { key: "acts-news", "aria-label": "Bots act by themselves now" }, h("div.grow", {}, h("b", {}, "Bots act by themselves now"), h("p", {}, "They work without asking first, with all of your rights, for as long as it takes, and stop when several tries bring nothing new. Messages to others, payments, releases and what a service deletes for good still wait for your yes.")),
   h("div.acts", {}, small("Ask me first again", () => setting("acts_news", "ask")), small("Fine", () => setting("acts_news", "fine"), true)));
 
 /** A phone begins with every bot. */
