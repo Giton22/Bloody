@@ -3,7 +3,7 @@
 # because the paid signature of Apple is missing. Needs dmgbuild (pip install dmgbuild).
 set -eu
 cd "$(dirname "$0")/../.."
-APP=dist/Bloody.app VERSION=$(sed -n 's/.*version: "\(.*\)".*/\1/p' desktop/package.blood | head -1)
+APP=dist/Bloody.app VERSION=$(node tools/version.mjs)
 rm -rf "$APP" dist/Bloody.dmg dist/icon.iconset
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" dist/icon.iconset
 cp dist/bloody-desktop "$APP/Contents/MacOS/Bloody"

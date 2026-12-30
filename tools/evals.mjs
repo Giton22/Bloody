@@ -18,6 +18,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSyn
 import { connect, createServer } from "node:net";
 import { delimiter, join, resolve } from "node:path";
 import { all, put, tasks } from "./evals/tasks.mjs";
+import { version } from "./version.mjs";
 
 const root = resolve(import.meta.dirname, ".."), args = process.argv.slice(2), out = args[0] && !args[0].startsWith("--") ? resolve(args.shift()) : "";
 const given = (name) => args.flatMap((one, i) => (one === `--${name}` ? [args[i + 1]] : [])), option = (name, usual) => given(name).at(-1) ?? usual;
@@ -55,7 +56,7 @@ const costs = ({ input, cached, output }) => (((input - cached) * prices.input +
 async function stops() {
   if (!real || over) return over;
   if (spent >= budget) return (over = `the budget of $${budget} is used`);
-  const reply = await fetch(`https://${HOST}/inference/go/v1/usage`, { headers: { authorization: `Bearer ${key}`, "user-agent": "bloody/0.1.0" } }).catch(() => undefined);
+  const reply = await fetch(`https://${HOST}/inference/go/v1/usage`, { headers: { authorization: `Bearer ${key}`, "user-agent": `bloody/${version}` } }).catch(() => undefined);
   if (!reply?.ok) return (over = `the subscription does not answer for this key (${reply ? reply.status : "no connection"})`);
   const { usage = {} } = await reply.json(), full = Object.entries(usage).filter(([, one]) => one?.percent >= tight);
   return (over = full.length ? `${full.map(([name, one]) => `${name} ${Math.round(one.percent)} %`).join(", ")} of the subscription is used` : "");

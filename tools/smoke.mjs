@@ -7,6 +7,7 @@ import { randomBytes } from "node:crypto";
 import { crc32 } from "node:zlib";
 import { delimiter, join, resolve } from "node:path";
 import assert from "node:assert/strict";
+import "./version.mjs"; // Fails if a second version stands anywhere.
 
 const [program] = process.argv.slice(2).map((p) => resolve(p));
 const root = resolve(import.meta.dirname, "..");
@@ -31,10 +32,12 @@ const paths = Object.keys(process.env).find((name) => /^path$/i.test(name)) ?? "
 process.env[paths] = `${makers}${delimiter}${process.env[paths] ?? ""}`;
 // Should one of them be missing, the real one must not find anybody signed in.
 for (const name of ["CODEX_HOME", "CLAUDE_CONFIG_DIR"]) process.env[name] = join(home, "nobody");
+// On Linux it works as a server when nobody reads what it says, and then no bot runs a command. "script" is a terminal for it.
+const [start, ...given] = process.platform === "linux" ? ["script", "-qefc", `exec '${program}'`, "/dev/null"] : [program];
 let gateway, printed;
 function begin() {
   printed = "";
-  gateway = spawn(program, [], { cwd: work, env: { ...process.env, BLOODY_HOME: home, BLOODY_KEYS: "file", BLOODY_BROWSER_WINDOW: "none" } });
+  gateway = spawn(start, given, { cwd: work, env: { ...process.env, BLOODY_HOME: home, BLOODY_KEYS: "file", BLOODY_BROWSER_WINDOW: "none" } });
   gateway.stdout.on("data", (d) => (printed += d));
   gateway.stderr.on("data", (d) => (printed += d));
 }

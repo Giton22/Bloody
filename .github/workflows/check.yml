@@ -1,0 +1,141 @@
+# Builds and tests Bloody for Windows, for a server and for Android, on every push and every pull request. It has no
+# secrets and publishes nothing. A release runs the same jobs and keeps what they made. The Mac has mac.yml.
+name: Check
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+    inputs:
+      keep:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: check-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+jobs:
+  windows:
+    # A branch in this repository was checked when it was pushed.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - name: Build
+        run: |
+          blood pkg fetch
+          blood build bloody.desktop.main -o dist/bloody-desktop.exe
+          blood build bloody.gateway.main -o dist/bloody-gateway.exe
+          blood build bloody.cli.main -o dist/bloody.exe
+      - name: Make the folder, the zip and the installer
+        run: |
+          pwsh tools/pack.ps1
+          test -f dist/Bloody/vcruntime140.dll
+          node tools/setup.mjs "C:/Program Files (x86)/Inno Setup 6/ISCC.exe"
+          pwsh -Command "Compress-Archive dist/Bloody dist/Bloody.zip"
+      - name: Install it
+        shell: pwsh
+        run: |
+          $setup = Start-Process dist/Bloody-Setup.exe '/VERYSILENT' -PassThru -Wait
+          $there = (Get-Item "$env:LOCALAPPDATA/Programs/Bloody/Bloody.exe").VersionInfo.ProductVersion
+          if ($setup.ExitCode -or $there -ne (node tools/version.mjs)) { throw "The installer ended with $($setup.ExitCode) and left version '$there'" }
+      - name: Try the server part
+        run: node tools/smoke.mjs dist/bloody-gateway.exe
+      - name: Test
+        if: ${{ !cancelled() }}
+        run: blood test $(ls */*_tests.blood)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.keep
+        with:
+          name: release-windows
+          path: |
+            dist/Bloody-Setup.exe
+            dist/Bloody.zip
+          if-no-files-found: error
+
+  linux:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - run: blood pkg fetch
+      - run: blood check core cli gateway draw desktop phone
+      - run: blood build bloody.cli.main -o dist/bloody
+      - run: blood test $(ls */*_tests.blood)
+
+  image:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
+    strategy:
+      matrix:
+        include:
+          - { on: ubuntu-26.04, arch: amd64 }
+          - { on: ubuntu-26.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 90
+    env:
+      IMAGE: ghcr.io/giton22/bloody:latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: docker build --provenance=false -t "$IMAGE" -f server/Dockerfile .
+      - name: Start it as the guide says
+        run: |
+          docker compose -f server/compose.tailscale.yml config -q
+          mkdir "$RUNNER_TEMP/server"; cp server/compose.yml "$RUNNER_TEMP/server"; cd "$RUNNER_TEMP/server"
+          mkdir data work agents; sudo chown 1000:1000 data work agents
+          docker compose up -d --pull never --no-build --wait --wait-timeout 120 || { docker compose logs; exit 1; }
+          curl -fsS http://127.0.0.1:7717/ | grep -q '<title>'
+          docker compose exec -T bloody bloody-gateway pair
+          test "$(docker compose ps -q --status running | wc -l)" = 2
+          docker compose stop
+          if docker compose ps -a --format '{{.Name}} {{.ExitCode}}' | grep ' 137'; then echo "::error::It did not stop when it was asked to"; exit 1; fi
+          docker compose down
+      - name: Try the program that is in it
+        run: |
+          mkdir -p dist; id=$(docker create "$IMAGE"); docker cp "$id:/app/bloody-gateway-generic" dist/bloody-gateway; docker rm "$id"
+          node tools/smoke.mjs dist/bloody-gateway
+      - name: Keep it
+        if: inputs.keep
+        run: docker save "$IMAGE" | gzip > "dist/bloody-server-${{ matrix.arch }}.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.keep
+        with:
+          name: release-server-${{ matrix.arch }}
+          path: dist/bloody-server-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  phone:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - name: Build
+        # The runner would take 27, and the app on a phone was built with 28.
+        run: |
+          blood pkg fetch
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865" node tools/phone.mjs
+      # Without a signature. The key of the trial that phone.mjs signs with is made anew on each runner.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.keep
+        with:
+          name: phone
+          path: dist/phone/even.apk
+          if-no-files-found: error

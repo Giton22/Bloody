@@ -159,7 +159,7 @@
 - `core/ringing.blood` decides what a connected phone hears: that the assistant asks, has answered or could not finish, once nobody else looked for a while. No word of the chat is in it, and nothing can be answered from it. A ring goes away when somebody answered or looked (`ChatAsk.seen`, from the window `chat_saw`), and its mark stays the same over a restart of the server, so no phone rings twice. `gateway/watch.blood` holds the line for it, `/api/link/watch`: it waits through `Outcome.Pull` and never in a handler, because the server handles one request after another. On the phone `Calls.java` has the line and `Woke.java` starts it again. The person turns it on, and ntfy (`core/alerts.blood`) stays as the other way. Never add a service of somebody else to it. Blood says with the order `sight` whether the chat itself is on the screen: only then the microphone may listen. A ring counts as seen only after a look at the chat that began later than the ring (`Calls.saw`), and until then it waits in `Calls.waits`. An answer to a key from before (`Wire.Pass`) never touches the one that is there now.
 - `Ear.java` writes down speech with the part of Android that does it on the phone, and with nothing else: a phone without it shows no microphone. Android ends a round at each pause, so rounds follow each other until one is quiet. The words only stand in the field.
 - The words of a `button_box` stand at its top. A button that is higher than its words is a row with `on_click` and `align: .Center`.
-- `node tools/phone.mjs` builds `dist/bloody.apk` without Gradle. It copies the parts of Blood in C from the source of the same version, so nothing of them is in Git. It runs on arm64 only, or on an emulator that lists `arm64-v8a`.
+- `node tools/phone.mjs [TRIAL]` builds `dist/bloody.apk` without Gradle. Give each trial for a phone a higher number, and write no version into the manifest. It copies the parts of Blood in C from the source of the same version, so nothing of them is in Git. It runs on arm64 only, or on an emulator that lists `arm64-v8a`.
 - For a trial `adb reverse tcp:PORT tcp:PORT` and the address `localhost:PORT`: only there the app goes without https.
 
 ## Look
@@ -181,6 +181,8 @@ blood lint
 blood test core/*_tests.blood cli/*_tests.blood gateway/*_tests.blood desktop/*_tests.blood phone/*_tests.blood
 node tools/smoke.mjs dist/bloody-gateway.exe
 ```
+
+The version stands in `core/version.blood` and nowhere else. `.github/workflows/check.yml` runs the build and the tests on every push, `docs/release.md` says how a release is made. When something becomes true or untrue for a platform, change the table in `README.md` and `docs/notes.md`, the notes of the next release. On Linux the gateway is a server when nobody reads its output, so `tools/smoke.mjs` gives it a terminal there.
 
 `tools/fake-model.mjs` stands in for a model, and its first lines say what it understands. Try a change where a person would see it:
 
