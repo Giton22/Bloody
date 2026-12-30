@@ -1,0 +1,254 @@
+/// The pages on which a person changes a bot or makes one: what it asks before, its instructions, its name and shape. Only what
+/// changed goes to the server, so nothing that somebody else changed meanwhile gets lost. What was typed and not saved stays
+/// here until it is saved, also if Android ends the app.
+namespace bloody.phone
+
+/// The server took it, with what came of it, or it did not.
+pub const FORMED: i32 = 31
+pub const UNFORMED: i32 = 32
+
+@derive(Copy, Eq, std.Json)
+pub enum FormKind { None, Asks, Soul, Look, New }
+/// `was` are the instructions as they were when the page opened.
+@derive(Eq, std.Json)
+pub struct Form { pub kind: FormKind = .None, pub bot: str = "", pub was: str = "", pub name: str = "", pub job: str = "", pub soul: str = "", pub shape: str = "drop" }
+
+/// What goes to the server. `names` says which settings of `made` count.
+@derive(std.Json)
+pub struct BotPut { pub name: str = "", pub shape: str = "", pub job: str = "", pub provider: str = "", pub base_url: str = "", pub model: str = "", pub approvals: str = "" }
+@derive(std.Json)
+pub struct BotOrder { pub bot: str = "", pub text: str = "", pub old: str = "", pub made: BotPut = BotPut {}, pub names: Vec<str> = [] }
+@derive(std.Json)
+priv struct Made { id: str = "" }
+
+/// How the bot of the open page works, if the server has said it.
+pub fn App.about(app: App, bot: str) -> Option<bloody.PocketAbout> { if app.pocket.about is .Some(one) { if one.bot == bot { return .Some(one.clone()) } }; .None }
+
+/// The page as it would be without anything typed.
+priv fn App.blank_form(app: App, kind: FormKind, bot: str) -> Form {
+    let form = Form { kind, bot: bot.clone() }
+    if kind == .Look { if app.pocket_bot(bot) is .Some(one) { form.name = one.name.clone(); form.job = one.job.clone(); form.shape = one.shape.clone() } }
+    if kind == .Soul { if app.about(bot) is .Some(one) { form.soul = one.soul.trim().clone(); form.was = form.soul.clone() } }
+    form
+}
+/// The page as it is right now.
+pub fn App.form_now(app: App) -> Form { if app.form.kind == .None { return Form {} }; Form { name: app.called.value.clone(), job: app.task.value.clone(), soul: app.soul.value.clone(), ..app.form.clone() } }
+/// Whether something on it was not saved. For instructions it does not matter what they became elsewhere.
+priv fn App.unsaved(app: App, form: Form) -> bool {
+    match form.kind {
+        .None | .Asks => false, .Soul => form.soul.trim() != form.was
+        _ => { let blank = app.blank_form(form.kind, form.bot); form.name.trim() != blank.name || form.job.trim() != blank.job || form.shape != blank.shape || form.kind == .New && !form.soul.trim().is_empty() }
+    }
+}
+/// Something for this page waits here.
+pub fn App.has_form(app: App, kind: FormKind, bot: str) -> bool { app.forms.any({ one => one.kind == kind && one.bot == bot }) }
+
+pub fn App.open_form(mut app: App, kind: FormKind, bot: str) {
+    app.sure = ""
+    app.form_wrong = ""
+    if kind == .Soul && app.about(bot) is .None && !app.has_form(kind, bot) { app.trouble = "Your server has not sent its instructions yet"; return }
+    let form = app.blank_form(kind, bot)
+    for one in app.forms { if one.kind == kind && one.bot == bot { form = one.clone() } }
+    app.set_form(form)
+}
+priv fn App.set_form(mut app: App, form: Form) {
+    app.called.set(form.name.clone(), form.name.len(), form.name.len())
+    app.task.set(form.job.clone(), form.job.len(), form.job.len())
+    app.soul.set(form.soul.clone(), form.soul.len(), form.soul.len())
+    app.soul.height = 44.0
+    app.form = Form { name: "", job: "", soul: "", ..form.clone() }
+}
+/// All pages with something on them that was not saved, the open one too.
+pub fn App.all_forms(app: App) -> Vec<Form> {
+    let now = app.form_now()
+    let all = [one.clone() for one in app.forms if one.kind != now.kind || one.bot != now.bot]
+    if app.unsaved(now) { all.push(now) }
+    all
+}
+pub fn App.close_form(mut app: App) {
+    app.forms = app.all_forms()
+    app.form = Form {}
+    app.form_wrong = ""
+    app.sure = ""
+}
+/// Android ended the app. The page that was open comes back with it.
+pub fn App.bring_forms(mut app: App, forms: Vec<Form>, open: Form) {
+    app.forms = forms.clone()
+    if open.kind != .None { app.set_form(open) }
+}
+
+/// The instructions became something else while the person wrote.
+pub fn App.soul_moved(app: App) -> Option<str> {
+    if app.form.kind != .Soul { return .None }
+    let .Some(one) = app.about(app.form.bot) else { return .None }
+    if one.soul.trim() == app.form.was { .None } else { .Some(one.soul.trim().clone()) }
+}
+
+/// The person saw what they say now, so the next press puts theirs in that place.
+priv fn App.replaces(app: App) -> bool { if app.soul_moved() is .Some(now) { app.sure == "mine $now" } else { false } }
+
+pub fn App.save_form(mut app: App) {
+    if app.forming is .Some(_) { return }
+    let form = app.form_now()
+    app.form_wrong = ""
+    let order = BotOrder { bot: form.bot.clone() }
+    let what = match form.kind {
+        .None | .Asks => return,
+        .Soul => {
+            // The first press only shows what they are now, since that may have come in right under the finger. The second one
+            // means in their place.
+            if app.soul_moved() is .Some(now) { if !app.replaces() { app.sure = "mine $now"; app.to_top = true; return } }
+            order.old = if app.soul_moved() is .Some(now) { now } else { form.was.clone() }
+            order.text = form.soul.trim().clone()
+            "soul"
+        },
+        .Look | .New => {
+            let blank = app.blank_form(form.kind, form.bot)
+            order.made = BotPut { name: form.name.trim(), job: form.job.trim(), shape: form.shape.clone() }
+            if order.made.name.is_empty() { app.form_wrong = "Give it a name"; return }
+            order.text = form.soul.trim().clone()
+            if order.made.name != blank.name { order.names.push("name") }
+            if order.made.job != blank.job { order.names.push("job") }
+            if order.made.shape != blank.shape { order.names.push("shape") }
+            if form.kind == .New { "make" } else if order.names.is_empty() { app.close_form(); return } else { "change" }
+        },
+    }
+    app.forming = .Some(form)
+    app.out.push(Ask { what: what.clone(), body: std.json.encode(order) })
+}
+/// What the bot asks before. "auto" needs a second press, because nothing asks after that.
+pub fn App.allow(mut app: App, mode: str) {
+    if app.forming is .Some(_) || app.form.kind != .Asks { return }
+    if mode == "auto" && app.sure != "auto" { app.sure = "auto"; return }
+    app.sure = ""
+    app.form_wrong = ""
+    app.forming = .Some(app.form_now())
+    app.out.push(Ask { what: "change", body: std.json.encode(BotOrder { bot: app.form.bot.clone(), made: BotPut { approvals: mode.clone() }, names: ["approvals"] }) })
+}
+
+pub fn App.formed(mut app: App, data: str) -> bool {
+    let .Some(sent) = app.forming.clone() else { return false }
+    app.forming = .None
+    // What the person wrote since it went out is not saved, so it stays.
+    let more = app.form_now() != sent && app.form.kind == sent.kind && app.form.bot == sent.bot
+    if more && sent.kind == .Soul { app.form.was = sent.soul.trim().clone(); app.form_wrong = "Saved as it was when you pressed. What you wrote since is only here" }
+    let there = app.form.kind == sent.kind && app.form.bot == sent.bot
+    app.forms = [one.clone() for one in app.forms if one != sent]
+    if there && (!more || sent.kind == .New) { app.form = Form {}; app.forms = [one.clone() for one in app.forms if one.kind != sent.kind || one.bot != sent.bot] }
+    app.pocket.mark = ""
+    if sent.kind == .New && there { let made = std.json.decode<Made>(data) ?? Made {}; if !made.id.is_empty() { app.go(Place { spot: .Bot, bot: made.id.clone() }) } }
+    app.look(0)
+    app.ask_known()
+    true
+}
+pub fn App.unformed(mut app: App, why: str) -> bool {
+    let .Some(sent) = app.forming.clone() else { return false }
+    app.forming = .None
+    if app.form.kind == sent.kind && app.form.bot == sent.bot { app.form_wrong = why.clone() } else { app.trouble = "Not saved. $why" }
+    app.pocket.mark = ""
+    app.look(0)
+    true
+}
+
+// ---------- How the pages look
+
+pub fn called_id() -> ui.Id { ui.key("page").child("form").child("sheet").child("called").child("box").child("field") }
+pub fn task_id() -> ui.Id { ui.key("page").child("form").child("sheet").child("task").child("box").child("field") }
+pub fn soul_id() -> ui.Id { ui.key("page").child("form").child("sheet").child("soul").child("box").child("field") }
+pub fn sheet_id() -> ui.Id { ui.key("page").child("form").child("sheet") }
+
+/// How far a form has to scroll so that all of a field is in sight, with some room around it. Its beginning comes first.
+pub fn shift_to(field: ui.Rect, sheet: ui.Rect) -> f32 {
+    let label = if field.h + 46.0 <= sheet.h { 34.0 } else { 4.0 }
+    let (over, under) = (field.y - label - sheet.y, field.y + field.h + 12.0 - sheet.y - sheet.h)
+    if over < 0.0 { over } else if under > 0.0 { std.num.min(under, over) } else { 0.0 }
+}
+
+/// What stands below "Asks before".
+pub fn asks_words(mode: str) -> str { match mode { "edits" => "Every command, but not changes in its places", "auto" => "Nothing", _ => "Every change and every command" } }
+
+pub fn draw_form(mut v: ui.View<Msg>, app: App, wide: f32) {
+    let p = app.pen(mut v, wide)
+    let t = p.t
+    let form = app.form
+    let inner = p.w - 2.0 * EDGE
+    // As high as there is room, also above the keyboard. Long instructions scroll in their field while somebody writes, so that
+    // the line stays in sight, and otherwise with the page.
+    let room = std.num.max(p.h - 70.0 - 26.0 * p.k - 24.0, 120.0)
+    // With large words on a small phone little is left above the keyboard, and then the field has all of it.
+    let left = app.formed_at.room
+    if app.in_soul && left > 0.0 { room = left - 26.0 * p.k - 25.0; if room < 90.0 { room = std.num.max(left - 16.0, 48.0) } }
+    let most = if app.in_soul { room } else { 100000.0 }
+    let who = if app.pocket_bot(form.bot) is .Some(bot) { bot.name.clone() } else { "" }
+    v.col("form", ui.Box { h: .Fill }) { mut v =>
+        page_head(mut v, p, match form.kind { .Asks => "Asks before", .Soul => "Instructions", .New => "New bot", _ => "Name and shape" }, who)
+        v.scroll("sheet", ui.Box { h: .Fill, pad: draw.around(EDGE, 6.0, EDGE, 16.0), gap: 14.0 }) { mut v =>
+            if !app.form_wrong.is_empty() && !(app.form_wrong == bloody.SOUL_MOVED && app.soul_moved() is .Some(_)) { v.col("wrong", ui.Box { w: .Fixed(inner) }) { mut v => wide_text(mut v, p, "text", app.form_wrong, 15.0, draw.MEDIUM, t.ink) } }
+            match form.kind {
+                .Asks => draw_asks_form(mut v, app, p),
+                .Soul => {
+                    if app.soul_moved() is .Some(now) { plate(mut v, p, "moved", ui.Insets.all(16.0), 6.0) { mut v =>
+                        wide_text(mut v, p, "title", "Changed somewhere else meanwhile. They say now", 14.5, draw.MEDIUM, t.second)
+                        wide_text(mut v, p, "now", if now.is_empty() { "Nothing" } else if now.len() > 1500 { "${now[0..now.floor_char_boundary(1500)]}…" } else { now }, 14.5, draw.REGULAR, t.ink)
+                    } }
+                    form_field(mut v, p, measured(mut v, app.soul, inner - 32.0), "soul", "What it always keeps to", room, most)
+                },
+                _ => {
+                    form_field(mut v, p, app.called, "called", "Name", 0.0)
+                    form_field(mut v, p, app.task, "task", "What it is for", 0.0)
+                    v.col("shape", ui.Box { w: .Fixed(inner), gap: 8.0 }) { mut v =>
+                        v.text("label", "Shape", v.style(p.of(14.0, draw.MEDIUM, t.second)))
+                        let side = (inner - 3.0 * 10.0) / 4.0
+                        for row in 0..2u64 { v.row_ix(row, ui.Box { gap: 10.0 }) { mut v => for at in 0..4u64 {
+                            let shape = bloody.SHAPES[row * 4 + at]
+                            let on = form.shape == shape
+                            v.row_ix(at, ui.Box { w: .Fixed(side), h: .Fixed(std.num.min(side, 92.0)), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(draw.paint(if on { t.raise } else { t.card })), pressed_bg: .Some(draw.paint(t.raise)), radius: 18.0, border_w: if on { 2.0 } else { 1.0 }, border: .Some(draw.paint(if on { t.ink } else { t.line })) }) }) { mut v =>
+                                v.on_click(.Shape { name: shape.clone() })
+                                v.describe_label(if on { "Shape $shape, chosen" } else { "Shape $shape" })
+                                draw.face(mut v, "face", t, std.num.min(side * 0.6, 52.0), shape, .Idle)
+                            }
+                        } } }
+                    }
+                    if form.kind == .New {
+                        form_field(mut v, p, measured(mut v, app.soul, inner - 32.0), "soul", "What it always keeps to", std.num.min(120.0, most), most)
+                        v.col("rest", ui.Box { w: .Fixed(inner) }) { mut v => wide_text(mut v, p, "text", "It begins with the model of your other bots and asks before the same things. You can change both on its page", 14.5, draw.REGULAR, t.second) }
+                    }
+                },
+            }
+        }
+        if app.crowded { v.col("crowded", ui.Box { pad: draw.around(EDGE, 8.0, EDGE, 0.0) }) { mut v => wide_text(mut v, p, "text", CROWDED, 14.0, draw.REGULAR, t.ink) } }
+        if form.kind != .Asks { v.col("acts", ui.Box { pad: draw.around(EDGE, 8.0, EDGE, 12.0) }) { mut v => big_button(mut v, p, "save", if app.forming is .Some(_) { "One moment" } else if form.kind == .New { "Make it" } else if app.replaces() { "Save mine instead" } else { "Save" }, .Fill, (t.white, t.on_white), .KeepForm) } }
+    }
+}
+
+priv fn form_field(mut v: ui.View<Msg>, p: Pen, editor: ui.android.Editor, key: str, label: str, least: f32, most: f32 = 100000.0) {
+    v.col(key, ui.Box { w: .Fixed(p.w - 2.0 * EDGE), gap: 7.0 }) { mut v =>
+        v.text("label", label, v.style(p.of(14.0, draw.MEDIUM, p.t.second)))
+        v.col("box", ui.Box { style: v.style(ui.Style { bg: .Some(draw.paint(p.t.card)), radius: 14.0, border_w: 1.0, border: .Some(draw.paint(p.t.line)) }) }) { mut v => typed(mut v, editor, "field", label, p.t, draw.sides(16.0, if least > 0.0 { 13.0 } else { 4.0 }), least, most) }
+    }
+}
+
+priv fn draw_asks_form(mut v: ui.View<Msg>, app: App, p: Pen) {
+    let t = p.t
+    let .Some(about) = app.about(app.form.bot) else { wide_text(mut v, p, "looks", "Looks at your server", 15.0, draw.REGULAR, t.muted); return }
+    plate(mut v, p, "modes", draw.sides(0.0, 5.0), 0.0) { mut v =>
+        for mode in ["ask", "edits", "auto"] { mode_row(mut v, p, mode, asks_words(mode), match mode { "edits" => "It writes files in its places by itself", "auto" => "It does everything with the rights of your server", _ => "It reads in its places by itself" }, about.approvals == mode, mode) }
+        mode_row(mut v, p, "common", "The same as your other bots", asks_words(about.common), about.approvals.is_empty(), "")
+    }
+    if app.sure == "auto" { plate(mut v, p, "sure", ui.Insets.all(18.0), 10.0) { mut v =>
+        wide_text(mut v, p, "title", "Never ask?", 18.0, draw.HEAD, t.ink)
+        wide_text(mut v, p, "text", "It changes files and does everything else without a question, in all its sessions. What a rule forbids stays forbidden", 14.5, draw.REGULAR, t.second)
+        big_button(mut v, p, "yes", "Never ask", .Fill, (t.red, t.on_red), .Allow { mode: "auto" })
+    } }
+}
+priv fn mode_row(mut v: ui.View<Msg>, p: Pen, key: str, name: str, about: str, on: bool, mode: str) {
+    v.row(key, ui.Box { min_h: 60.0, gap: 12.0, align: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), pressed_bg: .Some(draw.paint(p.t.raise)), radius: 14.0, pad: draw.sides(16.0, 9.0) }) }) { mut v =>
+        v.on_click(.Allow { mode: mode.clone() })
+        v.describe_label(if on { "$name, chosen" } else { name })
+        v.col("about", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            wide_text(mut v, p, "name", name, 16.0, if on { draw.SEMIBOLD } else { draw.REGULAR }, p.t.ink)
+            wide_text(mut v, p, "note", about, 13.5, draw.REGULAR, p.t.second)
+        }
+        v.row("on", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0) }) { mut v => if on { draw.sign(mut v, "sign", .Check, 20.0, p.t.ink) } }
+    }
+}

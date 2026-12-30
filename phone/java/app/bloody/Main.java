@@ -7,10 +7,13 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.view.MotionEvent;
+import android.view.View;
 import android.view.WindowInsetsController;
 import android.widget.EditText;
 import java.util.ArrayList;
@@ -25,6 +28,8 @@ public final class Main extends Activity {
     private BloodView view;
     /** The file for the picture that the camera takes right now. */
     private String shot = "";
+    /** This finger came down where a field is cut off. */
+    private boolean beside;
 
     static { System.loadLibrary("bloody"); }
 
@@ -44,6 +49,27 @@ public final class Main extends Activity {
         // After a turn of the phone the same intent comes again.
         // So it does when somebody opens the app from the list of recent ones.
         if (state == null && (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) take(getIntent());
+    }
+
+    /**
+     * Android gives a field every touch within its size, also where it is cut off and something else is seen. Without this
+     * a press on "Save" would only move the line in a long text that goes on underneath.
+     */
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) beside = isBeside(event.getX(), event.getY());
+        return beside ? view.onTouchEvent(event) : super.dispatchTouchEvent(event);
+    }
+
+    private boolean isBeside(float x, float y) {
+        for (int i = 0; i < view.getChildCount(); i++) {
+            View one = view.getChildAt(i);
+            Rect seen = one.getClipBounds();
+            if (!(one instanceof EditText) || one.getVisibility() != View.VISIBLE || seen == null) continue;
+            float in = x - one.getX(), down = y - one.getY();
+            if (in >= 0 && down >= 0 && in < one.getWidth() && down < one.getHeight() && !seen.contains((int) in, (int) down)) return true;
+        }
+        return false;
     }
 
     /** Android would start the page again for a change to the dark look, and attach the view before it has its words back. */

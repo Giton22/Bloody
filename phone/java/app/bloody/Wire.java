@@ -29,7 +29,7 @@ import org.json.JSONObject;
 /** The line to the server, and the key for it. What to ask and what the answers mean is up to Blood. */
 final class Wire {
     // The codes that phone/state.blood knows.
-    private static final int HELLO = 1, SAID = 2, PAIRED = 3, TROUBLE = 4, TENDED = 5, UNTENDED = 6, SHARED = 7, UNSEEN = 8, HEARD = 9, MISSED = 10, SEEN = 11, NOTICE = 12, FILED = 13, PHONE = 14, EAR = 15, SETTINGS = 16, HOME = 17, CHOSEN = 18, RETRIED = 19, UNCHOSEN = 20, KNOWN = 21, THUMB = 22, LOUD = 23, RESTS = 24, CALLED = 25, POCKET = 26, OLD = 27, FOUND = 28, EXTRA = 29, EXTRA_SAID = 30;
+    private static final int HELLO = 1, SAID = 2, PAIRED = 3, TROUBLE = 4, TENDED = 5, UNTENDED = 6, SHARED = 7, UNSEEN = 8, HEARD = 9, MISSED = 10, SEEN = 11, NOTICE = 12, FILED = 13, PHONE = 14, EAR = 15, SETTINGS = 16, HOME = 17, CHOSEN = 18, RETRIED = 19, UNCHOSEN = 20, KNOWN = 21, THUMB = 22, LOUD = 23, RESTS = 24, CALLED = 25, POCKET = 26, OLD = 27, FOUND = 28, EXTRA = 29, EXTRA_SAID = 30, FORMED = 31, UNFORMED = 32;
     private static final String COOKIE = "__Host-bloody";
     private static final int MOST = 8 << 20;
 
@@ -250,12 +250,13 @@ final class Wire {
     }
 
     private static final List<String> MODELS = java.util.Arrays.asList("settings", "home", "list", "choose", "retry", "save");
+    private static final List<String> FORMS = java.util.Arrays.asList("change", "soul", "make");
 
     /** `from` is the view that asks. One that took its place knows nothing of the order, and would take the answer for its own. */
     private static void carry(JSONObject ask, BloodView from) {
         // Each order has an answer of its own, so that a look in between does not count as one.
         String what = ask.optString("what");
-        int bad = what.equals("code") ? UNTENDED : what.equals("changes") ? UNSEEN : what.equals("chat") ? MISSED : what.equals("web") ? NOTICE : MODELS.contains(what) ? UNCHOSEN : TROUBLE;
+        int bad = what.equals("code") ? UNTENDED : what.equals("changes") ? UNSEEN : what.equals("chat") ? MISSED : what.equals("web") ? NOTICE : MODELS.contains(what) ? UNCHOSEN : FORMS.contains(what) ? UNFORMED : TROUBLE;
         try {
             switch (what) {
                 case "pair": pair(ask.optString("address"), ask.optString("code")); break;
@@ -271,7 +272,10 @@ final class Wire {
                 case "home": order(from, "/api/home", null, HOME, bad); break;
                 // Nobody waits for it, so nothing is said if it does not come.
                 case "know": order(from, "/api/home", null, KNOWN, 0); break;
-                case "save": order(from, "/api/do/save-bot", ask.optString("body"), CHOSEN, bad); break;
+                case "save": order(from, "/api/do/change-bot", ask.optString("body"), CHOSEN, bad); break;
+                case "change": order(from, "/api/do/change-bot", ask.optString("body"), FORMED, bad); break;
+                case "soul": order(from, "/api/do/change-soul", ask.optString("body"), FORMED, bad); break;
+                case "make": order(from, "/api/do/make-bot", ask.optString("body"), FORMED, bad); break;
                 // Its list shows up on the page, also why there is none.
                 case "list": order(from, "/api/do/look", ask.optString("body"), 0, 0); break;
                 case "choose": order(from, "/api/do/choose-model", ask.optString("body"), CHOSEN, bad); break;

@@ -100,6 +100,8 @@ public final class Extras extends ContentProvider {
     private static Bitmap decode(Context at, byte[] data, int w, int h) throws IOException {
         if (drawing(data)) {
             Bitmap drawn = Drawing.draw(at, data, w, h);
+            // Right after an update Android needs very long for the first one.
+            if (drawn == null) drawn = Drawing.draw(at, data, w, h);
             if (drawn == null) throw new Clips.Refused("Cannot be shown");
             return drawn;
         }

@@ -1338,7 +1338,7 @@ export async function saveBot(id, change) {
   Object.assign(bot, change);
   S.menu = undefined;
   render();
-  await act("save-bot", { bot: id, made: bot });
+  await act("change-bot", { bot: id, made: bot, names: Object.keys(change) });
   await loadHome();
 }
 /** Gives a bot a folder where it may look ("look") or work ("change"), takes it away ("drop"), or says whether errands from outside may read there ("far", "near"). */

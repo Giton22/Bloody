@@ -12,7 +12,7 @@ pub struct Named { pub choice: bloody.Choice = bloody.Choice {}, pub title: str 
 @derive(std.Json)
 pub struct ServerHome { pub services: Vec<Named> = [], pub catalogs: Vec<bloody.Catalog> = [], pub chat: bloody.ChatNow = bloody.ChatNow {} }
 
-/// What goes to the server. `choice` is what the model is for.
+/// What goes to the server for all bots, or to look at a list. `choice` is what the model is for.
 @derive(std.Json)
 pub struct ModelOrder { pub choice: str = "", pub bot: str = "", pub session: str = "", pub provider: str = "", pub base_url: str = "", pub model: str = "" }
 
@@ -27,13 +27,12 @@ pub struct Models {
     pub chosen: str = "",
     pub from: bloody.Choice = bloody.Choice {},
     pub common: bool = false,
-    /// It is only for the assistant, which has one already.
+    /// It is only for one bot, because all of them have one already.
     pub own: bool = false,
-    /// The bot that the page is for. The assistant can be another one by the time that something is chosen.
+    /// The bot that the page is for, and whether that is the one of the open talk. The assistant can be another one by the
+    /// time that something is chosen.
     pub bot: str = "",
-    /// How many answers with the page of the server are on their way, and how many of them come before the one that counts.
-    pub homes: u64 = 0,
-    pub fresh: u64 = 0,
+    pub talk: bool = false,
     pub wrong: str = "",
 }
 
@@ -51,10 +50,10 @@ pub fn App.stands(app: App) -> bool {
     !turns.is_empty() && needs_model(turns[turns.len() - 1]) && !app.view.live().busy
 }
 
-pub fn App.open_models(mut app: App) {
+pub fn App.open_models(mut app: App, bot: str, talk: bool) {
     // Without a model there is nothing to change yet.
-    let own = if app.model_now() is .Some(now) { !now.1.is_empty() } else { false }
-    app.models = Models { open: true, waits: true, own, bot: app.view.says.bot.clone() }
+    let own = if app.model_of(bot) is .Some(now) { !now.1.is_empty() } else { false }
+    app.models = Models { open: true, waits: true, own, bot: bot.clone(), talk }
     app.out.push(Ask { what: "settings" })
 }
 
@@ -68,15 +67,12 @@ pub fn App.take_settings(mut app: App, data: str) -> bool {
     app.ask_home()
     false
 }
-priv fn App.ask_home(mut app: App) { app.models.homes += 1; app.out.push(Ask { what: "home" }) }
+priv fn App.ask_home(mut app: App) { app.out.push(Ask { what: "home" }) }
 pub const OTHER_SERVER: str = "Your server has another version of Bloody"
 
 pub fn App.take_home(mut app: App, data: str) -> bool {
     if !app.models.open { return false }
-    if app.models.homes > 0 { app.models.homes -= 1 }
     if app.models.own { let _ = app.take_known(data) }
-    // Only the answer that was asked for after the press has the bot as it is now, and it goes back once.
-    if app.models.own && app.settling() { if app.models.fresh > 0 { app.models.fresh -= 1; if app.models.fresh == 0 { return app.send_model(data) } }; return false }
     app.models.waits = false
     app.models.home = std.json.decode<ServerHome>(data) catch { _ => { app.models.wrong = OTHER_SERVER; return true } }
     app.models.known = true
@@ -85,7 +81,7 @@ pub fn App.take_home(mut app: App, data: str) -> bool {
 
 /// The lists come from outside and take a while. The chat is asked again and again anyway, and this goes along.
 pub fn App.mind_models(mut app: App) {
-    if app.models.open && app.models.own && app.models.bot != app.view.says.bot { app.close_models(); app.trouble = "Another bot is your assistant now, so nothing was changed"; return }
+    if app.models.open && app.models.own && app.models.talk && app.models.bot != app.view.says.bot { app.close_models(); app.trouble = "Another bot is your assistant now, so nothing was changed"; return }
     if !app.models.open || app.models.waits || !app.models.known || !app.models.home.catalogs.any({ one => one.loading }) { return }
     app.models.waits = true
     app.ask_home()
@@ -107,45 +103,22 @@ pub fn App.choose_model(mut app: App, choice: bloody.Choice, model: str) {
     app.models.from = choice.clone()
     app.models.common = model.is_empty()
     app.models.wrong = ""
-    // The bot goes back to the server as a whole, so it has to be the one that the server has right now.
-    if app.models.own { app.models.waits = true; app.ask_home(); app.models.fresh = app.models.homes; return }
+    // Only the model goes there, so what somebody else changes of this bot stays as they want it.
+    if app.models.own { app.out.push(Ask { what: "save", body: std.json.encode(BotOrder { bot: app.models.bot.clone(), made: BotPut { provider: choice.provider.clone(), base_url: choice.base_url.clone(), model: model.clone() }, names: ["provider", "base_url", "model"] }) }); return }
     app.out.push(Ask { what: "choose", body: std.json.encode(ModelOrder { choice: "bot", provider: choice.provider.clone(), base_url: choice.base_url.clone(), model: model.clone() }) })
 }
 
 priv fn App.settling(app: App) -> bool { !app.models.chosen.is_empty() || app.models.common }
-/// Sends the bot back with another model and everything else as it came, also what this app does not know of.
-priv fn App.send_model(mut app: App, data: str) -> bool {
-    let id = app.models.bot.clone()
-    let home = std.json.Value.parse(data) catch { _ => .Null }
-    for row in list_at(home, "bots") {
-        let bot = row.get("bot") ?? .Null
-        if said_at(bot, "id") != id { continue }
-        let order = std.json.object()
-        order.push("bot", .Str { value: id.clone() })
-        order.push("made", with_model(bot, app.models.from, app.models.chosen))
-        app.out.push(Ask { what: "save", body: std.json.encode(order.finish()) })
-        return false
-    }
-    app.untook_model("This bot is not on your server any more")
-}
-pub fn with_model(bot: std.json.Value, choice: bloody.Choice, model: str) -> std.json.Value {
-    let made = std.json.object()
-    if bot is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != "provider" && keys[i] != "base_url" && keys[i] != "model" { made.push(keys[i], values[i]) } } }
-    made.push("provider", .Str { value: choice.provider.clone() })
-    made.push("base_url", .Str { value: choice.base_url.clone() })
-    made.push("model", .Str { value: model.clone() })
-    made.finish()
-}
-
 /// The server has the model, so the message that is still without an answer goes out again. Nothing ran for it before.
 pub fn App.took_model(mut app: App) -> bool {
     if !app.settling() { return false }
     let own = app.models.own
     let chat = app.models.home.chat.clone()
     let session = if app.is_chat() { if chat.bot == app.view.says.bot { chat.session.clone() } else { "" } } else { app.view.session.clone() }
-    if !own && app.stands() && !session.is_empty() { app.out.push(Ask { what: "retry", body: std.json.encode(ModelOrder { bot: app.view.says.bot.clone(), session }) }); app.follow = true }
+    if !own && app.models.talk && app.stands() && !session.is_empty() { app.out.push(Ask { what: "retry", body: std.json.encode(ModelOrder { bot: app.view.says.bot.clone(), session }) }); app.follow = true }
     app.close_models()
     app.ask_known()
+    if !app.talks() { app.pocket.mark = ""; app.look(0) }
     true
 }
 
@@ -154,9 +127,6 @@ pub fn App.untook_model(mut app: App, why: str) -> bool {
     if !app.models.open { app.trouble = why.clone(); return true }
     app.models.chosen = ""
     app.models.common = false
-    app.models.waits = false
-    app.models.homes = 0
-    app.models.fresh = 0
     app.models.wrong = why.clone()
     true
 }
@@ -173,8 +143,8 @@ pub fn draw_models(mut v: ui.View<Msg>, app: App, t: draw.Ink, wide: f32) {
     let inner = std.num.min(wide - 2.0 * EDGE, 520.0)
     let now = app.models
     v.col("models", ui.Box { h: .Fill }) { mut v =>
-        let name = app.view.says.name
-        let (choice, id, has_own) = app.model_now() ?? (bloody.Choice {}, "", false)
+        let name = if app.pocket_bot(now.bot) is .Some(bot) { bot.name.clone() } else { app.view.says.name.clone() }
+        let (choice, id, has_own) = app.model_of(now.bot) ?? (bloody.Choice {}, "", false)
         if now.own { head(mut v, "Model of $name", model_name(app.knows.catalogs, choice, id), t, wide) } else { head(mut v, "Choose a model", "For all bots without one of their own", t, wide) }
         v.scroll("sheet", ui.Box { h: .Fill }) { mut v => v.col("rows", ui.Box { w: .Fixed(inner + 2.0 * EDGE), pad: draw.around(EDGE, 6.0, EDGE, 28.0) }) { mut v =>
             if !now.wrong.is_empty() { say(mut v, "wrong", now.wrong, 15.5, draw.MEDIUM, t.ink); v.spacer("w", .Fill, .Fixed(12.0)) }
