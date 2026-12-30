@@ -1,7 +1,7 @@
 /// The pages about a bot, without a phone: what goes to the server, and what stays here until then.
 namespace bloody.phone
 
-fn with_about(app: App, soul: str) -> bloody.PocketSays { bloody.PocketSays { mark: "p9", about: .Some(bloody.PocketAbout { bot: "scout", model: "GLM 5", approvals: "ask", common: "edits", soul: soul.clone() }), ..app.pocket.clone() } }
+fn with_about(app: App, soul: str) -> bloody.PocketSays { bloody.PocketSays { mark: "p9", can: bloody.POCKET_CAN, about: .Some(bloody.PocketAbout { bot: "scout", model: "GLM 5", approvals: "ask", common: "edits", soul: soul.clone() }), ..app.pocket.clone() } }
 fn a_scout() -> App {
     let app = App.new()
     let _ = app.hear(HELLO, "{\"address\":\"home.example.ts.net\",\"now_ms\":5000}", 0)
@@ -35,24 +35,147 @@ test "the page of a bot asks for that bot, and a change says only what is new" {
     assert orders(app, "change").is_empty() && app.form.kind == .None
 }
 
-test "never asking needs a second press" {
+test "what a bot does by itself is one press, and a refusal stays on the page" {
     let app = a_scout()
     app.act(.Form { kind: .Asks, bot: "scout" })
-    app.act(.Allow { mode: "auto" })
-    assert orders(app, "change").is_empty() && app.sure == "auto"
-    app.act(.Back)
-    app.act(.Form { kind: .Asks, bot: "scout" })
-    app.act(.Allow { mode: "auto" })
-    assert orders(app, "change").is_empty()
     app.act(.Allow { mode: "auto" })
     app.act(.Allow { mode: "edits" })
     let sent = orders(app, "change")
     assert sent.len() == 1 && sent[0].made.approvals == "auto" && sent[0].names == ["approvals"]
-    // A refusal stays on the page, and another one works again.
     let _ = app.hear(UNFORMED, "No connection to your server", 0)
     assert app.form.kind == .Asks && app.form_wrong == "No connection to your server"
     app.act(.Allow { mode: "" })
     assert orders(app, "change").len() == 2 && orders(app, "change")[1].made.approvals.is_empty()
+    assert bloody.FREE_NOTE.starts_with(bloody.ALWAYS_ASKS)
+}
+
+/// The same pocket again, with these bots.
+fn with_bots(mut app: App, mark: str, bots: Vec<bloody.PocketBot>) { let _ = app.hear(POCKET, std.json.encode(bloody.PocketSays { mark: mark.clone(), can: bloody.POCKET_CAN, chat: "bloody", bots: bots.clone() }), 0) }
+
+test "what changed elsewhere while a page is open stays as it is there" {
+    let app = a_scout()
+    app.act(.Form { kind: .Look, bot: "scout" })
+    typed_in(mut app.task, "Letters and bills")
+    with_bots(mut app, "p7", [bloody.PocketBot { id: "scout", name: "Ranger", shape: "tile", job: "Research" }])
+    app.act(.KeepForm)
+    let sent = orders(app, "change")[0].clone()
+    assert sent.names == ["job"] && sent.made.job == "Letters and bills"
+    // Nothing was typed on this one, so what the server has now is no change of the person.
+    let _ = app.hear(FORMED, "{}", 0)
+    app.act(.Form { kind: .Look, bot: "scout" })
+    with_bots(mut app, "p8", [bloody.PocketBot { id: "scout", name: "Other", shape: "legs", job: "Other" }])
+    app.act(.Back)
+    assert app.forms.is_empty()
+}
+
+test "what is written while a bot is being made becomes a change to it" {
+    let app = a_scout()
+    app.act(.Form { kind: .New, bot: "" })
+    typed_in(mut app.called, "Quill")
+    typed_in(mut app.soul, "Write.")
+    app.act(.KeepForm)
+    typed_in(mut app.soul, "Write short letters.")
+    typed_in(mut app.task, "Letters")
+    let _ = app.hear(FORMED, "{\"id\":\"quill\"}", 0)
+    assert app.at().bot == "quill" && !app.trouble.is_empty() && !app.has_form(.New, "")
+    // The server says when it was made, and the changes still belong to it.
+    with_bots(mut app, "p7", [bloody.PocketBot { id: "quill", made_ms: 77, name: "Quill" }])
+    assert app.strays().is_empty() && app.forms.len() == 2
+    app.act(.Form { kind: .Look, bot: "quill" })
+    assert app.called.value == "Quill" && app.task.value == "Letters"
+    app.act(.KeepForm)
+    assert orders(app, "change")[0].names == ["job"] && orders(app, "change")[0].bot == "quill"
+    let _ = app.hear(FORMED, "{}", 0)
+    let _ = app.hear(POCKET, std.json.encode(bloody.PocketSays { about: .Some(bloody.PocketAbout { bot: "quill", soul: "Write." }), mark: "p8", ..app.pocket.clone() }), 0)
+    app.act(.Form { kind: .Soul, bot: "quill" })
+    app.act(.KeepForm)
+    assert orders(app, "soul")[0].old == "Write." && orders(app, "soul")[0].text == "Write short letters."
+    // The same if the page was closed before the answer came.
+    let other = a_scout()
+    other.act(.Form { kind: .New, bot: "" })
+    typed_in(mut other.called, "Quill")
+    other.act(.KeepForm)
+    typed_in(mut other.soul, "Late words")
+    other.act(.Back)
+    let _ = other.hear(FORMED, "{\"id\":\"quill\"}", 0)
+    assert !other.has_form(.New, "") && other.forms.len() == 1 && other.forms[0].bot == "quill" && other.forms[0].soul == "Late words"
+}
+
+test "words for one bot never end up at another one with its name" {
+    let app = a_scout()
+    app.act(.Form { kind: .Soul, bot: "scout" })
+    typed_in(mut app.soul, "For the first Scout")
+    app.act(.Back)
+    // Somebody deleted it and made a new one.
+    let again = bloody.PocketBot { id: "scout", made_ms: 99, name: "Scout" }
+    with_bots(mut app, "p7", [again.clone()])
+    assert !app.has_form(.Soul, "scout") && app.strays().len() == 1 && app.strays()[0].words() == "For the first Scout" && app.has_draft()
+    app.act(.DropForm { mark: 5 })
+    assert app.strays().len() == 1
+    app.act(.DropForm { mark: app.strays()[0].mark() })
+    assert app.strays().is_empty() && app.forms.is_empty()
+    // On another server the same ID is another bot too. What is on its way to the old one gets no answer any more.
+    app.act(.Form { kind: .Look, bot: "scout" })
+    typed_in(mut app.task, "Bills")
+    app.act(.KeepForm)
+    let _ = app.hear(PAIRED, "other.example.ts.net", 0)
+    assert app.forming is .None && app.form.kind == .None && app.strays().len() == 1
+    with_bots(mut app, "p1", [again.clone()])
+    assert app.strays().len() == 1 && !app.has_form(.Look, "scout")
+    app.act(.Form { kind: .Look, bot: "scout" })
+    assert app.task.value.is_empty()
+    // Back at the first one it is not lost.
+    let _ = app.hear(PAIRED, "home.example.ts.net", 0)
+    with_bots(mut app, "p2", [again.clone()])
+    assert app.strays().is_empty() && app.has_form(.Look, "scout")
+}
+
+test "what is too much for Android comes back whole from the file of the app" {
+    let app = a_scout()
+    app.act(.Form { kind: .Soul, bot: "scout" })
+    let long = ""
+    for i in 0..30000u64 { long.push("line $i, ") }
+    typed_in(mut app.soul, long)
+    // One copy of it fits.
+    assert !app.crowded && app.save() == app.all_of_it()
+    for i in 30000..60000u64 { long.push("line $i, ") }
+    typed_in(mut app.soul, long)
+    let _ = app.hear(RESTS, "", 0)
+    let file = app.draft.clone()
+    let short = app.save()
+    assert short.len() < file.len() && short.contains("\"cut\":true")
+    let next = App.new()
+    next.bring_back(short)
+    assert next.form.kind == .Soul && next.soul.value.len() < long.len()
+    // The app is hidden again before Java said what it has. That must not put the short one in its place.
+    let _ = next.hear(RESTS, "", 0)
+    assert !next.out.any({ ask => ask.what == "draft" })
+    let _ = next.hear(HELLO, std.json.encode(Hello { address: "home.example.ts.net", now_ms: 5000, draft: file.clone() }), 0)
+    assert next.form.kind == .Soul && next.soul.value == long && !next.cut && !next.out.any({ ask => ask.what == "draft" })
+}
+
+test "the page of one bot never chooses the model of all of them" {
+    let app = a_scout()
+    // The phone has not heard yet which model anybody uses, only what the page of the bot says.
+    app.act(.ModelOf { bot: "scout" })
+    assert app.models.open && app.models.own
+    app.act(.Choose { choice: bloody.Choice { provider: "glm" }, model: "glm-6" })
+    assert app.out.any({ ask => ask.what == "save" }) && !app.out.any({ ask => ask.what == "choose" })
+    // Without knowing anything it asks instead.
+    let new = a_scout()
+    new.pocket.about = .None
+    new.act(.ModelOf { bot: "scout" })
+    assert !new.models.open && !new.trouble.is_empty() && new.out.any({ ask => ask.what == "know" })
+}
+
+test "a server from before these pages is told apart" {
+    let app = a_scout()
+    let _ = app.hear(POCKET, "{\"mark\":\"p5\",\"chat\":\"bloody\",\"bots\":[{\"id\":\"scout\",\"name\":\"Scout\"}]}", 0)
+    assert app.lacks(1) && app.about("scout") is .None
+    app.act(.Form { kind: .Soul, bot: "scout" })
+    assert app.form.kind == .None && !app.trouble.is_empty()
+    with_bots(mut app, "p6", [bloody.PocketBot { id: "scout", name: "Scout" }])
+    assert !app.lacks(1) && app.lacks(2)
 }
 
 test "instructions that changed elsewhere are shown before they are replaced" {
@@ -90,7 +213,9 @@ test "what was not saved waits on its page, also after Android ended the app" {
     typed_in(mut app.called, "Quill")
     let next = App.new()
     next.bring_back(app.save())
-    assert next.form.kind == .New && next.called.value == "Quill" && next.has_form(.Soul, "scout")
+    let _ = next.hear(HELLO, "{\"address\":\"home.example.ts.net\",\"now_ms\":5000}", 0)
+    with_bots(mut next, "p1", app.pocket.bots)
+    assert next.form.kind == .New && next.called.value == "Quill" && next.has_form(.Soul, "scout") && next.strays().is_empty()
     next.act(.Back)
     next.act(.Form { kind: .Soul, bot: "scout" })
     assert next.soul.value == "Half a thought"

@@ -9,9 +9,29 @@ pub const UNFORMED: i32 = 32
 
 @derive(Copy, Eq, std.Json)
 pub enum FormKind { None, Asks, Soul, Look, New }
-/// `was` are the instructions as they were when the page opened.
+/// `was` are the instructions as they were when the page opened, and `old_name`, `old_job` and `old_shape` the rest. `server`
+/// and `made_ms` say which bot it is, since another one can get the same ID, and `who` how it was called.
 @derive(Eq, std.Json)
-pub struct Form { pub kind: FormKind = .None, pub bot: str = "", pub was: str = "", pub name: str = "", pub job: str = "", pub soul: str = "", pub shape: str = "drop" }
+pub struct Form {
+    pub kind: FormKind = .None, pub bot: str = "", pub server: str = "", pub made_ms: i64 = 0, pub who: str = ""
+    pub was: str = "", pub old_name: str = "", pub old_job: str = "", pub old_shape: str = "drop"
+    pub name: str = "", pub job: str = "", pub soul: str = "", pub shape: str = "drop"
+}
+/// A bot that was made a moment ago, until the server has said when.
+priv const JUST_MADE: i64 = -1
+/// Whether both are the same page of the same bot. There is only one for a new bot, wherever that will be made.
+priv fn Form.same(a: Form, b: Form) -> bool { a.kind == b.kind && a.bot == b.bot && (a.kind == .New || a.server == b.server && (a.made_ms == b.made_ms || a.made_ms == JUST_MADE || b.made_ms == JUST_MADE)) }
+/// Whether something on it was not saved.
+pub fn Form.unsaved(form: Form) -> bool {
+    match form.kind {
+        .None | .Asks => false, .Soul => form.soul.trim() != form.was
+        .Look | .New => form.name.trim() != form.old_name || form.job.trim() != form.old_job || form.shape != form.old_shape || form.kind == .New && !form.soul.trim().is_empty()
+    }
+}
+pub fn Form.clipped(form: Form, most: u64) -> Form { Form { soul: bloody.clip(form.soul, most), was: bloody.clip(form.was, most), name: bloody.clip(form.name, most), job: bloody.clip(form.job, most), ..form.clone() } }
+pub fn Form.mark(form: Form) -> u64 { rev_of(std.json.encode(form)) }
+/// What the person typed there.
+pub fn Form.words(form: Form) -> str { if form.kind == .Soul { form.soul.trim().clone() } else { joined(form.name.trim(), form.job.trim()) } }
 
 /// What goes to the server. `names` says which settings of `made` count.
 @derive(std.Json)
@@ -26,29 +46,43 @@ pub fn App.about(app: App, bot: str) -> Option<bloody.PocketAbout> { if app.pock
 
 /// The page as it would be without anything typed.
 priv fn App.blank_form(app: App, kind: FormKind, bot: str) -> Form {
-    let form = Form { kind, bot: bot.clone() }
-    if kind == .Look { if app.pocket_bot(bot) is .Some(one) { form.name = one.name.clone(); form.job = one.job.clone(); form.shape = one.shape.clone() } }
+    let form = Form { kind, bot: bot.clone(), server: app.address.clone() }
+    if app.pocket_bot(bot) is .Some(one) {
+        form.made_ms = one.made_ms
+        form.who = one.name.clone()
+        if kind == .Look { form.name = one.name.trim().clone(); form.job = one.job.trim().clone(); form.shape = one.shape.clone(); form.old_name = form.name.clone(); form.old_job = form.job.clone(); form.old_shape = form.shape.clone() }
+    }
     if kind == .Soul { if app.about(bot) is .Some(one) { form.soul = one.soul.trim().clone(); form.was = form.soul.clone() } }
     form
 }
 /// The page as it is right now.
 pub fn App.form_now(app: App) -> Form { if app.form.kind == .None { return Form {} }; Form { name: app.called.value.clone(), job: app.task.value.clone(), soul: app.soul.value.clone(), ..app.form.clone() } }
-/// Whether something on it was not saved. For instructions it does not matter what they became elsewhere.
-priv fn App.unsaved(app: App, form: Form) -> bool {
-    match form.kind {
-        .None | .Asks => false, .Soul => form.soul.trim() != form.was
-        _ => { let blank = app.blank_form(form.kind, form.bot); form.name.trim() != blank.name || form.job.trim() != blank.job || form.shape != blank.shape || form.kind == .New && !form.soul.trim().is_empty() }
+/// What waits for this page.
+priv fn App.kept_form(app: App, kind: FormKind, bot: str) -> Option<Form> { let page = app.blank_form(kind, bot); for one in app.forms { if one.same(page) { return .Some(one.clone()) } }; .None }
+pub fn App.has_form(app: App, kind: FormKind, bot: str) -> bool { app.kept_form(kind, bot) is .Some(_) }
+/// What was typed for bots that this server does not have. Before it has said which ones it has, nobody knows.
+pub fn App.strays(app: App) -> Vec<Form> {
+    [one.clone() for one in app.forms if one.kind != .New && (one.server != app.address || !app.pocket.mark.is_empty() && !app.pocket.bots.any({ bot => bot.id == one.bot && (bot.made_ms == one.made_ms || one.made_ms == JUST_MADE || app.lacks(1)) }))]
+}
+/// The server has said when a bot was made that is new here.
+pub fn App.bind_forms(mut app: App) {
+    for bot in app.pocket.bots.clone() {
+        if app.form.bot == bot.id && app.form.made_ms == JUST_MADE { app.form.made_ms = bot.made_ms }
+        for i in 0..app.forms.len() { if app.forms[i].bot == bot.id && app.forms[i].made_ms == JUST_MADE && app.forms[i].server == app.address { app.forms[i].made_ms = bot.made_ms } }
     }
 }
-/// Something for this page waits here.
-pub fn App.has_form(app: App, kind: FormKind, bot: str) -> bool { app.forms.any({ one => one.kind == kind && one.bot == bot }) }
+/// Another server knows nothing of what is on its way to this one, and its bots are others.
+pub fn App.other_server(mut app: App) {
+    app.close_form()
+    app.forming = .None
+    app.close_models()
+}
 
 pub fn App.open_form(mut app: App, kind: FormKind, bot: str) {
     app.sure = ""
     app.form_wrong = ""
     if kind == .Soul && app.about(bot) is .None && !app.has_form(kind, bot) { app.trouble = "Your server has not sent its instructions yet"; return }
-    let form = app.blank_form(kind, bot)
-    for one in app.forms { if one.kind == kind && one.bot == bot { form = one.clone() } }
+    let form = app.kept_form(kind, bot) ?? app.blank_form(kind, bot)
     app.set_form(form)
 }
 priv fn App.set_form(mut app: App, form: Form) {
@@ -58,15 +92,12 @@ priv fn App.set_form(mut app: App, form: Form) {
     app.soul.height = 44.0
     app.form = Form { name: "", job: "", soul: "", ..form.clone() }
 }
-/// All pages with something on them that was not saved, the open one too.
-pub fn App.all_forms(app: App) -> Vec<Form> {
-    let now = app.form_now()
-    let all = [one.clone() for one in app.forms if one.kind != now.kind || one.bot != now.bot]
-    if app.unsaved(now) { all.push(now) }
-    all
-}
+/// The pages with something on them that was not saved, besides the open one.
+pub fn App.other_forms(app: App) -> Vec<Form> { [one.clone() for one in app.forms if !one.same(app.form)] }
 pub fn App.close_form(mut app: App) {
-    app.forms = app.all_forms()
+    let now = app.form_now()
+    app.forms = app.other_forms()
+    if now.unsaved() { app.forms.push(now) }
     app.form = Form {}
     app.form_wrong = ""
     app.sure = ""
@@ -103,24 +134,22 @@ pub fn App.save_form(mut app: App) {
             "soul"
         },
         .Look | .New => {
-            let blank = app.blank_form(form.kind, form.bot)
             order.made = BotPut { name: form.name.trim(), job: form.job.trim(), shape: form.shape.clone() }
             if order.made.name.is_empty() { app.form_wrong = "Give it a name"; return }
             order.text = form.soul.trim().clone()
-            if order.made.name != blank.name { order.names.push("name") }
-            if order.made.job != blank.job { order.names.push("job") }
-            if order.made.shape != blank.shape { order.names.push("shape") }
+            // Only what is another one than when the page opened. The rest may have changed elsewhere since.
+            if order.made.name != form.old_name { order.names.push("name") }
+            if order.made.job != form.old_job { order.names.push("job") }
+            if order.made.shape != form.old_shape { order.names.push("shape") }
             if form.kind == .New { "make" } else if order.names.is_empty() { app.close_form(); return } else { "change" }
         },
     }
     app.forming = .Some(form)
     app.out.push(Ask { what: what.clone(), body: std.json.encode(order) })
 }
-/// What the bot asks before. "auto" needs a second press, because nothing asks after that.
+/// What the bot does by itself.
 pub fn App.allow(mut app: App, mode: str) {
     if app.forming is .Some(_) || app.form.kind != .Asks { return }
-    if mode == "auto" && app.sure != "auto" { app.sure = "auto"; return }
-    app.sure = ""
     app.form_wrong = ""
     app.forming = .Some(app.form_now())
     app.out.push(Ask { what: "change", body: std.json.encode(BotOrder { bot: app.form.bot.clone(), made: BotPut { approvals: mode.clone() }, names: ["approvals"] }) })
@@ -129,14 +158,23 @@ pub fn App.allow(mut app: App, mode: str) {
 pub fn App.formed(mut app: App, data: str) -> bool {
     let .Some(sent) = app.forming.clone() else { return false }
     app.forming = .None
-    // What the person wrote since it went out is not saved, so it stays.
-    let more = app.form_now() != sent && app.form.kind == sent.kind && app.form.bot == sent.bot
-    if more && sent.kind == .Soul { app.form.was = sent.soul.trim().clone(); app.form_wrong = "Saved as it was when you pressed. What you wrote since is only here" }
-    let there = app.form.kind == sent.kind && app.form.bot == sent.bot
-    app.forms = [one.clone() for one in app.forms if one != sent]
-    if there && (!more || sent.kind == .New) { app.form = Form {}; app.forms = [one.clone() for one in app.forms if one.kind != sent.kind || one.bot != sent.bot] }
+    let there = app.form.same(sent)
+    // What stands there now, on the open page or on one that was closed since. What the person wrote since it went out is
+    // not saved, so it stays.
+    let now = if there { app.form_now() } else { app.kept_form(sent.kind, sent.bot) ?? sent.clone() }
+    let saved = Form { was: sent.soul.trim(), old_name: sent.name.trim(), old_job: sent.job.trim(), old_shape: sent.shape.clone(), ..now.clone() }
+    app.forms = [one.clone() for one in app.forms if !one.same(sent)]
     app.pocket.mark = ""
-    if sent.kind == .New && there { let made = std.json.decode<Made>(data) ?? Made {}; if !made.id.is_empty() { app.go(Place { spot: .Bot, bot: made.id.clone() }) } }
+    if sent.kind == .New {
+        let made = std.json.decode<Made>(data) ?? Made {}
+        // The bot is there, so whatever was written since is a change to it.
+        let more = false
+        for one in [Form { kind: .Look, ..saved.clone() }, Form { kind: .Soul, ..saved.clone() }] { if one.unsaved() && !made.id.is_empty() { more = true; app.forms.push(Form { bot: made.id.clone(), server: app.address.clone(), made_ms: JUST_MADE, who: sent.name.trim(), ..one.clone() }) } }
+        if there { app.form = Form {}; if !made.id.is_empty() { app.go(Place { spot: .Bot, bot: made.id.clone() }) } }
+        if more { app.trouble = "What you wrote after you pressed is not saved yet" }
+    } else if saved.unsaved() {
+        if there { app.form.was = saved.was.clone(); app.form.old_name = saved.old_name.clone(); app.form.old_job = saved.old_job.clone(); app.form.old_shape = saved.old_shape.clone(); app.form_wrong = "Saved as it was when you pressed. What you wrote since is only here" } else { app.forms.push(saved) }
+    } else if there { app.form = Form {} }
     app.look(0)
     app.ask_known()
     true
@@ -144,7 +182,7 @@ pub fn App.formed(mut app: App, data: str) -> bool {
 pub fn App.unformed(mut app: App, why: str) -> bool {
     let .Some(sent) = app.forming.clone() else { return false }
     app.forming = .None
-    if app.form.kind == sent.kind && app.form.bot == sent.bot { app.form_wrong = why.clone() } else { app.trouble = "Not saved. $why" }
+    if app.form.same(sent) { app.form_wrong = why.clone() } else { app.trouble = "Not saved. $why" }
     app.pocket.mark = ""
     app.look(0)
     true
@@ -164,9 +202,6 @@ pub fn shift_to(field: ui.Rect, sheet: ui.Rect) -> f32 {
     if over < 0.0 { over } else if under > 0.0 { std.num.min(under, over) } else { 0.0 }
 }
 
-/// What stands below "Asks before".
-pub fn asks_words(mode: str) -> str { match mode { "edits" => "Every command, but not changes in its places", "auto" => "Nothing", _ => "Every change and every command" } }
-
 pub fn draw_form(mut v: ui.View<Msg>, app: App, wide: f32) {
     let p = app.pen(mut v, wide)
     let t = p.t
@@ -181,7 +216,7 @@ pub fn draw_form(mut v: ui.View<Msg>, app: App, wide: f32) {
     let most = if app.in_soul { room } else { 100000.0 }
     let who = if app.pocket_bot(form.bot) is .Some(bot) { bot.name.clone() } else { "" }
     v.col("form", ui.Box { h: .Fill }) { mut v =>
-        page_head(mut v, p, match form.kind { .Asks => "Asks before", .Soul => "Instructions", .New => "New bot", _ => "Name and shape" }, who)
+        page_head(mut v, p, match form.kind { .Asks => "Permissions", .Soul => "Instructions", .New => "New bot", _ => "Name and shape" }, who)
         v.scroll("sheet", ui.Box { h: .Fill, pad: draw.around(EDGE, 6.0, EDGE, 16.0), gap: 14.0 }) { mut v =>
             if !app.form_wrong.is_empty() && !(app.form_wrong == bloody.SOUL_MOVED && app.soul_moved() is .Some(_)) { v.col("wrong", ui.Box { w: .Fixed(inner) }) { mut v => wide_text(mut v, p, "text", app.form_wrong, 15.0, draw.MEDIUM, t.ink) } }
             match form.kind {
@@ -211,7 +246,7 @@ pub fn draw_form(mut v: ui.View<Msg>, app: App, wide: f32) {
                     }
                     if form.kind == .New {
                         form_field(mut v, p, measured(mut v, app.soul, inner - 32.0), "soul", "What it always keeps to", std.num.min(120.0, most), most)
-                        v.col("rest", ui.Box { w: .Fixed(inner) }) { mut v => wide_text(mut v, p, "text", "It begins with the model of your other bots and asks before the same things. You can change both on its page", 14.5, draw.REGULAR, t.second) }
+                        v.col("rest", ui.Box { w: .Fixed(inner) }) { mut v => wide_text(mut v, p, "text", "It begins with the model and the permissions of your other bots. You can change both on its page", 14.5, draw.REGULAR, t.second) }
                     }
                 },
             }
@@ -232,14 +267,10 @@ priv fn draw_asks_form(mut v: ui.View<Msg>, app: App, p: Pen) {
     let t = p.t
     let .Some(about) = app.about(app.form.bot) else { wide_text(mut v, p, "looks", "Looks at your server", 15.0, draw.REGULAR, t.muted); return }
     plate(mut v, p, "modes", draw.sides(0.0, 5.0), 0.0) { mut v =>
-        for mode in ["ask", "edits", "auto"] { mode_row(mut v, p, mode, asks_words(mode), match mode { "edits" => "It writes files in its places by itself", "auto" => "It does everything with the rights of your server", _ => "It reads in its places by itself" }, about.approvals == mode, mode) }
-        mode_row(mut v, p, "common", "The same as your other bots", asks_words(about.common), about.approvals.is_empty(), "")
+        for mode in bloody.approvals_modes() { mode_row(mut v, p, mode, bloody.approvals_name(mode), bloody.approvals_note(mode), about.approvals == mode, mode) }
+        mode_row(mut v, p, "common", "The same as every bot", "Now: ${bloody.approvals_name(about.common)}", about.approvals.is_empty(), "")
     }
-    if app.sure == "auto" { plate(mut v, p, "sure", ui.Insets.all(18.0), 10.0) { mut v =>
-        wide_text(mut v, p, "title", "Never ask?", 18.0, draw.HEAD, t.ink)
-        wide_text(mut v, p, "text", "It changes files and does everything else without a question, in all its sessions. What a rule forbids stays forbidden", 14.5, draw.REGULAR, t.second)
-        big_button(mut v, p, "yes", "Never ask", .Fill, (t.red, t.on_red), .Allow { mode: "auto" })
-    } }
+    wide_text(mut v, p, "always", bloody.ALWAYS_ASKS, 14.0, draw.REGULAR, t.muted)
 }
 priv fn mode_row(mut v: ui.View<Msg>, p: Pen, key: str, name: str, about: str, on: bool, mode: str) {
     v.row(key, ui.Box { min_h: 60.0, gap: 12.0, align: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), pressed_bg: .Some(draw.paint(p.t.raise)), radius: 14.0, pad: draw.sides(16.0, 9.0) }) }) { mut v =>
