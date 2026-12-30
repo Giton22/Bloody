@@ -195,7 +195,6 @@ priv struct Meter {
     held: bool = false,
     /// Why the person ended the turn in an answer, or "".
     why: str = "",
-    failed: Map<str, u64> = Map.new(),
     /// What happens once in a turn and did already.
     onces: Vec<str> = [],
 }
@@ -214,6 +213,8 @@ priv struct BoardState {
     turns: u64 = 0,
     helpers: u64 = 0,
     backs: u64 = 0,
+    /// What each bot did in the turn that runs, see rut.blood, under the session and its branch.
+    ruts: Map<str, Rut> = Map.new(),
     halted: Vec<str> = [],
     handed: Vec<Handed> = [],
     back: Map<str, str> = Map.new(),
@@ -288,7 +289,11 @@ pub shareable service Board {
     fn end_here(session: str, why: str)
     /// What `end_here` said, or "".
     fn ended_why(session: str) -> str
-    fn failed_again(session: str, mark: str) -> u64
+    fn did(session: str, branch: str, one: Marked) -> Stand
+    fn dry(session: str, branch: str) -> u64
+    /// Whether the run of the bot itself ended because nothing new came of it.
+    fn ran_dry(session: str) -> bool
+    fn changed(session: str) -> u64
     /// True the first time that somebody asks this in a turn.
     fn once(session: str, what: str) -> bool
     /// What is at work in a turn and changes things. `end_doing` says whether that was one of them.
@@ -302,7 +307,6 @@ pub shareable service Board {
     fn owner() -> str
     /// The numbers of questions and news go on from here, so that no two starts give out the same ones.
     fn count_from(number: u64)
-    fn forget_failures(session: str)
     fn ask(session: str, question: Question) -> u64
     /// The answer to a question, once there is one. Stopping the turn declines it.
     fn answered(session: str, id: u64) -> Option<Verdict>
@@ -528,6 +532,7 @@ pub layer Board.Memory: Board {
             slot.stop = false
             slot.cut = []
             slot.meter = Meter {}
+            for key in [key.clone() for key in s.ruts.keys_view() if key.starts_with("$session ")] { let _ = s.ruts.remove(key) }
             slot.tried = []
             slot.doing = []
             slot.musing = Map.new()
@@ -549,6 +554,7 @@ pub layer Board.Memory: Board {
             let slot = s.slots.get(session) ?? Slot {}
             end_thought(mut slot, branch, now_ms)
             add_step(mut slot.view.steps, branch, step, now_ms)
+            if !step.over { thin_out(mut slot.view.steps) }
             s.slots.insert(session.clone(), move slot)
         }
     }
@@ -633,14 +639,25 @@ pub layer Board.Memory: Board {
             first
         }
     }
-    fn failed_again(session: str, mark: str) -> u64 {
+    fn did(session: str, branch: str, one: Marked) -> Stand {
         state.with { mut s =>
-            let n: u64 = 0
-            change_slot(mut s, session) { mut slot => { n = (slot.meter.failed.lookup(mark) ?? 0) + 1; slot.meter.failed.insert(mark.clone(), n) } }
-            n
+            let rut = s.ruts.remove("$session $branch") ?? Rut {}
+            let stand = rut.hear(one)
+            s.ruts.insert("$session $branch", move rut)
+            stand
         }
     }
-    fn forget_failures(session: str) { state.with { mut s => change_slot(mut s, session) { mut slot => slot.meter.failed = Map.new() } } }
+    fn dry(session: str, branch: str) -> u64 {
+        state.with { mut s =>
+            let rut = s.ruts.remove("$session $branch") ?? Rut {}
+            if rut.over { rut.after += 1 }
+            let after = rut.after
+            s.ruts.insert("$session $branch", move rut)
+            after
+        }
+    }
+    fn ran_dry(session: str) -> bool { state.with { s => if s.ruts.get_view("$session ") is .Some(rut) { rut.over } else { false } } }
+    fn changed(session: str) -> u64 { state.with { s => if s.ruts.get_view("$session ") is .Some(rut) { rut.changes } else { 0 } } }
     fn ask(session: str, question: Question) -> u64 {
         state.with { mut s =>
             let id = s.next_id
@@ -1196,8 +1213,9 @@ pub layer BoardFront(home: Home, session: str): Front needs { Board, std.sys.Fs,
     fn hold_limit(take: bool) -> bool { Board.hold_limit(session, take) }
     fn allow_more(kind: str) { Board.allow_more(session, kind) }
     fn end_here(why: str) { Board.end_here(session, why) }
-    fn failed_again(mark: str) -> u64 { Board.failed_again(session, mark) }
-    fn forget_failures() { Board.forget_failures(session) }
+    fn did(branch: str, one: Marked) -> Stand { Board.did(session, branch, one) }
+    fn dry(branch: str) -> u64 { Board.dry(session, branch) }
+    fn changed() -> u64 { Board.changed(session) }
     fn tidings() -> Vec<Waiting> { Board.tidings(session) }
     fn heard(id: u64, yes: bool) { Board.heard(session, id, yes, std.sys.Clock.wall().ns / 1000000) }
     fn all_told() -> Vec<Waiting> { Board.all_told(session) }
@@ -1407,10 +1425,10 @@ pub fn run_claimed(home: Home, first: Turn)
             started = true
             let answer = run_streaming(own, config, model, turn)?
             state = "done"
-            unfinished = answer.out_of_steps || answer.cut_off
-            ended = if answer.cut_off { .CutOff } else if answer.out_of_steps { .Steps } else { .Answer }
+            unfinished = answer.cut_off
+            ended = if answer.cut_off { .CutOff } else { .Answer }
             if errand && !unfinished { send_back(home, turn, config, answer.text) }
-            if answer.cut_off { CUT_OFF } else if answer.out_of_steps { "Used all $MOST_CALLS steps." } else { "" }
+            if answer.cut_off { CUT_OFF } else { "" }
         } catch {
             std.sys.IoError { path, .. } => "Could not use $path.",
             genai.Error.Cancelled => { state = "stopped"; "" },
@@ -1429,6 +1447,8 @@ pub fn run_claimed(home: Home, first: Turn)
         let cut = paused || (state == "stopped" && Board.closing())
         if paused { error = BY_PAUSE } else if state == "stopped" && !cut { error = Board.ended_why(turn.session) }
         if paused { ended = .Paused } else if cut { ended = .Closed } else if state == "stopped" { ended = if error.contains("model calls") { .Limit } else { .Stopped } }
+        // Nobody stopped it, and it is not done either.
+        if Board.ran_dry(turn.session) && (state == "done" || state == "stopped" && error == RAN_DRY) { state = "done"; unfinished = true; error = RAN_DRY; ended = .Stuck }
         let missed = missed_in(turn.session)
         let used_up = Board.view(turn.session).input_tokens + Board.view(turn.session).output_tokens
         // Whoever asked hears that it ended, and nothing of what went wrong here.

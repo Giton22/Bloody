@@ -1,0 +1,76 @@
+namespace bloody
+
+priv fn command_step(command: str, output: str, failed: bool = false) -> Marked { mark_step("run_command", "{\"command\":${std.json.encode(command)}}", output, failed) }
+priv fn edit_step(n: u64) -> Marked { mark_step("edit_file", "{\"path\":\"a.txt\",\"old\":\"${n}\",\"new\":\"${n + 1}\"}", "", false) }
+
+/// How the steps go until the run ends: how many there were, and how often the bot heard something.
+priv fn go_through(most: u64, next: |u64| -> Marked) -> (u64, u64) {
+    let rut = Rut {}
+    let told: u64 = 0
+    for i in 0..most { match rut.hear(next(i)) { .End => return (i + 1, told), .Tell(_) => told += 1, .Fine => {} } }
+    (most, told)
+}
+
+test "work that moves on never ends by itself, however long it takes" {
+    assert go_through(6000) { i => edit_step(i) } == (6000, 0)
+    // Reading a lot before a change is fine, and so are tests that fail again and again while it changes things.
+    assert go_through(3000) { i => if i % 100 == 99 { edit_step(i) } else { command_step("type f$i.txt", "text $i") } } == (3000, 0)
+    assert go_through(3000) { i => if i % 6 == 5 { command_step("npm test", "passed", false) } else if i % 6 == 4 { command_step("npm test", "${std.text.join(["x" for _ in 0..i % 97], "")} is wrong", true) } else { edit_step(i) } }.0 == 3000
+}
+
+test "the same failure over and over ends the run after three hints" {
+    assert go_through(100) { i => command_step("npm test", "2 failed in 0.$i s", true) } == (12, 3)
+    // Two of them in turn, or something harmless in between, make no difference.
+    assert go_through(100) { i => if i % 2 == 0 { command_step("npm test", "broken", true) } else { command_step("npm run build", "broken too", true) } } == (12, 3)
+    assert go_through(200) { i => if i % 2 == 0 { command_step("npm test", "broken", true) } else { command_step("git status", "clean") } }.0 < 30
+}
+
+test "a fix that fixes nothing ends the run too, and flipping back and forth is no change" {
+    let (steps, told) = go_through(400) { i => if i % 2 == 0 { edit_step(i) } else { command_step("npm test", "1 failed: the lamp stays dark", true) } }
+    assert steps == 60 && told == 2
+    // A to B, B to A, and once more.
+    let flips = go_through(400) { i => if i % 3 == 2 { command_step("npm test", "broken", true) } else { edit_step(i % 3) } }
+    assert flips.0 <= 40 && flips.1 >= 3
+}
+
+test "steps that show nothing new end the run, and those that only look do much later" {
+    let (steps, told) = go_through(500) { i => command_step("type f${i % 4}.txt", "the same") }
+    assert steps < 60 && told == 3
+    let (long, hints) = go_through(5000) { i => command_step("type f$i.txt", "text $i") }
+    assert long == 1200 && hints == 3
+    // The seconds that a check takes are no news, so a check that passes all the time is no work.
+    assert go_through(9000) { i => command_step("npm test", "all passed in $i ms") }.0 <= 1201
+}
+
+test "what comes in between makes up for an older hint" {
+    let rut = Rut {}
+    for i in 0..3 { let _ = rut.hear(command_step("curl https://a.example", "403", true)) }
+    assert rut.strikes == 1
+    for i in 0..25 { let _ = rut.hear(command_step("curl https://a.example/$i", "page $i")) }
+    assert rut.strikes == 0 && !rut.over
+}
+
+test "Bloody can tell what a command may change" {
+    for look in ["git status", "Get-Content a.txt | Select-String x", "cd app; git log -3", "curl https://a.example", "ls -la 2>&1"] { assert only_shows_it(look) }
+    for work in ["npm run build", "git commit -m x", "echo hi > a.txt", "find . -name x -delete", "curl -X POST https://a.example", "cd app && make", "lsof"] { assert !only_shows_it(work) }
+    assert may_change("shop__order", "{}") && !may_change("shop__list_orders", "{}") && may_change("write_file", "{}") && !may_change("read_file", "{}")
+}
+
+test "a turn that is stuck hears of it, then writes its last word, and says that it is not done" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        let script = ["call read_file {\"path\":\"gone.txt\"}" for _ in 0..13]
+        script.push("say I could not find it.")
+        assert whole_turn(home, script) == "I could not find it." && asked_times() == 14
+        assert got(4).contains("in the same way. Do not do it again") && got(10).contains("This is the last hint") && got(13).contains("this run ends now")
+        // Nothing ran after the end.
+        assert got(14).split("this run ends now").len() == 3
+    }
+    // One that never stops is stopped.
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        assert whole_turn(home, ["call read_file {\"path\":\"gone.txt\"}" for _ in 0..40]) == "Stopped." && asked_times() < 20
+    }
+}

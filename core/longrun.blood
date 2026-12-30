@@ -1,0 +1,181 @@
+/// What keeps a run of many hours in order. There is no last step: the bot goes on until it is done, until it gets nowhere,
+/// see rut.blood, or until the person stops it. Its messages grow with every step, so the older ones are folded into a
+/// summary while it works. The session still has all of them.
+namespace bloody
+
+/// After so many calls to the model the library begins a new round. The bot sees nothing of that.
+priv const ROUND: u64 = 400
+/// How much of the room the newest steps may take that stay as they are, and what is left of long results among them.
+priv const NEWEST_PART: u64 = 3
+priv const NEWEST_CUT: u64 = 20000
+/// How often the messages may become shorter without a step in between, for a model that reads less than Bloody thinks.
+priv const SHRINKS: u64 = 3
+
+/// The messages of a run as the model gets them.
+priv struct LongRun {
+    /// What the turn began with. The last of these is what it is about.
+    begin: Vec<genai.Message>,
+    /// What was folded, or "". What the turn made until `kept` is not sent any more, and `base` counts what was complete when that was decided.
+    summary: str = "",
+    kept: u64 = 0,
+    base: u64 = 0,
+    room: u64 = 0,
+    shrinks: u64 = 0,
+    /// How many messages the last fold was made at.
+    at: u64 = 0,
+}
+
+priv fn message_size(one: genai.Message) -> u64 {
+    let size = one.text.len()
+    for call in one.calls { size += call.arguments.len() }
+    for result in one.results { size += result.json.len() }
+    for part in one.parts { if part is .Text { text } { size += text.len() } }
+    size
+}
+
+priv fn messages_size(all: Vec<genai.Message>) -> u64 { let size: u64 = 0; for one in all { size += message_size(one) }; size }
+
+/// Whether the messages of a run need to be folded before the next call. At least two steps have to be new.
+priv fn needs_fold(room: u64, all: Vec<genai.Message>, before: u64) -> bool { room > 0 && all.len() >= before + 4 && messages_size(all) > room / 2 * 3 }
+
+/// What stands in front of the newest steps.
+priv fn head_of(run: LongRun, desk: Desk, made: Vec<genai.Message>) -> Vec<genai.Message> needs { Front } {
+    if run.summary.is_empty() { return run.begin.clone() }
+    let notes = "[You have worked on this for a while. Your older steps are not shown here any more, and this is a summary of them:\n${run.summary}"
+    let todos = todos_of(Front.steps()) ?? desk.todos
+    if desk.branch.is_empty() && !todos_left(todos).is_empty() { notes.push("\n\nYour list of steps, as it stands now:\n${todo_words(todos)}") }
+    let said = [clip(one.text, 1500) for one in made.slice(0, run.kept) if one.role == .User && one.results.is_empty() && !one.text.trim().is_empty() && !is_hint(one.text)]
+    if !said.is_empty() { notes.push("\n\nWhat the person said to you in the meantime, and it still counts:\n- ${std.text.join(said.slice(if said.len() > 20 { said.len() - 20 } else { 0 }, said.len()), "\n- ")}") }
+    notes.push("\n\nGo on from there, and do nothing again that is done already. What it is all about:]\n\n")
+    // A short beginning stays, since it has the words of the person.
+    let old = run.begin.slice(0, run.begin.len() - 1)
+    let head = if messages_size(old) <= run.room / 4 { old } else { [] }
+    let task = run.begin[run.begin.len() - 1].clone()
+    if task.parts.is_empty() { task.text = "$notes${task.text}" } else { let parts: Vec<genai.Part> = [.Text { text: notes }]; for part in task.parts { parts.push(part.clone()) }; task.parts = move parts }
+    head.push(task)
+    head
+}
+
+/// All that the model gets now, and how much of it stood there before `base`.
+priv fn messages_of(run: LongRun, desk: Desk, made: Vec<genai.Message>) -> (Vec<genai.Message>, u64) needs { Front } {
+    let all = head_of(run, desk, made)
+    let start = all.len() + run.base - run.kept
+    for i in run.kept..made.len() {
+        let one = made[i].clone()
+        if i < run.base { for k in 0..one.results.len() { one.results[k].json = cut_result(one.results[k].json, NEWEST_CUT) } }
+        all.push(one)
+    }
+    (all, start)
+}
+
+/// The first of the newest steps that stay. The last one always does.
+priv fn newest_from(made: Vec<genai.Message>, from: u64, room: u64) -> u64 {
+    let (size, found, at): (u64, u64, u64) = (0, made.len(), made.len())
+    while at > from {
+        at -= 1
+        size += std.num.min(message_size(made[at]), NEWEST_CUT * 2)
+        if made[at].role != .Assistant { continue }
+        if found < made.len() && size > room / NEWEST_PART { break }
+        found = at
+    }
+    found
+}
+
+/// The folded part for whoever writes the summary.
+priv fn told_messages(all: Vec<genai.Message>, most: u64) -> str {
+    let parts: Vec<str> = []
+    for one in all {
+        let words = one.text.clone()
+        for part in one.parts { if part is .Text { text } { words.push("\n$text") } }
+        if !words.trim().is_empty() { parts.push("${if one.role == .Assistant { "Bot" } else if is_hint(words) { "Bloody" } else { "Person" }}: ${clip(words, 4000)}") }
+        for call in one.calls { parts.push("Bot used ${call.name}: ${one_line(call.arguments, 400)}") }
+        for result in one.results { parts.push("It gave: ${one_line(result.json, 600)}") }
+    }
+    middle_out(std.text.join(parts, "\n\n"), most)
+}
+
+/// What stands there if no model wrote a summary: the last of the steps, one line for each.
+priv fn plain_summary(before: str, all: Vec<genai.Message>) -> str {
+    let lines: Vec<str> = []
+    for one in all {
+        if one.role == .Assistant && !one.text.trim().is_empty() { lines.push("- You said: ${one_line(one.text, 200)}") }
+        for call in one.calls { lines.push("- You used ${call.name}: ${one_line(call.arguments, 160)}") }
+    }
+    "${clip(before, SUMMARY / 2)}\n${std.text.join(lines.slice(if lines.len() > 60 { lines.len() - 60 } else { 0 }, lines.len()), "\n")}".trim()
+}
+
+/// Folds the older steps of a run into a summary, and shows that as a step. False if there is nothing to fold.
+priv fn fold_run(desk: Desk, config: Config, model: genai.Model, mut run: LongRun, tight: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Front, Others, Progress, Vault } {
+    Progress.go_on()
+    let made = Progress.made()
+    run.shrinks = if made.len() > run.at { 1 } else { run.shrinks + 1 }
+    run.at = made.len()
+    run.base = made.len()
+    if run.shrinks > SHRINKS { return false }
+    // The model said that this is more than it can read, whatever Bloody thought.
+    if tight { run.room = std.num.max(std.num.min(run.room, messages_size(messages_of(run, desk, made).0)) / 2, LEAST_ROOM) }
+    let from = newest_from(made, run.kept, run.room)
+    let old = if run.summary.is_empty() && messages_size(run.begin.slice(0, run.begin.len() - 1)) > run.room / 4 { run.begin.slice(0, run.begin.len() - 1) } else { [] }
+    let part = joined_messages(old, made.slice(run.kept, from))
+    if part.is_empty() { return false }
+    let start = std.sys.Clock.wall().ns / 1000000
+    let count = [1u64 for one in part if !one.calls.is_empty()].len()
+    let step = Step { id: "fold-$start", name: "fold", label: if count == 0 { "the older messages" } else if count == 1 { "1 earlier step" } else { "$count earlier steps" }, at_ms: start }
+    Front.on_step(desk.branch, step)
+    let used = model.clone()
+    let writer = config.clone()
+    if small_config(config) is .Some(small) { if (try small.model(desk.home)) is .Ok(other) { used = other.clone(); writer = small.clone() } }
+    let reads = reads_now(desk.home, writer, 0)
+    let most = if reads == 0 { ASKED } else { std.num.clamp(reads * 2, LEAST_ROOM, 300000) }
+    let words = summary_request("Here are the older steps of a bot that works on something for a person on their computer. It is in the middle of that and goes on, but it will only see your summary of these steps.", "what was tried and did not work, so that it does not try that again, ", run.summary, told_messages(part, most), 800)
+    let why = ""
+    let said = try { ask_model(desk.home, desk.cause, writer.this(), used, [genai.Message { role: .User, text: cover(words, desk.secrets) }], 6000)? }
+        catch { CallFailed { why: failed, .. } => { why = failed.clone(); "" }, e => { why = explain_error(e); "" } }
+    let text = clip(plain(said).trim(), SUMMARY)
+    if text.is_empty() && why.is_empty() { why = "The model wrote nothing." }
+    run.summary = if text.is_empty() { plain_summary(run.summary, part) } else { text.clone() }
+    run.kept = from
+    step.over = true
+    step.ms = std.num.max(std.sys.Clock.wall().ns / 1000000 - start, 0).to_u64()
+    step.output = if text.is_empty() { "The summary did not work, so the bot goes on with a list of its last steps. $why" } else { text }
+    step.failed = !why.is_empty()
+    Front.on_step(desk.branch, step)
+    Front.count(TurnCounts { folds: 1 })
+    true
+}
+
+/// Whether a provider says that a request was longer than the model can read.
+priv fn says_too_long(why: str) -> bool {
+    let low = std.text.ascii_lower_str(why)
+    ["context length", "context window", "context_length", "maximum context", "prompt is too long", "too many tokens", "input is too long", "exceeds the maximum number of tokens", "http 413"].any({ words => low.contains(words) })
+}
+
+// ---------- A goal
+
+/// How many times in a row the bot may say that it is done without a change since, while its goal is still open.
+priv const GOAL_ROUNDS: u64 = 2
+
+/// What a bot hears that ends its answer while the goal of its session is still open. "" if there is no such goal, if it
+/// has to wait, or if the last word about it brought nothing.
+priv fn goal_open(desk: Desk, mut effort: Effort) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front } {
+    if !desk.goal || !desk.free() || !desk.branch.is_empty() || Front.cancelled("") || Front.dry("") > 0 || !run_out(desk.reins, Front.spent()).is_empty() { return "" }
+    let .Some(goal) = goal_of(desk.base, desk.session) else { return "" }
+    if goal.state != "open" { return "" }
+    let changes = Front.changed()
+    // A question about the goal is no work on it.
+    if changes == 0 { return "" }
+    // It said itself what it waits for.
+    let steps = Front.steps()
+    if steps.any({ step => !step.failed && (step.name == AGAIN_TOOL || step.name == ASK_PERSON && step.output == WAITS_FOR_YOU) }) { return "" }
+    let found = ""
+    if goal.check is .Some(check) {
+        let proof = look_into(desk.base, check)
+        if proof.state == "right" { return "" }
+        found = " Bloody looked just now: ${proof.text}."
+    }
+    effort.rounds = if changes == effort.changes { effort.rounds + 1 } else { 1 }
+    effort.changes = changes
+    if effort.rounds > (if found.is_empty() { 1u64 } else { GOAL_ROUNDS }) { return "" }
+    show_hint(desk, "hint-goal-${std.sys.Clock.wall().ns}", "that its goal is still open")
+    hint_text(cover("The goal of this session is still open. It is finished when ${goal.finish}.$found If you can do something for it now, go on with that. If it is reached, or if it has to wait for somebody or for a time, say so plainly in your whole answer once more, and use look_again to come back if you have that. Do not mention this note.", desk.secrets))
+}

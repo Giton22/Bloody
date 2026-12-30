@@ -1,0 +1,177 @@
+/// A bot that works by itself for a long time has no fixed end, so this is what stops one that gets nowhere. It looks at
+/// every step: does the same thing fail again, did it show anything new, does anything change? A bot hears twice or three
+/// times that it should try another way. After that the run ends, with a last message about where it stands.
+namespace bloody
+
+/// What a step was, for this.
+@derive(Eq)
+pub struct Marked {
+    /// The tool with its input, and the same with what came of it.
+    pub deed: str,
+    pub whole: str,
+    /// The same as `whole` without numbers, such as the seconds that it took.
+    pub plain: str,
+    pub failed: bool = false,
+    /// It changed something, as far as anybody can tell from here.
+    pub changes: bool = false,
+}
+
+/// What to do after a step.
+@derive(Eq)
+pub enum Stand { Fine, Tell(str), End }
+
+/// What the steps of one bot were like until now.
+struct Rut {
+    /// Everything that it did and what came of it, each thing once.
+    seen: Set<str> = Set.new(),
+    /// How often something failed in the same way since the last change.
+    fails: Map<str, u64> = Map.new(),
+    /// How often a step failed in any way since it worked the last time, and in the same way in a row. Changes do not count here.
+    any: Map<str, u64> = Map.new(),
+    same: Map<str, (str, u64)> = Map.new(),
+    /// How often each step worked.
+    works: Map<str, u64> = Map.new(),
+    /// How many steps in a row showed nothing new, and how many changed nothing.
+    stale: u64 = 0,
+    idle: u64 = 0,
+    /// How many steps showed something new since the last word about it.
+    fresh: u64 = 0,
+    strikes: u64 = 0,
+    /// How many steps changed something.
+    changes: u64 = 0,
+    over: bool = false,
+    /// How often it called a tool after that.
+    after: u64 = 0,
+}
+
+/// How often the same thing may fail in the same way before the bot hears that it should try another way.
+priv const TRIES: u64 = 3
+/// How many steps in a row may show nothing new, and how many may change nothing.
+priv const STALE: u64 = 12
+priv const IDLE: u64 = 300
+/// This often it hears of it, and the time after that the run ends.
+priv const STRIKES: u64 = 3
+/// So many steps with something new make up for one of those.
+priv const MAKES_UP: u64 = 25
+/// The same failure ends the run at some point, even if the bot changes something in between.
+priv const SAME_ENDS: u64 = 30
+priv const ANY_ENDS: u64 = 120
+/// The same command counts as a change no more often than this, however different what it says is.
+priv const SAME_CHANGE: u64 = 200
+/// How many tools a bot may still try to call after the end, before the turn is cut off.
+priv const AFTER_END: u64 = 4
+
+/// What the person reads about a run that ended like this.
+pub const RAN_DRY: str = "This ended by itself, because several tries brought nothing new."
+
+/// What a bot hears instead of what its tools would give.
+priv const ENDS_NOW: str = "Several tries brought nothing new, so this run ends now and no tool works any more. Write your last message: what is done, what you tried, what is still open, and what the person could do about it."
+
+fn Rut.hear(mut rut: Rut, one: Marked) -> Stand {
+    if rut.over { return .End }
+    let known = rut.seen.contains(one.whole)
+    let new = !rut.seen.contains(one.plain)
+    let _ = rut.seen.insert(one.whole.clone())
+    let _ = rut.seen.insert(one.plain.clone())
+    if known { rut.stale += 1 } else { rut.stale = 0 }
+    if !one.failed {
+        let _ = rut.same.remove(one.deed)
+        let _ = rut.any.remove(one.deed)
+        let works = (rut.works.lookup(one.deed) ?? 0) + 1
+        rut.works.insert(one.deed.clone(), works)
+        if !known {
+            rut.fresh += 1
+            if rut.fresh >= MAKES_UP { rut.fresh = 0; if rut.strikes > 0 { rut.strikes -= 1 } }
+        }
+        // Writing the same thing back and forth is no change, and neither is a command that says the same again.
+        if new && one.changes && works <= SAME_CHANGE { rut.changes += 1; rut.idle = 0; rut.strikes = 0; rut.fails = Map.new(); return .Fine }
+    }
+    rut.idle += 1
+    if one.failed {
+        let (last, count) = rut.same.lookup(one.deed) ?? ("", 0)
+        let same = if last == one.plain { count + 1 } else { 1u64 }
+        let any = (rut.any.lookup(one.deed) ?? 0) + 1
+        let since = (rut.fails.lookup(one.whole) ?? 0) + 1
+        rut.same.insert(one.deed.clone(), (one.plain.clone(), same))
+        rut.any.insert(one.deed.clone(), any)
+        rut.fails.insert(one.whole.clone(), since)
+        if same >= SAME_ENDS || any >= ANY_ENDS { rut.over = true; return .End }
+        if since % TRIES == 0 { return rut.strike("This failed $since times in the same way. Do not do it again like this. Find out why it fails, or reach the goal in another way.") }
+        if same % 10 == 0 && since < same { return .Tell("This failed $same times in the same way by now, although you changed something in between. Think again about what is really wrong here.") }
+        if any % 40 == 0 { return .Tell("This failed $any times by now and never worked. Ask yourself if the way that you are on can work at all.") }
+    }
+    if rut.stale >= STALE { rut.stale = 0; return rut.strike("Your last $STALE steps showed nothing that you had not seen already. Do something else. If you wait for something, come back to it later with look_again if you have that, and if nothing is left to do, write your last message.") }
+    if rut.idle >= IDLE * (STRIKES + 1) { rut.over = true; return .End }
+    if rut.idle % IDLE == 0 { return .Tell("In your last ${rut.idle} steps nothing changed that Bloody could see. If you know enough, do the work or write down what you found. If you cannot go on, write your last message.") }
+    .Fine
+}
+
+fn Rut.strike(mut rut: Rut, words: str) -> Stand {
+    rut.strikes += 1
+    rut.fresh = 0
+    if rut.strikes > STRIKES { rut.over = true; return .End }
+    .Tell(if rut.strikes == STRIKES { "$words This is the last hint: if the next tries bring nothing either, this run ends." } else { words.clone() })
+}
+
+priv fn rut_mark(parts: str) -> str { std.enc.hex_32(std.hash.blake3(std.bytes.of_str(parts).view_of()))[0..22].clone() }
+
+/// Numbers in what a failure says, such as times, make no difference. In what worked they can be the news.
+priv fn without_digits(text: str) -> str {
+    let kept = std.bytes.Bytes.new()
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { kept.push_byte(text.byte(i)) } }
+    kept.to_str() ?? text
+}
+
+fn mark_step(name: str, input: str, output: str, failed: bool) -> Marked {
+    let deed = rut_mark("$name\n$input")
+    // A file that is written again with the same words is as it was before, whatever the tool says about lines.
+    let what = if makes_progress(name) && !failed { "" } else { without_digits(output) }
+    let plain = rut_mark("$deed\n$failed\n$what")
+    Marked { deed, whole: if failed || makes_progress(name) { plain.clone() } else { rut_mark("$plain\n$output") }, plain, failed, changes: !failed && may_change(name, input) }
+}
+
+/// Steps that change files.
+priv fn makes_progress(name: str) -> bool { one_of(WRITERS[..], name) || name == "delete_files" || name == "move_files" }
+
+/// Whether a step that worked may have changed something somewhere.
+fn may_change(name: str, input: str) -> bool {
+    if is_server_tool(name) { return !["__get", "__list", "__search", "__read", "__find", "__fetch", "__query"].any({ word => std.text.ascii_lower_str(name).contains(word) }) }
+    if makes_progress(name) || one_of(["use_page", "ask_bots", "note_progress", "start_coding", "github_write", "offer_plugin"][..], name) { return true }
+    if name != "run_command" { return false }
+    let command = ((std.json.Value.parse(input) ?? .Null).get("command") ?? .Null).as_str() ?? input
+    !only_shows_it(command)
+}
+
+/// Commands that show something and change nothing, as their first words.
+priv const SHOWING: [str; 50] = [
+    "git status", "git log", "git diff", "git show", "git branch", "git blame", "git ls-files", "git grep", "git rev-parse", "ls", "dir", "cat", "type", "echo", "pwd", "cd", "head", "tail", "grep", "rg", "findstr", "find", "wc", "sleep", "ping", "ps", "tasklist", "whoami", "hostname", "date", "which", "where", "tree", "test", "true", "timeout"
+    "curl", "wget", "invoke-webrequest", "invoke-restmethod", "iwr", "irm", "get-content", "get-childitem", "select-string", "select-object", "start-sleep", "get-process", "test-path", "get-date"
+]
+
+/// Whether a command only looks, as far as its words tell.
+fn only_shows_it(command: str) -> bool {
+    let line = bare(command)
+    let low = std.text.ascii_lower_str(line)
+    if [">", "-delete", "-exec", " -x", " -d ", "--data", "-method", "-outfile", " -o ", "-body"].any({ word => low.contains(word) }) { return false }
+    let all = pieces(line)
+    !all.is_empty() && all.all({ part => SHOWING[..].any({ words => starts_with_words(part, words) }) })
+}
+
+/// Looks at a step, and returns what the bot hears besides its result, or "". What a tool says once the run is over comes from `run_ends`.
+priv fn mind_step(desk: Desk, name: str, input: str, output: str, failed: bool) -> str needs { std.sys.Clock, Front } {
+    // Keeping notes and lists is no try at anything.
+    if one_of([PLAN_STEPS, "remember", "forget", ASK_PERSON, "ask_lead", "look_again", "end_quietly"][..], name) { return "" }
+    match Front.did(desk.branch, mark_step(name, input, output, failed)) {
+        .Fine => "",
+        .Tell(words) => { show_hint(desk, "hint-rut-${std.sys.Clock.wall().ns}", "to try another way"); words.clone() },
+        .End => { show_hint(desk, "hint-rut-${std.sys.Clock.wall().ns}", "that this run ends, because nothing new came of it"); ENDS_NOW.clone() },
+    }
+}
+
+/// What a tool says instead of doing something once the run is over, or "" while it is not. A bot that does not stop then is stopped.
+priv fn run_ends(desk: Desk) -> str needs { Front } fails { genai.Error } {
+    let after = Front.dry(desk.branch)
+    if after == 0 { return "" }
+    if after > AFTER_END { if desk.branch.is_empty() { Front.end_here(RAN_DRY) }; fail .Cancelled }
+    ENDS_NOW.clone()
+}

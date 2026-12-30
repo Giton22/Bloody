@@ -13,9 +13,12 @@ priv const FROM_BLOODY: str = "(From Bloody, not from the person: "
 
 /// How long to wait before each new try, in seconds. After the last one the turn ends.
 priv const AGAIN_AFTER: [u64; 3] = [5, 20, 60]
+/// Nobody sits in front of a long run, and a connection can be gone for a while. So it waits longer: some hours in all.
+priv const LONG_AFTER: [u64; 9] = [5, 20, 60, 300, 900, 1800, 3600, 3600, 3600]
+priv const LONG_FROM: u64 = 30
 
 /// Whether a step is only a line for the person and no work of the bot.
-pub fn is_aside(name: str) -> bool { name == TOLD || name == AGAIN || name == HINT || name == THOUGHT }
+pub fn is_aside(name: str) -> bool { name == TOLD || name == AGAIN || name == HINT || name == THOUGHT || name == EARLIER }
 
 // ---------- What the turn made until now
 
@@ -28,6 +31,8 @@ priv shareable service Progress {
     fn made() -> Vec<genai.Message>
     /// Everything is complete. Returns what could not be written, or "".
     fn close(news: Vec<genai.Message>) -> str
+    /// Notes that the older messages have to be folded before the next call, or asks for that and takes the note away.
+    fn full(note: bool) -> bool
 }
 
 priv struct SoFar {
@@ -37,6 +42,7 @@ priv struct SoFar {
     saved: u64 = 0,
     /// How many of the messages of the person are in the session.
     told: u64 = 0,
+    full: bool = false,
 }
 
 /// Writes into a session, or only remembers if `session` is "", as for a bot that helps.
@@ -59,6 +65,7 @@ priv layer Keeping(home: Home, session: str): Progress needs { std.sys.Fs, std.s
         state.with { mut s => s = next.clone() }
         if good || next.saved == end { "" } else { "${home.sessions_dir()}/$session.jsonl" }
     }
+    fn full(note: bool) -> bool { state.with { mut s => { let was = s.full; s.full = note; was } } }
 }
 
 /// For a short question, of which nothing is kept.
@@ -67,6 +74,7 @@ priv layer KeepsNothing: Progress {
     fn go_on() {}
     fn made() -> Vec<genai.Message> { [] }
     fn close(_news: Vec<genai.Message>) -> str { "" }
+    fn full(_note: bool) -> bool { false }
 }
 
 priv fn joined_messages(first: Vec<genai.Message>, rest: Vec<genai.Message>) -> Vec<genai.Message> {
@@ -112,7 +120,16 @@ priv fn save_made(home: Home, session: str, mut kept: SoFar, end: u64) -> bool n
 // ---------- Going on
 
 /// What a turn did to keep going.
-priv struct Effort { tries: u64 = 0, cut: bool = false, looked: bool = false }
+priv struct Effort {
+    tries: u64 = 0,
+    /// How much there was at the last failure. After a new step the tries count from the beginning.
+    made: u64 = 0,
+    cut: bool = false,
+    looked: bool = false,
+    /// For a goal, see `goal_open`.
+    rounds: u64 = 0,
+    changes: u64 = 0,
+}
 
 /// The words for the bot, and whether they are Bloody's.
 priv fn hint_text(words: str) -> str { "$FROM_BLOODY$words)" }
@@ -137,21 +154,25 @@ priv fn is_unsure_in(steps: Vec<Step>, branch: str) -> bool {
 
 /// Waits after a failure, or ends the turn with it. It only goes on after something that is over by itself, when every step
 /// has a clear end, and always with the same model and whoever pays for it already.
-priv fn go_on_after(desk: Desk, mut effort: Effort, failure: CallFailed) needs { std.sys.Clock, Front } fails { genai.Error, CallFailed } {
+priv fn go_on_after(desk: Desk, mut effort: Effort, failure: CallFailed, made: u64 = 0) needs { std.sys.Clock, Front } fails { genai.Error, CallFailed } {
     let CallFailed { why, kind, back_ms } = failure.clone()
     if Front.cancelled(desk.branch) { fail .Cancelled }
     if kind != "passing" { fail CallFailed { why, kind, back_ms } }
-    if Front.unsure(desk.branch) { fail CallFailed { why: "${if why.ends_with(".") { why.clone() } else { "$why." }} Nobody knows how the last step ended, so this did not go on by itself.", kind: "unclear" } }
-    if effort.tries >= AGAIN_AFTER.len() { fail CallFailed { why: "${if why.ends_with(".") { why.clone() } else { "$why." }} ${AGAIN_AFTER.len()} more tries did not help.", kind } }
-    let seconds = AGAIN_AFTER[effort.tries]
+    // One that works by itself reads what is unclear, and looks before it does that again.
+    if !desk.free() && Front.unsure(desk.branch) { fail CallFailed { why: "${if why.ends_with(".") { why.clone() } else { "$why." }} Nobody knows how the last step ended, so this did not go on by itself.", kind: "unclear" } }
+    if made > effort.made { effort.made = made; effort.tries = 0 }
+    let after = if desk.alone || Front.spent().calls >= LONG_FROM { LONG_AFTER[..] } else { AGAIN_AFTER[..] }
+    if effort.tries >= after.len() { fail CallFailed { why: "${if why.ends_with(".") { why.clone() } else { "$why." }} ${after.len()} more tries did not help.", kind } }
+    let seconds = after[effort.tries]
+    let words = if seconds < 120 { "$seconds seconds" } else { time_words(seconds / 60) }
     effort.tries += 1
     let since = std.sys.Clock.wall().ns / 1000000
-    if desk.branch.is_empty() { Front.waits("The connection broke. This goes on in $seconds seconds") }
+    if desk.branch.is_empty() { Front.waits("The connection broke. This goes on in $words") }
     for _ in 0..seconds * 10 { if Front.cancelled(desk.branch) { Front.waits(""); fail .Cancelled }; std.sys.Clock.sleep(std.time.millis(100)) }
     if desk.branch.is_empty() { Front.waits("") }
     Front.count(TurnCounts { retries: 1 })
     let now = std.sys.Clock.wall().ns / 1000000
-    Front.on_step(desk.branch, Step { id: "again-$since-${effort.tries}", name: AGAIN.clone(), label: "after $seconds seconds, because the connection broke", output: why, over: true, at_ms: since, ms: std.num.max(now - since, 0).to_u64() })
+    Front.on_step(desk.branch, Step { id: "again-$since-${effort.tries}", name: AGAIN.clone(), label: "after $words, because the connection broke", output: why, over: true, at_ms: since, ms: std.num.max(now - since, 0).to_u64() })
 }
 
 /// What a bot hears whose answer was cut off. "" the second time, because then it does not help.
@@ -166,7 +187,7 @@ priv fn after_cut(desk: Desk, mut effort: Effort) -> str needs { std.sys.Clock, 
 /// "" if there is nothing, or if it heard it already.
 priv fn look_before_done(desk: Desk, mut effort: Effort, can_run: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front } {
     // One more answer is not worth a question about limits.
-    if effort.looked || !desk.branch.is_empty() || Front.cancelled("") || !run_out(desk.reins, Front.spent()).is_empty() { return "" }
+    if effort.looked || !desk.branch.is_empty() || Front.cancelled("") || Front.dry("") > 0 || !run_out(desk.reins, Front.spent()).is_empty() { return "" }
     let open = left_open(desk.base, Front.steps(), can_run, desk.todos)
     if open.is_empty() { return "" }
     effort.looked = true

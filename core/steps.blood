@@ -71,7 +71,12 @@ priv fn close_text(mut steps: Vec<Step>, now_ms: i64) {
 priv fn push_text(mut steps: Vec<Step>, delta: str, now_ms: i64) {
     let last = steps.len()
     if last > 0 && steps[last - 1].name.is_empty() && !steps[last - 1].over { steps[last - 1].text.push(delta) }
-    else { close_text(mut steps, now_ms); steps.push(Step { id: "t$last", text: delta.clone(), at_ms: now_ms }) }
+    else {
+        close_text(mut steps, now_ms)
+        // Old steps go away in a long run, so a number can come twice.
+        while find_step(steps, "t$last") is .Some(_) { last += 1 }
+        steps.push(Step { id: "t$last", text: delta.clone(), at_ms: now_ms })
+    }
 }
 
 priv fn put_step(mut steps: Vec<Step>, step: Step, now_ms: i64) {
@@ -111,6 +116,56 @@ pub fn add_step(mut steps: Vec<Step>, branch: str, step: Step, now_ms: i64) {
     if branch.is_empty() { put_step(mut steps, step, now_ms) }
     else if find_step(steps, branch) is .Some(i) { put_step(mut steps[i].inner, step, now_ms) }
 }
+
+/// No tool: the steps of a long run that are not shown one by one any more.
+pub const EARLIER: str = "earlier"
+/// How many steps of a turn there can be, how many of them stay when there are more, and how many of those stay whole.
+priv const STEPS_SHOWN: u64 = 400
+priv const STEPS_LEFT: u64 = 250
+priv const STEPS_WHOLE: u64 = 60
+priv const FILES_LEFT: u64 = 60
+/// What an older one keeps of its output and its thoughts.
+priv const OLD_OUTPUT: u64 = 1200
+
+/// Makes the oldest steps of a long run smaller, so that a run of many hours is no burden for whatever shows it. Everything
+/// is still in the session. What nobody can do without stays: the last change of each file, the last run of each check,
+/// what a bot learned, and steps that nobody knows the end of.
+priv fn thin_out(mut steps: Vec<Step>) {
+    if steps.len() > STEPS_WHOLE {
+        let old = steps.len() - STEPS_WHOLE - 1
+        if steps[old].over { steps[old].output = short_end(steps[old].output); steps[old].text = short_end(steps[old].text); for i in 0..steps[old].inner.len() { steps[old].inner[i].output = short_end(steps[old].inner[i].output) } }
+    }
+    if steps.len() <= STEPS_SHOWN { return }
+    let gone = Step { id: EARLIER.clone(), name: EARLIER.clone(), over: true }
+    let count: u64 = 0
+    let kept: Vec<Step> = []
+    let go = steps.len() - STEPS_LEFT
+    // The files that changed last. Which ones changed at all stands in the list of changes.
+    let files: Vec<str> = []
+    for back in 0..steps.len() { let step = steps[steps.len() - 1 - back]; if files.len() < FILES_LEFT && !step.path.is_empty() && !files.contains(step.path) { files.push(step.path.clone()) } }
+    for i in 0..steps.len() {
+        let step = steps[i]
+        if step.name == EARLIER { gone.added += step.added; gone.removed += step.removed; count += std.num.parse_u64(step.label.split(" ")[0]) ?? 0; gone.ms += step.ms; gone.at_ms = step.at_ms; continue }
+        if i >= go || !step.over || !step.unclear.is_empty() || !step.note.is_empty() || step.name == TOLD { kept.push(step.clone()); continue }
+        let later: Option<u64> = .None
+        if !step.path.is_empty() && !step.failed { for k in i + 1..steps.len() { if later is .None && steps[k].path == step.path && !steps[k].failed { later = .Some(k) } } }
+        let stays = if !step.path.is_empty() && !step.failed { later is .None && files.contains(step.path) } else if step.name == "run_command" && proves(step.label) { !steps[i + 1..steps.len()].any({ one => one.name == step.name && one.label == step.label }) }
+            else if step.name == PLAN_STEPS || step.name == CHECK_WORK { !steps[i + 1..steps.len()].any({ one => one.name == step.name && !one.failed }) } else { false }
+        let (added, removed, at_ms, ms, counts) = (step.added, step.removed, step.at_ms, step.ms, !step.name.is_empty() && !is_aside(step.name))
+        if later is .Some(k) { steps[k].added += added; steps[k].removed += removed }
+        if stays { kept.push(steps[i].clone()); continue }
+        if gone.at_ms == 0 { gone.at_ms = at_ms }
+        gone.ms += ms
+        if later is .None { gone.added += added; gone.removed += removed }
+        if counts { count += 1 }
+    }
+    gone.label = "$count earlier steps"
+    steps = [move gone]
+    steps.append_cloned(kept)
+}
+
+/// The end of a long output says the most.
+priv fn short_end(text: str) -> str { if text.len() <= OLD_OUTPUT { text.clone() } else { "…${text[text.floor_char_boundary(text.len() - OLD_OUTPUT)..text.len()]}" } }
 
 /// Shows what a command wrote until now, as long as it runs.
 priv fn put_output(mut steps: Vec<Step>, branch: str, id: str, text: str) {

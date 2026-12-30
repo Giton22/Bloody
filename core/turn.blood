@@ -55,6 +55,7 @@ priv layer Watch(desk: Desk, config: Config, before: u64): genai.Middleware need
         // Some models of Claude refuse a thought once their tools are others than when they had it, and a search adds some.
         if config.this().about.speaks == "anthropic" && history.any({ one => one.results.any({ result => result.name == "tool_search" }) }) { for i in 0..history.len() { drop_thoughts(mut history[i]) } }
         mind_limits(desk.reins, desk.branch)?
+        if needs_fold(desk.room, history, before) { let _ = Progress.full(true); fail .Cancelled }
         Front.on_call()
     }
     fn observe(info: genai.StepInfo) { Front.on_usage(config.choice(), config.model, info.input_tokens ?? 0, info.output_tokens ?? 0); Front.costs_less(desk.branch, config.choice(), config.model) }
@@ -150,8 +151,6 @@ fn Turn.cause(turn: Turn, bot: str) -> Cause {
 
 pub struct Answer {
     pub text: str,
-    /// The agent used all its steps before it finished.
-    pub out_of_steps: bool = false,
     /// It is not whole, because it is longer than the model can write at once.
     pub cut_off: bool = false,
 }
@@ -291,7 +290,7 @@ priv fn agent_options(home: Home, config: Config, session: str, system: str, oth
         // Models that think can take minutes.
         timeouts: genai.Timeouts { total_ms: 900000, first_chunk_ms: 180000, idle_ms: 120000 },
     }
-    genai.AgentOptions { options, max_steps: MOST_CALLS, recover_invalid_tools: true, search: if linked.len() > PLAIN_TOOLS { .Some(genai.ToolSearch {}) } else { .None } }
+    genai.AgentOptions { options, max_steps: ROUND, recover_invalid_tools: true, search: if linked.len() > PLAIN_TOOLS { .Some(genai.ToolSearch {}) } else { .None } }
 }
 
 /// The limits for a task that begins now. A coding job, whose ID is `code`, has limits of its own.
@@ -341,7 +340,7 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
     let desk = Desk {
         home: home.clone(), workspace: turn.workspace.clone(), mode: if terms_of(whole).errand.is_empty() && !terms_of(whole).event.on() && turn.knows.is_empty() { config.approvals.clone() } else { "ask" }, given, hub: hub_for(home, bot), linked: linked_in(home, bot, turn.session), browser: browser_for(bot), forgets: bot.forgets || terms_of(whole).brief, no_web: bot.no_web, blind: Front.blind(config.choice(), config.model), sees: Front.sees(config.choice(), config.model), finder: finder_for(home, config), goal: goal is .Some(open) && open.state == "open", job: if run is .Some(job) { job.id.clone() } else { "" }
         session: turn.session.clone(), base: home.clone(), turn: asked.at_ms, todos: todos_before(whole, start_of(whole, std.num.max(count_turns(whole), 1) - 1))
-        to: leaves_for(config), secrets: own_keys(home, config), alone: turn.by_itself, again: turn.by_itself && turn.text.starts_with(AGAIN_TEXT) && (home.server || config.approvals != "auto"), quiet: by_a_job(whole) && turn.knows.is_empty() && terms_of(whole).errand.is_empty() && terms_of(whole).code.is_empty(), cause, terms: terms_of(whole), far: if terms_of(whole).errand.is_empty() && !terms_of(whole).event.on() { Others.far_bots() } else { [] }, reins: reins_of(home, config, terms_of(whole).code)
+        to: leaves_for(config), secrets: own_keys(home, config), alone: turn.by_itself, again: turn.by_itself && turn.text.starts_with(AGAIN_TEXT) && (home.server || config.approvals != "auto"), quiet: by_a_job(whole) && turn.knows.is_empty() && terms_of(whole).errand.is_empty() && terms_of(whole).code.is_empty(), cause, terms: terms_of(whole), far: if terms_of(whole).errand.is_empty() && !terms_of(whole).event.on() { Others.far_bots() } else { [] }, reins: reins_of(home, config, terms_of(whole).code), room
         asked: if turn.cause(home.bot_id()) is .Person && turn.far is .None && turn.event is .None { turn.text.clone() } else { "" }
         named: std.text.ascii_lower_str("${soul_text(home)?} ${std.text.join([entry.text.clone() for entry in whole if entry.speaker is .User], " ")}")
         unclear: !unclear_in(whole).is_empty()
@@ -399,13 +398,15 @@ priv fn run_with(home: Home, config: Config, model: genai.Model, turn: Turn) -> 
 
 /// Runs the agent until it is done. It goes on after what passes by itself, and tells the bot once if its answer was cut off.
 priv fn run_on(desk: Desk, config: Config, model: genai.Model, history: Vec<genai.Message>, options: genai.AgentOptions) -> Answer
-    needs { std.sys.Fs, std.sys.Dns, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Front, Others, Progress, genai.Observer, genai.StreamTransport }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Front, Others, Progress, genai.Observer, genai.StreamTransport, Vault }
     fails { genai.Error, CallFailed, std.sys.IoError }
 {
     let effort = Effort {}
-    let start = history.len()
+    let long = LongRun { begin: history.clone(), room: desk.room }
     loop {
-        let now = joined_messages(history, Progress.made())
+        // One that is over still gets its last word, whatever its size.
+        let (now, start) = messages_of(long, desk, Progress.made())
+        let desk = Desk { room: if long.shrinks > SHRINKS && Progress.made().len() < long.at + 8 { 0 } else { long.room }, ..desk.clone() }
         let run = try {
             let run = provide { DeskTools(desk), Watch(desk.clone(), config.clone(), start) } { genai.stream_agent(model, now, options)? }
             check_run(run)?
@@ -413,22 +414,26 @@ priv fn run_on(desk: Desk, config: Config, model: genai.Model, history: Vec<gena
         } catch {
             CallFailed { why, kind, back_ms } => {
                 if why.starts_with(explain_error(.Http(429))) && Front.used_up(config) { fail genai.Error.Http(429) }
+                if desk.room > 0 && says_too_long(why) { if fold_run(desk, config, model, mut long, true) { continue } }
                 // A provider can write the key into what it says about it.
                 why = cover(why, desk.secrets)
                 // A model on this computer that is not there does not come by itself.
                 if desk.to.is_empty() && Progress.made().is_empty() { fail CallFailed { why, kind, back_ms } }
-                go_on_after(desk, mut effort, CallFailed { why, kind, back_ms })?
+                go_on_after(desk, mut effort, CallFailed { why, kind, back_ms }, Progress.made().len())?
                 continue
             },
             e => {
+                if Progress.full(false) && !Front.cancelled(desk.branch) { let _ = fold_run(desk, config, model, mut long, false); continue }
                 if desk.to.is_empty() && Progress.made().is_empty() { fail e }
-                go_on_after(desk, mut effort, failure_of(desk, config, e)?)?
+                go_on_after(desk, mut effort, failure_of(desk, config, e)?, Progress.made().len())?
                 continue
             },
         }
         let made = run.history.slice(start, run.history.len())
         let cut = !run.steps.is_empty() && run.steps[run.steps.len() - 1].finish == .Length
-        let words = if cut { after_cut(desk, mut effort) } else if run.stop == .StepLimit { "" } else { look_before_done(desk, mut effort, options.options.tools.any({ tool => tool.name == "run_command" })) }
+        if run.stop == .StepLimit { Progress.keep(whole_messages(made)); continue }
+        let words = if cut { after_cut(desk, mut effort) } else { look_before_done(desk, mut effort, options.options.tools.any({ tool => tool.name == "run_command" })) }
+        if words.is_empty() && !cut { words = goal_open(desk, mut effort) }
         // Calls that did not run, because their step had no good end, are not kept.
         made = whole_messages(made)
         // Half a thought cannot go back to who signs or keeps them. The others need theirs.
@@ -436,7 +441,7 @@ priv fn run_on(desk: Desk, config: Config, model: genai.Model, history: Vec<gena
         if !words.is_empty() { made.push(genai.Message { role: .User, text: words }); Progress.keep(made); continue }
         let lost = Progress.close(made)
         if !lost.is_empty() { fail std.sys.IoError { kind: .Denied, path: lost } }
-        return Answer { text: answer_from(Progress.made()), out_of_steps: run.stop == .StepLimit, cut_off: cut }
+        return Answer { text: answer_from(Progress.made()), cut_off: cut }
     }
 }
 
@@ -457,7 +462,7 @@ priv fn talk_on(desk: Desk, mut ask: Asking, session: str) -> TalkedOn
                     // A program that stays itself has done things that only it knows.
                     if ask.maker.itself { fail CallFailed { why, kind, back_ms } }
                     let words = if kind == "cut" { after_cut(desk, mut effort) } else { "" }
-                    if words.is_empty() { go_on_after(desk, mut effort, CallFailed { why, kind, back_ms })?; words = hint_text(WENT_ON) }
+                    if words.is_empty() { go_on_after(desk, mut effort, CallFailed { why, kind, back_ms }, Progress.made().len())?; words = hint_text(WENT_ON) }
                     Progress.go_on()
                     ask.round += 1
                     ask.history = joined_messages(first, Progress.made())
@@ -468,6 +473,7 @@ priv fn talk_on(desk: Desk, mut ask: Asking, session: str) -> TalkedOn
                 e => fail e,
             }
             let words = if ask.maker.itself { "" } else { look_before_done(desk, mut effort, ask.tools.any({ tool => tool.name == "run_command" })) }
+            if words.is_empty() && !ask.maker.itself { words = goal_open(desk, mut effort) }
             if !words.is_empty() {
                 // The same talk goes on, and if it cannot, a new one hears everything.
                 Progress.keep(joined_messages(made.messages, [genai.Message { role: .User, text: words.clone() }]))

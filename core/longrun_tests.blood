@@ -1,0 +1,92 @@
+namespace bloody
+
+/// What the model of a long run saw.
+priv struct LongSeen { calls: u64 = 0, largest: u64 = 0, folded: u64 = 0, task: u64 = 0 }
+priv service LongSight { fn seen() -> LongSeen }
+
+/// Writes a new file with each call, `most` times, and lets some time pass for each. It refuses more than `reads` letters.
+priv layer LongModel(most: u64, reads: u64): genai.StreamTransport, LongSight needs { genai.Observer, std.sys.Clock.TestControl } {
+    let state: std.sync.Mutex<LongSeen> = std.sync.Mutex.new(LongSeen {})
+    fn send(request: genai.Request, mut stream: genai.Stream) fails { genai.Error } {
+        std.sys.Clock.Test.advance(std.time.seconds(90))
+        if reads > 0 && request.body.len() > reads { fail .Http(400) }
+        let n = state.with { mut s => {
+            s.calls += 1
+            s.largest = std.num.max(s.largest, request.body.len())
+            if request.body.contains("this is a summary of them") { s.folded += 1 }
+            if request.body.contains("Paint every fence blue") { s.task += 1 }
+            s.calls
+        } }
+        if n > most { stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"All $most are there.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")?; return }
+        let input = std.json.encode("{\"path\":\"f${n % 50}.txt\",\"content\":\"text $n ${std.text.join(["word" for _ in 0..40], " ")}\"}")
+        stream.feed("data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c$n\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":$input}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")?
+    }
+    fn seen() -> LongSeen { state.with { s => LongSeen { calls: s.calls, largest: s.largest, folded: s.folded, task: s.task } } }
+}
+
+test "a run goes past a thousand calls and past a day, and what the model gets stays small" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, Vault.File, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        std.sys.Fs.make_dir_all("/work")?
+        assert Board.begin(FIRST_BOT, "s-1", 0)
+        let config = Config { approvals: "auto", history_chars: 60000 }
+        let model = genai.Model { provider: .Compatible("http://127.0.0.1:1/v1"), id: "test" }
+        provide { BoardFront(home, "s-1") } { provide { Relay("", false), NoOthers } { provide { LongModel(1100, 0) } {
+            let said = run_with(home, config, model, Turn { bot: FIRST_BOT, session: "s-1", text: "Paint every fence blue", workspace: "/work" }) catch { _ => { assert false; return } }
+            assert said.text == "All 1100 are there."
+            let seen = LongSight.seen()
+            // Every call had the words of the person, and none was longer than what fits, with the tools on top.
+            assert seen.calls == 1101 && seen.task == 1101 && seen.folded > 700 && seen.largest < 250000
+            assert Board.spent("s-1", std.sys.Clock.wall().ns / 1000000).ms > 24 * 3600000
+        } } }
+        // The session has every step, and the page of it only the newest ones.
+        let entries = load_entries(home, "s-1")?
+        assert [1u64 for entry in entries if !entry.results.is_empty()].len() == 1100
+        assert std.sys.Fs.read_text("/work/f0.txt")?.starts_with("text 1100")
+        let steps = Board.view("s-1").steps
+        assert steps.len() <= STEPS_SHOWN + 2 && steps[0].label.ends_with(" earlier steps") 
+        assert Board.counts("s-1").folds > 2 && !Board.ran_dry("s-1")
+        // All of it can be taken back.
+        assert load_changes(home, "s-1")?.len() == 50
+    }
+}
+
+test "old steps of a long run are counted and no longer shown, but not what still matters" {
+    let steps: Vec<Step> = [Step { id: "note", name: "remember", over: true, note: "Likes blue" }, Step { id: "x", name: "shop__order", over: true, unclear: "deed" }]
+    for i in 0..500 {
+        let last = Step { id: "s$i", name: if i % 5 == 0 { "write_file" } else { "read_file" }, path: if i % 5 == 0 { "/work/f${i % 10}.txt" } else { "" }, added: if i % 5 == 0 { 1 } else { 0 }, label: "f$i", output: std.text.join(["long" for _ in 0..1000], ""), over: true, ms: 10 }
+        add_step(mut steps, "", last, i.to_i64())
+        thin_out(mut steps)
+    }
+    assert steps.len() <= STEPS_SHOWN && steps[0].name == EARLIER && steps[1].id == "note" && steps[2].id == "x"
+    let gone = std.num.parse_u64(steps[0].label.split(" ")[0]) ?? 0
+    assert gone + [1u64 for step in steps if step.id.starts_with("s")].len() == 500
+    // The lines that were written still add up.
+    let lines: u64 = 0
+    for step in steps { lines += step.added }
+    assert lines == 100 && steps[10].output.len() < 1300 && steps[steps.len() - 1].output.len() == 4000
+}
+
+priv fn step_read(n: u64) -> Vec<genai.Message> {
+    [genai.Message { role: .Assistant, text: "", calls: [genai.ToolCall { id: "c$n", name: "read_file", arguments: "{\"path\":\"f$n\"}" }] }, genai.Message { role: .User, text: "", results: [genai.ToolResult { id: "c$n", name: "read_file", json: "\"${std.text.join(["x" for _ in 0..1000], "")}\"" }] }]
+}
+
+test "a fold keeps the newest steps whole, with what the person said on the way" {
+    provide { TestFront(true) } {
+        let made: Vec<genai.Message> = []
+        for n in 0..20 { for one in step_read(n) { made.push(one.clone()) }; if n == 3 { made.push(genai.Message { role: .User, text: "Leave the gate out" }) } }
+        let from = newest_from(made, 0, 12000)
+        assert made[from].role == .Assistant && made.len() - from == 6
+        assert newest_from(made, 0, 10) == made.len() - 2
+        let run = LongRun { begin: [genai.Message { role: .User, text: "Hi" }, genai.Message { role: .Assistant, text: "Hello" }, genai.Message { role: .User, text: "Paint" }], summary: "Read much.", kept: from, base: made.len(), room: 12000 }
+        let (all, start) = messages_of(run, Desk { home: test_home(), workspace: "/work" }, made)
+        assert all.len() == 3 + 6 && start == all.len() && all[0].text == "Hi"
+        assert all[2].text.contains("Read much.") && all[2].text.contains("- Leave the gate out") && all[2].text.ends_with("Paint")
+        // Without a fold nothing is different.
+        let (same, at) = messages_of(LongRun { begin: [genai.Message { role: .User, text: "Paint" }], room: 9 }, Desk { home: test_home(), workspace: "/work" }, made)
+        assert same.len() == made.len() + 1 && at == 1 && same[0].text == "Paint"
+        assert plain_summary("", made).contains("- You used read_file: {\"path\":\"f19\"}")
+        assert says_too_long("The provider said no. It says: This model's maximum context length is 128000 tokens.") && !says_too_long("Bad request")
+    }
+}

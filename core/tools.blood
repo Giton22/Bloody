@@ -145,9 +145,12 @@ pub shareable service Front {
     fn allow_more(_kind: str) {}
     /// Ends the turn, because the person said so in an answer. `_why` is what the session shows.
     fn end_here(_why: str) {}
-    /// Counts a failure and says how often this one happened since the last `forget_failures`.
-    fn failed_again(_mark: str) -> u64 { 0 }
-    fn forget_failures() {}
+    /// What came of a step of the bot in `_branch`, and what to do about it, see rut.blood.
+    fn did(_branch: str, _one: Marked) -> Stand { .Fine }
+    /// 0 while the run of that bot may go on, or how often this was asked since it is over.
+    fn dry(_branch: str) -> u64 { 0 }
+    /// How many steps of the bot itself changed something.
+    fn changed() -> u64 { 0 }
     /// Whether the person stopped the turn, or only the bot that helps in `_branch`.
     fn cancelled(_branch: str) -> bool { false }
     /// What the person wants to tell the bot right now. Each message comes once, and `heard` says what became of it.
@@ -320,6 +323,8 @@ pub struct Desk {
     /// The bots elsewhere that it may ask.
     pub far: Vec<FarThere> = [],
     pub reins: Reins = Reins {},
+    /// How much of its messages a model gets in a long run, in characters, see longrun.blood. 0 is all of them.
+    pub room: u64 = 0,
     /// What the person wrote here and told the bot for good, in small letters.
     pub named: str = "",
     /// The session has steps that nobody knows the end of.
@@ -679,7 +684,7 @@ priv fn change_file(desk: Desk, tool: str, path: str, why: str, writing: Writing
         let diff = compare_file(path, old, text)
         permit(desk, Question {
             tool: tool.clone(), kind: leave.kind.clone(), because: leave.because.clone(), title: "${if before is .Some(_) { "Change" } else { "Create" }} ${name_of(path)}?"
-            why: if again { "The file was changed in the meantime, so look at this once more. $why" } else { why.clone() }, detail: path.clone(), path: path.clone(), diff: diff.clone(), strict: leave.strict
+            why: if again { "The file was changed in the meantime, so look at this once more. $why" } else { why.clone() }, detail: path.clone(), path: path.clone(), diff: diff.clone(), strict: leave.strict, person: leave.person
         })?
         // The person may take a day to answer.
         if true_path(path)? != real { fail Refused { why: "$path leads somewhere else than when the person was asked. Try again." } }
@@ -1113,12 +1118,12 @@ priv fn input_words(schema: str, arguments: str) -> str {
     "$BAD_INPUT Correct this and call it again:\n${std.text.join(issues.map { one => one.text() }, "\n")}"
 }
 
-/// The same, and what the person says to it if it happens over and over.
-priv fn clumsy_words(desk: Desk, schema: str, call: genai.ToolCall) -> str needs { Front } {
+/// The same, with a word more if it happens over and over.
+priv fn clumsy_words(desk: Desk, schema: str, call: genai.ToolCall) -> str needs { std.sys.Clock, Front } {
     let said = sift_all(desk, input_words(schema, call.arguments), "the input of ${call.name}", true)
     // A model that never gets it right costs as much as any other step that fails over and over. What else is
-    // in the input makes no difference. After a "Stop" the turn ends before the next call.
-    let word = mind_failure(desk, genai.ToolCall { id: "", name: call.name.clone(), arguments: "" }, "The model gives ${call.name} the wrong input", said.replace("$BAD_INPUT Correct this and call it again:\n", "").replace("\n", ", ")) catch { _ => "" }
+    // in the input makes no difference.
+    let word = mind_step(desk, call.name, "", said, true)
     if word.is_empty() { said } else { "$said\n$word" }
 }
 
@@ -1353,6 +1358,8 @@ pub layer DeskTools(desk: Desk): genai.Tools needs { std.sys.Fs, std.sys.Dns, st
     }
     fn execute(call: genai.ToolCall) -> str fails { genai.Error } {
         if Front.cancelled(desk.branch) { fail .Cancelled }
+        let ends = run_ends(desk)?
+        if !ends.is_empty() { return "{\"error\":${text_value(ends).encode()}}" }
         let start = std.sys.Clock.wall().ns / 1000000
         // The bots that help have steps of their own.
         let quiet = call.name == "ask_bots"
@@ -1370,9 +1377,11 @@ pub layer DeskTools(desk: Desk): genai.Tools needs { std.sys.Fs, std.sys.Dns, st
         // Whatever the web says was public before.
         if call.name != "search_web" && call.name != "read_pages" && call.name != "open_page" { value = sift_value(desk, value, origin(call, desk.workspace)) }
         let json = value.encode()
-        if quiet { return json }
         let (output, failed) = output_of(json)
+        if quiet { return with_note(json, mind_step(desk, call.name, call.arguments, output, failed)) }
         if failed { Front.count(fault_of(value, output)) }
+        // What waits for the person is no failure of the bot, and it is not to be tried again.
+        let word = if output.starts_with(LATER) { "" } else { mind_step(desk, call.name, call.arguments, output, failed) }
         step.output = move output
         step.failed = failed
         step.over = true
@@ -1395,10 +1404,11 @@ pub layer DeskTools(desk: Desk): genai.Tools needs { std.sys.Fs, std.sys.Dns, st
         }
         step.removed = (value.get("lines_removed") ?? .Null).as_u64() ?? 0
         Front.on_step(desk.branch, step)
-        if !failed { if makes_progress(call.name) { Front.forget_failures() }; return json }
-        let word = mind_failure(desk, call, step.label, step.output)?
-        if word.is_empty() { return json }
-        // The model reads this right behind the result.
-        "${json[0..json.len() - 1]},\"note\":${text_value(word).encode()}}"
+        with_note(json, word)
     }
+}
+
+/// The model reads this right behind the result.
+priv fn with_note(json: str, word: str) -> str {
+    if word.is_empty() { json.clone() } else if json.ends_with("}") && json.len() > 2 { "${json[0..json.len() - 1]},\"note\":${text_value(word).encode()}}" } else { "{\"result\":$json,\"note\":${text_value(word).encode()}}" }
 }
