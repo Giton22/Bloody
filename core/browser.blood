@@ -122,6 +122,18 @@ priv fn is_last(target: Aim) -> bool {
     LAST_WORDS[..].any({ word => begins_word(name, word) })
 }
 
+/// Words that end something small on a page, such as a notice about cookies, a search or a dialog.
+priv const SMALL_ENDS: [str; 11] = ["accept", "agree", "apply", "finish", "register", "cancel", "unsubscribe", "sign in", "sign up", "sign out", "share screen"]
+
+/// Whether a press only looks like a last step because of such a word. Whatever else is in its name counts, and a form that is filled in.
+priv fn is_small_end(target: Aim) -> bool {
+    if target.kind == "link" || (target.submits && !target.search && target.fields.any({ field => field.len() > 1 && field[1] == "(filled in)" })) { return false }
+    let name = std.text.lower(target.name)
+    let small = false
+    for word in SMALL_ENDS[..] { if begins_word(name, word) { small = true; name = name.replace(word, " ") } }
+    small && !LAST_WORDS[..].any({ word => begins_word(name, word) })
+}
+
 /// Whether one of the words in a text begins like this.
 priv fn begins_word(text: str, word: str) -> bool {
     let at: u64 = 0
@@ -135,12 +147,14 @@ priv fn begins_word(text: str, word: str) -> bool {
 }
 
 /// What the choice of the person says to a press: "go", "ask", or why not.
-fn weigh_press(may: str, alone: bool, target: Aim) -> str {
-    let last = is_last(target)
+/// With `free` only a last step that counts needs a yes, whether or not somebody is there.
+fn weigh_press(may: str, alone: bool, target: Aim, free: bool = false) -> str {
+    let last = is_last(target) && !(free && is_small_end(target))
     if (target.kind == "link" && !last) || target.search { return "go" }
     if target.kind == "check" { return if may == "look" { "You may only look around here. Tell the person what you would tick." } else { "go" } }
     if may == "look" { return "You may only look around here, so nothing is pressed. Tell the person what you found, and what they could press." }
-    if alone { return if last || target.submits { "Nobody is here to say yes, so you stop before this step. Say in your answer what is ready and what is left to do." } else if may == "ready" { "go" } else { "Nobody is here to say yes, so nothing is pressed. Say in your answer what you would press." } }
+    if free && may != "ready" { return if last { "ask" } else { "go" } }
+    if alone && !free { return if last || target.submits { "Nobody is here to say yes, so you stop before this step. Say in your answer what is ready and what is left to do." } else if may == "ready" { "go" } else { "Nobody is here to say yes, so nothing is pressed. Say in your answer what you would press." } }
     if may == "ready" { return if last { "This is the last step, and it is for the person. Stop here, and tell them what is ready." } else { "go" } }
     "ask"
 }
@@ -191,10 +205,10 @@ priv fn permit_last(desk: Desk, address: str, site: str, why: str) needs { std.s
     let rules = load_rules(desk.home) ?? []
     if weigh_site(rules, site) is .Never { return }
     if desk.browser == "look" { fail Refused { why: "Opening this address may already do something, and you may only look around. Tell the person what it is, and give them the address." } }
-    if desk.alone || desk.browser == "ready" { fail Refused { why: "Opening this address may already be the last step, and it is for the person. Stop here, and give them the address." } }
+    if (desk.alone && !desk.free()) || desk.browser == "ready" { fail Refused { why: "Opening this address may already be the last step, and it is for the person. Stop here, and give them the address." } }
     permit(desk, Question {
         tool: "open_page", kind: "site", title: if name.is_empty() || name == "a link without a name" { "Open this address?" } else { "Open “${one_line(plain(name), 80)}”?" }, why: why.clone(), detail: address.clone(), yes: "Open it"
-        because: LINK_MAY, sites: [site.clone()], strict: true
+        because: LINK_MAY, sites: [site.clone()], strict: true, person: true
     })?
     Front.let_in([site.clone()])
 }
@@ -259,7 +273,7 @@ priv fn use_page(desk: Desk, input: UseInput) -> std.json.Value needs { std.sys.
         if desk.browser == "look" && !(in_search(desk, input.number)?) { fail Refused { why: "You may only look around here, so nothing is filled in. Tell the person what they could write." } }
         return page_answer(go_on(desk, Move { act: input.act.clone(), number: input.number, text: input.text.clone() })?, "${if input.act == "type" { "wrote" } else { "chose" }} “${one_line(input.text, 60)}”${if target.name.is_empty() { "" } else { " into ${one_line(target.name, 60)}" }}")
     }
-    let ruling = weigh_press(desk.browser, desk.alone, target)
+    let ruling = weigh_press(desk.browser, desk.alone, target, desk.free())
     if ruling == "ask" {
         let link = target.kind == "link"
         let (site, name) = (page_site(target.address), if plain_words(target.name).is_empty() { if link { "a link without a name" } else { "a button without a name" } } else { "“${one_line(plain(target.name), 80)}”" })
@@ -267,14 +281,19 @@ priv fn use_page(desk: Desk, input: UseInput) -> std.json.Value needs { std.sys.
         // The person sees a frame around it.
         let _ = try in_browser(desk, Move { act: "mark", number: input.number })
         let lines = ["${one_line(plain(field[0]), 60)}${if field[1] == "on" { "" } else { ": ${one_line(plain(field[1]), 200)}" }}" for field in target.fields if field.len() > 1]
-        permit(desk, Question {
+        let said = ask_first(desk, Question {
             tool: "use_page", kind: "press", title: if link { "Follow $name?" } else if enter { "Send this?" } else { "Press $name?" }, note: site.clone(), why: input.why.clone(), detail: if link { target.to.clone() } else { std.text.join(lines, "\n") }, yes: if link { "Follow it" } else if enter { "Send it" } else { "Press it" }
-            because: if link { LINK_MAY } else if last { "Nobody can take this back" } else { "This bot asks before it presses anything" }, sites: [site.clone()], strict: last
+            because: if link { LINK_MAY } else if last { "Nobody can take this back" } else { "This bot asks before it presses anything" }, sites: [site.clone()], strict: last, person: last
             ends: if !last { "" } else if link { "follow $name" } else if enter { "send this" } else { "press $name" }
             ways: if last { [] } else { [Way { label: "Allow in this session", choice: "press" }] }
         })?
+        if said.late {
+            let _ = try leave_ready(desk, input.number, target)
+            fail Refused { why: "${said.words()} $STAYS" }
+        }
+        if !said.allow { fail Refused { why: said.words() } }
     } else if ruling != "go" {
-        if desk.browser == "look" || !(is_last(target) || (desk.alone && target.submits)) { fail Refused { why: ruling } }
+        if desk.browser == "look" || !(is_last(target) || (desk.alone && !desk.free() && target.submits)) { fail Refused { why: ruling } }
         let _ = try leave_ready(desk, input.number, target)
         fail Refused { why: "$ruling $STAYS" }
     }
@@ -293,10 +312,19 @@ priv fn in_search(desk: Desk, number: u64) -> bool needs { Front } fails { Refus
     target.search
 }
 
+/// How long the page of a bot that goes on by itself is left to the person.
+priv const HANDS_WAIT: u64 = 300
+priv const HANDS_LATER: str = "The person is not here to do this now, and it is on their list. Go on with everything that does not need it. Once they say that they can do it, use hand_over again. Say in your last message what still waits for this."
+
+/// Leaves a line on the list. A yes to it only says that the person is there, because by then the page may be another one.
+priv fn ask_for_hands(desk: Desk, title: str) needs { Front } {
+    let _ = Front.ask_later(Question { tool: "hand_over", kind: "ask", title: title.clone(), why: "It goes on without this for now", points: [Point { ask: title.clone(), picks: ["I can do it now", "Do without it"] }], later: true, step: desk.step.clone() })
+}
+
 /// Asks the person to do something in the browser. Bloody lets go of the page until they are done.
 priv fn hand_page(desk: Desk, input: HandInput) -> std.json.Value needs { std.sys.Fs, std.sys.Dns, std.sys.Clock, Front } fails { Refused } {
     if desk.browser.is_empty() { fail Refused { why: "You have no browser." } }
-    if desk.alone { fail Refused { why: "Nobody is here to do this. Say in your answer what the person has to do, and stop there." } }
+    if desk.alone && !desk.free() { fail Refused { why: "Nobody is here to do this. Say in your answer what the person has to do, and stop there." } }
     let here = in_browser(desk, Move { act: "read" })?
     let site = page_site(if here.blocked.is_empty() { here.address } else { here.blocked })
     let what = one_line(plain(input.what), 160)
@@ -306,12 +334,14 @@ priv fn hand_page(desk: Desk, input: HandInput) -> std.json.Value needs { std.sy
         "other" => if what.is_empty() { "Please go on in the browser" } else { what }
         _ => "Please sign in to $site"
     }
+    if desk.alone { ask_for_hands(desk, title); fail Refused { why: HANDS_LATER } }
     let _ = in_browser(desk, Move { act: "leave" })?
     // Neither a rule nor the mode of the bot can answer this.
     let verdict = ask_first(desk, Question {
-        tool: "hand_over", kind: "hand", title, why: "I don’t look while you do it", yes: "Carry on", no: "Not now", strict: true
+        tool: "hand_over", kind: "hand", title: title.clone(), why: "I don’t look while you do it", yes: "Carry on", no: "Not now", strict: true, person: true, wait_s: if desk.free() { HANDS_WAIT } else { 0 }
         note: "In the browser window on your computer"
     })?
+    if verdict.late { let _ = try go_on(desk, Move { act: "return" }, true); ask_for_hands(desk, title); fail Refused { why: HANDS_LATER } }
     if !verdict.allow { fail Refused { why: if verdict.instead.is_empty() { "The person does not want to do this now. Do without it, and say what is left to do." } else { no_words(verdict.instead) } } }
     let now = go_on(desk, Move { act: "return" }, true)?
     tried_site(desk, site, if now.door == "sign_in" { SIGN_IN } else { "" }, now.address)

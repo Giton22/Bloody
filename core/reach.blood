@@ -1,0 +1,273 @@
+namespace bloody
+
+// What needs the person, however freely a bot works: words to other people, money, and what goes out for everybody. Bloody
+// sees that in the words of a command or in the name of a tool. A script can hide it, and AGENTS.md says so.
+
+/// What a command does beyond this computer.
+@derive(Eq)
+pub enum Beyond {
+    /// Nothing that needs the person.
+    Free,
+    /// It sends commits to this branch and does nothing else that counts. "" is the branch that is checked out.
+    Push(str),
+    /// It needs a yes, and why in a few words.
+    Person(str),
+}
+
+priv const TELLS_OTHERS: str = "Other people read this"
+priv const SENDS_MAIL: str = "It sends a message"
+priv const RELEASES: str = "It puts something out for everybody"
+priv const FAR_PUSH: str = "This push does more than add to one branch"
+
+/// Programs that only look at the words behind them.
+priv const LOOKERS: str = " echo printf write-output write-host cat type get-content ls dir find findstr grep rg select-string sed awk head tail less man which where get-command test "
+/// Programs that run what stands behind them.
+priv const RUNNERS: str = " sudo env time nohup npx bunx pnpx uvx xargs start exec command call do then else if while ! "
+/// Programs that take a whole line in quotes.
+priv const SHELLS: str = " bash sh zsh dash cmd powershell pwsh wsl ssh eval iex invoke-expression watch "
+/// Programs whose "publish", "deploy" or "release" means what it says.
+priv const MAKERS: str = " npm pnpm yarn bun make just task cargo poetry uv hatch flit gem vsce ovsx mvn mvnw gradle gradlew flutter dart lerna nx changeset goreleaser vercel netlify fly flyctl wrangler firebase railway serverless cdk eas fastlane blood docker podman helm nuget twine composer mix deno jsr gcloud aws az supabase "
+
+/// The words of a command, without quotes, and the name of the program without its folder.
+priv fn command_words(piece: str) -> Vec<str> {
+    let words = [word.clone() for word in std.text.ascii_lower_str(piece).replace("\"", "").replace("'", "").split(" ") if !word.is_empty()]
+    let from: u64 = 0
+    while from < words.len() {
+        let word = words[from].clone()
+        if from + 1 < words.len() && (RUNNERS.contains(" ${program_name(word)} ") || (from > 0 && word.starts_with("-")) || (word.contains("=") && !word.starts_with("-"))) { from += 1 } else { break }
+    }
+    let left = words.slice(from, words.len())
+    if !left.is_empty() { left[0] = program_name(left[0]) }
+    left
+}
+
+priv fn program_name(word: str) -> str {
+    let name = name_of(word)
+    for end in [".exe", ".cmd", ".bat", ".ps1", ".sh"] { if name.ends_with(end) { return name[0..name.len() - end.len()].clone() } }
+    name
+}
+
+/// What a command reaches. It looks at every single command in the line, and into the line of another shell.
+pub fn reaches(command: str) -> Beyond {
+    let line = bare(command)
+    let parts = pieces(line)
+    let inner = line.contains("$$(") || line.contains("`") || line.contains("(") || line.contains("{") || line.contains("$$_")
+    for part in parts { let words = command_words(part); if !words.is_empty() && SHELLS.contains(" ${words[0]} ") { inner = true } }
+    if inner {
+        let open = command.clone()
+        for mark in ["(", ")", "{", "}", "`", "\"", "'"] { open = open.replace(mark, "\n") }
+        for part in pieces(open) { parts.push(part.clone()) }
+    }
+    let push: Option<str> = .None
+    let moves = false
+    for part in parts {
+        let words = command_words(part)
+        if words.is_empty() || LOOKERS.contains(" ${words[0]} ") { continue }
+        if words[0] == "git" && one_of(["checkout", "switch", "branch", "remote", "config", "symbolic-ref"][..], git_order(words.slice(1, words.len()))) { moves = true }
+        if words[0] == "git" && words.any({ word => word == "-c" || word.starts_with("--git-dir") || word.starts_with("--work-tree") }) || one_of(["cd", "pushd", "set-location", "sl", "chdir"][..], words[0]) { moves = true }
+        match one_beyond(words, part) {
+            .Free => {},
+            .Person(why) => return .Person(why.clone()),
+            .Push(branch) => {
+                if push is .Some(before) { if before != branch { return .Person(FAR_PUSH.clone()) } }
+                push = .Some(branch.clone())
+            },
+        }
+    }
+    let .Some(branch) = push else { return .Free }
+    // Which branch that is can only be known for the folder and the branch from before.
+    if branch.is_empty() && moves { .Person(FAR_PUSH.clone()) } else { .Push(branch.clone()) }
+}
+
+priv fn one_beyond(words: Vec<str>, part: str) -> Beyond {
+    let program = words[0].clone()
+    let rest = words.slice(1, words.len())
+    let said = [word.clone() for word in rest if !word.starts_with("-")]
+    let first = said.get_cloned(0) ?? ""
+    let second = said.get_cloned(1) ?? ""
+    if program == "git" { return git_reach(rest) }
+    if program == "gh" || program == "glab" { return hub_reach(rest, said) }
+    if one_of(["send-mailmessage", "sendmail", "mail", "mailx", "mutt", "swaks", "msmtp", "ssmtp"][..], program) { return .Person(SENDS_MAIL.clone()) }
+    let flat = std.text.ascii_lower_str(part)
+    for mark in ["send-mailmessage", "smtplib", "smtp://", "smtps://", "outlook.application", "hooks.slack.com", "slack.com/api/chat.", "discord.com/api/webhooks", "discordapp.com/api/webhooks", "api.telegram.org", "api.twilio.com", "api.sendgrid.com", "api.mailgun.net", "api.resend.com"] { if flat.contains(mark) { return .Person(SENDS_MAIL.clone()) } }
+    if flat.contains("api.github.com") && rest.any({ word => word == "-d" || word == "-x" || word.starts_with("--data") || word == "--json" || word == "--request" || word == "-method" || word == "-body" }) { return .Person(TELLS_OTHERS.clone()) }
+    if rest.contains("--dry-run") || rest.contains("--help") || rest.contains("-h") { return .Free }
+    if one_of(["deploy", "publish", "release", "semantic-release", "surge"][..], program) { return .Person(RELEASES.clone()) }
+    if program == "terraform" || program == "tofu" { return if first == "apply" || first == "destroy" { .Person(RELEASES.clone()) } else { .Free } }
+    if program == "pulumi" { return if first == "up" || first == "destroy" { .Person(RELEASES.clone()) } else { .Free } }
+    if program == "dotnet" { return if first == "nuget" && second == "push" { .Person(RELEASES.clone()) } else { .Free } }
+    // Without another word, `vercel` puts the folder on the web.
+    if program == "vercel" && (first.is_empty() || rest.contains("--prod")) && !rest.contains("--version") { return .Person(RELEASES.clone()) }
+    if program == "kubectl" || !MAKERS.contains(" $program ") { return .Free }
+    for word in [first.clone(), second.clone(), said.get_cloned(2) ?? ""] {
+        if one_of(["publish", "deploy", "release", "upload"][..], word) || word.starts_with("deploy:") || word.starts_with("publish:") || word.starts_with("release:") { return .Person(RELEASES.clone()) }
+    }
+    if first == "push" || second == "push" || rest.contains("--push") { return .Person(RELEASES.clone()) }
+    .Free
+}
+
+priv fn git_reach(rest: Vec<str>) -> Beyond {
+    let order = git_order(rest)
+    if order == "send-email" { return .Person(SENDS_MAIL.clone()) }
+    if order == "send-pack" { return .Person(FAR_PUSH.clone()) }
+    if order != "push" { return .Free }
+    let named: Vec<str> = []
+    let behind = false
+    for word in rest {
+        if !behind { behind = word == "push"; continue }
+        if word.starts_with("-") {
+            if one_of(["-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "--progress", "--porcelain", "--no-tags", "--signed", "--no-signed", "--atomic", "--thin", "--no-thin", "-4", "-6"][..], word) { continue }
+            if word == "-n" || word == "--dry-run" { return .Free }
+            return .Person(FAR_PUSH.clone())
+        }
+        // Where a message goes is no branch.
+        if word.starts_with("2>") || word.starts_with(">") || word == "2" || word == "&1" { continue }
+        named.push(word.clone())
+    }
+    if named.is_empty() { return .Push("") }
+    // An address in the command could be anybody's.
+    if named[0].contains("/") || named[0].contains(":") || named[0].contains("$$") || named[0].starts_with(".") || named.len() > 2 { return .Person(FAR_PUSH.clone()) }
+    if named.len() == 1 { return .Push("") }
+    let spec = named[1].clone()
+    if spec.starts_with("+") || spec.starts_with(":") || spec.contains("$$") || spec.contains("*") || spec == "tag" { return .Person(FAR_PUSH.clone()) }
+    let colon = spec.find(":") ?? spec.len()
+    let target = if colon == spec.len() { spec.clone() } else { spec[colon + 1..spec.len()].clone() }
+    if target.starts_with("refs/tags/") || target.is_empty() { return .Person(FAR_PUSH.clone()) }
+    if target.starts_with("refs/heads/") { target = target["refs/heads/".len()..target.len()].clone() }
+    if target == "head" || target == "@" { .Push("") } else { .Push(target) }
+}
+
+/// Whether a branch has a name that others build on.
+pub fn main_branch(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    one_of(["main", "master", "trunk", "default", "develop", "production", "prod", "stable", "release", "gh-pages"][..], low) || low.starts_with("release/") || low.starts_with("release-") || low.starts_with("releases/")
+}
+
+priv fn hub_reach(rest: Vec<str>, said: Vec<str>) -> Beyond {
+    let first = said.get_cloned(0) ?? ""
+    let second = said.get_cloned(1) ?? ""
+    if first.is_empty() || one_of(["search", "auth", "status", "browse", "help", "version", "completion", "config", "alias", "extension"][..], first) { return .Free }
+    if first == "api" {
+        let sends = rest.any({ word => word == "-f" || word == "--field" || word == "--raw-field" || word == "--input" || word.starts_with("-f=") || word.starts_with("--field=") || word.starts_with("--raw-field=") || word.starts_with("--input=") })
+        let method = ""
+        for i in 0..rest.len() {
+            if (rest[i] == "-x" || rest[i] == "--method") && i + 1 < rest.len() { method = rest[i + 1].clone() }
+            if rest[i].starts_with("--method=") { method = rest[i]["--method=".len()..rest[i].len()].clone() }
+            if rest[i].starts_with("-x") && rest[i].len() > 2 { method = rest[i][2..rest[i].len()].clone() }
+        }
+        if second == "graphql" { return if rest.any({ word => word.contains("mutation") || word.contains("@") || word == "--input" }) { .Person(TELLS_OTHERS.clone()) } else { .Free } }
+        return if method == "get" || (method.is_empty() && !sends) { .Free } else { .Person(TELLS_OTHERS.clone()) }
+    }
+    if first == "release" && one_of(["list", "view", "download"][..], second) { return .Free }
+    if first == "release" { return .Person(RELEASES.clone()) }
+    if second.is_empty() || one_of(["list", "view", "status", "diff", "checks", "checkout", "clone", "watch", "download", "verify", "get", "show", "ls"][..], second) { return .Free }
+    .Person(TELLS_OTHERS.clone())
+}
+
+// ---------- Tools of connected programs
+
+/// The words in the name of a tool, such as "send" and "message" in "sendMessage" and "send_message".
+priv fn name_words(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 128 || !name.is_char_boundary(i) || !name.is_char_boundary(i + 1) { continue }
+        let big = c >= 'A' && c <= 'Z'
+        let small = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        let after_small = i > 0 && name.byte(i - 1) >= 'a' && name.byte(i - 1) <= 'z'
+        if (!big && !small) || (big && after_small) { if !word.is_empty() { out.push(std.text.ascii_lower_str(word)); word = "" } }
+        if big || small { word.push(name[i..i + 1]) }
+    }
+    if !word.is_empty() { out.push(std.text.ascii_lower_str(word)) }
+    out
+}
+
+/// Why the tool of a connected program needs the person, or "". Only its name and what goes in say that, so one with a name
+/// that hides it goes through.
+pub fn tool_reaches(name: str, input: str) -> str {
+    let words = name_words(name)
+    if words.is_empty() { return "" }
+    let order = name_of(words[0])
+    if one_of(["get", "list", "search", "read", "find", "fetch", "query", "show", "describe", "view", "lookup", "check", "count", "download", "is", "has"][..], order) { return "" }
+    // An event with guests sends them a mail.
+    let flat = std.text.ascii_lower_str(input).replace(" ", "").replace("\n", "")
+    for guests in ["attendees", "guests", "invitees", "participants"] { if flat.contains("\"$guests\":[") && !flat.contains("\"$guests\":[]") || flat.contains("\"$guests\":\"") && !flat.contains("\"$guests\":\"\"") { return SENDS_MAIL } }
+    if words.any({ word => one_of(["pay", "buy", "purchase", "order", "checkout", "transfer", "book", "charge", "refund", "donate", "subscribe", "bid"][..], word) }) { return "It may cost money" }
+    if words.any({ word => one_of(["publish", "deploy", "release", "merge"][..], word) }) { return RELEASES }
+    if words.any({ word => one_of(["send", "forward", "invite", "tweet", "notify"][..], word) }) { return SENDS_MAIL }
+    if words.any({ word => word == "draft" || word == "drafts" }) { return "" }
+    if words.any({ word => one_of(["reply", "post", "share", "comment", "respond", "email", "submit"][..], word) }) { return TELLS_OTHERS }
+    if one_of(["create", "add", "new", "write", "make", "open", "update", "edit"][..], order) && words.any({ word => one_of(["message", "mail", "issue", "pull", "pr", "review", "payment", "invoice", "deployment", "invitation", "answer", "tag"][..], word) }) { return TELLS_OTHERS }
+    ""
+}
+
+// ---------- A push to a main branch
+
+priv const TO_MAIN: str = "Others build on this branch"
+priv const NOT_ON_MAIN: str = "Nobody can tell which branch this reaches"
+
+/// Why the command needs the person here, or "". A push to a main branch goes without them only where they switched that on for
+/// the project, and only right after all of its checks passed. If one fails, nothing is pushed and nobody is asked.
+priv fn beyond_words(desk: Desk, command: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, Others } fails { Refused } {
+    let named = match reaches(command) { .Free => return "", .Person(why) => return why, .Push(branch) => branch.clone() }
+    let folder = desk.workspace.clone()
+    let here = std.text.ascii_lower_str(git_line(folder, ["symbolic-ref", "--short", "-q", "HEAD"]))
+    let main = std.text.ascii_lower_str(git_line(folder, ["rev-parse", "--abbrev-ref", "origin/HEAD"]))
+    if main.starts_with("origin/") { main = main["origin/".len()..main.len()].clone() }
+    let target = named.clone()
+    if target.is_empty() {
+        // Git can be told to push somewhere else than to the branch of the same name.
+        let there = std.text.ascii_lower_str(git_line(folder, ["rev-parse", "--abbrev-ref", "@{push}"]))
+        target = if there.contains("/") { there[(there.find("/") ?? 0) + 1..there.len()].clone() } else { here.clone() }
+    }
+    if target.is_empty() { return NOT_ON_MAIN }
+    if !main_branch(target) && target != main { return "" }
+    let top = fold_path(repo_top(real_path(folder)))
+    let project: Option<Project> = .None
+    let own = [fold_path(one) for one in tree_folders(desk)]
+    for one in load_projects(desk.home.of("")) { if !one.off && one.to_main && !one.checks.is_empty() && !top.is_empty() && (fold_path(one.folder) == top || own.contains(fold_path(one.folder))) { project = .Some(one.clone()) } }
+    let .Some(open) = project else { return TO_MAIN }
+    // The checks look at what is checked out, so nothing else may go along.
+    let line = bare(command)
+    if here.is_empty() || pieces(line).len() != 1 || !hides_more(line).is_empty() || !pushes_head(command, here) { return TO_MAIN }
+    pass_checks(desk, open)?
+    ""
+}
+
+/// Whether a simple push sends the commit that is checked out.
+priv fn pushes_head(command: str, here: str) -> bool {
+    let words = command_words(squeeze(bare(command)))
+    let named = [word.clone() for word in words.slice(std.num.min(words.len(), 2), words.len()) if !word.starts_with("-")]
+    if words.len() < 2 || words[1] != "push" || named.len() > 2 { return false }
+    if named.len() < 2 { return true }
+    let from = named[1][0..named[1].find(":") ?? named[1].len()].clone()
+    if from.starts_with("refs/heads/") { from = from["refs/heads/".len()..from.len()].clone() }
+    from == here || from == "head" || from == "@"
+}
+
+/// Runs all checks of a project on what is checked out, and refuses if one of them fails or something else would go out.
+priv fn pass_checks(desk: Desk, project: Project) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, Others } fails { Refused } {
+    let folder = repo_top(real_path(desk.workspace))
+    let tip = git_line(folder, ["rev-parse", "HEAD"])
+    let loose = loose_in(folder, true) catch { GitFailed { why } => fail Refused { why } }
+    if !loose.is_empty() { fail Refused { why: "Nothing was pushed. ${count_words(loose.len())} files are not committed, so the checks would look at something else than what goes out. Commit or put them away first." } }
+    let rules = load_rules(desk.home) catch { std.sys.IoError { path, .. } => fail Refused { why: "The person's rules in $path cannot be read, so nothing may run." } }
+    let lock = "build/${project.id}"
+    let who = "push/${desk.session}/${desk.step}"
+    while !Others.hold_login(lock, who, true) {
+        if Front.cancelled(desk.branch) { fail Refused { why: STOPPED } }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    defer { let _ = Others.hold_login(lock, who, false) }
+    for check in project.checks {
+        if judge(rules, check, project.folder) is .Never { fail Refused { why: "Nothing was pushed. The person's rules never allow the check “$check”." } }
+        let ran = run_watched(desk.branch, shell(check, folder), LONGEST_RUN, RUN_BYTES, "", desk.step, desk.secrets, false, true) catch { _ => fail Refused { why: "Nothing was pushed. The check “$check” did not start." } }
+        if ran.stopped { fail Refused { why: STOPPED } }
+        if ran.code != .Some(0) || ran.timed_out {
+            let said = "${side_text(ran.stdout, ran.less_out, RUN_BYTES)}\n${side_text(ran.stderr, ran.less_err, RUN_BYTES)}".trim()
+            fail Refused { why: "Nothing was pushed, because the check “$check” of ${project.name} failed. Put it right and push again.\n${sift_clip(desk, said[said.floor_char_boundary(if said.len() > 4000 { said.len() - 4000 } else { 0 })..said.len()].clone(), 4000, "the check $check")}" }
+        }
+    }
+    if git_line(folder, ["rev-parse", "HEAD"]) != tip || !(loose_in(folder, true) ?? [""]).is_empty() { fail Refused { why: "Nothing was pushed. Something changed in the folder while the checks ran. Look at it, and push again." } }
+}

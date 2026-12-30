@@ -1,0 +1,125 @@
+namespace bloody
+
+// Bots that act without a question, and what still needs the person.
+
+/// Counts what is asked and answers with `yes`, or not in time.
+priv layer Quiet(yes: bool, late: bool, steps: Vec<Step>): Front needs { std.sys.Fs } {
+    fn approve(question: Question) -> Verdict { let _ = try std.sys.write_text("/asked", "${question.kind} ${question.because} ${if question.flows { "flows ${question.wait_s}" } else { "waits" }}"); Verdict { allow: yes, late } }
+    fn reach(ask: ServerCall, _branch: str) -> ServerReply { let _ = try std.sys.write_text("/reached", ask.tool); ServerReply { raw: "{\"content\":[{\"type\":\"text\",\"text\":\"Made it\"}]}" } }
+    fn steps() -> Vec<Step> { steps.clone() }
+}
+
+priv fn asked_now() -> str needs { std.sys.Fs } { let was = std.sys.Fs.read_text("/asked") ?? ""; let _ = try std.sys.Fs.remove("/asked"); was }
+
+priv fn ask_as(desk: Desk, question: Question, yes: bool = true, late: bool = false, steps: Vec<Step> = []) -> str needs { std.sys.Fs } {
+    provide { Quiet(yes, late, steps) } { try { permit(desk, question.clone())?; "went" } catch { Refused { why } => why } }
+}
+
+test "a free bot is asked nothing but what needs the person, wherever it works" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        home.prepare()?
+        let desk = Desk { home: home.clone(), workspace: "/work", mode: "auto" }
+        for question in [Question { tool: "run_command", kind: "run", title: "x", detail: "make" }, Question { tool: "read_file", kind: "outside", title: "x", strict: true }, Question { tool: "open_page", kind: "site", title: "x", strict: true, sites: ["example.com"] }, Question { tool: "use_page", kind: "press", title: "x" }, Question { tool: "add_job", title: "x" }] {
+            assert ask_as(desk, question, false) == "went" && ask_as(Desk { alone: true, ..desk.clone() }, question, false) == "went" && asked_now().is_empty()
+            // Whoever chose to be asked still is.
+            assert ask_as(Desk { mode: "ask", ..desk.clone() }, question, false).starts_with(DECLINED) && asked_now().contains("waits")
+        }
+        let mail = Question { tool: "github_write", kind: "github", title: "x", person: true }
+        assert ask_as(desk, mail) == "went" && asked_now().contains("flows 30")
+        assert ask_as(Desk { alone: true, ..desk.clone() }, mail, false, true).starts_with(LATER) && asked_now().contains("flows 0")
+        // What somebody else began never works like that.
+        for terms in [Terms { errand: "vesper" }] { assert ask_as(Desk { terms: terms.clone(), ..desk.clone() }, Question { tool: "run_command", kind: "run", title: "x", detail: "make" }, false).starts_with(DECLINED) && asked_now().contains("waits") }
+        // The rules of the person win.
+        save_rules(home, [Rule { text: "make", action: "ask" }, Rule { text: "rm", action: "never" }])?
+        assert ask_as(desk, Question { tool: "run_command", kind: "run", title: "x", detail: "make" }) == "went" && asked_now().contains("Matches your rule")
+        assert ask_as(desk, Question { tool: "run_command", kind: "run", title: "x", detail: "rm x" }).contains("never allow") && asked_now().is_empty()
+    }
+}
+
+test "what may have happened already is looked at before it runs again" {
+    provide { std.sys.MemFs } {
+        let home = test_home()
+        home.prepare()?
+        let question = Question { tool: "run_command", kind: "run", title: "x", detail: "make", folder: "/work" }
+        append_entries(home, "s-1", [Entry { speaker: .User, at_ms: 5, text: "do it" }, Entry { speaker: .Note, at_ms: 6, end: .Some(TurnEnd { state: "cut", steps: [Step { id: "a", name: "run_command", label: "make", over: true, unclear: deed_of(question) }] }) }])?
+        let desk = Desk { home: home.clone(), base: home.clone(), session: "s-1", workspace: "/work", mode: "auto", unclear: true }
+        assert ask_as(desk, question) == LOOK_FIRST && ask_as(desk, question, true, false, [Step { id: "b", name: "run_command", output: LOOK_FIRST, failed: true, over: true }]) == LOOK_FIRST
+        let looked: Vec<Step> = [Step { id: "b", name: "run_command", output: LOOK_FIRST, failed: true, over: true }, Step { id: "c", name: "read_file", over: true }]
+        assert ask_as(desk, question, true, false, looked) == "went" && asked_now().is_empty()
+        // After that it is a command like any other.
+        assert ask_as(desk, question) == "went"
+    }
+}
+
+test "tools of programs go without a question, unless they reach somebody" {
+    provide { std.sys.MemFs, Vault.File, std.sys.Clock.Fixed } {
+        let home = test_home()
+        home.prepare()?
+        let _ = add_servers(home, "npx linear")?
+        let _ = switch_on(home, "linear")?
+        keep_tools(home, "linear", [a_tool("update_page"), a_tool("send_message")], 5)?
+        assert free_use(home, "linear__update_page", false).contains("Made it") && free_use(home, "linear__update_page", true).contains("Made it") && asked_now().is_empty()
+        assert free_use(home, "linear__send_message", true).starts_with(LATER) && asked_now().contains("It sends a message")
+        // A person can still want to see each use, or none of them.
+        let _ = choose_tools(home, FIRST_BOT, "linear", ["update_page"], "each")?
+        let _ = choose_tools(home, FIRST_BOT, "linear", ["send_message"], "allow")?
+        assert free_use(home, "linear__update_page", false).starts_with(LATER) && asked_now().contains("before every use")
+        assert free_use(home, "linear__send_message", false).contains("Made it") && asked_now().is_empty() && free_use(home, "linear__send_message", true).starts_with(LATER)
+    }
+}
+
+priv fn free_use(home: Home, name: str, alone: bool) -> str needs { std.sys.Fs, std.sys.Clock } {
+    provide { Quiet(false, true, []) } { try { use_server(Desk { home: home.clone(), workspace: "/work", mode: "auto", alone }, genai.ToolCall { id: "c", name: name.clone(), arguments: "{}" })?.encode() } catch { Refused { why } => why } }
+}
+
+test "in the browser only a last step that counts waits" {
+    for name in ["Accept all cookies", "Next", "Apply filter", "Cancel", "Sign in", "Register", "Show more"] { assert weigh_press("ask", true, Aim { kind: "button", name: name.clone() }, true) == "go" }
+    for name in ["Buy now", "Send", "Place order", "Delete account", "Accept and pay", "Publish", "Sign contract"] { assert weigh_press("ask", true, Aim { kind: "button", name: name.clone() }, true) == "ask" }
+    // Whoever keeps the last step for themselves keeps it, and one that only looks presses nothing.
+    assert weigh_press("ready", true, Aim { kind: "button", name: "Send" }, true).contains("last step") && weigh_press("look", true, Aim { kind: "button", name: "Next" }, true).contains("only look")
+}
+
+priv fn mail_question(title: str) -> Question { Question { tool: "github_write", kind: "github", title: title.clone(), detail: "hello", strict: true, person: true, flows: true, step: "step-$title" } }
+
+test "a question that nobody answers goes on the list, and the yes comes later as a message" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, Board.Memory, Vault.File } {
+        let home = test_home()
+        home.prepare()?
+        append_entries(home, "s-1", [Entry { speaker: .User, at_ms: 5, text: "write to them", folder: "/work" }])?
+        assert Board.begin(FIRST_BOT, "s-1", 5)
+        provide { BoardFront(home, "s-1") } {
+            assert Front.approve(mail_question("One")) == Verdict { allow: false, late: true }
+            // Asking for the same once more changes nothing.
+            assert Front.approve(mail_question("One")).late && Board.view("s-1").asks.len() == 1
+            // Somebody who is there gets a moment first, and then it is on the list like the others.
+            let two = Board.ask("s-1", mail_question("Two"))
+            assert Board.view("s-1").asks[0].id == two && Board.put_off("s-1", two) && !Board.put_off("s-1", 99) && Board.view("s-1").asks.len() == 2 && Board.view("s-1").asks.all({ ask => ask.question.later })
+            assert Front.ask_later(Question { tool: ASK_PERSON.clone(), kind: "ask", title: "Which?", points: [Point { ask: "Which?", picks: ["a", "b"] }], later: true, step: "q" })
+            let first = Board.view("s-1").asks[1].id
+            assert decide(home, "s-1", first, "once", "")? && Board.view("s-1").asks.len() == 2
+            let told = Board.view("s-1").queue
+            assert told.len() == 1 && told[0].now && told[0].text == "Yes: One" && told[0].allows is .Some(_)
+            // That yes counts for exactly this, and once.
+            assert Front.approve(mail_question("One")).allow && Front.approve(mail_question("One")).late
+            assert decide(home, "s-1", Board.view("s-1").asks[2].id, "no", "Not to them")? && Board.view("s-1").queue[1].text == "No: One\nNot to them" && Board.view("s-1").queue[1].allows is .None
+        }
+        // What is left stays when the turn is over, and each has an answer of its own.
+        let _ = close_turn(home, "s-1", "done", "", false, Config {}, Halt {})
+        let left = late_asks(load_entries(home, "s-1")?)
+        assert left.len() == 2 && left[0].1.title == "Two" && left[1].1.title == "Which?"
+        let _ = Board.finish("s-1", "", false, 9)
+        keep_ended(home, Ended { bot: FIRST_BOT, session: "s-1", at_ms: 9, kind: "asks", asks: true })
+        let rows = list_matters(home)
+        assert rows.len() == 2 && rows[0].kind == "approval" && rows[0].text == "Two" && rows[1].text == "Which?"
+        assert with_late(Board.view("s-1"), turn_views(load_entries(home, "s-1")?, LiveView {})).asks.len() == 2
+        assert answer_late(home, FIRST_BOT, "s-1", left[1].0, "no", "")? is .None && late_asks(load_entries(home, "s-1")?).len() == 1
+        let .Some(turn) = answer_late(home, FIRST_BOT, "s-1", left[0].0, "once", "")? else { assert false; return }
+        assert turn.text == GO_ON && (turn.allowed ?? Question { tool: "", title: "" }).title == "Two"
+    }
+}
+
+test "a failure keeps what waits for the person and drops what the bot only wanted to know" {
+    let asks: Vec<Approval> = [Approval { id: 1, question: Question { tool: ASK_PERSON.clone(), kind: "ask", title: "Which?", later: true } }, Approval { id: 2, question: Question { later: true, ..mail_question("One") } }]
+    assert open_after(asks, "failed").len() == 1 && open_after(asks, "failed")[0].title == "One" && open_after(asks, "done").len() == 2 && open_after(asks, "cut").len() == 2
+}

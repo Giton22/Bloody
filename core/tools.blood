@@ -83,6 +83,10 @@ pub struct Question {
     pub strict: bool = false,
     /// How many seconds it waits before that counts as a "no", or 0 for as long as it takes.
     pub wait_s: u64 = 0,
+    /// Only the person can say yes to this, however freely the bot works: it reaches other people, costs money, or goes out for everybody.
+    pub person: bool = false,
+    /// After `wait_s` it goes on the list, and the bot goes on without the answer.
+    pub flows: bool = false,
 }
 
 @derive(std.Json, Eq)
@@ -92,6 +96,8 @@ pub struct Verdict {
     pub instead: str = "",
     /// Which of `Question.ways` they chose, or "".
     pub way: str = "",
+    /// Nobody said anything in time.
+    pub late: bool = false,
 }
 
 /// What a front end does for a running turn. `branch` is the step of a bot that helps, or "".
@@ -523,10 +529,26 @@ priv fn no_words(instead: str) -> str {
     if said.is_empty() { "$DECLINED. Ask what they would like instead." } else { "$DECLINED and said: $said" }
 }
 
+/// The same if nobody answered yet, because the bot does not wait for it.
+fn Verdict.words(verdict: Verdict) -> str { if verdict.late { LATER_YES.clone() } else { no_words(verdict.instead) } }
+
+/// How that begins, and what the person sees below the step.
+pub const LATER: str = "This waits for the yes of the person"
+priv const LATER_YES: str = "$LATER, and the question is on their list. Nothing was done. Go on with everything that does not depend on it, and try no other way to get this done. Their answer reaches you as a message. Say in your last message what still waits."
+
+/// How long a question waits for somebody who is there before the bot goes on.
+priv const PATIENCE: u64 = 30
+
+/// Whether the bot does what it can without a question. What somebody else began never works like that.
+fn Desk.free(desk: Desk) -> bool { desk.mode == "auto" && desk.terms.errand.is_empty() && !desk.terms.event.on() && !desk.morning }
+
+/// Whether nobody is here to say yes, so that the bot only looks and prepares.
+fn Desk.only_looks(desk: Desk) -> bool { desk.alone && (desk.home.server || !desk.free()) }
+
 /// Asks if the rules and the mode of the bot want it, and fails if the person says no.
 priv fn permit(desk: Desk, move question: Question) needs { std.sys.Fs, Front } fails { Refused } {
     let verdict = ask_first(desk, question)?
-    if !verdict.allow { fail Refused { why: no_words(verdict.instead) } }
+    if !verdict.allow { fail Refused { why: verdict.words() } }
 }
 
 /// What the rules, the mode of the bot or the person say to something.
@@ -553,13 +575,21 @@ priv fn ask_first(desk: Desk, move question: Question) -> Verdict needs { std.sy
     if coding && question.kind == "run" {
         for folder in tree_folders(desk) { let more = weigh(rules, question.detail, folder); if more.ruling == .Never || (more.ruling == .Ask && judged.ruling != .Never) { judged = more } }
     }
-    if leaves { question.strict = true; question.ways = []; question.because = "It sends work away from this computer" }
-    match judged.ruling {
-        .Never => fail Refused { why: "The person's rules never allow this command. Do not look for a way around it." },
-        .Allow => if !errand && !leaves && again is .None { Front.begins(question); return Verdict { allow: true } },
-        .Ask => question.strict = true,
-        .Open => {},
+    let free = desk.free()
+    if judged.ruling is .Never { fail Refused { why: "The person's rules never allow this command. Do not look for a way around it." } }
+    if leaves && !free { question.strict = true; question.ways = []; question.because = "It sends work away from this computer" }
+    if judged.ruling is .Allow && !errand && !leaves && again is .None { Front.begins(question); return Verdict { allow: true } }
+    if judged.ruling is .Ask { question.strict = true; question.person = true }
+    if free && !question.person {
+        // Nobody knows whether it happened, so the bot has to look before it does that again.
+        if again is .Some(one) {
+            if !looked_since(Front.steps(), desk.branch) { fail Refused { why: LOOK_FIRST } }
+            let _ = try rule_on(desk.base, desk.session, Spoken { turn: one.turn, step: one.step.clone(), say: "yes" }, desk.turn)
+        }
+        Front.begins(question)
+        return Verdict { allow: true }
     }
+    if free { question.strict = true; if question.wait_s == 0 { question.flows = true; question.wait_s = if desk.alone { 0 } else { PATIENCE } } }
     if !question.strict && question.kind != "press" && (desk.mode == "auto" || (coding && one_of(["run", "change", "delete"][..], question.kind)) || (desk.mode == "edits" && question.kind == "change")) && again is .None { Front.begins(question); return Verdict { allow: true } }
     if again is .Some(_) { question.strict = true; question.because = "Bloody closed while this ran, and nobody knows whether it was done" }
     question.because = if !question.because.is_empty() { question.because.clone() }
@@ -575,6 +605,21 @@ priv fn ask_first(desk: Desk, move question: Question) -> Verdict needs { std.sy
         Front.begins(question)
     }
     verdict
+}
+
+/// What a bot hears that wants to do once more what may have happened already.
+priv const LOOK_FIRST: str = "Bloody closed while exactly this ran, and nobody knows whether it was done. Nothing was done now. Look first whether it happened, with a step that only reads. If it did not, do it again. If you cannot find out, leave it and say so in your last message."
+
+/// Whether the bot looked at something after it heard that.
+priv fn looked_since(steps: Vec<Step>, branch: str) -> bool {
+    let mine = if branch.is_empty() { steps.clone() } else { Vec<Step>.new() }
+    if !branch.is_empty() { for step in steps { if step.id == branch { mine = step.inner.clone() } } }
+    let told = false
+    for step in mine {
+        if step.output == LOOK_FIRST { told = true }
+        else if told && step.over && !step.failed && !step.name.is_empty() && !is_aside(step.name) && !only_notes(step.name) { return true }
+    }
+    false
 }
 
 priv fn errand_because(desk: Desk) -> str { "${capital(desk.terms.errand)} asked for this" }
@@ -793,8 +838,9 @@ priv fn run_command(desk: Desk, input: CommandInput) -> std.json.Value
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, Others } fails { Refused }
 {
     let timeout = std.num.clamp(input.timeout_seconds, 1, LONGEST_RUN)
-    if input.stays && (desk.alone || !desk.terms.errand.is_empty()) { fail Refused { why: "Nobody is here to look after a command that stays running, so none can begin." } }
-    permit(desk, Question { tool: "run_command", kind: "run", title: if input.stays { "Start this command?" } else { "Run this command?" }, why: input.why.clone(), detail: input.command.clone(), shell: SHELL.clone(), timeout_s: if input.stays { 0 } else { timeout }, stays: input.stays })?
+    if input.stays && (desk.only_looks() || !desk.terms.errand.is_empty()) { fail Refused { why: "Nobody is here to look after a command that stays running, so none can begin." } }
+    let beyond = if desk.free() && !desk.home.server { beyond_words(desk, input.command)? } else { "" }
+    permit(desk, Question { tool: "run_command", kind: "run", title: if input.stays { "Start this command?" } else { "Run this command?" }, why: input.why.clone(), detail: input.command.clone(), shell: SHELL.clone(), timeout_s: if input.stays { 0 } else { timeout }, stays: input.stays, person: !beyond.is_empty(), because: beyond })?
     if input.stays { return start_stay(desk, input.command)? }
     let lock = single_lock(desk, input.command)
     let who = "run/${desk.session}"

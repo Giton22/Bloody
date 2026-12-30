@@ -20,6 +20,8 @@ pub struct Waiting {
     /// It goes to the bot between two steps of the turn that runs, and not after it.
     pub now: bool = false,
     pub from: str = "",
+    /// It is a yes to this question, which nobody waited for.
+    pub allows: Option<Question> = .None,
 }
 
 /// A session with a turn right now.
@@ -306,6 +308,8 @@ pub shareable service Board {
     fn answered(session: str, id: u64) -> Option<Verdict>
     /// False if that question is no longer open.
     fn answer(session: str, id: u64, verdict: Verdict) -> bool
+    /// The turn goes on without the answer, and the question stays open. False if somebody answered just now.
+    fn put_off(session: str, id: u64) -> bool
     /// Allows more than one thing: "command", "commands" or "changes". It counts for the bot and the folder of the question.
     fn grant(session: str, kind: str, question: Question)
     fn granted(session: str, question: Question) -> bool
@@ -667,6 +671,13 @@ pub layer Board.Memory: Board {
                 slot.answers.insert(id, verdict.clone())
                 s.slots.insert(session.clone(), move slot)
             }
+            open
+        }
+    }
+    fn put_off(session: str, id: u64) -> bool {
+        state.with { mut s =>
+            let open = false
+            change_slot(mut s, session) { mut slot => for i in 0..slot.view.asks.len() { if slot.view.asks[i].id == id { slot.view.asks[i].question.later = true; open = true } } }
             open
         }
     }
@@ -1111,16 +1122,29 @@ pub layer BoardFront(home: Home, session: str): Front needs { Board, std.sys.Fs,
     fn approve(question: Question) -> Verdict {
         if Board.granted(session, question) { return Verdict { allow: true } }
         if !question.branch.is_empty() && Board.help_stopped(session, question.branch) { return Verdict { allow: false } }
-        let id = Board.ask(session, Question { why: plain(question.why), detail: plain(question.detail), ..question.clone() })
+        // It is on the list already, and nobody has to read it twice.
+        if question.flows { let deed = deed_of(question); if Board.view(session).asks.any({ ask => ask.question.later && ask.question.kind != "ask" && deed_of(ask.question) == deed }) { return Verdict { allow: false, late: true } } }
+        let at_once = question.flows && question.wait_s == 0
+        let id = Board.ask(session, Question { why: plain(question.why), detail: plain(question.detail), later: at_once, ..question.clone() })
         let live = Board.view(session)
         jot(home, session)
         Board.tell(home.bot_id(), session, "asks", question.title, live.by_itself, false, live.began_ms)
+        if at_once { return Verdict { allow: false, late: true } }
         // The person may take an hour. Somebody else can work in the meantime.
         let seat = if question.bot.is_empty() { Board.seat_of(session) } else { Seat.Help }
         Board.rise(seat)
         let since = std.sys.Clock.wall().ns / 1000000000
         loop {
-            if question.wait_s > 0 && std.sys.Clock.wall().ns / 1000000000 - since > question.wait_s.to_i64() { let _ = Board.answer(session, id, Verdict { allow: false }) }
+            if question.wait_s > 0 && std.sys.Clock.wall().ns / 1000000000 - since > question.wait_s.to_i64() {
+                if !question.flows { let _ = Board.answer(session, id, Verdict { allow: false, late: true }) }
+                else if Board.put_off(session, id) {
+                    Board.sit_down(seat)
+                    Board.add_wait(session, std.num.max(std.sys.Clock.wall().ns / 1000000 - since * 1000, 0).to_u64())
+                    Board.resume(session, question.bot, question.step, std.sys.Clock.wall().ns / 1000000)
+                    jot(home, session)
+                    return Verdict { allow: false, late: true }
+                }
+            }
             if Board.answered(session, id) is .Some(verdict) {
                 Board.sit_down(seat)
                 Board.add_wait(session, std.num.max(std.sys.Clock.wall().ns / 1000000 - since * 1000, 0).to_u64())
@@ -1134,7 +1158,7 @@ pub layer BoardFront(home: Home, session: str): Front needs { Board, std.sys.Fs,
     }
     fn ask_later(question: Question) -> bool {
         let live = Board.view(session)
-        if live.asks.any({ ask => ask.question.later }) { return false }
+        if live.asks.any({ ask => ask.question.later && ask.question.kind == "ask" }) { return false }
         let _ = Board.ask(session, question)
         jot(home, session)
         Board.tell(home.bot_id(), session, "asks", question.title, live.by_itself, false, live.began_ms)
@@ -1224,6 +1248,19 @@ pub fn decide(home: Home, session: str, id: u64, choice: str, instead: str) -> b
     let .Some(question) = open else { return false }
     if !offers(question, choice) { return false }
     if question.kind == "ask" { return tell_answer(session, Approval { id, question }, instead) }
+    let done = settle_answer(home, session, id, question, choice, instead)?
+    if done && question.later { tell_later(session, question, choice != "no", instead) }
+    done
+}
+
+/// The bot went on without this answer, so it hears of it like of any message in between. A yes counts for exactly that, one time.
+priv fn tell_later(session: str, question: Question, yes: bool, instead: str) needs { Board } {
+    if yes { Board.grant(session, "once", question) }
+    let said = instead.trim()
+    let _ = Board.queue(session, Waiting { text: "${if yes { "Yes" } else { "No" }}: ${question.title}${if said.is_empty() { "" } else { "\n$said" }}", now: true, allows: if yes { .Some(question.clone()) } else { .None } })
+}
+
+priv fn settle_answer(home: Home, session: str, id: u64, question: Question, choice: str, instead: str) -> bool needs { std.sys.Fs, Board } fails { std.sys.IoError } {
     match choice {
         "once" => { if question.kind != "site" { return Board.answer(session, id, Verdict { allow: true }) }; Board.grant(session, "site", question) },
         "site" => {
@@ -1264,7 +1301,7 @@ pub fn decide(home: Home, session: str, id: u64, choice: str, instead: str) -> b
         if !covered && choice == "like" && ask.question.kind == "run" && !ask.question.strict { covered = judge(load_rules(home)?, ask.question.detail, ask.question.folder) == .Allow }
         if choice.starts_with("tool") && ask.question.asker == question.asker && ask.question.server == question.server && ask.question.server_tool == question.server_tool { covered = true }
         if choice == "place" && ask.question.asker == question.asker && !ask.question.place.is_empty() && inside(question.place, ask.question.path) { covered = true }
-        if covered { let _ = Board.answer(session, ask.id, Verdict { allow: true }) }
+        if covered && Board.answer(session, ask.id, Verdict { allow: true }) && ask.question.later { tell_later(session, ask.question, true, "") }
     }
     done
 }
@@ -1278,11 +1315,12 @@ priv fn close_turn(home: Home, session: str, state: str, error: str, unfinished:
     let live = Board.view(session)
     let steps = live.steps.clone()
     end_steps(mut steps, now)
+    let open = open_after(live.asks, state)
     let end = TurnEnd {
         state: state.clone(), error: error.clone(), halt: halt.clone(), counts: TurnCounts { ended, ..Board.counts(session) }, model: config.model.clone(), unfinished, input_tokens: live.input_tokens, output_tokens: live.output_tokens
-        cost: Board.spent(session, now).cost, steps: steps.clone(), ask: if state == "cut" { late_question([ask.question.clone() for ask in live.asks]) } else if state == "done" { open_later(live.asks) } else { .None }, missed: missed_in(session), proofs: if state == "done" { prove(home, steps) } else { [] }, ms: std.num.max(now - live.began_ms, 0).to_u64()
+        cost: Board.spent(session, now).cost, steps: steps.clone(), ask: open.get_cloned(0), asks: [open[i].clone() for i in 1..open.len()], missed: missed_in(session), proofs: if state == "done" { prove(home, steps) } else { [] }, ms: std.num.max(now - live.began_ms, 0).to_u64()
     }
-    if end.ask is .Some(ask) { if !ask.later { for i in 0..end.steps.len() { if end.steps[i].id == ask.step { end.steps[i].output = NOT_YET } } } }
+    for ask in open { if !ask.later { for i in 0..end.steps.len() { if end.steps[i].id == ask.step { end.steps[i].output = NOT_YET } } } }
     // The turn is over, so there is nobody left to tell about a second problem.
     let _ = try append_entries(home, session, [Entry { speaker: .Note, at_ms: now, end: .Some(move end) }])
     drop_trace(home, session)
@@ -1334,6 +1372,9 @@ pub fn run_claimed(home: Home, first: Turn)
         let alone = turn.by_itself && !turn.text.starts_with(REMINDER)
         if turn.allowed is .Some(yes) { Board.grant(turn.session, if yes.kind == "site" { "site" } else { "once" }, yes) }
         if alone { Board.alone(turn.session) }
+        // What still waits for the person goes on waiting. What the bot only wanted to know is over with the next message.
+        let said_now = if turn.allowed is .Some(yes) { deed_of(yes) } else { "" }
+        for (_, q) in late_asks(load_entries(own, turn.session) ?? []) { if q.kind != "ask" && deed_of(q) != said_now { let _ = Board.ask(turn.session, Question { later: true, ..q.clone() }) } }
         let began_ms = Board.view(turn.session).began_ms
         let started = false
         let used = Config {}
@@ -1438,7 +1479,7 @@ pub fn run_claimed(home: Home, first: Turn)
 }
 
 /// The turn for a message that waited for another one.
-priv fn turn_after(turn: Turn, waiting: Waiting) -> Turn { Turn { text: waiting.text.clone(), files: waiting.files.clone(), from: waiting.from.clone(), by_itself: false, job: "", far: .None, event: .None, once: .None, allowed: .None, now: false, workspace: if waiting.folder.is_empty() { turn.workspace.clone() } else { waiting.folder.clone() }, ..turn.clone() } }
+priv fn turn_after(turn: Turn, waiting: Waiting) -> Turn { Turn { text: waiting.text.clone(), files: waiting.files.clone(), from: waiting.from.clone(), by_itself: false, job: "", far: .None, event: .None, once: .None, allowed: waiting.allows.clone(), now: false, workspace: if waiting.folder.is_empty() { turn.workspace.clone() } else { waiting.folder.clone() }, ..turn.clone() } }
 
 /// Lets the model for short jobs name a session after its first turn.
 priv fn name_session(home: Home, turn: Turn, answered: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Board, Vault } {

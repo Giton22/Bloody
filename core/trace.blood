@@ -54,7 +54,7 @@ pub const UNKNOWN: str = "Outcome unknown"
 pub const NOT_YET: str = "Not done, because it waited for your answer"
 
 /// Names exactly what a question is about, so that a yes to it counts for nothing else.
-pub fn deed_of(q: Question) -> str { let parts: Vec<str> = [q.tool.clone(), q.folder.clone(), q.path.clone(), q.detail.clone(), q.server.clone(), std.text.join(q.sites, " "), std.json.encode(q.diff)]; std.json.encode(parts) }
+pub fn deed_of(q: Question) -> str { let parts: Vec<str> = [q.tool.clone(), q.folder.clone(), q.path.clone(), plain(q.detail), q.server.clone(), std.text.join(q.sites, " "), std.json.encode(q.diff)]; if !one_of(["run", "change", "delete", "outside"][..], q.kind) { parts.push(q.title.clone()); parts.push(q.sum.clone()) }; std.json.encode(parts) }
 
 /// Whether something outside of Bloody is different afterwards.
 priv fn has_effect(q: Question) -> bool {
@@ -64,14 +64,13 @@ priv fn has_effect(q: Question) -> bool {
 /// Whether a question can wait for the next start. A page is gone by then, and a limit begins anew.
 priv fn comes_back(q: Question) -> bool { !one_of(["press", "hand", "key", "limit", "stuck", "plan", "reply"][..], q.kind) }
 
-/// The first question that is still worth an answer after a restart.
-priv fn late_question(asks: Vec<Question>) -> Option<Question> {
-    let last: Option<Question> = .None
-    for q in asks {
-        if q.later { last = .Some(q.clone()) }
-        else if comes_back(q) { return .Some(Question { strict: true, ways: [], wait_s: 0, because: if q.kind == "ask" { "" } else { "This waited for you when Bloody closed" }, ..q.clone() }) }
-    }
-    last
+/// The questions that are still worth an answer after a restart, the one that a turn waited for first.
+priv fn late_questions(asks: Vec<Question>) -> Vec<Question> {
+    let first = [Question { strict: true, ways: [], wait_s: 0, because: if q.kind == "ask" { "" } else { "This waited for you when Bloody closed" }, ..q.clone() } for q in asks if !q.later && comes_back(q)]
+    // Only one of them can go on where it was.
+    let all: Vec<Question> = [first[i].clone() for i in 0..std.num.min(first.len(), 1)]
+    for q in asks { if q.later { all.push(q.clone()) } }
+    all
 }
 
 priv fn trace_path(home: Home, session: str) -> str fails { std.sys.IoError } {
@@ -155,14 +154,15 @@ pub fn recover(home: Home) needs { std.sys.Fs, Board } {
             // A newer Bloody wrote it, or another one is at work right now.
             if trace.version != 1 || (!trace.owner.is_empty() && is_owned(home, trace.owner)) { continue }
             let entries = load_entries(own, session) ?? []
-            let open = false
-            for entry in entries { if entry.is_prompt() { open = true } else if entry.end is .Some(_) { open = false } }
-            if open {
+            let began = false
+            for entry in entries { if entry.is_prompt() { began = true } else if entry.end is .Some(_) { began = false } }
+            if began {
+                let open = late_questions(trace.asks)
                 let steps = trace.steps.clone()
                 settle_steps(own, session, mut steps, trace.doing, trace.asks, trace.at_ms)
-                let end = TurnEnd { state: "cut", model: trace.model.clone(), ms: std.num.max(trace.at_ms - trace.began_ms, 0).to_u64(), input_tokens: trace.input_tokens, output_tokens: trace.output_tokens, counts: TurnCounts { ended: .Closed, ..trace.counts.clone() }, steps, ask: late_question(trace.asks) }
+                let end = TurnEnd { state: "cut", model: trace.model.clone(), ms: std.num.max(trace.at_ms - trace.began_ms, 0).to_u64(), input_tokens: trace.input_tokens, output_tokens: trace.output_tokens, counts: TurnCounts { ended: .Closed, ..trace.counts.clone() }, steps, ask: open.get_cloned(0), asks: [open[i].clone() for i in 1..open.len()] }
                 if (try append_entries(own, session, [Entry { speaker: .Note, at_ms: trace.at_ms, end: .Some(move end) }])) is .Err(_) { continue }
-                keep_ended(home, Ended { bot: bot.id.clone(), session, at_ms: trace.at_ms, kind: "cut", text: CLOSED, asks: late_question(trace.asks) is .Some(_) })
+                keep_ended(home, Ended { bot: bot.id.clone(), session, at_ms: trace.at_ms, kind: "cut", text: CLOSED, asks: !open.is_empty() })
                 found = true
             }
             let _ = try std.sys.Fs.remove(path)
@@ -256,16 +256,23 @@ priv fn mind_unclear(desk: Desk, question: Question) -> Option<Unclear> needs { 
     .None
 }
 
-/// The question that a session still asks from before the restart, and the time of that turn.
+/// The questions that a session still asks although no turn runs, each with its number, see `late_id`.
+pub fn late_asks(entries: Vec<Entry>) -> Vec<(u64, Question)> {
+    let turn: i64 = 0
+    let asks: Vec<Question> = []
+    for entry in entries {
+        if entry.is_prompt() { turn = entry.at_ms; asks = [] }
+        if entry.end is .Some(end) { asks = if end.ask is .Some(q) { [q.clone()] } else { [] }; asks.append_cloned(end.asks) }
+    }
+    [(late_id(turn) + i, asks[i].clone()) for i in 0..asks.len() if ruling_on(entries, turn, asks[i].step) != "no"]
+}
+
+/// The first of them, and the time of that turn.
 pub fn late_ask(entries: Vec<Entry>) -> Option<(i64, Question)> {
     let turn: i64 = 0
-    let ask: Option<Question> = .None
-    for entry in entries {
-        if entry.is_prompt() { turn = entry.at_ms; ask = .None }
-        if entry.end is .Some(end) { ask = end.ask.clone() }
-    }
-    if ask is .Some(q) { if ruling_on(entries, turn, q.step) != "no" { return .Some((turn, q.clone())) } }
-    .None
+    for entry in entries { if entry.is_prompt() { turn = entry.at_ms } }
+    let all = late_asks(entries)
+    if all.is_empty() { .None } else { .Some((turn, all[0].1.clone())) }
 }
 
 /// The numbers of questions from before a restart begin here, far above those that a running turn asks.
@@ -280,7 +287,7 @@ priv fn late_id(turn: i64) -> u64 { FROM_BEFORE + std.num.max(turn, 0).to_u64() 
 pub fn with_late(live: LiveView, turns: Vec<TurnView>) -> LiveView {
     if live.busy { return live.clone() }
     let asks: Vec<Approval> = []
-    if !turns.is_empty() { let last = turns.len() - 1; if turns[last].ask is .Some(q) { asks.push(Approval { id: late_id(turns[last].at_ms), question: q.clone() }) } }
+    if !turns.is_empty() { for one in turns[turns.len() - 1].late { asks.push(one.clone()) } }
     LiveView { asks, ..live.clone() }
 }
 
@@ -288,10 +295,12 @@ pub fn with_late(live: LiveView, turns: Vec<TurnView>) -> LiveView {
 pub fn answer_late(home: Home, bot: str, session: str, id: u64, choice: str, instead: str) -> Option<Turn> needs { std.sys.Fs, std.sys.Clock, Board } fails { std.sys.IoError, Refused } {
     let own = home.of(bot)
     let entries = load_entries(own, session)?
-    let .Some((turn, ask)) = late_ask(entries) else { fail Refused { why: "That question is no longer open." } }
-    if late_id(turn) != id || Board.view(session).busy { fail Refused { why: "That question is no longer open." } }
-    let folder = ""
-    for entry in entries { if entry.is_prompt() { folder = entry.folder.clone() } }
+    let found: Option<Question> = .None
+    for (number, q) in late_asks(entries) { if number == id { found = .Some(q.clone()) } }
+    let .Some(ask) = found else { fail Refused { why: "That question is no longer open." } }
+    if Board.view(session).busy { fail Refused { why: "That question is no longer open." } }
+    let (folder, turn) = ("", 0i64)
+    for entry in entries { if entry.is_prompt() { folder = entry.folder.clone(); turn = entry.at_ms } }
     if !offers(ask, choice) { fail Refused { why: "That question is no longer open." } }
     if choice == "no" {
         speak(home, bot, session, Spoken { turn, step: ask.step.clone(), say: "no" }, std.sys.Clock.wall().ns / 1000000)?
