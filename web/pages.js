@@ -1,6 +1,6 @@
 // The frame of the page: the bots and their sessions, the page of a bot, the settings, the first start, and messages.
 import { ALT, CTRL, ago, agoWords, area, button, count, dayName, drips, face, focused, folderName, h, icon, iconButton, lasts, SHAPE_NAMES, small, toggle } from "/kit.js";
-import { undo, yours, shadesOf, skinFor, capOf, mayUse, checkPlans, tendPlan, pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, catalogOf, chooseModel, closeDraft, complain, chat, inChat, chooseAssistant, saveBrief, briefNow, sessionsOf, configOf, connect, copyText, deleteJob, deleteSkill, settleCheaper, disconnect, farTime, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, loadSettings, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, shutToast, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock, thatPlace } from "/app.js";
+import { undo, yours, shadesOf, skinFor, capOf, mayUse, checkPlans, tendPlan, pauseAll, showSide, bringGone, dropGone, hideSide, docked, S, act, bots, call, catalogOf, chooseModel, closeDraft, complain, chat, inChat, chooseAssistant, saveBrief, briefNow, sessionsOf, configOf, connect, copyText, deleteJob, deleteSkill, settleCheaper, disconnect, farTime, fitting, forget, fresh, go, goBot, goPage, goSession, goSettings, goWaiting, hasDraft, hasModel, hasRule, info, isUnseen, jobOf, keptName, loadBot, loadHome, loadSettings, makeBot, mate, modelName, moodOf, openBot, phone, rename, render, rewind, saveBot, saveJob, saveNote, saveRules, serviceOf, setPlace, setting, showProvider, shutToast, takeOffer, saveFold, tell, tryCommand, turnOf, turnPage, unlock, thatPlace } from "/app.js";
 import { hubCard } from "/hub.js";
 import { eventsPage, lookCard, openRule, ruleLines } from "/events.js";
 import { inbox, inboxRow } from "/inbox.js";
@@ -129,10 +129,25 @@ function jobs() {
 
 const events = () => h("div.card", { key: "events" }, S.bot.events.length ? ruleLines(S.bot.events, openRule) : h("p.none", {}, "Nothing. Something on GitHub can start it"));
 
-async function saveSoul() { const { bot } = S.route, { text } = S.edit; if (!(await act("save-soul", { bot, text }))) return; S.edit = undefined; await loadBot(); tell("Saved"); }
+/** If they became something else meanwhile, the first press shows that, and the second one means in its place. */
+async function saveSoul() {
+  const { bot } = S.route, { edit } = S, { text } = edit;
+  if (edit.busy) return;
+  edit.busy = true;
+  let why = "";
+  try { await call("/api/do/change-soul", { bot, old: edit.seen ?? edit.was, text }); } catch (problem) { why = problem.message; }
+  edit.busy = false;
+  // What was written since the press is not saved, so it stays.
+  if (!why) { edit.was = text; edit.seen = undefined; if (S.edit === edit && edit.text === text) S.edit = undefined; }
+  await loadBot();
+  if (!why) tell("Saved");
+  else if (S.edit === edit && soulMoved(edit)) { edit.seen = S.bot.soul; render(); }
+  else complain(why);
+}
+const soulMoved = (edit) => S.bot.soul.trim() !== edit.was.trim();
 function soul() {
   const edit = S.edit?.kind === "soul" ? S.edit : undefined, open = () => { S.edit = { kind: "soul", text: S.bot.soul, was: S.bot.soul }; render(); }, shut = () => { S.edit = undefined; render(); };
-  return { acts: edit ? [small("Cancel", shut), small("Save", saveSoul, true)] : word("Edit", "pen", open), card: edit ? h("div.card.soul.edits", {}, area({ class: "plain", value: edit.text, placeholder: "Tell it what to do and how, the way you would tell a person", "aria-label": "Instructions", ref: focused, oninput: (event) => { edit.text = event.target.value; render(); }, onkeydown: (event) => { if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.stopPropagation(); saveSoul(); } } })) : button({ class: "card soul", onclick: open }, S.bot.soul || h("span.dim", {}, "None yet. Tell it what to do and how")) };
+  return { acts: edit ? [small("Cancel", shut), small(edit.seen !== undefined && edit.seen === S.bot.soul ? "Save mine instead" : "Save", saveSoul, true)] : word("Edit", "pen", open), card: edit ? h("div.soul-edit", { key: "soul-edit" }, soulMoved(edit) && h("div.card.soul.moved", {}, h("b", {}, "Changed somewhere else meanwhile. They say now"), S.bot.soul || "Nothing"), h("div.card.soul.edits", {}, area({ class: "plain", value: edit.text, placeholder: "Tell it what to do and how, the way you would tell a person", "aria-label": "Instructions", ref: focused, oninput: (event) => { edit.text = event.target.value; render(); }, onkeydown: (event) => { if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.stopPropagation(); saveSoul(); } } }))) : button({ class: "card soul", onclick: open }, S.bot.soul || h("span.dim", {}, "None yet. Tell it what to do and how")) };
 }
 
 function name(bot) {

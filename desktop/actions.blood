@@ -353,8 +353,13 @@ priv fn close_forms(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Ran
     if s.note is .Some(note) { if !note.text.trim().is_empty() && note.text.trim() != note.old { save_note(mut s); if s.note is .None { tell(mut s, "Note saved") } } }
     if s.job is .Some(_) { leave_job(mut s) }
     if s.new_rule is .Some(typed) { let text = typed.trim().clone(); if !text.is_empty() { tell(mut s, "The rule “$text” was not added", .Form(.Rule { text, site: s.for_site })) } }
-    let text = if s.soul is .Some(open) { open.text.trim() } else { s.soul_text.clone() }
-    if text != s.soul_text { if save_soul(mut s, text) { tell(mut s, "Instructions saved") } }
+    if s.soul is .Some(open) {
+        let text = open.text.trim().clone()
+        if text != s.soul_was {
+            let why = keep_soul(mut s, s.soul_was.clone(), text)
+            if why.is_empty() { tell(mut s, "Instructions saved") } else { tell(mut s, "Not saved. $why", .Form(.Soul { bot: s.bot.clone(), was: s.soul_was.clone(), text })) }
+        }
+    }
     drop_forms(mut s)
 }
 
@@ -410,11 +415,29 @@ priv fn leave_job(mut s: State) {
     s.job = .None
 }
 
-priv fn save_soul(mut s: State, text: str) -> bool needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
-    try { bloody.save_soul(s.own(), text.trim())? } catch { std.sys.IoError { path, .. } => { complain(mut s, "Could not write $path."); return false } }
+/// Saves the instructions if they still are `was`. Returns why not, or "".
+priv fn keep_soul(mut s: State, was: str, text: str) -> str needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
+    try { bloody.change_soul(s.own(), was, text)? } catch { e => return e.explain() }
     s.soul = .None
+    s.soul_seen = .None
     load_bot_page(mut s)
-    true
+    ""
+}
+/// The button. If they are something else by now, the first press shows that, and the second one means in its place.
+priv fn save_soul(mut s: State) needs { std.sys.Fs, std.sys.Clock, bloody.Board } {
+    let .Some(open) = s.soul else { return }
+    let text = open.text.trim().clone()
+    let was = s.soul_seen.clone() ?? s.soul_was.clone()
+    let why = keep_soul(mut s, was, text)
+    if why.is_empty() { return }
+    s.soul_text = bloody.soul_text(s.own()) ?? s.soul_text.clone()
+    if s.soul_moved() { s.soul_seen = .Some(s.soul_text.clone()) } else { complain(mut s, why) }
+}
+priv fn write_soul(mut s: State, was: str, text: str, mut cmds: ui.Cmds<Msg>) {
+    s.soul = .Some(Area.with(text))
+    s.soul_was = was.clone()
+    s.soul_seen = .None
+    cmds.focus(ui.key("root").child("body").child("frame").child("panel").child("bot").child("page").child("about").child("soul").child("area"))
 }
 
 priv fn last_turn(s: State) -> str { if s.turns.is_empty() { "" } else { let turn = s.turns[s.turns.len() - 1].clone(); "${turn.id} ${turn.state}" } }
@@ -645,11 +668,9 @@ pub fn pick_folder(mut s: State, path: str, whose: Works) needs { std.sys.Fs, st
     }
 }
 
+/// A phone or a browser may have changed it since this window read it, so the core reads it again.
 priv fn change_bot(mut s: State, change: |mut bloody.Bot| -> ()) needs { std.sys.Fs } {
-    // A phone or a browser may have changed it since this window read it.
-    let bot = bloody.load_bot(s.home.of(s.bot)) ?? s.open_bot()
-    change(mut bot)
-    try { bloody.save_bot(s.home, bot)? } catch { e => { complain(mut s, e.explain()); return } }
+    try { bloody.edit_bot(s.home, s.bot) { mut bot => change(mut bot) }? } catch { e => complain(mut s, e.explain()) }
     load_mates(mut s)
 }
 
@@ -933,7 +954,7 @@ priv fn take_back(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.
     match undo {
         .Nothing => {},
         .Form(form) => {
-            match form { .Job { bot, .. } => cmds.send(.EditBot(bot.clone())), .Rule { .. } => cmds.send(.GoSettings(.Permissions)) }
+            match form { .Job { bot, .. } | .Soul { bot, .. } => cmds.send(.EditBot(bot.clone())), .Rule { .. } => cmds.send(.GoSettings(.Permissions)) }
             cmds.send(.Reopen { form })
         },
         .Left { bot, id } => { let _ = try bloody.return_session(s.home.of(bot), id); load_mates(mut s); go_talk(mut s, bot, id, mut cmds) },
@@ -1660,11 +1681,8 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         },
         .CloseDraft => close_draft(mut s),
         .Shape(shape) => change_bot(mut s) { mut bot => bot.shape = shape.clone() },
-        .EditSoul => { s.soul = .Some(Area.with(s.soul_text)); cmds.focus(ui.key("root").child("body").child("frame").child("panel").child("bot").child("page").child("about").child("soul").child("area")) },
-        .SaveSoul => if s.soul is .Some(open) {
-            let text = open.text.clone()
-            let _ = save_soul(mut s, text)
-        },
+        .EditSoul => write_soul(mut s, s.soul_text.clone(), s.soul_text.clone(), mut cmds),
+        .SaveSoul => save_soul(mut s),
         .CopyBot(id) => {
             close_menu(mut s)
             try {
@@ -1834,6 +1852,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .Reopen(form) => match form {
             .Job { bot, edit } => if s.page == .Bot && s.bot == bot { s.job = .Some(edit.clone()); cmds.focus(job_id()) },
             .Rule { text, site } => { s.new_rule = .Some(text.clone()); s.for_site = site; cmds.focus(rule_id(site)) },
+            .Soul { bot, was, text } => if s.page == .Bot && s.bot == bot { write_soul(mut s, was, text, mut cmds) },
         },
         .AddJob => { leave_job(mut s); s.job = .Some(JobEdit {}); cmds.focus(job_id()) },
         .EditJob(id) => { leave_job(mut s); for job in s.jobs.clone() { if job.id == id { s.job = .Some(JobEdit { job: job.clone(), clock: job_clock(job), text: Area.with(job.text) }); cmds.focus(job_id()) } } },
@@ -1918,9 +1937,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, queue: std.sync.C
         .Make(what) => change_make(mut s, what, mut cmds),
         .SetHub { bot, to } => {
             close_menu(mut s)
-            let next = s.mate(bot).bot
-            next.github = to
-            bloody.save_bot(s.home, next) catch { _ => complain(mut s, "This could not be saved") }
+            bloody.edit_bot(s.home, bot) { mut one => one.github = to.clone() } catch { _ => complain(mut s, "This could not be saved") }
             load_mates(mut s)
         },
         .DeleteRule(at) => if at < s.rules.len() {

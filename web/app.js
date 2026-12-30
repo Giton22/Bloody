@@ -402,7 +402,7 @@ function finish({ bot, part }) {
   if (!edit) return;
   S.edit = undefined;
   const text = edit.text?.trim();
-  if (edit.kind === "soul" && edit.text !== edit.was) act("save-soul", { bot, text: edit.text }).then((done) => done && tell("Instructions saved"));
+  if (edit.kind === "soul" && edit.text !== edit.was) call("/api/do/change-soul", { bot, old: edit.was, text: edit.text }).then(() => tell("Instructions saved"), (problem) => tell(`Not saved. ${problem.message}`, () => reopen({ ...edit, seen: undefined }, `/${bot}/page${part ? `/${part}` : ""}`), "Bring it back"));
   if (edit.kind === "note" && text && text !== edit.old) act("save-note", { bot: edit.bot ?? bot, choice: edit.book, old: edit.old, text }).then((done) => done && tell("Note saved"));
   if (edit.kind === "rule" && text && !hasRule(text, edit.of)) tell(`The rule “${text}” was not added`, () => reopen(edit, "/settings/permissions"), "Bring it back");
   if (edit.kind === "job" && edit.job.text.trim() && JSON.stringify(jobOf(edit)) !== edit.was) tell("The job was not saved", () => reopen(edit, `/${bot}/page${part ? `/${part}` : ""}`), "Bring it back");
