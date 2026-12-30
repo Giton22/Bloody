@@ -46,16 +46,19 @@ pub struct Job {
     pub reads: Vec<str> = [],
     /// How it can be done without a model, if its bot offered that.
     pub cheaper: Option<Cheaper> = .None,
-    /// What the bot had read from outside when it made this. Its runs begin with that, until the person turns it on themselves.
+    /// What the bot had read from outside when it wrote this. Once the person turns it on themselves, the words are theirs, and
+    /// what was read moves to `told_from`, see `job_is_theirs`.
     @std.Json(omit_empty)
     pub outside: Vec<Outside> = [],
-    /// Why it is off until then, and the session whose list has the question.
+    /// What the person sees with it while it waits, and the session whose list has the question. Only `waits` says that it waits.
     pub flag: Option<Flag> = .None,
     @std.Json(omit_empty)
     pub waits: str = "",
-    /// What stood behind `told`.
+    /// What stood behind `told`, and what its bot had read before the person took it as theirs. Its runs begin with that.
     @std.Json(omit_empty)
     pub told_from: Vec<Outside> = [],
+    /// Older versions kept `told` without saying what stood behind it.
+    pub told_known: bool = false,
 }
 
 /// What came of the last run of a job, for its line on the page of the bot.
@@ -167,12 +170,13 @@ pub fn save_job(home: Home, job: Job, now: std.time.DateTime, id: str) needs { s
             // It may have run since the form was opened.
             let old = jobs[i].clone()
             jobs[i] = Job { session: old.session.clone(), ran_ms: old.ran_ms, outcome: old.outcome.clone(), said: old.said.clone(), runs: old.runs, spent: old.spent.clone(), told: if old.text == next.text { old.told.clone() } else { "" }, told_ms: old.told_ms, ran_day: old.ran_day.clone(), day_runs: old.day_runs, cheaper: if old.text == next.text { old.cheaper.clone() } else { .None }, ..next.clone() }
-            // Whoever turns it on has read it, so it is theirs from then on. The form knows nothing of the rest.
-            let taken = next.on && !old.on && old.flag is .Some(_)
-            jobs[i].outside = if taken { [] } else { old.outside.clone() }
-            jobs[i].flag = if taken { .None } else { old.flag.clone() }
-            jobs[i].waits = if taken { "" } else { old.waits.clone() }
+            // The form knows nothing of the rest.
+            jobs[i].outside = old.outside.clone()
+            jobs[i].flag = old.flag.clone()
+            jobs[i].waits = old.waits.clone()
             jobs[i].told_from = old.told_from.clone()
+            jobs[i].told_known = old.told_known
+            if next.on && !old.on && !old.waits.is_empty() { job_is_theirs(mut jobs[i]) }
             known = true
         }
         if !known { jobs.push(next.clone()) }
@@ -183,23 +187,46 @@ pub fn delete_job(home: Home, id: str) needs { std.sys.Fs } fails { std.sys.IoEr
     change_jobs(home) { mut jobs => jobs = [job.clone() for job in jobs if job.id != id] }?
 }
 
-/// Turns on what the question of the kind "job" is about. False if that job is gone.
+/// Whoever turns it on has read it, so its words are theirs from then on. What its bot had read before still counts as read.
+fn job_is_theirs(mut job: Job) {
+    for one in job.outside.clone() { add_outside(mut job.told_from, one) }
+    job.outside = []
+    job.flag = .None
+    job.waits = ""
+}
+
+/// What a yes to a job is about: its words, its times, its folder, and what Bloody looks at for it.
+fn job_print(job: Job) -> str {
+    let parts: Vec<str> = [job.id.clone(), job.kind.clone(), job.text.trim(), job.days.clone(), job.day.clone(), "${job.at}", job.every.trim(), job.folder.clone(), job.into.clone(), if job.cheaper is .Some(one) { std.json.encode(one.look) } else { "" }]
+    rut_mark(std.json.encode(parts))
+}
+
+/// Turns on what the question of the kind "job" is about. False if that job is gone or not the one of the question any more.
 priv fn turn_on(home: Home, question: Question) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let own = home.of(question.asker)
-    for job in load_jobs(own)? { if job.id == question.job { save_job(own, Job { on: true, ..job.clone() }, local_now(), job.id)?; return true } }
-    false
+    let now = local_now()
+    let done = false
+    change_jobs(home.of(question.asker)) { mut jobs =>
+        for i in 0..jobs.len() {
+            if jobs[i].id != question.job || jobs[i].waits.is_empty() || job_print(jobs[i]) != question.job_is { continue }
+            jobs[i] = Job { on: true, last: if jobs[i].days == "once" { "" } else { newest_slot(jobs[i], now) }, ..jobs[i].clone() }
+            job_is_theirs(mut jobs[i])
+            done = true
+        }
+    }?
+    done
 }
 
 /// `save_job` for what the person does on the page of a bot. If the job waited for them, its question is answered with that.
 pub fn put_job(own: Home, job: Job, now: std.time.DateTime, id: str) needs { std.sys.Fs, std.sys.Clock, Board } fails { std.sys.IoError } {
-    let before = [one.clone() for one in load_jobs(own)? if one.id == job.id && one.flag is .Some(_)]
+    let before = [one.clone() for one in load_jobs(own)? if one.id == job.id && !one.waits.is_empty()]
     save_job(own, job, now, id)?
-    if job.on { for one in before { settle_job(own, one, true) } }
+    // A question about a job that says something else by now goes, too. The person turns it on right here.
+    for one in before { if job.on || job_print(Job { text: job.text.trim(), ..job.clone() }) != job_print(one) { settle_job(own, one, job.on) } }
 }
 
 /// The same for `delete_job`.
 pub fn drop_job(own: Home, id: str) needs { std.sys.Fs, std.sys.Clock, Board } fails { std.sys.IoError } {
-    let before = [one.clone() for one in load_jobs(own)? if one.id == id && one.flag is .Some(_)]
+    let before = [one.clone() for one in load_jobs(own)? if one.id == id && !one.waits.is_empty()]
     delete_job(own, id)?
     for one in before { settle_job(own, one, false) }
 }
@@ -236,7 +263,7 @@ pub fn job_ended(home: Home, session: str, outcome: str, said: str, tokens: u64 
             let job = Job { outcome: outcome.clone(), said: one_line(plain(said), 200), ..jobs[i].clone() }
             if job.is_over() {
                 job.runs += 1
-                if !whole.trim().is_empty() { job.told = clip(whole.trim(), TOLD_LIMIT); job.told_ms = job.ran_ms; job.told_from = heard.clone() }
+                if !whole.trim().is_empty() { job.told = clip(whole.trim(), TOLD_LIMIT); job.told_ms = job.ran_ms; job.told_from = heard.clone(); job.told_known = true }
             }
             if job.is_over() && tokens > 0 { job.spent.push(tokens); if job.spent.len() > SPENT_KEPT { job.spent = job.spent.slice(1, job.spent.len()) } }
             jobs[i] = job

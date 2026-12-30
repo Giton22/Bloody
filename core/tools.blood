@@ -84,6 +84,9 @@ pub struct Question {
     /// What it was exactly about when it was asked, such as the time of a file or a whole form, if `detail` does not say it all.
     @std.Json(omit_empty)
     pub mark: str = "",
+    /// What a command would take along when it was asked, see `holds_now`. It is not a part of `deed_of`.
+    @std.Json(omit_empty)
+    pub holds: str = "",
     /// How many seconds it waits before that counts as a "no", or 0 for as long as it takes.
     pub wait_s: u64 = 0,
     /// Only the person can say yes to this, however freely the bot works: it reaches other people, costs money, or goes out for everybody.
@@ -95,6 +98,9 @@ pub struct Question {
     /// With the kind "job": the job of the bot `asker` that a yes turns on.
     @std.Json(omit_empty)
     pub job: str = "",
+    /// That job as it stood in the question, see `job_print`.
+    @std.Json(omit_empty)
+    pub job_is: str = "",
 }
 
 @derive(std.Json, Eq)
@@ -239,7 +245,7 @@ pub shareable service Others {
     /// Coding jobs, see code.blood. Each returns why not, or "".
     fn start_code(_job: CodeJob, _model: str) -> str { "No coding job can begin here." }
     /// `look` is what the bot saw of the job, see `CodeJob.look`.
-    fn steer_code(_id: str, _say: str, _person: bool, _mark: str) -> str { "No coding job can be reached from here." }
+    fn steer_code(_id: str, _say: str, _person: bool, _mark: str, _read: Vec<Outside>) -> str { "No coding job can be reached from here." }
     fn ask_lead(_session: str, _question: str) -> str { "Nobody can be asked from here." }
     /// Commands that stay running, see stays.blood. The first one returns why not, or "".
     fn start_stay(_ask: StayAsk) -> str { "No command can stay running here." }
@@ -478,7 +484,7 @@ priv fn own_tools(others: bool) -> Vec<genai.Tool> {
         })
         tools.push(genai.Tool {
             name: "add_job", description: "Do something by yourself at set times from now on. Use it when the person wants something done regularly. With look, Bloody looks there itself each time without a model, and wakes you with this task only when something changed. Use that when they only want to hear about a change of numbers, pages or files. Read the place first, so that you know the exact words.",
-            schema: "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"minLength\":1,\"description\":\"What to do, as a message to yourself\"},\"days\":{\"type\":\"string\",\"enum\":[\"daily\",\"weekdays\",\"hourly\",\"mon\",\"tue\",\"wed\",\"thu\",\"fri\",\"sat\",\"sun\",\"other\"]},\"at\":{\"type\":\"string\",\"description\":\"The local time, such as 08:00. For hourly, 00:15 means a quarter past every hour.\"},\"every\":{\"type\":\"string\",\"description\":\"With days other, a cron expression of five fields, such as 0 9 1 * * for the first of every month at 09:00. The person sees it in words.\"},\"look\":$LOOK_SCHEMA,\"asked\":{\"type\":\"string\",\"description\":\"The exact words of the person that ask for this at these times. Leave it out if they did not\"}},\"required\":[\"text\",\"days\",\"at\"],\"additionalProperties\":false}",
+            schema: "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"minLength\":1,\"description\":\"What to do, as a message to yourself\"},\"days\":{\"type\":\"string\",\"enum\":[\"daily\",\"weekdays\",\"hourly\",\"mon\",\"tue\",\"wed\",\"thu\",\"fri\",\"sat\",\"sun\",\"other\"]},\"at\":{\"type\":\"string\",\"description\":\"The local time, such as 08:00. For hourly, 00:15 means a quarter past every hour.\"},\"every\":{\"type\":\"string\",\"description\":\"With days other, a cron expression of five fields, such as 0 9 1 * * for the first of every month at 09:00. The person sees it in words.\"},\"look\":$LOOK_SCHEMA,\"asked\":{\"type\":\"string\",\"description\":\"The exact words of the person that ask for this at these times. Leave it out if they did not. Then keep to their words and their language in text, too, so that it is plain that they asked for it\"}},\"required\":[\"text\",\"days\",\"at\"],\"additionalProperties\":false}",
         })
         tools.push(genai.Tool {
             name: "ask_bots", description: "Give work to other bots and get their answers. Errands in one call run at the same time, so put work that needs an earlier answer in a later call. A bot sees only its task, so say everything it needs to know. It works in the same folder as you, so write paths from there.",
@@ -559,8 +565,8 @@ priv const PATIENCE: u64 = 30
 /// Whether the bot does what it can without a question. What somebody else began never works like that.
 fn Desk.free(desk: Desk) -> bool { desk.mode == "auto" && desk.terms.errand.is_empty() && !desk.terms.event.on() && !desk.morning }
 
-/// Whether nobody is here to say yes, so that the bot only looks and prepares.
-fn Desk.only_looks(desk: Desk) -> bool { desk.alone && (desk.home.server || !desk.free()) }
+/// Whether nobody is here to say yes, so that the bot only looks and prepares, or whether it came back only for that.
+fn Desk.only_looks(desk: Desk) -> bool { desk.again || desk.alone && (desk.home.server || !desk.free()) }
 
 /// Asks if the rules and the mode of the bot want it, and fails if the person says no.
 priv fn permit(desk: Desk, move question: Question) needs { std.sys.Fs, Front } fails { Refused } {
@@ -596,6 +602,8 @@ priv fn ask_first(desk: Desk, move question: Question, only_person: bool = false
         question.flag = .Some(flag); question.person = true; question.strict = true; question.ways = []
     } }
     if question.flag is .None && question.person { question.flag = flag_if_real(desk) }
+    // A yes that comes later is for what the command would take along now.
+    if question.kind == "run" && question.person { question.holds = holds_now(desk, question.detail) }
     let judged = if question.kind == "run" { weigh(rules, question.detail, desk.workspace) } else { Judgement { ruling: .Open } }
     // A worktree stands for its project, so what the person said about that counts in it. There they allowed files and commands.
     let coding = !desk.terms.code.is_empty()
@@ -629,6 +637,7 @@ priv fn ask_first(desk: Desk, move question: Question, only_person: bool = false
         else if question.kind == "delete" { "This bot asks before it deletes anything" }
         else { "" }
     let verdict = Front.approve(question)
+    if verdict.allow && !question.holds.is_empty() && holds_now(desk, question.detail) != question.holds { fail Refused { why: "What this would take along changed while the question was open, so the yes does not count for it. Nothing was done. Call it again, and the person is asked about what is there now." } }
     if verdict.allow {
         if again is .Some(one) { let _ = try rule_on(desk.base, desk.session, Spoken { turn: one.turn, step: one.step.clone(), say: "yes" }, desk.turn) }
         Front.begins(question)
@@ -1229,11 +1238,11 @@ priv fn add_job(desk: Desk, input: JobInput) -> std.json.Value needs { std.sys.F
         first = .Some(seen)
     }
     // What a page or a mail could have made up waits until the person turns it on.
-    let (flag, along) = strange_later(desk, input.asked, job.text)
+    let (strange, flag, along) = strange_later(desk, input.asked, job.text, job.days == "once")
     job.outside = along
-    let waits = flag is .Some(_) && desk.free()
+    let waits = strange && desk.free()
     if waits { job.on = false; job.flag = flag.clone(); job.waits = "${desk.base.bot_id()}/${desk.session}" }
-    else { permit(desk, Question { tool: "add_job", title: "Do this by itself?", detail: detail.clone(), why: "You can change or stop it on the page of the bot.", flag: flag.clone() })?; if flag is .Some(_) && desk.mode != "auto" { job.outside = [] } }
+    else { permit(desk, Question { tool: "add_job", title: "Do this by itself?", detail: detail.clone(), why: "You can change or stop it on the page of the bot.", flag: flag.clone() })?; if strange && desk.mode != "auto" { job_is_theirs(mut job) } }
     if first is .Some(seen) { let _ = try save_seen(desk.home, id, seen) }
     save_job(desk.home, job, local_now(), id) catch { std.sys.IoError { path, .. } => fail Refused { why: "Could not write $path." } }
     let out = std.json.object()
@@ -1249,7 +1258,7 @@ priv const JOB_OFF: str = "It is saved, but it stays off until the person turns 
 priv fn ask_for_job(desk: Desk, job: Job, detail: str) needs { Front } {
     let _ = Front.approve(Question {
         tool: if job.kind == AGAIN_KIND { AGAIN_TOOL.clone() } else { "add_job" }, kind: "job", title: if job.kind == AGAIN_KIND { "Let it come back and act?" } else { "Turn this job on?" }, detail: detail.clone(), because: JOB_WHY, why: "It stays off until you turn it on.", yes: "Turn on", no: "Leave off"
-        flag: job.flag.clone(), job: job.id.clone(), asker: desk.home.bot_id(), bot: desk.helper.clone(), branch: desk.branch.clone(), step: desk.step.clone(), strict: true, person: true, flows: true
+        flag: job.flag.clone(), job: job.id.clone(), job_is: job_print(job), asker: desk.home.bot_id(), bot: desk.helper.clone(), branch: desk.branch.clone(), step: desk.step.clone(), strict: true, person: true, flows: true
     })
 }
 

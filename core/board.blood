@@ -713,7 +713,7 @@ pub layer Board.Memory: Board {
                 // The bot went on, so it hears the answer like any message in between. A yes counts for exactly that, one time.
                 let words = if late && slot.view.busy { late_words(question, verdict) } else { "" }
                 if !words.is_empty() {
-                    if verdict.allow { slot.grants.push(Grant { kind: "once", command: deed_of(question), folder: question.folder.clone(), bot: question.bot.clone() }) }
+                    if verdict.allow { slot.grants.push(Grant { kind: "once", command: yes_of(question), folder: question.folder.clone(), bot: question.bot.clone() }) }
                     slot.view.queue.push(Waiting { id: s.next_id, text: words, now: true, allows: if verdict.allow { Option<Question>.Some(question.clone()) } else { Option<Question>.None } })
                     s.next_id += 1
                 }
@@ -738,7 +738,7 @@ pub layer Board.Memory: Board {
     fn grant(session: str, kind: str, question: Question) {
         state.with { mut s =>
             let slot = s.slots.get(session) ?? Slot {}
-            let commands: Vec<str> = [if kind == "command" { question.detail.clone() } else if kind == "once" { deed_of(question) } else { "" }]
+            let commands: Vec<str> = [if kind == "command" { question.detail.clone() } else if kind == "once" { yes_of(question) } else { "" }]
             if kind == "site" || kind == "press" { commands = question.sites.clone() }
             for command in commands {
                 slot.grants.push(Grant { kind: kind.clone(), command: command.clone(), folder: question.folder.clone(), bot: question.bot.clone() })
@@ -763,10 +763,10 @@ pub layer Board.Memory: Board {
     }
     fn granted(session: str, question: Question) -> bool {
         // A yes from after a restart counts for exactly that, one time, and also where a rule wants a question.
-        let deed = deed_of(question)
+        let (deed, yes) = (deed_of(question), yes_of(question))
         let once = state.with { mut s =>
             let slot = s.slots.get(session) ?? Slot {}
-            let left = [grant.clone() for grant in slot.grants if !(grant.kind == "once" && grant.command == deed)]
+            let left = [grant.clone() for grant in slot.grants if !(grant.kind == "once" && grant.command == yes)]
             let had = left.len() < slot.grants.len()
             if had {
                 slot.grants = move left
@@ -1362,7 +1362,7 @@ priv fn keep_choice(home: Home, question: Question, choice: str) -> bool needs {
 }
 
 priv fn settle_answer(home: Home, session: str, id: u64, question: Question, choice: str, instead: str) -> bool needs { std.sys.Fs, std.sys.Clock, Board } fails { std.sys.IoError } {
-    if question.kind == "job" && choice != "no" { if !(turn_on(home, question)?) { return false } }
+    if question.kind == "job" && choice != "no" { if !(turn_on(home, question)?) { let _ = Board.answer(session, id, Verdict { allow: false }); return false } }
     match choice {
         "once" => { if question.kind != "site" { return Board.answer(session, id, Verdict { allow: true }) }; Board.grant(session, "site", question) },
         "site" | "instead" | "place" | "tool" | "tool-away" => {
@@ -1383,7 +1383,7 @@ priv fn settle_answer(home: Home, session: str, id: u64, question: Question, cho
     for ask in Board.view(session).asks {
         let covered = Board.granted(session, ask.question)
         if !covered && choice == "like" && ask.question.kind == "run" && !ask.question.strict { covered = judge(load_rules(home)?, ask.question.detail, ask.question.folder) == .Allow }
-        if choice.starts_with("tool") && ask.question.asker == question.asker && ask.question.server == question.server && ask.question.server_tool == question.server_tool && !ask.question.because.starts_with(TO_MAIN) { covered = true }
+        if choice.starts_with("tool") && ask.question.asker == question.asker && ask.question.server == question.server && ask.question.server_tool == question.server_tool && ask.question.ways.any({ way => way.choice == choice }) && !ask.question.because.starts_with(TO_MAIN) { covered = true }
         if choice == "place" && ask.question.asker == question.asker && !ask.question.place.is_empty() && inside(question.place, ask.question.path) { covered = true }
         if covered { let _ = Board.answer(session, ask.id, Verdict { allow: true }) }
     }
@@ -1696,7 +1696,10 @@ pub fn send(queue: std.sync.Channel<Turn>, home: Home, turn: Turn) -> str needs 
     if turn.again { if (try go_back(home.of(turn.bot), turn.session, turn.back_to, std.sys.Clock.wall().ns / 1000000, false)) is .Ok(was) {
         // The words of others are still their words when the person has them answered once more.
         if turn.event is .None && !was.event.is_empty() && was.text == turn.text { next.event = .Some(EventTurn { id: "", label: was.event.clone(), cause: .Person }) }
+        if was.text == turn.text { for one in was.outside { add_outside(mut next.outside, one) }; for one in was.along { add_outside(mut next.along, one) } }
     } }
+    // Whoever runs a job right now has not written it, if its bot did after words from outside.
+    if !turn.job.is_empty() && !turn.by_itself { for job in load_jobs(home.of(turn.bot)) ?? [] { if job.id == turn.job && job.text.trim() == turn.text.trim() { for one in job.outside { add_outside(mut next.outside, one) } } } }
     if queue.try_send(next) is .Ok(_) { return "" }
     let _ = Board.finish(turn.session, "", false, 0)
     "Bloody is closing."

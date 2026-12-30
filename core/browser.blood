@@ -282,6 +282,9 @@ priv fn use_page(desk: Desk, input: UseInput) -> std.json.Value needs { std.sys.
         return page_answer(go_on(desk, Move { act: input.act.clone(), number: input.number, text: input.text.clone() })?, "${if input.act == "type" { "wrote" } else { "chose" }} “${one_line(input.text, 60)}”${if target.name.is_empty() { "" } else { " into ${one_line(target.name, 60)}" }}")
     }
     let ruling = weigh_press(desk.browser, desk.alone, target, desk.free())
+    // What the bot typed goes to a new place with this.
+    let strange = strange_form(desk, target)
+    if ruling == "go" && strange is .Some(_) { ruling = "ask" }
     if ruling == "ask" {
         let link = target.kind == "link"
         let (site, name) = (page_site(target.address), if plain_words(target.name).is_empty() { if link { "a link without a name" } else { "a button without a name" } } else { "“${one_line(plain(target.name), 80)}”" })
@@ -292,9 +295,9 @@ priv fn use_page(desk: Desk, input: UseInput) -> std.json.Value needs { std.sys.
         let said = ask_first(desk, Question {
             // A yes that comes later is for this page and what stands on it now, and for no other one.
             tool: "use_page", kind: "press", path: address_key(target.address), mark: rut_mark("${input.number}\n${seen.about}"), title: if link { "Follow $name?" } else if enter { "Send this?" } else { "Press $name?" }, note: site.clone(), why: input.why.clone(), detail: if link { target.to.clone() } else { std.text.join(lines, "\n") }, yes: if link { "Follow it" } else if enter { "Send it" } else { "Press it" }
-            because: if link { LINK_MAY } else if last { "Nobody can take this back" } else { "This bot asks before it presses anything" }, sites: [site.clone()], strict: last, person: last
+            flag: if strange is .Some(one) { .Some(one.1.clone()) } else { .None }, because: if link { LINK_MAY } else if last { "Nobody can take this back" } else if strange is .Some(one) { one.0.clone() } else { "This bot asks before it presses anything" }, sites: [site.clone()], strict: last || strange is .Some(_), person: last || strange is .Some(_)
             ends: if !last { "" } else if link { "follow $name" } else if enter { "send this" } else { "press $name" }
-            ways: if last { [] } else { [Way { label: "Allow in this session", choice: "press" }] }
+            ways: if last || strange is .Some(_) { [] } else { [Way { label: "Allow in this session", choice: "press" }] }
         })?
         if said.late {
             let _ = try leave_ready(desk, input.number, target)
@@ -307,6 +310,26 @@ priv fn use_page(desk: Desk, input: UseInput) -> std.json.Value needs { std.sys.
         fail Refused { why: "$ruling $STAYS" }
     }
     page_answer(go_on(desk, Move { act: input.act.clone(), number: input.number, expected: seen.about.clone() }, ruling == "ask" && is_last(target), if target.kind == "link" { target.to.clone() } else { "" })?, if enter && target.kind != "link" { "pressed Enter in ${one_line(target.name, 60)}" } else if target.kind == "link" { "followed “${one_line(target.name, 80)}”" } else { "${if target.kind == "check" { "ticked" } else { "pressed" }} “${one_line(target.name, 80)}”" })
+}
+
+/// Words on a button that only looks something up, though its form does not say so.
+priv const SEEKS: [str; 11] = ["search", "find", "filter", "sort", "such", "rechercher", "trouver", "buscar", "cerca", "keres", "szűr"]
+
+/// Whether this sends what the bot typed to a place that the person did not name, after words from outside, see outside.blood.
+priv fn strange_form(desk: Desk, target: Aim) -> Option<(str, Flag)> needs { std.sys.Fs, Front } {
+    if !target.submits || target.search || target.kind == "link" { return .None }
+    let name = std.text.lower("${target.name} ${target.sends}")
+    if SEEKS[..].any({ word => begins_word(name, word) }) { return .None }
+    let place = Reached { what: "What the bot wrote there", ..place_of(if target.to.is_empty() { target.address } else { target.to }) }
+    if own_host(place.host) { return .None }
+    let typed: Vec<str> = []
+    for entry in load_entries(desk.base, desk.session) ?? [] { for call in entry.calls { if call.name == "use_page" { let input = std.json.decode<UseInput>(call.arguments) catch { std.json.Bad { .. } => continue }; if input.act == "type" && !input.text.trim().is_empty() { typed.push(input.text.trim()) } } } }
+    for step in Front.steps() { if step.name == "use_page" { for text in target.fields { if text.len() > 1 && !text[1].trim().is_empty() && step.label.contains(text[1].trim()) { typed.push(text[1].trim()) } } } }
+    if !target.fields.any({ field => field.len() > 1 && typed.any({ text => field[1].contains(text) || field[1].len() > 3 && text.contains(field[1].trim()) }) }) { return .None }
+    let (from, orders) = read_by(desk)
+    // The page itself was read, too, so the name of the site is enough here.
+    if from.is_empty() || is_named(place, said_by_them(desk), []) { return .None }
+    .Some((NEW_PLACE, flag_of(from, orders, goes_words([place]))))
 }
 
 priv fn button_name(target: Aim) -> str { if target.name.trim().is_empty() { "the last step" } else { "“${one_line(plain(target.name), 60)}”" } }

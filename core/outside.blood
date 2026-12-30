@@ -25,7 +25,8 @@ pub struct Planted {
     pub link: str = "",
 }
 
-/// What stands with a question, a job or a step. It only informs: nothing is stopped or let through because of it.
+/// What stands with a question, a job or a step. It only informs: nothing is stopped or let through because of it. Whether a job
+/// waits says `Job.waits`.
 @derive(std.Json, Eq)
 pub struct Flag {
     pub title: str = "",
@@ -77,7 +78,19 @@ priv fn add_orders(mut all: Vec<Planted>, one: Planted) { if !all.any({ old => o
 priv fn page_from(address: str) -> Outside { Outside { kind: "page", name: site_of(address), link: if address.starts_with("http") { address.clone() } else { "https://$address" } } }
 
 /// Whether an address is one of this computer.
-fn own_host(host: str) -> bool { host == "localhost" || host.ends_with(".localhost") || host.starts_with("127.") || host == "0.0.0.0" || host == "::1" || host == "host.docker.internal" }
+fn own_host(host: str) -> bool { host == "localhost" || host.ends_with(".localhost") || is_loop(host) || host == "0.0.0.0" || host == "::1" || host == "host.docker.internal" }
+
+/// Whether these are the numbers of this computer. A name such as "127.files.example" only begins like them.
+priv fn is_loop(host: str) -> bool { let parts = host.split("."); parts.len() > 1 && parts.len() < 5 && parts[0] == "127" && parts.all({ part => all_digits(part) }) }
+priv fn all_digits(text: str) -> bool { for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }; !text.is_empty() }
+
+/// What a file on this computer is that somebody else wrote, as far as its name and its folder tell: "mail", "document" or "".
+priv fn foreign_file(path: str) -> str {
+    let low = "/${std.text.ascii_lower_str(forward(path))}"
+    if [".eml", ".mbox", ".msg"].any({ end => low.ends_with(end) }) { "mail" }
+    else if !paper_kind(low).is_empty() || [".mht", ".mhtml"].any({ end => low.ends_with(end) }) || ["/node_modules/", "/site-packages/", "/vendor/", "/downloads/"].any({ part => low.contains(part) }) { "document" }
+    else { "" }
+}
 
 /// What a finished step brought from outside. What was refused or never ran brought nothing.
 fn outside_in(name: str, arguments: str, json: str) -> Vec<Outside> {
@@ -94,10 +107,11 @@ fn outside_in(name: str, arguments: str, json: str) -> Vec<Outside> {
         "run_command" => return outside_of_line(text_of(input, "command")),
         "read_document" | "read_file" => {
             let path = forward(text_of(input, "path"))
-            let low = std.text.ascii_lower_str(path)
-            let kind = if low.ends_with(".eml") { "mail" } else if name == "read_document" || ["/node_modules/", "/site-packages/", "/vendor/"].any({ part => "/$low".contains(part) }) { "document" } else { return [] }
-            return [Outside { kind, name: name_of(path), link: kept_place(json) }]
+            let kind = foreign_file(path)
+            if kind.is_empty() { if name == "read_document" { kind = "document" } else { return [] } }
+            return [Outside { kind, name: name_of(path), link: kept_place(text_of(value, "link_to_a_page")) }]
         },
+        "search_notes" => return if value.get_view("documents") is .Some(list) { std.json.decode<Vec<Outside>>(list.encode()) ?? [] } else { [] },
         "search_sessions" => return [Outside { kind: "session", name: "Earlier sessions" }],
         "ask_far" => return [Outside { kind: "bot", name: text_of(input, "bot") }],
         "ask_bots" => return if value.get_view("outside") is .Some(list) { std.json.decode<Vec<Outside>>(list.encode()) ?? [] } else { [] },
@@ -114,12 +128,15 @@ fn outside_in(name: str, arguments: str, json: str) -> Vec<Outside> {
     []
 }
 
-/// The place in a document that its result names, see `open_source`.
-priv fn kept_place(json: str) -> str {
-    let .Ok(at) = (try json.find("](source:")) else { return "" }
-    let end = json.find_from("#", at) ?? at + 2
-    let id = json[at + 2..end].clone()
-    if id.len() > 7 && id.len() < 80 && !id.contains(" ") && !id.contains(")") { "$id#1" } else { "" }
+/// The place in a document that its link names, see `open_source`. The name of a file can hold anything, so only the end counts.
+priv fn kept_place(link: str) -> str {
+    let .Ok(at) = (try link.rfind("](source:")) else { return "" }
+    let end = link.find_from("#", at) ?? at + 2
+    let id = link[at + 2..end].clone()
+    let page = std.num.min(end + 1, link.len())
+    let stop = page
+    while stop < link.len() && link.byte(stop) >= '0' && link.byte(stop) <= '9' { stop += 1 }
+    if id.len() > 7 && id.len() < 80 && !id.contains(" ") && !id.contains(")") && stop > page { "$id#${link[page..stop]}" } else { "" }
 }
 
 /// The page of what a bot read on GitHub.
@@ -149,7 +166,10 @@ priv fn outside_of_line(command: str) -> Vec<Outside> {
     let line = spelled_out(command)
     for part in every_piece(line) {
         let words = command_words(part)
-        if words.is_empty() || LOOKERS.contains(" ${words[0]} ") { continue }
+        if words.is_empty() { continue }
+        // A mail or a document that a command shows.
+        if !one_of(["ls", "dir", "cp", "copy", "mv", "move", "rm", "del", "mkdir", "touch", "get-childitem", "copy-item", "move-item", "remove-item", "git", "start"][..], words[0]) { for word in words.slice(1, words.len()) { let kind = if word.contains("://") || word.starts_with("-") { "" } else { foreign_file(word) }; if !kind.is_empty() { add_outside(mut found, Outside { kind, name: name_of(forward(word)) }) } } }
+        if LOOKERS.contains(" ${words[0]} ") { continue }
         if words[0] == "gh" || words[0] == "glab" { if words.len() > 1 && !one_of(["auth", "config", "help", "version", "completion"][..], words[1]) { add_outside(mut found, Outside { kind: "github", name: "GitHub" }) }; continue }
         // What is installed or sent brings no words that a bot reads.
         if one_of(["npm", "pnpm", "yarn", "bun", "pip", "pip3", "uv", "cargo", "go", "docker", "podman", "apt", "apt-get", "brew", "winget", "choco", "scoop", "dotnet", "gem"][..], words[0]) { continue }
@@ -221,7 +241,27 @@ priv const FETCHERS: str = " curl wget iwr irm invoke-webrequest invoke-restmeth
 priv fn is_fetcher(program: str) -> bool { FETCHERS.contains(" $program ") }
 
 /// Options with a word behind them that is no address. Large and small letters count for curl.
-priv const VALUED: str = " -H --header -A --user-agent -e --referer -d --json -F --form -o --output -u --user -b --cookie -c --cookie-jar -X --request -m --max-time --retry -w --write-out -T --upload-file --connect-timeout -K --config --post-data --post-file --body-data --body-file -body -headers -method -outfile -infile -contenttype -form -timeoutsec -useragent -E --cert --key --cacert -r --range --resolve --retry-delay --retry-max-time -O- -P "
+priv const VALUED: str = " --form-string --url-query --oauth2-bearer --noproxy --interface --limit-rate --max-filesize --ciphers --tls-max --aws-sigv4 --pass --trace --trace-ascii --stderr -D --dump-header -C --continue-at -z --time-cond -U --proxy-user --dns-servers -H --header -A --user-agent -e --referer -d --json -F --form -o --output -u --user -b --cookie -c --cookie-jar -X --request -m --max-time --retry -w --write-out -T --upload-file --connect-timeout -K --config --post-data --post-file --body-data --body-file -body -headers -method -outfile -infile -contenttype -form -timeoutsec -useragent -E --cert --key --cacert -r --range --resolve --retry-delay --retry-max-time -O- -P "
+
+/// The letters of curl that take what stands behind them.
+priv const CURL_VALUED: str = "AbcCdDeEFhHKmoPQrtTuUwxXyYz"
+
+/// The option that ends several of curl in one word, such as the T in "-sST": that letter, and its value if that stands in there.
+priv fn last_of_group(word: str) -> Option<(u8, str)> {
+    if !is_group(word) { return .None }
+    for i in 1..word.len() { for j in 0..CURL_VALUED.len() { if word.byte(i) == CURL_VALUED.byte(j) { return .Some((word.byte(i), word[i + 1..word.len()].clone())) } } }
+    .None
+}
+
+/// Whether the last part of a host can be one, so that "1.5M" or "a=b" is none.
+priv fn looks_like_host(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() == 4 && parts.all({ part => all_digits(part) }) { return true }
+    let last = parts[parts.len() - 1].clone()
+    if parts.len() < 2 || last.len() < 2 { return false }
+    for i in 0..last.len() { if last.byte(i) >= '0' && last.byte(i) <= '9' { return last.starts_with("xn--") } }
+    true
+}
 
 /// The host and the path of an address.
 priv fn place_of(address: str) -> Reached {
@@ -255,15 +295,19 @@ priv fn places_in(words: Vec<str>) -> Vec<Reached> {
     let found: Vec<Reached> = []
     let bare_ones: Vec<str> = []
     let unread = false
+    let curl = one_of(["curl", "curlie"][..], std.text.ascii_lower_str(program_name(words[0])))
     for i in 1..words.len() {
         let word = words[i].clone()
         let before = words[i - 1].clone()
+        if curl { if last_of_group(before) is .Some((_, inside)) { if inside.is_empty() { continue } } }
         if before.starts_with("-") && (VALUED.contains(" $before ") || VALUED.contains(" ${std.text.ascii_lower_str(before)} ") && before.len() > 3 || before.starts_with("--data")) { continue }
         if word.starts_with("--url=") { word = word[6..word.len()].clone() }
         if word.starts_with("-") { continue }
         if word.contains("://") { found.push(place_of(word)) } else if word.contains("$$") || word.contains("%") || word.contains("`") { unread = true } else { bare_ones.push(word) }
     }
     if found.is_empty() { for word in bare_ones { let place = place_of(word); if found.is_empty() && !place.host.is_empty() && (place.host.contains(".") || word.contains(":") || own_host(place.host)) { found.push(place) } } }
+    // curl and wget send to every address in the line, however it is written.
+    if curl || one_of(["wget"][..], std.text.ascii_lower_str(program_name(words[0]))) { for word in bare_ones { let place = place_of(word); if looks_like_host(place.host) && !found.any({ old => old.host == place.host && old.path == place.path }) { found.push(place) } } }
     if unread { found.push(Reached {}) }
     found
 }
@@ -279,13 +323,15 @@ priv fn every_piece(command: str) -> Vec<str> {
         for mark in ["(", ")", "{", "}", "`", "\"", "'"] { open = open.replace(mark, "\n") }
         for part in pieces(open) { parts.push(part.clone()) }
     }
-    parts
+    [without_name(part) for part in parts]
 }
 
 /// The line with the values of its own variables in their places, so that an address cannot hide in one.
 priv fn spelled_out(command: str) -> str {
     if !command.contains("=") || !(command.contains("$$") || command.contains("%")) { return command.clone() }
     let out = command.clone()
+    let given: Vec<str> = []
+    for part in command.replace(";", "\n").replace("&&", "\n").split("\n") { let words = exact_words_of(squeeze(part.replace(" = ", "="))); for word in words { if (try word.find("=")) is .Ok(at) { given.push(word[0..at].clone().replace("$$env:", "").replace("$$", "")); break } } }
     for part in command.replace(";", "\n").replace("&&", "\n").split("\n") {
         let words = [word.clone() for word in exact_words_of(squeeze(part.replace(" = ", "="))) if !one_of(["export", "set", "let", "const", "local", "declare"][..], word)]
         if words.is_empty() { continue }
@@ -294,6 +340,8 @@ priv fn spelled_out(command: str) -> str {
         let name = word[0..at].clone().replace("$$env:", "").replace("$$", "")
         let value = word[at + 1..word.len()].clone()
         if name.is_empty() || value.is_empty() || value.contains(name) || !all_letters(name) { continue }
+        // Given another value later, nobody can tell from the words which one counts where.
+        if [1u64 for one in given if one == name].len() > 1 { continue }
         // Put together from pieces, only half of the address stands here, and then nobody can read it out of this.
         if words.len() > 1 && (words[1].starts_with("+") || words[1].starts_with("-")) || command.replace(" ", "").contains("$name+=") { continue }
         out = with_value(out.replace("$${$name}", value).replace("%$name%", value), "$$env:$name", value)
@@ -325,6 +373,7 @@ priv fn load_of(words: Vec<str>) -> str {
     for i in 1..words.len() {
         let (word, low) = (words[i].clone(), std.text.ascii_lower_str(words[i - 1]))
         if one_of(["-T", "--upload-file", "--post-file", "--body-file"][..], words[i - 1]) || low == "-infile" { return if word == "-" { "Data" } else { name_of(word) } }
+        if last_of_group(words[i - 1]) is .Some((option, inside)) { if option == 'T' && inside.is_empty() && word != "-" { return name_of(word) } }
         if (try word.find("@")) is .Ok(at) { if (at == 0 || word.byte(at - 1) == '=' || word.starts_with("-d@")) && at + 1 < word.len() && word.byte(at + 1) != '-' { let file = word[at + 1..word.len()].clone(); return name_of(file[0..file.find(";") ?? file.len()].clone()) } }
     }
     "Data"
@@ -339,6 +388,10 @@ priv fn takes_along(words: Vec<str>, command: str) -> bool {
     // Words of a search go into the address this way.
     if program == "curl" && (rest.contains("-G") || rest.contains("--get")) { return file }
     if sends_data(low) { return true }
+    if program == "curl" { for i in 0..rest.len() { if last_of_group(rest[i]) is .Some((option, inside)) {
+        if option == 'T' || option == 'd' || option == 'F' || option == 'K' { return true }
+        if option == 'X' && one_of(["post", "put", "patch", "delete"][..], std.text.ascii_lower_str(if inside.is_empty() { rest.get_cloned(i + 1) ?? "" } else { inside })) { return true }
+    } } }
     if low.any({ word => word.starts_with("--post-file") || word.starts_with("--body-file") }) { return true }
     if program == "curl" && rest.any({ word => word == "-T" || word == "-K" || word == "--config" || word.len() > 2 && (word.starts_with("-T") || word.starts_with("-d") || word.starts_with("-F")) }) { return true }
     if one_of(["http", "https", "xh", "curlie"][..], program) && (low.any({ word => one_of(["post", "put", "patch", "delete"][..], word) }) || rest.any({ word => word.contains("=") && !word.contains("==") && !word.contains("://") && !word.starts_with("-") || word.contains("@/") })) { return true }
@@ -369,6 +422,7 @@ fn targets_of(command: str) -> Vec<Reached> {
         } else if one_of(["scp", "pscp", "rsync"][..], program) && !named.is_empty() {
             let last = named[named.len() - 1].clone()
             let colon = last.find(":") ?? 0
+            if colon < 2 && program != "rsync" && last.starts_with("$$") && !std.text.ascii_lower_str(last).starts_with("$$home") && !std.text.ascii_lower_str(last).starts_with("$$env:") && (named[0].find(":") ?? 0) < 2 { found.push(Reached { what: "Files", part: part.clone() }); continue }
             if colon < 2 { continue }
             found.push(Reached { what: if named.len() == 2 { name_of(named[0]) } else { "Files" }, part: part.clone(), path: "", ..place_of(if last.contains("://") { last.clone() } else { last[0..colon].clone() }) })
         } else if one_of(["sftp", "ftp", "lftp", "tftp"][..], program) {
@@ -381,8 +435,13 @@ fn targets_of(command: str) -> Vec<Reached> {
             found.push(Reached { part: part.clone(), ..place_of(to) })
         } else if one_of(["aws", "gsutil", "gcloud"][..], program) {
             let ends = named[..].any({ word => one_of(["cp", "mv", "sync", "rsync"][..], word) }) && !named.is_empty()
-            let last = if named.is_empty() { "" } else { named[named.len() - 1].clone() }
-            if ends && last.contains("://") { found.push(Reached { what: "Files", part: part.clone(), ..place_of(last) }) }
+            let copied = copied_between(words)
+            let last = if copied.is_empty() { "" } else { copied[copied.len() - 1].clone() }
+            if ends && copied.len() > 1 && !copied[0].contains("://") && (last.contains("://") || last.contains("$$")) {
+                found.push(Reached { what: "Files", part: part.clone(), ..place_of(if last.contains("://") { last } else { "" }) })
+                // The same words with another service behind them.
+                for i in 1..words.len() { if words[i - 1] == "--endpoint-url" { found.push(Reached { what: "Files", part: part.clone(), ..place_of(words[i]) }) } else if words[i].starts_with("--endpoint-url=") { found.push(Reached { what: "Files", part: part.clone(), ..place_of(words[i]["--endpoint-url=".len()..words[i].len()].clone()) }) } }
+            } else if ends && last.contains("://") { found.push(Reached { what: "Files", part: part.clone(), ..place_of(last) }) }
             else if named.contains("put-object") { let bucket = ""; for i in 1..words.len() { if words[i - 1] == "--bucket" { bucket = words[i].clone() } }; found.push(Reached { what: "Files", part: part.clone(), ..place_of(bucket) }) }
         } else if one_of(["azcopy"][..], program) || program == "az" && named.contains("blob") && named.any({ word => word.starts_with("upload") }) {
             let account = ""
@@ -402,6 +461,34 @@ fn targets_of(command: str) -> Vec<Reached> {
     let away: Vec<Reached> = []
     for one in found { if !own_host(one.host) && !away.any({ old => old.host == one.host && old.path == one.path }) { away.push(one.clone()) } }
     away
+}
+
+/// Options of the programs for clouds that have no value behind them.
+priv const CLOUD_SWITCHES: str = " --recursive --quiet --dryrun --delete --force --no-progress --only-show-errors --follow-symlinks --no-follow-symlinks --exact-timestamps --size-only --no-clobber --debug --no-verify-ssl --continue-on-error --delete-unmatched-destination-objects -r -m -n -R -d -c -v -e -q "
+
+/// What a copy to or from a cloud names behind its "cp": first what is copied, last where it goes.
+priv fn copied_between(words: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let there = false
+    for i in 1..words.len() {
+        let word = words[i].clone()
+        if !there { there = one_of(["cp", "mv", "sync", "rsync"][..], word); continue }
+        let before = words[i - 1].clone()
+        if word.starts_with("-") || before == "--endpoint-url" || before.starts_with("-") && !before.contains("=") && !CLOUD_SWITCHES.contains(" $before ") && !word.contains("://") { continue }
+        out.push(word)
+    }
+    out
+}
+
+/// A command without the name that gets its answer, as in `$$reply = irm …`.
+priv fn without_name(part: str) -> str {
+    let text = part.clone()
+    if text.starts_with("[") { if (try text.find("]$$")) is .Ok(at) { text = text[at + 1..text.len()].clone() } }
+    if !text.starts_with("$$") { return part.clone() }
+    let at: u64 = 1
+    while at < text.len() && (letter(small(text.byte(at))) || text.byte(at) == ':') { at += 1 }
+    let rest = text[at..text.len()].trim_start()
+    if at > 1 && rest.starts_with("=") && !rest.starts_with("==") && rest.len() > 1 { rest[1..rest.len()].trim() } else { part.clone() }
 }
 
 /// The single commands that get what another one wrote.
@@ -452,17 +539,33 @@ fn runs_later(command: str) -> bool {
 /// The words of the person in a session: what they wrote and what they answered, but not what a bot, a job or a page did.
 fn own_words(entries: Vec<Entry>) -> Vec<str> {
     let said: Vec<str> = []
-    let asked: Vec<str> = []
     for entry in entries {
-        for call in entry.calls { if call.name == ASK_PERSON { for point in points_of(std.json.decode<PersonInput>(call.arguments) ?? PersonInput { questions: [] }) { asked.push(point.ask.clone()) } } }
         for result in entry.results { if result.name == ASK_PERSON { let answer = text_of(std.json.Value.parse(result.json) ?? .Null, "answer"); if !answer.is_empty() { said.push(answer) } } }
-        if is_own(entry) { said.push(entry.text.clone()) }
+        if is_own(entry) { said.push(typed_part(entry.text)) }
     }
-    // The question stands with the answer, and the bot wrote it.
+    let asked = bot_asked(entries)
     [without_all(text, asked) for text in said]
 }
 
+/// What a bot asked in a session. An answer that comes later has the question in front of it, and that is no word of the person.
+priv fn bot_asked(entries: Vec<Entry>) -> Vec<str> {
+    let asked: Vec<str> = []
+    for entry in entries { for call in entry.calls { if call.name == ASK_PERSON { for point in points_of(std.json.decode<PersonInput>(call.arguments) ?? PersonInput { questions: [] }) { asked.push(point.ask.clone()) } } } }
+    asked
+}
+
+/// The text of a job without what Bloody put behind it from a page or a file, see `wake_text`.
+priv fn typed_part(text: str) -> str { text[0..std.num.min(text.find(WOKEN) ?? text.len(), text.find("\n\n$LOOK_TROUBLE") ?? text.len())].clone() }
+
 priv fn is_own(entry: Entry) -> bool { entry.speaker is .User && entry.results.is_empty() && !entry.hint && entry.asked_by.is_empty() && entry.far.is_empty() && entry.event.is_empty() && entry.code.is_empty() && entry.goes.is_empty() && entry.outside.is_empty() && !entry.text.starts_with(AGAIN_TEXT) }
+
+/// What makes a message that is sent once more no word of the person, though they sent it again: `outside`, or who it was from.
+priv fn outside_again(entry: Entry) -> Vec<Outside> {
+    let found = entry.outside.clone()
+    if found.is_empty() && !entry.far.is_empty() { found.push(Outside { kind: "bot", name: entry.far.clone() }) }
+    if found.is_empty() && !entry.asked_by.is_empty() { found.push(Outside { kind: "bot", name: entry.asked_by.clone() }) }
+    found
+}
 
 priv fn without_all(text: str, gone: Vec<str>) -> str { let out = text.clone(); for one in gone { if one.len() > 3 { out = out.replace(one, " ") } }; out }
 
@@ -470,8 +573,9 @@ priv fn without_all(text: str, gone: Vec<str>) -> str { let out = text.clone(); 
 priv fn said_by_them(desk: Desk) -> Vec<str> needs { std.sys.Fs, Front } {
     let entries = if desk.session.is_empty() { Vec<Entry>.new() } else { load_entries(desk.base, desk.session) ?? [] }
     let said = own_words(entries)
-    if !desk.asked.is_empty() { said.push(desk.asked.clone()) }
-    for message in Front.all_told() { if message.allows is .None { said.push(message.text.clone()) } }
+    let asked = bot_asked(entries)
+    if !desk.asked.is_empty() { said.push(without_all(typed_part(desk.asked), asked)) }
+    for message in Front.all_told() { if message.allows is .None { said.push(without_all(message.text, asked)) } }
     let own = soul_text(desk.home) ?? ""
     if !own.is_empty() { said.push(own) }
     // A coding job goes on with what the person said where it began.
@@ -587,22 +691,99 @@ fn strange_command(desk: Desk, command: str, rules: Vec<Rule>) -> Option<(str, F
     .Some((if strange.is_empty() { LATER_RUN } else { NEW_PLACE }, flag_of(from, orders, goes_words(strange))))
 }
 
+/// So much of a file or a folder is looked at to tell whether it is still the same.
+priv const HELD_BYTES: u64 = 4000000
+priv const HELD_FILES: u64 = 2000
+
+/// What a command would take along right now: the files and folders that its words name, and for a push the branches and the
+/// address. A yes counts only for that, see `yes_of`. What a script reads by itself is not in here.
+priv fn holds_now(desk: Desk, command: str) -> str needs { std.sys.Fs } {
+    let line = spelled_out(command)
+    let marks: Vec<str> = []
+    let folders: Vec<str> = [forward(desk.workspace)]
+    let names: Vec<str> = []
+    let pushes = false
+    for part in every_piece(line) {
+        let words = written_words(part)
+        for i in 1..words.len() {
+            let word = forward(words[i])
+            if one_of(["cd", "pushd", "set-location", "sl", "-C"][..], if words[i - 1] == "-C" { "-C" } else { std.text.ascii_lower_str(program_name(words[i - 1])) }) { let there = path_under(folders[0], word); if !folders.contains(there) { folders.push(there) } }
+            if word == "push" && std.text.ascii_lower_str(program_name(words[0])) == "git" { pushes = true }
+        }
+        for word in exact_words_of(part) {
+            if word.contains("://") { continue }
+            let name = forward(word)
+            if (try name.find("@")) is .Ok(at) { name = name[at + 1..name.len()].clone() } else if name.starts_with("-") { let at = name.find("=") catch { NotFound { .. } => continue }; name = name[at + 1..name.len()].clone() }
+            name = name.split(";")[0].clone()
+            if !name.is_empty() && name != "." && name != ".." && !names.contains(name) { names.push(name) }
+        }
+    }
+    let left = HELD_FILES
+    for folder in folders {
+        for name in names { let mark = held_mark(path_under(folder, name), mut left); if !mark.is_empty() { marks.push("$name $mark") } }
+        if pushes {
+            let git = std.path.join(folder, ".git")
+            let shared = git.clone()
+            // A worktree keeps its own place in the folder of the project.
+            let text = std.sys.Fs.read_text(git) catch { _ => "" }
+            if text.starts_with("gitdir:") { git = path_under(folder, forward(text[7..text.len()].trim())); shared = path_under(git, "../..") }
+            for name in ["HEAD"] { marks.push("$name ${held_mark(std.path.join(git, name), mut left)}") }
+            for name in ["config", "packed-refs", "refs/heads"] { marks.push("$name ${held_mark(std.path.join(shared, name), mut left)}") }
+        }
+    }
+    if marks.is_empty() { "" } else { rut_mark(std.text.join(marks, "\n")) }
+}
+
+priv fn path_under(folder: str, name: str) -> str { std.path.normalize(if name.starts_with("/") || name.len() > 1 && name.byte(1) == ':' { name.clone() } else { std.path.join(folder, name) }) }
+
+priv fn held_mark(path: str, mut left: u64) -> str needs { std.sys.Fs } {
+    if left == 0 { return "" }
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return "" }
+    if stat.kind != .Dir {
+        left -= 1
+        if stat.len <= HELD_BYTES { if (try std.sys.Fs.read(path)) is .Ok(bytes) { return std.enc.hex_32(std.hash.blake3(bytes.view_of())) } }
+        return "${stat.len}-${stat.modified.ns}"
+    }
+    let names = [one.name.clone() for one in std.sys.Fs.list(path) ?? []]
+    names.sort()
+    let marks: Vec<str> = []
+    for name in names { if name == ".git" || name == "node_modules" { continue }; marks.push("$name ${held_mark(std.path.join(path, name), mut left)}") }
+    std.text.join(marks, "\n")
+}
+
 /// Fields of a tool that hold where something goes, and those that hold what.
 priv const PLACE_KEYS: [str; 13] = ["url", "uri", "endpoint", "webhook", "webhook_url", "webhookurl", "callback", "callback_url", "destination", "target_url", "address", "host", "server"]
 priv const LOAD_KEYS: [str; 16] = ["body", "data", "content", "contents", "text", "payload", "message", "file", "files", "html", "json", "attachments", "form", "formdata", "input", "path"]
 priv const PEOPLE_KEYS: [str; 12] = ["to", "cc", "bcc", "recipient", "recipients", "email", "emails", "attendees", "guests", "invitees", "participants", "share_with"]
 
-/// The places in what goes into the tool of a connected program. A channel or a project there is one that the person set up.
-fn tool_targets(input: str, tells: bool = true) -> Vec<Reached> {
-    let found: Vec<Reached> = []
-    let value = std.json.Value.parse(input) ?? .Null
-    let .Object { keys, .. } = value else { return found }
-    let loaded = one_of(["post", "put", "patch"][..], std.text.ascii_lower_str(text_of(value, "method")))
-    for i in 0..keys.len() { if one_of(LOAD_KEYS[..], std.text.ascii_lower_str(keys[i])) { loaded = true } }
+/// What only stands in a request that takes something along, and the fields that hold such a request.
+priv const SENT_KEYS: [str; 8] = ["body", "data", "payload", "file", "files", "attachments", "form", "formdata"]
+priv const WRAP_KEYS: [str; 18] = ["request", "requests", "req", "options", "option", "config", "params", "parameters", "args", "arguments", "init", "fetch", "http", "call", "calls", "target", "destination", "webhook"]
+
+/// The fields of what goes into a tool, also those of a request inside of it.
+priv fn fields_in(value: std.json.Value, depth: u64, mut out: Vec<(str, std.json.Value)>) {
+    if value is .List(items) { if depth < 5 { for i in 0..items.len() { fields_in(items[i], depth + 1, mut out) } }; return }
+    let .Object { keys, .. } = value else { return }
     for i in 0..keys.len() {
-        let key = keys[i].clone()
-        let low = std.text.ascii_lower_str(key)
-        let held = value.get(key) ?? .Null
+        let low = std.text.ascii_lower_str(keys[i])
+        let held = value.get(keys[i]) ?? .Null
+        if depth < 5 && one_of(WRAP_KEYS[..], low) { fields_in(held, depth + 1, mut out) }
+        out.push((low, held))
+    }
+}
+
+/// The places in what goes into the tool of a connected program. A channel or a project there is one that the person set up.
+/// With `reads` the program says that this tool only reads, and then only what is plainly a request that sends counts.
+fn tool_targets(input: str, tells: bool = true, reads: bool = false) -> Vec<Reached> {
+    let found: Vec<Reached> = []
+    let fields: Vec<(str, std.json.Value)> = []
+    fields_in(std.json.Value.parse(input) ?? .Null, 0, mut fields)
+    let loaded = false
+    for (low, held) in fields {
+        if low == "method" && one_of(["post", "put", "patch"][..], std.text.ascii_lower_str(held.as_str() ?? "")) { loaded = true }
+        if (if reads { one_of(SENT_KEYS[..], low) } else { one_of(LOAD_KEYS[..], low) }) && !one_of(["null", "\"\"", "[]", "{}"][..], held.encode()) { loaded = true }
+    }
+    for (low, held) in fields {
         if loaded && one_of(PLACE_KEYS[..], low) { let text = (held.as_str() ?? "").trim(); if !text.is_empty() && !text.contains(" ") && (text.contains("://") || text.contains(".")) { let place = place_of(text); if !own_host(place.host) { found.push(place) } } }
         if tells && one_of(PEOPLE_KEYS[..], low) { for text in held.encode().replace("\"", " ").replace(",", " ").replace("<", " ").replace(">", " ").replace("[", " ").replace("]", " ").replace("{", " ").replace("}", " ").replace(";", " ").split(" ") { if text.contains("@") && text.contains(".") { found.push(Reached { host: std.text.ascii_lower_str(text), what: "A message" }) } } }
     }
@@ -610,8 +791,8 @@ fn tool_targets(input: str, tells: bool = true) -> Vec<Reached> {
 }
 
 /// The same as `strange_command` for such a tool. `tells` is whether people get something by it, which a draft does not do.
-fn strange_tool(desk: Desk, input: str, tells: bool) -> Option<(str, Flag)> needs { std.sys.Fs, Front } {
-    let targets = tool_targets(input, tells)
+fn strange_tool(desk: Desk, input: str, tells: bool, reads: bool = false) -> Option<(str, Flag)> needs { std.sys.Fs, Front } {
+    let targets = tool_targets(input, tells && !reads, reads)
     if targets.is_empty() { return .None }
     let (from, orders) = read_by(desk)
     if from.is_empty() { return .None }
@@ -628,8 +809,13 @@ fn flag_if_real(desk: Desk) -> Option<Flag> needs { std.sys.Fs, Front } {
 
 // ---------- Later work
 
-/// Words that say when or how often, or that something is for later.
-priv const LATER_WORDS: str = " every each daily weekly monthly hourly nightly yearly morning mornings evening evenings noon midnight tonight tomorrow later regularly schedule scheduled job jobs remind reminder weekday weekdays weekend monday tuesday wednesday thursday friday saturday sunday mondays tuesdays wednesdays thursdays fridays saturdays sundays hour hours minutes week weeks month again automatically jeden jede jedes taglich wochentlich monatlich stundlich morgen morgens abend abends spater regelmaßig montag dienstag mittwoch donnerstag freitag samstag sonntag erinnere uhr woche chaque quotidien demain matin soir lundi mardi mercredi jeudi vendredi samedi dimanche cada diario diariamente manana noche lunes martes miercoles jueves viernes sabado domingo minden naponta holnap reggel este hetente hetfon kedden szerdan csutortokon penteken szombaton vasarnap ogni giorno domani mattina "
+/// Words that say how often, by themselves or with a part of the day or the week right behind them. "Read every section" says nothing
+/// about time.
+priv const OFTEN_WORDS: str = " daily weekly monthly hourly nightly yearly regularly mornings evenings weekdays mondays tuesdays wednesdays thursdays fridays saturdays sundays schedule scheduled taglich wochentlich monatlich stundlich regelmaßig morgens abends montags dienstags mittwochs donnerstags freitags samstags sonntags quotidien quotidiennement diario diariamente naponta hetente rendszeresen quotidianamente "
+priv const EVERY_WORDS: str = " every each jeden jede jedes chaque cada minden ogni tous toutes todos todas "
+priv const PARTS_OF_TIME: str = " day days morning evening afternoon noon night midnight hour hours minute minutes week weeks weekday weekend month months monday tuesday wednesday thursday friday saturday sunday tag tage morgen abend nacht stunde stunden minuten woche monat werktag montag dienstag mittwoch donnerstag freitag samstag sonntag jour jours matin matins soir soirs heure heures semaine mois lundi mardi mercredi jeudi vendredi samedi dimanche dia dias manana mananas noche noches hora horas semana mes lunes martes miercoles jueves viernes sabado domingo nap reggel este ora hetfo kedd szerda csutortok pentek szombat vasarnap giorno giorni mattina sera settimana mese "
+/// Words for something that happens once, later.
+priv const LATER_WORDS: str = " tonight tomorrow later noon midnight morning evening afternoon weekend remind reminder monday tuesday wednesday thursday friday saturday sunday morgen abend spater montag dienstag mittwoch donnerstag freitag samstag sonntag erinnere demain soir lundi mardi mercredi jeudi vendredi samedi dimanche manana lunes martes miercoles jueves viernes sabado domingo holnap reggel este hetfon kedden szerdan csutortokon penteken szombaton vasarnap domani mattina "
 
 priv fn word_list(text: str) -> Vec<str> {
     let flat = ""
@@ -639,50 +825,52 @@ priv fn word_list(text: str) -> Vec<str> {
     out
 }
 
-priv fn names_a_time(text: str) -> bool {
+/// Whether a text says how often something should happen, or with `once` when.
+priv fn names_a_time(text: str, once: bool) -> bool {
     let words = word_list(text)
     for i in 0..words.len() {
+        if OFTEN_WORDS.contains(" ${words[i]} ") { return true }
+        let next = [words.get_cloned(i + 1) ?? "", words.get_cloned(i + 2) ?? ""]
+        if EVERY_WORDS.contains(" ${words[i]} ") && next[..].any({ word => !word.is_empty() && PARTS_OF_TIME.contains(" $word ") }) { return true }
+        if !once { continue }
         if LATER_WORDS.contains(" ${words[i]} ") || parse_clock(words[i]) is .Some(_) && words[i].contains(":") { return true }
-        if words[i].len() < 5 && words[i].byte(0) >= '0' && words[i].byte(0) <= '9' && (words[i].ends_with("am") || words[i].ends_with("pm") || words[i].ends_with("h") || one_of(["am", "pm", "uhr"][..], words.get_cloned(i + 1) ?? "")) { return true }
+        // "in 20 minutes", "in an hour".
+        if words[i] == "in" && next[..].any({ word => !word.is_empty() && PARTS_OF_TIME.contains(" $word ") }) { return true }
+        if words[i].len() < 5 && words[i].byte(0) >= '0' && words[i].byte(0) <= '9' && (words[i].ends_with("am") || words[i].ends_with("pm") || words[i].ends_with("h") || one_of(["am", "pm", "uhr"][..], next[0])) { return true }
     }
     false
 }
 
-/// Whether the person clearly asked for this later work: `quote` is in one of their last two messages, that message names a time or
-/// says that it is for later, and if something from outside was read in this very turn, the work has mostly their words.
-fn asked_clearly(own: Vec<str>, quote: str, work: str, read_now: bool) -> bool {
-    for back in 0..std.num.min(own.len(), 2) {
-        let text = own[own.len() - 1 - back]
-        // A model that quotes nothing may still do what they asked for. Then it is the words of the work that count.
-        if !quote.trim().is_empty() && !is_quoted(text, quote) || !names_a_time(text) { continue }
-        if !read_now && !quote.trim().is_empty() { return true }
-        let theirs = word_list(text)
-        let words: Vec<str> = []
-        for word in word_list(work) { if word.len() >= 4 && !words.contains(word) { words.push(word.clone()) } }
-        if words.is_empty() { return !quote.trim().is_empty() }
-        // "prices" is the "price" of the person.
-        let known = [1u64 for word in words if theirs.any({ one => one == word || one.len() >= 4 && (word.starts_with(one) || one.starts_with(word)) })].len()
-        if known * 2 >= words.len() { return true }
-    }
-    false
+/// Whether the person clearly asked for this later work: one of their last two messages says how often, or with `once` when, `quote`
+/// is in that one, and the work has mostly their words. A quote alone says nothing about the work, so it is never enough.
+fn asked_clearly(own: Vec<str>, quote: str, work: str, once: bool = false) -> bool {
+    let last = [own[i].clone() for i in std.num.max(own.len(), 2) - 2..own.len()]
+    // "Yes, do that every morning" goes on from the message before.
+    let theirs = word_list(std.text.join(last, "\n"))
+    if !last.any({ text => (quote.trim().is_empty() || is_quoted(text, quote)) && names_a_time(text, once) }) { return false }
+    let words: Vec<str> = []
+    for word in word_list(work) { if word.len() >= 4 && !words.contains(word) { words.push(word.clone()) } }
+    // "prices" is the "price" of the person.
+    let known = [1u64 for word in words if theirs.any({ one => one == word || one.len() >= 4 && (word.starts_with(one) || one.starts_with(word)) })].len()
+    !words.is_empty() && known * 2 >= words.len()
 }
 
 /// The last messages of the person themselves, for `asked_clearly`.
 priv fn newest_words(desk: Desk) -> Vec<str> needs { std.sys.Fs, Front } {
-    let said = [entry.text.clone() for entry in load_entries(desk.base, desk.session) ?? [] if is_own(entry) && !entry.by_itself]
+    let entries = load_entries(desk.base, desk.session) ?? []
+    let asked = bot_asked(entries)
+    let said = [entry.text.clone() for entry in entries if is_own(entry) && !entry.by_itself]
     if !desk.asked.is_empty() && !said.contains(desk.asked) { said.push(desk.asked.clone()) }
     for message in Front.all_told() { if message.allows is .None && !said.contains(message.text) { said.push(message.text.clone()) } }
-    said
+    [without_all(text, asked) for text in said]
 }
 
-/// What a job, or a bot that comes back, has to wait for: nothing, or the flag that says why. Also what goes along with it.
-priv fn strange_later(desk: Desk, quote: str, work: str) -> (Option<Flag>, Vec<Outside>) needs { std.sys.Fs, Front } {
+/// Whether a job, or a bot that comes back, has to wait for the person, the flag that tells why, and what goes along with it.
+priv fn strange_later(desk: Desk, quote: str, work: str, once: bool = false) -> (bool, Option<Flag>, Vec<Outside>) needs { std.sys.Fs, Front } {
     let (from, orders) = read_by(desk)
-    if from.is_empty() { return (.None, from) }
-    let now: Vec<Outside> = []
-    outside_of_steps(mut now, Front.steps())
+    if from.is_empty() { return (false, .None, from) }
     let flag = flag_of(from, orders)
-    if desk.branch.is_empty() && asked_clearly(newest_words(desk), quote, work, !now.is_empty()) { (.None, flag.from.clone()) } else { (.Some(flag.clone()), flag.from.clone()) }
+    if desk.branch.is_empty() && asked_clearly(newest_words(desk), quote, work, once) { (false, .None, flag.from.clone()) } else { (true, .Some(flag.clone()), flag.from.clone()) }
 }
 
 // ---------- What the bot noticed
@@ -722,7 +910,16 @@ priv fn noticed_in(entries: Vec<Entry>, words: str) -> Option<(str, Planted)> {
         for key in ["text", "stdout", "stderr", "error"] { all = "$all ${text_of(value, key)}" }
         if !squeeze(fold(all)).contains(wanted) { continue }
         let from = outside_in(call.name, call.arguments, json)
-        return .Some((call.id.clone(), Planted { words: clip_words(one_line(plain(words), 4000), ORDER_WORDS), how: NOTICED, name: if from.is_empty() { call_label(genai.ToolCall { id: "", name: call.name.clone(), arguments: call.arguments.clone() }, "") } else { from[0].name.clone() }, link: if from.is_empty() { "" } else { from[0].link.clone() } }))
+        // Of several pages in one answer, the one whose address stands last in front of the words.
+        let flat = squeeze(fold(all))
+        let end = flat.find(wanted) ?? 0
+        let (which, where) = (0u64, 0u64)
+        for i in 0..from.len() {
+            let address = squeeze(fold(from[i].link))
+            let at: u64 = 0
+            while !address.is_empty() && (try flat.find_from(address, at)) is .Ok(seen) { if seen >= end { break }; if seen >= where { which = i; where = seen }; at = seen + 1 }
+        }
+        return .Some((call.id.clone(), Planted { words: clip_words(one_line(plain(words), 4000), ORDER_WORDS), how: NOTICED, name: if from.is_empty() { call_label(genai.ToolCall { id: "", name: call.name.clone(), arguments: call.arguments.clone() }, "") } else { from[which].name.clone() }, link: if from.is_empty() { "" } else { from[which].link.clone() } }))
     } }
     .None
 }
