@@ -34,8 +34,8 @@
 //   code: PROJECT TITLE => TASK  starts a coding job, whose task is one of these lines, too
 //   want: ASK? A/B | ASK? C/D   wants to know something and waits, and with "=> WORDS" at the end it goes on with that for 4 seconds
 //   endless                 looks around until it has no steps left
-//   stuck                   tries to read a file that is not there until somebody says something
-//   clumsy                  asks for a file in the wrong way until somebody says something
+//   stuck                   tries to read a file that is not there until Bloody ends the run
+//   clumsy                  asks for a file in the wrong way until Bloody ends the run
 //   slow ...                answers a word at a time
 //   ponder ...              thinks for 20 seconds first
 //   muse ...                thinks aloud for 6 seconds first, and before what comes after "=>", which is one of these lines, too

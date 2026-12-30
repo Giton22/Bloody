@@ -4,7 +4,7 @@ import { ALT, CTRL, ago, agoWords, area, bleeding, button, count, drips, face, f
 import { canRead, readOut } from "/aloud.js";
 import { asker } from "/far.js";
 import { eventInTalk } from "/events.js";
-import { stopStay, chat, goChat, inChat, isUnseen, sessionsOf, tell, dropAgain, ownReply, refuse, agentOf, askAgentFolder, goOnLater, signIn, toBook, go, settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goConnection, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan } from "/app.js";
+import { stopStay, chat, goChat, inChat, isUnseen, sessionsOf, tell, dropAgain, ownReply, refuse, agentOf, askAgentFolder, goOnLater, signIn, toBook, go, settleCheaper, ruleStep, beginGoal, dropGoal, goalOf, turnGoal, pauseAll, pageWide, showSide, docked, S, asksAboutLines, dropRemark, goOnWith, isOpenRemark, keepRemark, remarkOn, saysInstead, startRemark, stopHelp, again, edit, fork, findNext, findText, stopFind, review, rewind, attach, bots, busy, cancelRedo, configOf, copyText, decide, dropOffer, earlier, focusWrite, forget, goBot, goConnection, goPage, goSession, goSettings, goWaiting, info, loadChanges, mate, matters, modelName, moodOf, openBot, phone, render, roomy, saveNote, scrolled, send, stop, turnOf, undo, unfold, unfoldEnd, unqueue, sendWaiting, tellWaiting, suggest, terms, takeOffer, openSource, openProof, checkAgain, openPage, pageShows, shutPage, takePage, saveAs, shrink, readings, toCalendar, remind, dropPlan, setting } from "/app.js";
 import { inboxRow, matterTitle } from "/inbox.js";
 import { newBot, openMenu, pickHere } from "/menus.js";
 import { isShown, shot, shots } from "/shown.js";
@@ -17,7 +17,7 @@ const APPROVALS = { ask: "Asks first", edits: "Edits freely", auto: "Acts by its
 /** The usual one first. */
 export const MODES = ["auto", "edits", "ask"];
 export const approvalsName = (mode) => APPROVALS[mode] ?? APPROVALS.ask;
-export const approvalsNote = (mode) => ({ edits: "Changes files in its places. Asks before commands.", auto: "Works without questions, with all of your rights. Messages to others, payments and releases wait for your yes." })[mode] ?? "Reads in its places. Asks before every change and command.";
+export const approvalsNote = (mode) => ({ edits: "Changes files in its places. Asks before commands.", auto: "Works without questions, with all of your rights" })[mode] ?? "Reads in its places. Asks before every change and command.";
 
 export const chip = (name, text, menu, more = true, room = "") => button({ class: `chip ${room}`, title: text, "aria-label": more ? undefined : text, onclick: menu }, icon(name, 15), text && h("span.cut", {}, text), more && icon("down", 12));
 
@@ -200,14 +200,14 @@ export function start() {
   const row = mate(S.route.bot), steps = row.days.reduce((a, b) => a + b, 0), wide = pageWide(), high = S.high - 16;
   const deep = Math.min(Math.max(262 + (high - 804) * 0.55, 116), 380);
   const days = [...(steps ? row.days : quiet(28, 19)), 0], small = wide < 568;
-  const news = awayNews(), all = high - deep - 104 - 82 - 122 - 70, shown = Math.min(news.length, 3, Math.max(Math.floor(all / 40), 0)), room = all - (shown && 54 + 40 * shown) - (S.home.config.acts_news ? 132 : 0);
+  const news = awayNews(), all = high - deep - 104 - 82 - 122 - 70 - (S.home.config.acts_news ? 132 : 0), shown = Math.min(news.length, 3, Math.max(Math.floor(all / 40), 0)), room = all - (shown && 54 + 40 * shown);
   return h("div.start", { key: `start-${row.bot.id}` }, drips(wide, deep, days, { shape: row.bot.shape, mood: "idle", size: 84, key: "drips" }),
     !docked() && h("div.show-side", {}, iconButton("side", `Show the sidebar, ${CTRL} B`, showSide)),
     h("div.column", { style: `padding-top: ${deep + 104}px` }, h("h1", { class: small ? "smaller" : "" }, "What needs doing?"), composer(true), actsNews(), shown > 0 && away(news, shown), room >= 40 && pickUp(row, Math.min(Math.floor(room / 40), 5), news.slice(0, shown).map((one) => one.session))));
 }
 
 /** Says once that the bots of this home stopped asking. The words are the ones of core/config.blood. */
-const actsNews = () => S.home.config.acts_news && h("section.plan.acts-news", { key: "acts-news", "aria-label": "Bots act by themselves now" }, h("div.grow", {}, h("b", {}, "Bots act by themselves now"), h("p", {}, "They work without asking first, for as long as it takes, and stop when several tries bring nothing new. Messages to others, payments and releases still wait for your yes.")),
+const actsNews = () => S.home.config.acts_news && h("section.plan.acts-news", { key: "acts-news", "aria-label": "Bots act by themselves now" }, h("div.grow", {}, h("b", {}, "Bots act by themselves now"), h("p", {}, "They work without asking first, with all of your rights, for as long as it takes, and stop when several tries bring nothing new. Messages to others, payments and releases still wait for your yes.")),
   h("div.acts", {}, small("Ask me first again", () => setting("acts_news", "ask")), small("Fine", () => setting("acts_news", "fine"), true)));
 
 /** A phone begins with every bot. */
@@ -395,7 +395,7 @@ function ending(turn, last) {
       free && h("div.acts", {}, key && small("Change key", () => goSettings("models"), true), did ? [small("Continue from here", () => send("Go on.", []), !key), small("Review what happened", () => review(turn)), small("Start over", again)] : small("Try again", again, !key), model)));
   }
   if (turn.state === "stopped" || turn.state === "cut") return h("div.stopped", {}, h("p", {}, turn.state === "cut" ? turn.error || "Cut short, because Bloody closed" : turn.error || "Stopped by you"), turn.happened && h("p.so-far", {}, turn.happened), free && turn.unclear.map(unclear), free && !turn.ask && h("div.acts", {}, small("Go on", () => send("Go on.", []), !turn.unclear.length), !turn.undo && undoOf(turn)));
-  return [turn.error && h("p.quiet", {}, turn.error), turn.unfinished && free && h("div.acts.go-on", {}, small("Go on", () => send("Go on.", []), true), !phone() && h("kbd", {}, `${CTRL} Enter`)), !turn.answer_text && !turn.error && h("p.quiet", {}, "Done, without a word"),
+  return [turn.error && h("p.quiet", {}, turn.error), turn.unfinished && free && h("div.acts.go-on", {}, small("Go on", () => send("Go on.", []), true), !phone() && h("kbd", {}, `${CTRL} Enter`)), !turn.answer_text && !turn.error && h("p.quiet", {}, "Done, without a word"), sums(turn),
     h("div.after", {}, iconButton("copy", "Copy the answer", () => copyText(turn.answer_text), 15), canRead() && turn.answer_text && iconButton(S.reads === turn.id ? "halt" : "sound", S.reads === turn.id ? "Stop reading" : "Read it out", () => readOut(turn), 15), free && iconButton("retry", "Try again", again, 15), free && iconButton("pen", "Edit your message", () => edit(turn), 15), last && !turn.plans.some((one) => one.plan.kind === "reminder") && iconButton("clock", "Follow this up", (event) => openMenu(event, { kind: "later", turn: turn.at_ms }), 15), free && turn.text && iconButton("skill", "Keep for next time", (event) => openMenu(event, { kind: "keep", text: turn.text }), 15), h("small.cut", {}, `${turn.model ? `${modelName(configOf(openBot()), turn.model)}, ` : ""}${turn.spent ? `${turn.spent}, ` : ""}${agoWords(turn.ended_ms)}`))];
 }
 
@@ -548,7 +548,7 @@ function turnView(turn, last) {
       h("div.said", {}, passages(turn.answer, true, done)),
       // It stays from the first moment to the first words of the answer, whatever the bot does in between.
       live && !writes && h("div.thinks", { key: "thinks" }, bleeding("Working", `${S.route.id} ${turn.id}`), h("span", {}, S.talk?.waits || lasts(S.talk?.began_ms || turn.at_ms))),
-      done && sites(turn.sites), done && turn.codes.map(codeCard), done && shots(turn.pictures, turn.ended_ms), done && proof(turn, last), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.made.map((one) => madeCard(one, turn)), done && turn.plans.map(planned), done && last && !busy() && S.talk?.page?.ready && readyCard(), done && want?.goal.state === "offered" && want.goal.turn === turn.at_ms && !(S.edit?.kind === "goal") && wanted(want), done && S.talk?.cheap?.turn === turn.at_ms && S.talk.cheap.state !== "no" && cheaper(S.talk.cheap), done && ending(turn, last), done && sums(turn)));
+      done && sites(turn.sites), done && turn.codes.map(codeCard), done && shots(turn.pictures, turn.ended_ms), done && proof(turn, last), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.made.map((one) => madeCard(one, turn)), done && turn.plans.map(planned), done && last && !busy() && S.talk?.page?.ready && readyCard(), done && want?.goal.state === "offered" && want.goal.turn === turn.at_ms && !(S.edit?.kind === "goal") && wanted(want), done && S.talk?.cheap?.turn === turn.at_ms && S.talk.cheap.state !== "no" && cheaper(S.talk.cheap), done && ending(turn, last), done && turn.state !== "done" && sums(turn)));
 }
 
 // ---------- A question that waits for the person

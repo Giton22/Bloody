@@ -20,7 +20,7 @@ const home = mkdtempSync(join(tmpdir(), "bloody-home-"));
 const work = mkdtempSync(join(tmpdir(), "bloody-work-"));
 const port = 20000 + Math.floor(Math.random() * 20000);
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
-writeFileSync(join(home, "config.json"), JSON.stringify({ port }));
+writeFileSync(join(home, "config.json"), JSON.stringify({ port, acts: 1, approvals: "ask" }));
 
 const model = spawn(process.execPath, [join(root, "tools/fake-model.mjs"), String(port + 1)], { stdio: "ignore" });
 // Keys that lie around on this computer belong to somebody.
@@ -371,6 +371,11 @@ try {
   console.log(`ok  large pictures reach a plan (${Date.now() - began} ms)`);
   writeFileSync(join(makers, "claude.txt"), "out");
 
+  // Bots act by themselves. What reaches others waits for a while, and then the bot goes on without it.
+  const publish = await send("run: git push https://127.0.0.1:9/nowhere fix", { folder: work }), dead = await send("stuck", { folder: work });
+  await until("it asks", async () => (await talk(publish)).asks.length);
+  await idle(dead);
+  await order("set", { choice: "approvals", text: "ask" });
   const agent = (await order("plan", { text: "google", choice: "chat" })).id;
   assert.equal((await call("/api/do/send", { bot: agent, text: "read: a.txt", folder: "" })).status, 503, "it works nowhere before somebody chose a folder");
   assert.equal((await call("/api/do/agent-folder", { bot: agent, text: home })).status, 409, "nor where Bloody keeps its things");
@@ -438,16 +443,26 @@ try {
   }
   console.log("ok  OpenCode and Pi work as they are set up, after a yes, and Codex and Claude Code with their plan. All ask before a command");
 
-  writeFileSync(join(makers, "codex.txt"), "limit");
+  await order("set", { choice: "approvals", text: "auto" });
+  const over = last(await until("it goes on without the yes", async () => { const page = await talk(publish); return !page.busy && page; }, 45000));
+  assert.deepEqual([over.state, over.late.length, over.late[0].question.detail], ["done", 1, "git push https://127.0.0.1:9/nowhere fix"]);
+  assert((await get("home")).matters.some((one) => one.session === publish && one.ask), "it stands in the list");
+  await order("decide", { session: publish, number: over.late[0].id, choice: "no" });
+  assert.equal(last(await talk(publish)).late.length, 0);
+  const dry = last(await talk(dead));
+  assert(dry.unfinished && /got nowhere|nothing new|further/i.test(dry.error), `a bot that gets nowhere ends by itself: ${dry.state} ${dry.error}`);
+  console.log("ok  a bot acts by itself, what reaches others waits without holding it up, and one that gets nowhere ends");
+
+  writeFileSync(join(makers, "codex.txt"), "limit 2");
   const limited = await send("hi", { provider: "chatgpt-plan", model: "luna" });
   const halt = async () => last(await talk(limited)).halt;
   await idle(limited);
-  assert.deepEqual([(await halt()).kind, (await halt()).back_ms > Date.now(), (await halt()).waits], ["limit", true, false], "it does not go on without being asked");
-  await order("later", { session: limited });
-  assert.equal((await halt()).waits, true);
+  assert.deepEqual([(await halt()).kind, (await halt()).back_ms > Date.now(), (await halt()).waits], ["limit", true, true], "it goes on without being asked");
   await order("later", { session: limited, choice: "off" });
   assert.equal((await halt()).waits, false);
-  console.log("ok  a used up plan says when it works again, and goes on by itself only if asked");
+  await order("later", { session: limited });
+  assert.equal((await halt()).waits, true);
+  writeFileSync(join(makers, "codex.txt"), "ready");
 
   writeFileSync(join(work, "server.mjs"), 'import { createServer } from "node:http"; const s = createServer((q, r) => r.end("hello")); s.listen(0, "127.0.0.1", () => console.log("Local: http://localhost:" + s.address().port));');
   const dev = await send('use: run_command {"stays":true,"command":"node server.mjs"}', { folder: work });
@@ -460,6 +475,10 @@ try {
   await order("stop-stay", { session: dev, choice: stay.id });
   assert.deepEqual((await talk(dev)).stays, []);
   console.log("ok  a server goes on after the turn that started it, until somebody stops it");
+
+  const resumed = await until("the plan works again", async () => { const page = await talk(limited); return page.turns.length === 2 && !page.busy && page; }, 60000);
+  assert.deepEqual([last(resumed).state, last(resumed).went], ["done", "Went on by itself once the plan worked again"]);
+  console.log("ok  a used up plan says when it works again, and the run goes on by itself then");
 
   assert.equal((await call("/api/bots/bloody/sessions/no-such-session")).status, 404);
   // The HTTP library refuses an encoded slash before Bloody sees it.
@@ -478,15 +497,17 @@ try {
   begin();
   await until("the gateway starts again", () => /#\S+/.test(printed));
   const after = await until("the message is back", async () => { const page = await talk(cut); return page.queue.length && page; });
-  assert.deepEqual([after.busy, after.queue[0].text, after.queue[0].held, last(after).state], [false, "and this", true, "cut"]);
+  assert.deepEqual([after.queue[0].text, after.queue[0].held, after.turns[0].state], ["and this", true, "cut"]);
+  const went = await until("it goes on by itself", async () => { const page = await talk(cut); return page.turns.length === 2 && !page.busy && page; }, 60000);
+  assert.deepEqual([last(went).went, went.queue.length], ["Went on by itself after Bloody was closed", 1]);
   assert((await get("home")).waiting.includes(cut));
   for (const [id, said] of [[open, "Left"], [left, "Thick"]]) {
     question = await asked(id);
     assert.equal(question.question.kind, "ask");
     assert.equal((await call("/api/do/decide", { session: id, number: question.id, choice: "once" })).status >= 400, true);
     await order("decide", { session: id, number: question.id, choice: "no", text: said });
-    const page = await until("the answer is there", async () => { const now = await talk(id); return !now.busy && now.turns.length === 2 && now; });
-    assert.match(page.turns[1].text, new RegExp(`Which (door|paper)\\? ${said}`));
+    const page = await until("the answer is there", async () => { const now = await talk(id); return !now.busy && /Which/.test(last(now).text) && now; });
+    assert.match(last(page).text, new RegExp(`Which (door|paper)\\? ${said}`));
   }
   assert.equal((await get("home")).matters.some((one) => one.session === left && one.ask), false);
   console.log("ok  questions are still open after a crash, and their answers go on from there");

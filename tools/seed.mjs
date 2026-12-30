@@ -20,7 +20,7 @@ const date = (ago) => new Date(now - ago).toISOString().slice(0, 10);
 
 put(join(home, "config.json"), {
   provider: "compatible", model: "glm-5.3", base_url: `http://127.0.0.1:${port}/v1`,
-  small_provider: "compatible", small_model: "deepseek-v4.1-flash", notify: false, capture: "off",
+  small_provider: "compatible", small_model: "deepseek-v4.1-flash", notify: false, capture: "off", acts: 1,
 });
 put(join(home, "recent.json"), { bot: "bloody", side: true, folders: [work] });
 put(join(home, "rules.json"), [

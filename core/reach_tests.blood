@@ -20,3 +20,34 @@ test "the name of a tool says whether it reaches other people" {
     for name in ["get_message", "list_orders", "search_issues", "create_draft", "create_reply_draft", "create_event", "update_page", "delete_file", "add_row", "readPost", ""] { assert tool_reaches(name, "{}").is_empty() }
     assert !tool_reaches("create_event", "{\"title\": \"x\", \"attendees\": [\"a\"]}").is_empty() && tool_reaches("create_event", "{\"attendees\": [ ]}").is_empty()
 }
+
+test "a push to the main branch needs a yes, or the switch of the project and all of its checks" {
+    provide { std.sys.Host } { provide { NoFront, NoOthers } {
+        let root = forward(std.test.TempDir.new()?.keep())
+        let top = small_repo(root)?
+        let home = Home { root: std.path.join(root, "home") }
+        home.prepare()?
+        let desk = Desk { home: home.clone(), base: home.clone(), workspace: top.clone(), mode: "auto" }
+        assert beyond_words(desk, "git status")? == "" && beyond_words(desk, "git push origin fix")? == "" && beyond_words(desk, "git push")? == TO_MAIN
+        let project = Project { id: "app", name: "App", folder: top.clone(), checks: ["git --version"], to_main: true }
+        for (one, says) in [(project.clone(), ""), (Project { to_main: false, ..project.clone() }, TO_MAIN.clone()), (Project { checks: [], ..project.clone() }, TO_MAIN.clone())] {
+            write_project(home, one.clone())?
+            assert beyond_words(desk, "git push origin main")? == says
+        }
+        write_project(home, project.clone())?
+        // The checks saw what is checked out, and nothing else goes along.
+        for command in ["git push origin other:main", "git push origin main && make", "git push --force origin main"] { assert beyond_words(desk, command)? != "" }
+        std.sys.write_text("$top/a.txt", "loose\n")?
+        assert push_refused(desk).contains("not committed")
+        let _ = git(top, ["checkout", "-q", "--", "a.txt"])?
+        write_project(home, Project { checks: ["git --version", "git no-such-thing"], ..project.clone() })?
+        assert push_refused(desk).contains("Nothing was pushed, because the check “git no-such-thing” of App failed")
+        write_project(home, project)?
+        save_rules(home, [Rule { text: "git --version", action: "never" }])?
+        assert push_refused(desk).contains("never allow the check")
+    } }
+}
+
+priv fn push_refused(desk: Desk) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, Others } { beyond_words(desk, "git push origin main") catch { Refused { why } => why } }
+
+priv fn write_project(home: Home, one: Project) needs { std.sys.Fs } fails { std.sys.IoError } { let list: Vec<Project> = [one.clone()]; std.sys.write_text(home.projects_path(), std.json.encode(list))? }
