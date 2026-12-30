@@ -310,7 +310,7 @@ function arrive() {
       const typed = !was.id && next.id && S.sent?.id === next.id ? { text: S.text, files: S.files } : {};
       if (typed.text !== undefined) { saveDraft(draftKey(was), nothing); for (const one of coming) if (one.key === draftKey(was)) one.key = draftKey(next); }
       const draft = draftOf(draftKey(next)) ?? nothing;
-      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: draft.instead ?? "", changes: undefined, farJob: "", showChanges: false, showPage: false, sight: undefined, file: "", files: begun && writes(was) && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: opens(draft.folder) || pickFolder(next), remarks: draft.remarks ?? [], remark: undefined, terms: typed.text !== undefined ? S.terms : !next.id && draft.brief ? { brief: true } : {}, redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
+      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: draft.instead ?? "", insteadFor: undefined, changes: undefined, farJob: "", showChanges: false, showPage: false, sight: undefined, file: "", files: begun && writes(was) && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: opens(draft.folder) || pickFolder(next), remarks: draft.remarks ?? [], remark: undefined, terms: typed.text !== undefined ? S.terms : !next.id && draft.brief ? { brief: true } : {}, redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
       soon = undefined;
       redos.delete(next.id);
       S.unfolded.clear();
@@ -510,6 +510,18 @@ function takeSpot() {
   const there = () => { const log = document.getElementById("log"), turn = document.getElementById(spot.turn); if (log && turn && S.route.id === spot.id) log.scrollTop += turn.getBoundingClientRect().top - log.getBoundingClientRect().top + spot.by; };
   requestAnimationFrame(() => { there(); requestAnimationFrame(there); });
 }
+/** Words for one question are never an answer to another one, whatever comes in front of it or goes away. */
+function sortWords(asked) {
+  const asks = S.talk?.asks ?? [], ask = asks[0], mine = S.insteadFor || asked;
+  if (S.instead.trim() && mine && ask && ask.id !== mine && asks.some((one) => one.id === mine)) { S.kept = { ...S.kept, [mine]: S.instead }; S.instead = ""; }
+  if (S.instead.trim() && !(mine ? asks.some((one) => one.id === mine) : ask)) {
+    S.text = [S.text.trim(), S.instead.trim()].filter(Boolean).join("\n\n");
+    S.instead = "";
+    if (mine) tell("That question is no longer open. Your words are in the message field");
+  }
+  if (!S.instead.trim() && ask && S.kept?.[ask.id]) { S.instead = S.kept[ask.id]; S.kept = { ...S.kept, [ask.id]: "" }; }
+  S.insteadFor = ask && S.instead.trim() ? ask.id : undefined;
+}
 let loading = false, missed = false;
 export async function loadTalk(from) {
   const { bot, id } = S.route;
@@ -526,14 +538,7 @@ export async function loadTalk(from) {
     S.talk = next;
     if (S.back) takeSpot();
     // Somebody answered on another device, or it was over by itself. What was being written stays.
-    // Words for one question are never an answer to another one that came in front of it.
-    if (asked && ask && ask.id !== asked && next.asks.some((one) => one.id === asked)) { S.kept = { ...S.kept, [asked]: S.instead }; S.instead = ""; }
-    if (ask && ask.id !== asked && !S.instead.trim() && S.kept?.[ask.id]) { S.instead = S.kept[ask.id]; S.kept = { ...S.kept, [ask.id]: "" }; }
-    if (S.instead.trim() && !(asked ? next.asks.some((one) => one.id === asked) : ask)) {
-      S.text = [S.text.trim(), S.instead.trim()].filter(Boolean).join("\n\n");
-      S.instead = "";
-      if (asked) tell("That question is no longer open. Your words are in the message field");
-    }
+    sortWords(asked);
     if (words && S.find === find && find.text.trim() === words) placesFound(find, next.places);
     if (S.sent && next.turns.some((turn) => turn.at_ms >= S.sent.at_ms - 5000 && turn.text === S.sent.text)) S.sent = undefined;
     if (ask && ask.id !== asked) {
@@ -828,6 +833,9 @@ export async function decide(id, choice) {
   if (S.talk) S.talk = { ...S.talk, asks: S.talk.asks.filter((ask) => ask.id !== id) };
   if (takes) S.remarks = [];
   S.instead = "";
+  S.insteadFor = undefined;
+  // What was begun for the next question stands there again.
+  sortWords();
   S.follow = true;
   const typing = S.typing || !phone();
   const more = S.talk?.asks.length;
@@ -843,7 +851,7 @@ export async function decide(id, choice) {
     // The answer did not arrive, so the question is still open, and what was said with it is still here.
     S.talk = { ...S.talk, asks: [asked, ...S.talk.asks] };
     S.filed = undefined;
-    if (choice === "no") { S.instead = was.instead; S.remarks = [...was.remarks, ...S.remarks]; }
+    if (choice === "no") { if (S.instead.trim() && S.insteadFor) S.kept = { ...S.kept, [S.insteadFor]: S.instead }; S.instead = was.instead; S.insteadFor = id; S.remarks = [...was.remarks, ...S.remarks]; }
     render();
   }
   loadTalk();

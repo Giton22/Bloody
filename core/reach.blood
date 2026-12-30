@@ -86,12 +86,14 @@ pub fn reaches(command: str) -> Beyond {
         for part in pieces(open) { parts.push(part.clone()) }
     }
     let push: Option<str> = .None
-    let moves = false
+    let (moves, twists) = (false, false)
     for part in parts {
         let words = command_words(part)
         if words.is_empty() || LOOKERS.contains(" ${words[0]} ") { continue }
         if words[0] == "git" && one_of(["checkout", "switch", "branch", "remote", "config", "symbolic-ref"][..], git_order(words.slice(1, words.len()))) { moves = true }
         if words[0] == "git" && words.any({ word => word == "-c" || word.starts_with("--git-dir") || word.starts_with("--work-tree") }) || one_of(["cd", "pushd", "set-location", "sl", "chdir"][..], words[0]) { moves = true }
+        // A tag from the same line, another address or another setting is nothing that a look into the folder shows yet.
+        if words[0] == "git" { let order = git_order(words.slice(1, words.len())); if order == "tag" || order == "config" && !words.any({ word => word.starts_with("--get") || word == "-l" || word == "--list" }) || order == "remote" && words.any({ word => one_of(["add", "set-url", "rename", "set-head"][..], word) }) { twists = true } }
         match one_beyond(words, part) {
             .Free => {},
             .Person(why) => return .Person(why.clone()),
@@ -103,7 +105,7 @@ pub fn reaches(command: str) -> Beyond {
     }
     let .Some(branch) = push else { return .Free }
     // Which branch that is can only be known for the folder and the branch from before.
-    if branch.is_empty() && moves { .Person(FAR_PUSH.clone()) } else { .Push(branch.clone()) }
+    if twists || branch.is_empty() && moves { .Person(FAR_PUSH.clone()) } else { .Push(branch.clone()) }
 }
 
 priv fn one_beyond(words: Vec<str>, part: str) -> Beyond {
@@ -112,7 +114,10 @@ priv fn one_beyond(words: Vec<str>, part: str) -> Beyond {
     let said = [word.clone() for word in rest if !word.starts_with("-")]
     let first = said.get_cloned(0) ?? ""
     let second = said.get_cloned(1) ?? ""
-    if program == "git" { return git_reach(rest) }
+    if program == "git" {
+        let reach = git_reach(rest)
+        return if reach is .Push(_) && std.text.ascii_lower_str(part).contains("git_") { .Person(FAR_PUSH.clone()) } else { reach }
+    }
     if program == "gh" || program == "glab" {
         // Which repository it is about comes before or behind the rest.
         let named: Vec<str> = []
@@ -163,6 +168,8 @@ priv fn git_reach(rest: Vec<str>) -> Beyond {
     if order == "send-email" { return .Person(SENDS_MAIL.clone()) }
     if order == "send-pack" { return .Person(FAR_PUSH.clone()) }
     if order != "push" { return .Free }
+    // Settings in the command itself can make it send more than it names. `-C` is only another folder.
+    for i in 0..rest.len() { if rest[i] == "push" { break }; if rest[i] == "-c" && (rest.get_cloned(i + 1) ?? "").contains("=") || ["--config-env", "--git-dir", "--work-tree", "--namespace", "--exec-path"].any({ way => rest[i].starts_with(way) }) { return .Person(FAR_PUSH.clone()) } }
     let named: Vec<str> = []
     let behind = false
     for word in rest {
@@ -186,7 +193,17 @@ priv fn git_reach(rest: Vec<str>) -> Beyond {
     let target = if colon == spec.len() { spec.clone() } else { spec[colon + 1..spec.len()].clone() }
     if target.starts_with("refs/tags/") || target.is_empty() { return .Person(FAR_PUSH.clone()) }
     if target.starts_with("refs/heads/") { target = target["refs/heads/".len()..target.len()].clone() }
+    if like_version(target) || like_version(spec[0..colon].clone()) { return .Person(RELEASES.clone()) }
     if target == "head" || target == "@" { .Push("") } else { .Push(target) }
+}
+
+/// Whether a name looks like the one of a version, such as "v1.2".
+priv fn like_version(name: str) -> bool {
+    let rest = if name.starts_with("v") { name[1..name.len()].clone() } else { name.clone() }
+    let dot = rest.find(".") ?? 0
+    if dot == 0 || dot + 1 >= rest.len() || !std.text.is_ascii_digit(rest.byte(dot + 1)) { return false }
+    for i in 0..dot { if !std.text.is_ascii_digit(rest.byte(i)) { return false } }
+    true
 }
 
 /// Whether a branch has a name that others build on.
@@ -265,11 +282,13 @@ pub fn tool_reaches(name: str, input: str) -> str {
 /// Whether rules of the person name what a command does for others or for money. "Always allow `gh`" does not say that it may
 /// write to people, but "always allow `gh pr comment`" does. No rule stands for a push to a main branch.
 priv fn named_by_rules(rules: Vec<Rule>, command: str, folder: str) -> bool {
+    let named = false
     for part in pieces(bare(command)) {
         match reaches(part) { .Free => continue, .Push(_) => return false, .Person(why) => if why == FAR_PUSH { return false } }
+        named = true
         if !rules.any({ rule => !rule.off && rule.kind.is_empty() && rule.action == "allow" && (rule.folder.is_empty() || inside(rule.folder, folder)) && starts_with_words(part, rule.text) && reaches(rule.text) is .Person(_) }) { return false }
     }
-    true
+    named
 }
 
 // ---------- A push to a main branch
@@ -289,6 +308,8 @@ priv fn beyond_words(desk: Desk, command: str) -> str needs { std.sys.Fs, std.sy
     if !git_line(folder, ["config", "--get-regexp", "^remote[.].*[.](push|mirror)$$"]).is_empty() || git_line(folder, ["config", "--type=bool", "--get", "push.followTags"]) == "true" { return FAR_PUSH }
     if named.is_empty() && git_line(folder, ["config", "--get", "push.default"]) == "matching" { return FAR_PUSH }
     let target = named.clone()
+    // A tag goes out like a branch, and often that is a release.
+    for word in command_words(squeeze(bare(command))) { for name in word.split(":") { if !name.is_empty() && !name.contains("*") && !git_line(folder, ["tag", "-l", "-i", name.clone()]).is_empty() { return RELEASES } } }
     if !target.is_empty() {
         let there = std.text.ascii_lower_str(git_line(folder, ["rev-parse", "--abbrev-ref", "$target@{push}"]))
         let goes = if there.contains("/") { there[(there.find("/") ?? 0) + 1..there.len()].clone() } else { "" }

@@ -243,3 +243,47 @@ test "what Antigravity says about itself" {
     assert ["${bar.label} ${bar.percent}" for bar in bars] == ["Gemini, last 5 hours 100", "Claude, this week 25"]
     assert agent_back(maker, bars, "gemini-neon-low") == 2000 && agent_back(maker, bars, "claude-opus-high") == 0
 }
+
+test "no program of a maker opens keys, whatever its own settings allow" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        test_home().prepare()?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/server.pem", "-----BEGIN ${"PRIVATE"} KEY-----")?
+        // Not even a yes opens these.
+        for path in ["/home/a/.ssh/id_ed25519", "/work/server.pem", "/work/id_rsa"] {
+            assert put_free(Deed { id: "a", name: "read_file", path: path.clone(), within: true }, ["allow_once", "reject_once"], true) == "reject_once 0"
+            assert put_free(Deed { id: "a", name: "edit_file", path: "/work/a.txt", edits: [Edit { path: path.clone(), new: "x" }] }, ["allow_once", "reject_once"], true) == "reject_once 0"
+        }
+        // These wait for the person, also between others and in the programs that change their folder freely.
+        assert put_free(Deed { id: "a", name: "read_file", path: "/work/.env", within: true }) == "reject_once 1" && put_free(Deed { id: "a", name: "read_file", path: "/work/a.txt", within: true }) == "allow_once 0"
+        let codex = Speech { maker: find_maker("codex") ?? (fail std.NotFound {}), model: "m" }
+        for mode in ["ask", "auto"] {
+            let desk = Desk { home: test_home(), base: test_home(), workspace: "/work", mode: mode.clone(), session: "s", turn: 1 }
+            provide { Lead(false, false), NoOthers } {
+                assert put_question(desk, codex, Deed { id: "a", name: "edit_file", path: "/work/.env" }, [Offer { id: "y", label: "Yes", kind: "allow_once" }, Offer { id: "n", label: "No", kind: "reject_once" }]).0 == "n" && Tally.asked() == 1 && Tally.last().because.contains("passwords")
+            }
+        }
+        // Pi in its mode for that acts by itself, also if the bots of the person ask.
+        let pi = Speech { maker: find_maker("pi") ?? (fail std.NotFound {}), model: "m", mode: "auto" }
+        for (command, takes) in [("make", "y"), ("npm publish", "n")] {
+            provide { Lead(false, false), NoOthers } { assert put_question(Desk { home: test_home(), base: test_home(), workspace: "/work", mode: "ask", session: "s", turn: 1 }, pi, Deed { id: "a", name: "run_command", detail: command.clone() }, [Offer { id: "y", label: "Yes", kind: "allow_once" }, Offer { id: "n", label: "No", kind: "reject_once" }]).0 == takes }
+        }
+        // A command that only looks is still no reason to take a yes that lasts.
+        assert put_free(Deed { id: "a", name: "run_command", detail: "ls", looks: true }, ["allow_always", "reject_once"]) == "reject_once 1"
+        save_rules(test_home(), [Rule { text: "ls" }, Rule { text: "npm publish" }])?
+        for command in ["ls", "npm publish"] { assert put_free(Deed { id: "a", name: "run_command", detail: command.clone() }, ["allow_always", "reject_once"]) == "reject_once 1" }
+    }
+}
+
+test "a helper that gets nowhere is stopped, and the bot that asked it goes on" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, CountingFront(Verdict { allow: true }, 1) } {
+        let desk = Desk { home: test_home(), base: test_home(), workspace: "/work", session: "s", turn: 1, branch: "h1" }
+        let (speech, far) = (Speech { maker: find_maker("google") ?? (fail std.NotFound {}), model: "m" }, Sofar {})
+        let n: u64 = 0
+        while n < 60 && Counts.seen().helps.is_empty() {
+            n += 1
+            show_deed(desk, mut speech, mut far, Deed { id: "c$n", name: "run_command", label: "npm test", detail: "npm test", state: "failed", output: "Error: no such file" })
+        }
+        assert n < 40 && Counts.seen().helps == "h1" && Counts.seen().why.is_empty()
+    }
+}

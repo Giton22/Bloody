@@ -245,7 +245,7 @@ priv fn show_deed(desk: Desk, mut s: Speech, mut far: Sofar, deed: Deed) needs {
     let now = std.sys.Clock.wall().ns / 1000000
     let one = deed.clone()
     // It heard that nothing new comes of this, and does not stop by itself.
-    if !one.shown && Front.dry(desk.branch) > AFTER_END && desk.branch.is_empty() { Front.end_here(RAN_DRY) }
+    if !one.shown && Front.dry(desk.branch) > AFTER_END { if desk.branch.is_empty() { Front.end_here(RAN_DRY) } else { Front.end_help(desk.branch) } }
     if !one.shown {
         one.shown = true
         one.at_ms = now
@@ -302,24 +302,29 @@ priv fn deed_json(step: Step) -> str {
 
 /// Puts a question of the program to the person, with the answers that it offers and no other ones. Returns the answer that
 /// it takes, or "" for none, what the person wants instead, and for a no what the step says.
-priv fn put_question(desk: Desk, s: Speech, deed: Deed, offers: Vec<Offer>) -> (str, str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, Others } {
+priv fn put_question(from: Desk, s: Speech, deed: Deed, offers: Vec<Offer>) -> (str, str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, Others } {
+    let desk = from.clone()
     let (yes, no) = (offer_like(offers, "allow"), offer_like(offers, "reject"))
+    if acts_here(s.maker, s.mode) { desk.mode = "auto" }
     let .Some(allow) = yes else { return (if no is .Some(one) { one.id.clone() } else { "" }, "", "") }
     // Bloody asks by itself before its own tools do something.
     if deed.ours { return (allow.id.clone(), "", "") }
     let refuse = if no is .Some(one) { one.id.clone() } else { "" }
-    if deed.looks && deed.name == "run_command" && looks_inside(desk.workspace, bare_command(deed.detail)) {
+    let (off_limits, touchy) = guard_paths(desk, deed)
+    if !off_limits.is_empty() { return (refuse, "", off_limits) }
+    // An answer that counts for longer than this once is only for the person.
+    let lasts = !allow.kind.ends_with("_once")
+    if deed.within && !touchy && !lasts { return (allow.id.clone(), "", "") }
+    if deed.looks && !lasts && deed.name == "run_command" && looks_inside(desk.workspace, bare_command(deed.detail)) {
         let rules = load_rules(desk.home) catch { std.sys.IoError { path, .. } => return (refuse, "", "The person's rules in $path cannot be read, so nothing may run.") }
         let folders = if desk.terms.code.is_empty() { [] } else { tree_folders(desk) }
         folders.push(desk.workspace.clone())
         if folders.all({ folder => { let said = weigh(rules, deed.detail, folder); said.ruling != .Never && said.ruling != .Ask } }) { return (allow.id.clone(), "", "") }
     }
-    // An answer that counts for longer than this once is only for the person.
-    let lasts = !allow.kind.ends_with("_once")
     // These two leave it to Bloody what may happen in the folder.
     if s.maker.engine is .Codex || s.maker.engine is .Claude {
         if s.mode == "plan" && one_of(["run_command", "edit_file"][..], deed.name) { return (refuse, "", "It only plans now") }
-        if s.mode != "auto" && deed.name == "edit_file" && !lasts && own_ground(desk.workspace, deed) { return (allow.id.clone(), "", "") }
+        if s.mode != "auto" && deed.name == "edit_file" && !lasts && !touchy && own_ground(desk.workspace, deed) { return (allow.id.clone(), "", "") }
     }
     // Outside of its folder, also behind a link or in one file of many, and in folders whose files run later.
     let ground = deed.name != "edit_file" || own_ground(desk.workspace, deed)
@@ -354,18 +359,37 @@ priv fn put_question(desk: Desk, s: Speech, deed: Deed, offers: Vec<Offer>) -> (
             if edits.len() == 1 { question.diff = compare_file(deed.path, edits[0].old ?? "", edits[0].new) }
             if deed.patches.len() > 1 { question.title = "Change ${deed.patches.len()} files?"; question.detail = std.text.join([short_in(desk.workspace, one.path) for one in deed.patches], "\n") }
         },
-        "read_file" => { question.kind = if away { "outside" } else { "other" }; question.title = "Let ${s.maker.runs} read this?"; if desk.free() && is_touchy(deed.path) { question.person = true; question.because = "It may hold passwords or keys" } },
+        "read_file" => { question.kind = if away { "outside" } else { "other" }; question.title = "Let ${s.maker.runs} read this?"; },
         _ => {
             question.title = "Let ${s.maker.runs} do this?"
             let beyond = if desk.free() && deed.name != "search_files" && deed.name != "read_pages" { tool_reaches(if deed.tool.is_empty() { deed.label } else { deed.tool }, deed.detail) } else { "" }
             if !beyond.is_empty() { question.person = true; question.because = beyond }
         },
     }
+    if touchy { question.strict = true; question.person = true; question.because = "It may hold passwords or keys" }
     if lasts { question.strict = true; question.person = true }
-    let said = ask_first(Desk { step: deed_id(desk, deed), ..desk.clone() }, question) catch { Refused { why } => return (refuse, "", why) }
+    let said = ask_first(Desk { step: deed_id(desk, deed), ..desk.clone() }, question, lasts) catch { Refused { why } => return (refuse, "", why) }
     if !said.allow { return (refuse, said.instead.trim(), said.words()) }
     for one in offers { if said.way == "offer-${one.id}" { return (one.id.clone(), "", "") } }
     (allow.id.clone(), "", "")
+}
+
+/// Why nobody may open one of the files of a step, however freely a bot works, or "", and whether one may hold passwords.
+priv fn guard_paths(desk: Desk, deed: Deed) -> (str, bool) needs { std.sys.Fs } {
+    let paths: Vec<str> = if deed.path.is_empty() || deed.name == "run_command" { [] } else { [deed.path.clone()] }
+    for one in deed.patches { paths.push(one.path.clone()) }
+    for one in deed.edits { paths.push(one.path.clone()) }
+    if paths.is_empty() { return ("", false) }
+    let ground = ground_of(desk)
+    let touchy = false
+    for path in paths {
+        let real = true_path(path) catch { Refused { why } => return (why.clone(), false) }
+        if reach_at(ground, real) is .Never(why) { return (why.clone(), false) }
+        if ground.given.any({ file => inside(file, real) }) { continue }
+        if is_private_key(real) { return ("$real holds a private key. No bot may use it.", false) }
+        if deed.name != "search_files" && (is_touchy(real) || is_touchy(path)) { touchy = true }
+    }
+    ("", touchy)
 }
 
 /// Folders whose files decide what runs later without a question, for these programs or for git.

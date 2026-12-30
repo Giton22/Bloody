@@ -81,6 +81,9 @@ pub struct Question {
     pub step: str = "",
     /// A rule wants to be asked every time, so an earlier "always" does not count.
     pub strict: bool = false,
+    /// What it was exactly about when it was asked, such as the time of a file or a whole form, if `detail` does not say it all.
+    @std.Json(omit_empty)
+    pub mark: str = "",
     /// How many seconds it waits before that counts as a "no", or 0 for as long as it takes.
     pub wait_s: u64 = 0,
     /// Only the person can say yes to this, however freely the bot works: it reaches other people, costs money, or goes out for everybody.
@@ -147,6 +150,8 @@ pub shareable service Front {
     fn allow_more(_kind: str) {}
     /// Ends the turn, because the person said so in an answer. `_why` is what the session shows.
     fn end_here(_why: str) {}
+    /// Ends only the helper in `_branch`.
+    fn end_help(_branch: str) {}
     /// What came of a step of the bot in `_branch`, and what to do about it, see rut.blood.
     fn did(_branch: str, _one: Marked) -> Stand { .Fine }
     /// 0 while the run of that bot may go on, or how often this was asked since it is over.
@@ -558,8 +563,9 @@ priv fn permit(desk: Desk, move question: Question) needs { std.sys.Fs, Front } 
     if !verdict.allow { fail Refused { why: verdict.words() } }
 }
 
-/// What the rules, the mode of the bot or the person say to something.
-priv fn ask_first(desk: Desk, move question: Question) -> Verdict needs { std.sys.Fs, Front } fails { Refused } {
+/// What the rules, the mode of the bot or the person say to something. With `only_person` no rule stands for them, because the
+/// yes would count for longer.
+priv fn ask_first(desk: Desk, move question: Question, only_person: bool = false) -> Verdict needs { std.sys.Fs, Front } fails { Refused } {
     let never = served_refusal(desk, question)
     if !never.is_empty() { fail Refused { why: never } }
     // The person may write a rule in the middle of a turn, so they are read each time.
@@ -585,7 +591,7 @@ priv fn ask_first(desk: Desk, move question: Question) -> Verdict needs { std.sy
     let free = desk.free()
     if judged.ruling is .Never { fail Refused { why: "The person's rules never allow this command. Do not look for a way around it." } }
     if leaves && !free { question.strict = true; question.ways = []; question.because = "It sends work away from this computer" }
-    if judged.ruling is .Allow && !errand && !leaves && again is .None && (!question.person || named_by_rules(rules, question.detail, desk.workspace)) { Front.begins(question); return Verdict { allow: true } }
+    if judged.ruling is .Allow && !errand && !leaves && again is .None && !only_person && (!question.person || named_by_rules(rules, question.detail, desk.workspace)) { Front.begins(question); return Verdict { allow: true } }
     if judged.ruling is .Ask { question.strict = true; question.person = true }
     if free && !question.person {
         // Nobody knows whether it happened, so the bot has to look before it does that again.
@@ -616,20 +622,26 @@ priv fn ask_first(desk: Desk, move question: Question) -> Verdict needs { std.sy
 }
 
 /// What a bot hears that wants to do once more what may have happened already.
-priv const LOOK_FIRST: str = "Bloody closed while exactly this ran, and nobody knows whether it was done. Nothing was done now. Look first whether it happened, with a step that only reads. If it did not, do it again. If you cannot find out, leave it and say so in your last message."
+priv const LOOK_FIRST: str = "Bloody closed while exactly this ran, and nobody knows whether it was done. Nothing was done now. Look first whether it happened, with a step that reads just that, such as a log, a list or the file. If it did not, do it again. If you cannot find out, leave it and say so in your last message."
 
 /// The same with what it is about, so that a look counts only for what was named before it.
-priv fn look_words(question: Question) -> str { "$LOOK_FIRST It is about this: ${one_line(plain(if question.detail.is_empty() { question.title } else { question.detail }), 200)}" }
+priv fn look_words(question: Question) -> str { "$LOOK_FIRST It is about this, number ${rut_mark(deed_of(question))[0..8]}: ${one_line(plain(if question.detail.is_empty() { question.title } else { question.detail }), 200)}" }
 
 /// Words of commands that only ask for something, behind the name of the program.
 priv const ASKING_WORDS: str = " view list ls show status info get describe log logs ps diff check search cat inspect history whoami outdated "
+
+/// Commands that show something, and nothing that anybody could learn from it.
+priv const TELLS_NOTHING: str = " echo printf write-output write-host sleep start-sleep timeout pwd cd true test date get-date whoami hostname ping where which "
 
 /// Whether a step only looked at something, as far as its name and its words tell.
 priv fn only_looked(step: Step) -> bool {
     if step.name == "run_command" {
         let all = pieces(bare(step.label))
-        return !all.is_empty() && all.all({ part => {
+        let learns = all.any({ part => { let words = command_words(part); !words.is_empty() && !TELLS_NOTHING.contains(" ${words[0]} ") } })
+        return learns && all.all({ part => {
             let words = command_words(part)
+            // With a name behind it, this makes one.
+            if words.len() > 2 && words[0] == "git" && words[1] == "branch" && !words.slice(2, words.len()).all({ word => word.starts_with("-") && !one_of(["-d", "-m", "-c", "-f", "-u", "--delete", "--move", "--copy", "--force", "--unset-upstream", "--edit-description"][..], word) }) { return false }
             only_shows_it(part) || (reaches(part) is .Free && words.len() > 1 && words.slice(1, std.num.min(words.len(), 4)).any({ word => ASKING_WORDS.contains(" $word ") }))
         } })
     }
