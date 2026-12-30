@@ -124,9 +124,10 @@ function projectForm(p, title, label, row, toggle) {
       label("Checks after the work"), [...e.checks, ""].map((one, i) => h("div", { key: `check-${i}` }, field(`Check ${i + 1}`, { value: one, placeholder: i ? "Another one" : "A command that ends with 0 if all is well" }, (text) => { e.checks[i] = text; }))),
       label("Only one of these at a time"), field("Only one of these at a time", { value: e.single, placeholder: "Nothing, or how such commands begin: cargo, blood" }, (text) => { e.single = text; })),
     h("div.card", {}, row("Does the work", "You can name another one in your message", model("coder", e.model)), row("Reads larger changes", "From 300 changed lines on. Best one that did not write them", model("reader", e.reader_model)),
+      row("Push to the main branch", e.checks.some((one) => one.trim()) ? "Without asking, but only after all checks above passed" : "Needs a check above. Until then each such push waits for your yes", toggle("Push to the main branch", Boolean(e.to_main), () => { e.to_main = !e.to_main; render(); })),
       S.settings?.link.server && row("Open for your home server", "Your assistant there can start work here, also while you are out", toggle("Open for your home server", e.far, () => { e.far = !e.far; render(); }))),
     S.settings?.link.server && e.far && h("p.hint", {}, `Whoever takes over ${S.settings.link.server} can then run commands on this computer, because the work here runs commands without asking.`),
-    h("p.hint", {}, "In its copy a bot changes files and runs commands without asking. Your rules with “never” count there too, and sending work away always asks. A copy keeps work apart, but it is no wall: a command can reach your other files"),
+    h("p.hint", {}, "In its copy a bot changes files and runs commands without asking. Your rules with “never” count there too, and what goes to other people always asks. A copy keeps work apart, but it is no wall: a command can reach your other files"),
     h("div.bring", {}, button({ class: "small main", disabled: Boolean(p.busy) || !e.name.trim(), onclick: save }, "Save"), small("Back", shut), h("span.grow"), button({ class: "word", onclick: drop }, S.sure === `drop-${e.id}` ? "Really close it for bots?" : "Close it for bots"))];
 }
 

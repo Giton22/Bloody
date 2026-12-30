@@ -1012,8 +1012,8 @@ export function farTime() {
 }
 const folderOf = (one) => info(one.session)?.folder || S.home.workspace;
 /** What to say after an answer about the work itself, and not about one step of it. */
-const saidTo = (name, kind, choice) => (choice === "no" ? `${name} stops here` : choice === "another" ? `${name} tries another way` : kind === "stuck" ? `It is yours now, ${name} waits` : `${name} goes on`);
-export const answerMatter = (one, choice) => one.far ? answerFar(one, choice) : work(one, "decide", { number: one.ask.id, choice }, ["limit", "stuck", "plan"].includes(one.ask.question.kind) ? saidTo(mate(one.bot).bot.name, one.ask.question.kind, choice) : choice === "no" ? `Declined, ${mate(one.bot).bot.name} goes on without it` : choice === "like" ? `“${one.like}” is always allowed here now` : choice === "site" ? `${one.ask.question.ways[0].label} from now on` : `Allowed, ${mate(one.bot).bot.name} goes on`);
+const saidTo = (name, choice) => (choice === "no" ? `${name} stops here` : `${name} goes on`);
+export const answerMatter = (one, choice) => one.far ? answerFar(one, choice) : work(one, "decide", { number: one.ask.id, choice }, ["limit", "plan"].includes(one.ask.question.kind) ? saidTo(mate(one.bot).bot.name, choice) : choice === "no" ? `Declined, ${mate(one.bot).bot.name} goes on without it` : choice === "like" ? `“${one.like}” is always allowed here now` : choice === "site" ? `${one.ask.question.ways[0].label} from now on` : `Allowed, ${mate(one.bot).bot.name} goes on`);
 /** Answers what a bot wants to know, or leaves it without an answer. */
 export async function answerPoints(one, text) {
   const key = one.far?.mark ?? `${one.ask.id}`, { name } = mate(one.bot).bot;
@@ -1340,7 +1340,7 @@ export async function deleteBot(id) {
   await loadHome();
   tell(`${name} is deleted`, async () => { await act("restore-bot", { bot: id, path: gone.id }); await loadHome(); goBot(id); });
 }
-export async function setting(choice, text) { S.home.config[choice] = ["motion", "notify", "quiet"].includes(choice) ? text === "on" : /^quiet_/.test(choice) ? text.split(":").reduce((hours, minutes) => hours * 60 + Number(minutes), 0) : text; S.menu = undefined; render(); await act("set", { choice, text }); await loadHome(); }
+export async function setting(choice, text) { S.home.config[choice] = ["motion", "notify", "quiet"].includes(choice) ? text === "on" : /^quiet_/.test(choice) ? text.split(":").reduce((hours, minutes) => hours * 60 + Number(minutes), 0) : text; if (choice === "acts_news" || choice === "approvals") S.home.config.acts_news = false; S.menu = undefined; render(); await act("set", { choice, text }); await loadHome(); }
 export const reloadNotes = () => (S.route.page === "talk" ? loadTalk(S.talk?.from) : S.route.page === "settings" ? loadSettings() : loadBot());
 export async function saveNote(book, old, text) {
   const changed = text.trim() && text.trim() !== old;
@@ -1613,6 +1613,8 @@ function keys(event) {
   if (mod && key === "enter") {
     if (S.shown) return;
     const ask = S.route.page === "talk" && S.talk?.asks[0];
+    // A question that holds nothing up leaves the keys to the message that the person writes.
+    if (ask?.question.later && document.activeElement?.id === "write" && (S.text.trim() || S.files.length) && !S.palette && !S.menu) { event.preventDefault(); send(); return; }
     if (S.route.page === "waiting" && !S.palette && !S.menu && !S.ask && !S.drawer && !S.draft) {
       const one = matters().find(byKeys);
       if (/^(input|textarea)$/i.test(document.activeElement?.tagName ?? "")) return;

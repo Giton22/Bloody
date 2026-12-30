@@ -14,7 +14,7 @@ import { addedCards } from "/adding.js";
 import { alertRows } from "/alerts.js";
 import { askCard, serverPage } from "/far.js";
 import { shownDialog } from "/shown.js";
-import { approvalsName, approvalsNote, chatRow, chip, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
+import { MODES, approvalsName, approvalsNote, chatRow, chip, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
 
 const search = () => { S.drawer = false; S.palette = { text: "", at: 0, hits: [], notes: [] }; render(); };
 const enter = (act) => (event) => { if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); act(); } };
@@ -102,7 +102,7 @@ export const editJob = (job, when) => { S.edit = { kind: "job", job: { days: "we
 async function runJob(job) { const { bot } = S.route, done = await act("send", { bot, text: job.text, folder: job.folder || openBot().folder || S.folder, job }); if (done) { await loadHome().catch(() => {}); goSession(bot, done.id); } }
 /** Where the bot may look besides the folder of a session. */
 const addPlace = () => askFolder(S.folder, (path) => setPlace(path, "look"), `Where may ${openBot().name} look?`);
-const places = (none = "Only the folder of its session. It asks before it looks anywhere else", reach = S.home.server ? "Your server opens no other folders than those you named when you started it" : "Commands can reach anything your account can reach. Allowed commands and “Never asks” can run without asking") => [h("div.card", { key: "places" }, S.bot.places.length ? S.bot.places.map((one) => h("div.setting.place", { key: one.folder }, icon("folder", 16), h("div.about", {}, h("b.cut", {}, folderName(one.folder)), h("span", { class: one.note ? "" : "cut" }, `${one.far && S.bot.far_side ? "Open for errands · " : ""}${one.note || one.folder}`)), picker(one.change ? "Look and change" : "Look", (event) => openMenu(event, { kind: "place", place: one })))) : h("p.none", {}, none)),
+const places = (none = configOf(openBot()).approvals === "auto" ? "Only the folder of its session. It acts by itself, so it can go elsewhere too when the work needs that" : "Only the folder of its session. It asks before it looks anywhere else", reach = S.home.server ? "Your server opens no other folders than those you named when you started it" : "Commands can reach anything your account can reach, and a bot that acts by itself runs them without asking") => [h("div.card", { key: "places" }, S.bot.places.length ? S.bot.places.map((one) => h("div.setting.place", { key: one.folder }, icon("folder", 16), h("div.about", {}, h("b.cut", {}, folderName(one.folder)), h("span", { class: one.note ? "" : "cut" }, `${one.far && S.bot.far_side ? "Open for errands · " : ""}${one.note || one.folder}`)), picker(one.change ? "Look and change" : "Look", (event) => openMenu(event, { kind: "place", place: one })))) : h("p.none", {}, none)),
   h("p.hint.open", { key: "places-hint" }, icon("shield", 14), h("span", {}, reach))];
 
 /** The morning brief, on the page of the assistant. */
@@ -306,10 +306,11 @@ function permissions() {
   };
   const add = (of) => { S.edit = { kind: "rule", of, text: "" }; render(); };
   return [title("Permissions", "What bots may do without asking you first. A bot can have its own answer, on its page."),
-    h("div.modes", { role: "radiogroup", "aria-label": "Permissions" }, ["ask", "edits", "auto"].map((mode) => button({ role: "radio", "aria-checked": String(mode === now), onclick: () => setting("approvals", mode) }, h("b", {}, approvalsName(mode)), h("span", {}, approvalsNote(mode))))),
+    h("div.modes", { role: "radiogroup", "aria-label": "Permissions" }, MODES.map((mode) => button({ role: "radio", "aria-checked": String(mode === now), onclick: () => setting("approvals", mode) }, h("b", {}, approvalsName(mode)), h("span", {}, approvalsNote(mode))))),
+    !S.home.server && h("p.hint", {}, "A command can do whatever you can do on this computer. Undo covers files in the folder of the session, but not what a command did elsewhere. A rule with “Never” always counts."),
     S.home.server ? [label("Commands"), h("div.card", {}, h("p.none", {}, "Bots run no commands on a server yet"))] : [label("Commands", small("Add a rule", () => add(""))), listed("", "The words a command starts with, such as git push", "Command", "None. “Always allow” in a question makes one too"),
     h("div.card.try", {}, h("input.plain.mono", { value: S.trial?.text ?? "", placeholder: "Try a command to see what happens", "aria-label": "Try a command", autocapitalize: "off", autocomplete: "off", spellcheck: "false", oninput: (event) => tryCommand(event.target.value) }), S.trial?.action && h("p", { role: "status" }, h("b", {}, S.trial.action), S.trial.because))],
-    label("Websites", small("Add a site", () => add("site"))), listed("site", "docs.rs, or * for every site", "Site", "None. A bot asks before it reads a site for the first time"),
+    label("Websites", small("Add a site", () => add("site"))), listed("site", "docs.rs, or * for every site", "Site", now === "auto" ? "None. Bots that act by themselves read every site that you do not forbid here" : "None. A bot asks before it reads a site for the first time"),
     h("div.card.alone", {}, row("Limits for one task", limitsOf(S.home.config.limits).note, picker(limitsOf(S.home.config.limits).title, (event) => openMenu(event, { kind: "limits", whose: "every" }))))];
 }
 

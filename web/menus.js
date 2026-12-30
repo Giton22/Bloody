@@ -6,7 +6,7 @@ import { codeModel } from "/coding.js";
 import { whoItems } from "/adding.js";
 import { keepItems, madeItems } from "/making.js";
 import { onlyItems, toolItems, whoseItems } from "/servers.js";
-import { approvalsName, approvalsNote, name, request } from "/talk.js";
+import { MODES, approvalsName, approvalsNote, name, request } from "/talk.js";
 
 /** The pages of the settings, and the heading that each one stands under, like `tabs` and `tab_group` in the window. */
 export const TABS = [["models", "cpu", "Models", "Bots"], ["permissions", "shield", "Permissions", "Bots"], ["memory", "note", "Shared memory", "Bots"], ["skills", "skill", "Skills", "Bots"], ["connections", "link", "Connections", "Bots"], ["projects", "fork", "Projects", "Coding"], ["general", "gear", "General", "App"], ["look", "sun", "Look", "App"], ["web", "globe", "Web access", "Devices"], ["server", "home", "Home server", "Devices"], ["copies", "copy", "Backups", "Data"], ["deleted", "bin", "Recently deleted", "Data"]];
@@ -129,13 +129,13 @@ function modeItems({ whose }) {
   const agent = whose === "bot" && agentOf();
   if (agent) return agent.modes.map((one) => ({ title: one.name, note: one.note, on: one.id === agent.mode.id, act: () => saveBot(openBot().id, { agent_mode: one.id }) }));
   const own = whose === "bot" ? openBot().approvals : whose === "draft" ? S.draft.approvals : S.home.config.approvals;
-  const list = ["ask", "edits", "auto"].map((mode) => ({ title: approvalsName(mode), note: approvalsNote(mode), on: mode === own, act: () => setMode(whose, mode) }));
+  const list = MODES.map((mode) => ({ title: approvalsName(mode), note: approvalsNote(mode), on: mode === own, act: () => setMode(whose, mode) }));
   if (whose !== "every") list.push({ title: "The same as every bot", note: `Now: ${approvalsName(S.home.config.approvals)}`, on: !own, act: () => setMode(whose, "") });
   return list;
 }
 
 const limitRows = (own, pick) => S.home.limits.map((one) => ({ title: one.title, note: one.note, on: one.name === own, act: () => pick(one.name) }));
-export const limitsOf = (name) => S.home.limits.find((one) => one.name === name) ?? S.home.limits[1];
+export const limitsOf = (name) => S.home.limits.find((one) => one.name === name) ?? S.home.limits.find((one) => one.name === "normal");
 function limitItems({ whose }) {
   if (whose === "job") { const { job } = S.edit, pick = (name) => { job.limits = name; render(); }; return [...limitRows(job.limits ?? "", pick), { title: "The same as its bot", note: `Now: ${limitsOf(configOf(openBot()).limits).title}`, on: !job.limits, act: () => pick("") }]; }
   if (whose === "every") return limitRows(S.home.config.limits, (name) => setting("limits", name));

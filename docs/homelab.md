@@ -77,7 +77,7 @@ When a bot waits for you, Bloody can send a push to your phone: Settings, Genera
 
 ## Your phone answers for your PC
 
-A bot on your PC asks before it runs a command, and you may be on the sofa. Connect the PC with the server, and the question comes to your phone.
+A bot on your PC may need a yes, and you may be on the sofa. Connect the PC with the server, and the question comes to your phone.
 
 1. On the server, open Settings, Web access, and choose Add a device. Copy the link.
 2. In Bloody on the PC, open Settings, Home server, and paste it.
@@ -95,7 +95,7 @@ The first bot on the server is your assistant. It has one chat that never ends, 
 2. If it should know you, open Settings, Home server on the PC and switch on "Knows your shared memory". It gets the notes about you and your work, nothing else.
 3. If it should work in a project, open Settings, Projects on the PC, choose Change and switch on "Open for your home server".
 
-Then write "In pump, make the tests faster". The PC makes a worktree and does the work there, with the model of the project. The report, the checks and the whole change come back into the chat. "Bring it in" puts the change into your checkout. It works from the PC, and from a phone that may answer for the PC. Nothing is pushed.
+Then write "In pump, make the tests faster". The PC makes a worktree and does the work there, with the model of the project. The report, the checks and the whole change come back into the chat. "Bring it in" puts the change into your checkout. It works from the PC, and from a phone that may answer for the PC. A main branch and a pull request wait for you.
 
 - What you ask for starts at once, with a Stop button. If the bot read a web page in that turn or it was its own idea, it asks first.
 - If the PC is off, the job waits and the chat says so. After a day it asks whether you still want it.
@@ -129,12 +129,12 @@ The papers are on your PC, and you talk with a bot on the server. It can ask a b
 What a bot can do in such an errand is less than what it can do for you:
 
 - It starts without your notes and old chats. It cannot remember anything, make jobs or skills, search the web or ask further bots.
-- It reads freely only in folders that are open for errands. Everything else asks you each time, also with "Never asks" or an earlier "Always allow". What you never allow stays forbidden. On a server it runs no commands at all.
+- It reads freely only in folders that are open for errands. Everything else asks you each time, also if the bot acts by itself otherwise, or after an earlier "Always allow". What you never allow stays forbidden. On a server it runs no commands at all.
 - You see each answer before it goes back, and you can write your own instead. With "Answers by itself" that falls away for a bot that read only in open folders. An answer that is long, or one where Bloody took out something like a key, always waits for you.
 - Only text goes back, without the steps and without where your folders are.
 - At most 5 errands wait, and no more than 10 an hour and 40 a day are done. "Pause all bots" stops them too.
 
-If the PC sleeps, the errand waits for up to a day, and the session says so. If Bloody closes in the middle of one, the other side hears that nobody knows how much was done, and nothing is done twice. A bot on the PC asks you before it sends an errand to the server.
+If the PC sleeps, the errand waits for up to a day, and the session says so. If Bloody closes in the middle of one, the other side hears that nobody knows how much was done, and nothing is done twice. A bot on the PC asks you before it sends an errand to the server, unless it acts by itself.
 
 What an errand reads goes to the model of the bot that does it, and the answer goes to the model of the bot that asked. The settings name the first one. Bots that run whole programs, such as Claude Code or Antigravity as a chat of its own, cannot be asked.
 
