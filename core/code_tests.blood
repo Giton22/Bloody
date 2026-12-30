@@ -73,7 +73,7 @@ test "a job goes back a few times, and an answer or the person counts apart" {
     provide { std.sys.MemFs, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, Lead(true, false), Orders, Board.Memory } {
         let home = test_home()
         home.prepare()?
-        let done = CodeJob { id: "j1", project: "app", session: "s-1", state: "done", round: CODE_ROUNDS }
+        let done = CodeJob { id: "j1", project: "app", session: "s-1", state: "done", round: MOST_ROUNDS }
         let jobs: Vec<CodeJob> = [done.clone(), CodeJob { id: "j2", asks: "Which?", state: "asks", ..done.clone() }, CodeJob { id: "j3", state: "works", ..done.clone() }, CodeJob { id: "j4", session: "s-2", ..done.clone() }, CodeJob { id: "j5", state: "stopped", round: 1, ..done.clone() }]
         save_json(home.code_path(), jobs)?
         assert steer_as_bot(lead_desk(""), "j1", "x").contains("times already") && steer_as_bot(lead_desk("Then do x"), "j1", "x").contains("ok")
@@ -337,7 +337,7 @@ test "a job counts what all its turns use, ends when that is gone, and only the 
         let queue = std.sync.Channel.new<Turn>(8)
         defer std.sync.Channel.release(move queue)
         append_entries(home, "s-1", [Entry { speaker: .User, at_ms: 5, text: "Go", folder: top.clone() }])?
-        assert put_code(home, CodeJob { id: "j1", project: id, session: "s-1", turn: 5, title: "Fix", text: "Fix it" }, "") == ""
+        assert put_code(home, CodeJob { id: "j1", project: id, session: "s-1", turn: 5, title: "Fix", text: "Fix it", limits: "long" }, "") == ""
         let step = CodeStep { home: home.clone() }
         for _ in 0..2 { step.once(queue) }
         let job = find_code(home, "j1") ?? CodeJob { id: "", project: "" }
@@ -361,6 +361,47 @@ test "a job counts what all its turns use, ends when that is gone, and only the 
         // The bot cannot give it more.
         assert steer_code(home, "j1", "Go on", false).contains("Only the person") && (find_code(home, "j1") ?? job).state == "failed"
         assert send_code_back(home, "j1", "Go on") == "" && (find_code(home, "j1") ?? job).used_calls == 0 && (find_code(home, "j1") ?? job).state == "ready"
+    } }
+}
+
+test "a job without limits ends by none, and waits for its own plan until that works again" {
+    provide { std.sys.Host } { provide { Board.Memory, Vault.File } {
+        let root = forward(std.test.TempDir.new()?.keep())
+        let home = Home { root: "$root/.bloody" }
+        home.prepare()?
+        let id = add_project(home, provide { NoFront } { small_repo(root)? })?
+        let queue = std.sync.Channel.new<Turn>(8)
+        defer std.sync.Channel.release(move queue)
+        append_entries(home, "s-1", [Entry { speaker: .User, at_ms: 5, text: "Go" }])?
+        assert put_code(home, CodeJob { id: "j1", project: id, session: "s-1", turn: 5, title: "Fix", text: "Fix it" }, "") == ""
+        let step = CodeStep { home: home.clone() }
+        for _ in 0..2 { step.once(queue) }
+        let job = find_code(home, "j1") ?? CodeJob { id: "", project: "" }
+        change_code(home, "j1") { mut one => one.state = "works"; one.sent_ms = 10; one.used_calls = 5000; one.used_ms = 90000000; one.used_tokens = 90000000 }
+        assert !(find_code(home, "j1") ?? job).all_used()
+        // Its plan is empty and says when it works again.
+        let now = std.sys.Clock.wall().ns / 1000000
+        let empty = Halt { kind: "limit", choice: Choice { provider: "claude-plan" }, back_ms: now + 3600000 }
+        append_entries(home, job.child, [Entry { speaker: .User, at_ms: 11, text: "Fix it" }, Entry { speaker: .Note, at_ms: 12, end: .Some(TurnEnd { state: "failed", error: "Limit", halt: empty.clone(), counts: TurnCounts { calls: 70 } }) }])?
+        let _ = Board.finish(job.child, "", false, 0)
+        step.once(queue)
+        job = find_code(home, "j1") ?? job
+        assert job.state == "ready" && job.wait_ms == now + 3600000 + BACK_LATE_MS && job.waits == 1 && job.say.contains("works again")
+        step.once(queue)
+        assert (find_code(home, "j1") ?? job).state == "ready"
+        // It works again.
+        change_code(home, "j1") { mut one => one.wait_ms = 1 }
+        while queue.try_recv() is .Ok(_) {}
+        step.once(queue)
+        assert (find_code(home, "j1") ?? job).state == "works" && (find_code(home, "j1") ?? job).wait_ms == 0
+        assert queue.try_recv() is .Ok(turn) && turn.session == job.child && turn.text.contains("works again")
+        // What gets nowhere ends, and says so.
+        change_code(home, "j1") { mut one => one.sent_ms = 20 }
+        append_entries(home, job.child, [Entry { speaker: .User, at_ms: 21, text: "Go on" }, Entry { speaker: .Note, at_ms: 22, end: .Some(TurnEnd { unfinished: true, error: RAN_DRY, counts: TurnCounts { calls: 9 } }) }])?
+        let _ = Board.finish(job.child, "", false, 0)
+        step.once(queue)
+        job = find_code(home, "j1") ?? job
+        assert job.state == "failed" && job.trouble.contains("brought nothing new") && job.trouble.contains(job.folder)
     } }
 }
 

@@ -1370,7 +1370,7 @@ pub fn run_claimed(home: Home, first: Turn)
         // What needs no model does not wake the bot.
         if turn.by_itself && !turn.job.is_empty() {
             let spent = (load_jobs(own) ?? []).any({ job => job.id == turn.job && job.is_spent(today()) })
-            let words = if spent { Option<str>.None } else { look_first(own, turn) }
+            let words = if !turn.goes.is_empty() { Option<str>.Some(turn.text.clone()) } else if spent { Option<str>.None } else { look_first(own, turn) }
             if words is .Some(text) { turn.text = text.clone() } else {
                 let now = std.sys.Clock.wall().ns / 1000000
                 let _ = try job_rests(own, turn.job, now, if spent { "spent" } else { "same" })
@@ -1454,6 +1454,8 @@ pub fn run_claimed(home: Home, first: Turn)
         // Whoever asked hears that it ended, and nothing of what went wrong here.
         if errand && !cut { end_taken(home, turn.session, if state == "stopped" { "stopped" } else { "failed" }, "") }
         let steps = close_turn(own, turn.session, if cut { "cut" } else { state }, error, unfinished, used, if state == "failed" { halt } else { Halt {} }, ended)
+        // What only stopped for a while goes on by itself, unless a person or a job of somebody else began it.
+        let goes = !errand && !coding && turn.far is .None && turn.event is .None && turn.knows.is_empty() && !paused && (cut && arrange_back(own, turn.session, CLOSED_KIND, std.sys.Clock.wall().ns / 1000000) || state == "failed" && halt.kind == "limit" && arrange_back(own, turn.session, "", std.sys.Clock.wall().ns / 1000000))
         let said = answer_of(steps)
         let waits = state == "done" && late_ask(load_entries(own, turn.session) ?? []) is .Some(_)
         // What happened on GitHub has steps that are closed on purpose, so only its words count.
@@ -1472,7 +1474,8 @@ pub fn run_claimed(home: Home, first: Turn)
         if waits { if late_ask(load_entries(own, turn.session) ?? []) is .Some((_, q)) { end.kind = "asks"; end.asks = true; end.text = q.title.clone() } }
         // Closing Bloody stops it too, and then the job says that it was cut short.
         if !cut || paused { let _ = try job_ended(own, turn.session, if paused { "cut" } else if quiet { "quiet" } else if state == "stopped" { state } else { end.kind }, if quiet { reason } else { end.text }, used_up, if quiet && !reason.is_empty() { "Nothing to report: $reason" } else { answer_of(steps) }) }
-        if !turn.job.is_empty() { drop_once(own, turn.job) }
+        // Whose plan pays for a job stands in it, so it stays for as long as the run is not over.
+        if !turn.job.is_empty() && !goes { drop_once(own, turn.job) }
         // What a bot found out about an event has its own line in the list, if it wants something from the person.
         let event = turn.event is .Some(_) && event_over(home, turn, if paused { "cut" } else if cut { "cut" } else { state }, error, if state == "failed" { halt } else { Halt {} }, quiet)
         if errand || coding {}
@@ -1489,7 +1492,7 @@ pub fn run_claimed(home: Home, first: Turn)
         // Nobody waited in front of it for the answer of another Bloody.
         // Their own coding job is something else: they sent for it, and want to hear how it went.
         if turn.far is .Some(far) { if far.code.is_empty() { alone = true } }
-        if state == "failed" && !event { Board.tell(own.bot_id(), turn.session, "failed", error, alone, false, began_ms) }
+        if state == "failed" && !event { Board.tell(own.bot_id(), turn.session, "failed", if goes { "$error This goes on by itself once the plan works again." } else { error }, alone, false, began_ms) }
         if state == "done" {
             if !quiet { Board.tell(own.bot_id(), turn.session, "done", if event { event_news(home, turn, with_missed(first_words(said), missed)) } else { with_missed(first_words(said), missed) }, alone && turn.knows.is_empty(), is_urgent(said), began_ms) }
             name_session(own, turn, said)
@@ -1615,9 +1618,8 @@ pub fn start_jobs(queue: std.sync.Channel<Turn>, home: Home, workspace: str) nee
     // What is due waits, and runs once afterwards.
     if paused_since(home) != 0 { return }
     for bot in list_bots(home) {
-        if bot.itself() is .Some(_) { continue }
         let own = home.of(bot.id)
-        for job in claim_jobs(own, local_now()) ?? [] {
+        for job in if bot.itself() is .Some(_) { [] } else { claim_jobs(own, local_now()) ?? [] } {
             if job.kind == BRIEF {
                 if brief_over(job, local_now()) || load_chat(home).bot != bot.id { continue }
                 // While somebody talks there it waits, and does not stand among their messages.
@@ -1634,7 +1636,7 @@ pub fn start_jobs(queue: std.sync.Channel<Turn>, home: Home, workspace: str) nee
             if !send(queue, home, job_turn(home, bot, job, workspace)).is_empty() { let _ = try hand_back_job(own, job) }
         }
         for one in claim_back(own, std.sys.Clock.wall().ns / 1000000) {
-            let .Some(turn) = retry_turn(home, bot.id, one.session, workspace, .Some(one.once.clone())) else { continue }
+            let .Some(turn) = back_turn(home, bot.id, one, workspace) else { continue }
             if !send(queue, home, turn).is_empty() { let _ = try change_back(own, one.session, .Some(one.clone())) }
         }
     }

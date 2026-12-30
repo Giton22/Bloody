@@ -50,7 +50,7 @@ test "a session goes on once its plan has something again, if the person asked f
         // Much later it only says so.
         stop_there(home, "s-2", 1000, spent(2 * HOUR))?
         let _ = go_on_later(home, "s-2", true)?
-        assert claim_back(home, 20 * HOUR).is_empty()
+        assert claim_back(home, 80 * HOUR).is_empty()
         let list = list_matters(home)
         assert list.len() == 1 && list[0].session == "s-2" && list[0].halt is .Some(_)
     }
@@ -84,6 +84,63 @@ test "the same plan is not offered as another model, and a pause keeps everythin
         assert waits_for_plan(home.of(scout.id), "s-1", 1000)
         resume_all(home)?
         start_jobs(queue, home, "/work")
-        assert queue.try_recv() is .Ok(turn) && turn.session == "s-1" && turn.text == "Compare them" && turn.again && turn.once is .Some(_) && !turn.by_itself
+        assert queue.try_recv() is .Ok(turn) && turn.session == "s-1" && turn.text == GO_ON && turn.goes == "plan" && turn.once is .Some(_) && !turn.by_itself
+    }
+}
+
+test "a run goes on by itself once its plan works again, and it asks less and less often while nobody says when" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = test_home()
+        home.prepare()?
+        stop_there(home, "s-1", 1000, spent(2 * HOUR))?
+        assert arrange_back(home, "s-1", "", HOUR) && waits_for_plan(home, "s-1", 1000)
+        assert list_back(home)[0].at_ms == 2 * HOUR + BACK_LATE_MS && list_back(home)[0].once == Once { choice: Choice { provider: "claude-plan" }, model: "opus" }
+        let turn = back_turn(home, FIRST_BOT, claim_back(home, 3 * HOUR)[0], "/work") ?? Turn { session: "", text: "", workspace: "" }
+        assert turn.text == GO_ON && turn.goes == "plan" && !turn.again && !turn.by_itself
+        // Nobody says when it works again, and it does not each time that it is tried.
+        for (n, minutes) in [(1i64, 30i64), (2, 60), (3, 120), (4, 180), (5, 180)] {
+            append_entries(home, "s-2", [Entry { speaker: .User, text: if n == 1 { "Compare them" } else { GO_ON }, at_ms: n * 1000, goes: if n == 1 { "" } else { "plan" } }, Entry { speaker: .Note, at_ms: n * 1000 + 5, end: .Some(TurnEnd { state: "failed", model: "opus", halt: spent(0) }) }])?
+            assert arrange_back(home, "s-2", "", n * HOUR) && list_back(home)[0].at_ms == n * HOUR + minutes * 60000
+        }
+        let .Some(shown) = dress_turns(home, "s-2", turn_views(load_entries(home, "s-2")?, LiveView {}))[4].halt else { assert false; return }
+        assert shown.waits && shown.line.contains("tries now and then")
+        // Real work in between makes it look sooner again.
+        append_entries(home, "s-2", [Entry { speaker: .User, text: GO_ON, at_ms: 9000, goes: "plan" }, Entry { speaker: .Note, at_ms: 9005, end: .Some(TurnEnd { state: "failed", halt: spent(0), counts: TurnCounts { calls: 80 } }) }])?
+        assert arrange_back(home, "s-2", "", 9 * HOUR) && list_back(home)[0].at_ms == 9 * HOUR + 30 * 60000
+    }
+}
+
+priv fn cut_there(home: Home, session: str, at_ms: i64, prompt: Entry, calls: u64 = 9, error: str = "") needs { std.sys.Fs } fails { std.sys.IoError } {
+    append_entries(home, session, [Entry { at_ms, ..prompt.clone() }, Entry { speaker: .Note, at_ms: at_ms + 5, end: .Some(TurnEnd { state: "cut", error: error.clone(), counts: TurnCounts { calls } }) }])?
+}
+
+test "what Bloody closed in the middle of goes on after the start, but not what others began and not in a circle" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = test_home()
+        home.prepare()?
+        let said = Entry { speaker: .User, text: "Build it", folder: "/work" }
+        cut_there(home, "s-1", 1000, said)?
+        assert arrange_back(home, "s-1", CLOSED_KIND, 2000)
+        let ready = claim_back(home, 3000)
+        assert ready.len() == 1 && back_turn(home, FIRST_BOT, ready[0], "/else") is .Some(turn) && turn.goes == CLOSED_KIND && turn.workspace == "/work" && turn.once is .None
+        // The person went on by hand, or stopped all bots.
+        assert arrange_back(home, "s-1", CLOSED_KIND, 2000)
+        append_entries(home, "s-1", [Entry { speaker: .User, text: "Wait", at_ms: 4000 }])?
+        assert claim_back(home, 5000).is_empty()
+        cut_there(home, "s-2", 1000, said, 9, BY_PAUSE)?
+        assert !arrange_back(home, "s-2", CLOSED_KIND, 2000)
+        for (n, prompt) in [("a", Entry { far: "Lisa", ..said.clone() }), ("b", Entry { event: "lisa opened #1", ..said.clone() }), ("c", Entry { by_itself: true, ..said.clone() })] { cut_there(home, "s-3$n", 1000, prompt)?; assert !arrange_back(home, "s-3$n", CLOSED_KIND, 2000) }
+        // The job says who pays, so it goes along.
+        save_job(home, Job { id: "j1", text: "Build it", session: "s-4" }, local_now(), "")?
+        cut_there(home, "s-4", 1000, Entry { by_itself: true, ..said.clone() })?
+        assert arrange_back(home, "s-4", CLOSED_KIND, 2000) && claim_back(home, 3000)[0].job == "j1"
+        // Three starts that all ended at once are enough.
+        cut_there(home, "s-5", 1000, said, 1)?
+        for n in [2i64, 3] { cut_there(home, "s-5", n * 1000, Entry { goes: CLOSED_KIND, ..said.clone() }, 1)?; assert arrange_back(home, "s-5", CLOSED_KIND, 9000) }
+        cut_there(home, "s-5", 5000, Entry { goes: CLOSED_KIND, ..said.clone() }, 1)?
+        assert !arrange_back(home, "s-5", CLOSED_KIND, 9000)
+        // It stands there as something that Bloody did.
+        let turns = turn_views(load_entries(home, "s-5")?, LiveView {})
+        assert turns[0].went.is_empty() && turns[1].went == "Went on by itself after Bloody was closed"
     }
 }
