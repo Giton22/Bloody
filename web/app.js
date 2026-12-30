@@ -258,17 +258,17 @@ const passed = new Set();
 const keepsNothing = (id) => passed.has(id) || Boolean(info(id)?.terms?.brief);
 /** What was written and not sent, with its files and the folder that was chosen for it. */
 export function draftOf(key) { const kept = briefDrafts()[key] ?? read("drafts", {})[key]; return typeof kept === "string" ? { text: kept, files: [], folder: "" } : kept; }
-function saveDraft(key, { text, files, folder, remarks = draftOf(key)?.remarks ?? [], instead = draftOf(key)?.instead ?? "", passes }) {
+function saveDraft(key, { text, files, folder, remarks = draftOf(key)?.remarks ?? [], instead = draftOf(key)?.instead ?? "", insteadFor = draftOf(key)?.insteadFor, passes }) {
   const id = key.slice(key.indexOf("/") + 1), brief = passes ?? Boolean(id ? keepsNothing(id) || briefDrafts()[key] : key === draftKey() ? S.terms.brief : briefDrafts()[key]);
   const drafts = read("drafts", {}), passing = briefDrafts(), ready = plain(files.filter((file) => !file.loading));
   delete drafts[key];
   delete passing[key];
-  if (text.trim() || ready.length || remarks.length || instead.trim()) (brief ? passing : drafts)[key] = { text, files: ready, folder, remarks, instead, brief };
+  if (text.trim() || ready.length || remarks.length || instead.trim()) (brief ? passing : drafts)[key] = { text, files: ready, folder, remarks, instead, insteadFor: instead.trim() ? insteadFor : undefined, brief };
   write("drafts", drafts);
   try { sessionStorage.setItem("bloody.drafts", JSON.stringify(passing)); } catch { /* a private window may refuse */ }
 }
 /** While a message is being changed, what stood in the field before is the draft. */
-const keepDraft = (key = draftKey()) => saveDraft(key, { ...(S.redo ?? S), remarks: S.remark ? put(S.remarks, S.remark) : S.remarks, instead: S.instead });
+const keepDraft = (key = draftKey()) => saveDraft(key, { ...(S.redo ?? S), remarks: S.remark ? put(S.remarks, S.remark) : S.remarks, instead: S.instead, insteadFor: S.insteadFor ?? S.talk?.asks[0]?.id });
 const nothing = { text: "", files: [], folder: "", remarks: [], instead: "" };
 export const hasDraft = (bot, id) => Boolean(draftOf(`${bot}/${id}`));
 
@@ -310,7 +310,7 @@ function arrive() {
       const typed = !was.id && next.id && S.sent?.id === next.id ? { text: S.text, files: S.files } : {};
       if (typed.text !== undefined) { saveDraft(draftKey(was), nothing); for (const one of coming) if (one.key === draftKey(was)) one.key = draftKey(next); }
       const draft = draftOf(draftKey(next)) ?? nothing;
-      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: draft.instead ?? "", insteadFor: undefined, changes: undefined, farJob: "", showChanges: false, showPage: false, sight: undefined, file: "", files: begun && writes(was) && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: opens(draft.folder) || pickFolder(next), remarks: draft.remarks ?? [], remark: undefined, terms: typed.text !== undefined ? S.terms : !next.id && draft.brief ? { brief: true } : {}, redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
+      Object.assign(S, { talk: undefined, sent: S.sent?.id === next.id ? S.sent : undefined, follow: true, atEnd: true, instead: draft.instead ?? "", insteadFor: draft.insteadFor, changes: undefined, farJob: "", showChanges: false, showPage: false, sight: undefined, file: "", files: begun && writes(was) && draftKey(was) === draftKey(next) ? S.files : draft.files, text: draft.text, folder: opens(draft.folder) || pickFolder(next), remarks: draft.remarks ?? [], remark: undefined, terms: typed.text !== undefined ? S.terms : !next.id && draft.brief ? { brief: true } : {}, redo: undefined, typing: false, find: soon?.id === next.id ? soon : undefined, ...typed, ...redos.get(next.id) });
       soon = undefined;
       redos.delete(next.id);
       S.unfolded.clear();

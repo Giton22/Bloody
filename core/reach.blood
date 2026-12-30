@@ -29,9 +29,11 @@ priv const MONEY: str = "It may cost money"
 /// Programs whose "publish", "deploy" or "release" means what it says.
 priv const MAKERS: str = " npm pnpm yarn bun make just task cargo poetry uv hatch flit gem vsce ovsx mvn mvnw gradle gradlew flutter dart lerna nx changeset goreleaser vercel netlify fly flyctl wrangler firebase railway serverless cdk eas fastlane blood docker podman helm nuget twine composer mix deno jsr gcloud aws az supabase "
 
-/// The words of a line in small letters. What stands in quotes is one word, unless a quote is never closed.
-priv fn quoted_words(piece: str) -> Vec<str> {
-    let low = std.text.ascii_lower_str(piece)
+/// The words of a line in small letters.
+priv fn quoted_words(piece: str) -> Vec<str> { exact_words_of(std.text.ascii_lower_str(piece)) }
+
+/// The words of a line. What stands in quotes is one word, unless a quote is never closed.
+priv fn exact_words_of(low: str) -> Vec<str> {
     let words: Vec<str> = []
     let word = ""
     let open: u8 = 0
@@ -116,6 +118,13 @@ priv fn one_beyond(words: Vec<str>, part: str) -> Beyond {
     let second = said.get_cloned(1) ?? ""
     if program == "git" {
         let reach = git_reach(rest)
+        // Settings in the command itself can make it send more than it names. `-C` is only another folder.
+        let exact = exact_words_of(part)
+        let at = exact.len()
+        for i in 0..exact.len() { if at == exact.len() && std.text.ascii_lower_str(program_name(exact[i])) == "git" { at = i } }
+        let sets = false
+        for i in at..exact.len() { if exact[i] == "push" { break }; if exact[i].starts_with("-c") { sets = true } }
+        if reach is .Push(_) && sets { return .Person(FAR_PUSH.clone()) }
         return if reach is .Push(_) && std.text.ascii_lower_str(part).contains("git_") { .Person(FAR_PUSH.clone()) } else { reach }
     }
     if program == "gh" || program == "glab" {
@@ -168,8 +177,7 @@ priv fn git_reach(rest: Vec<str>) -> Beyond {
     if order == "send-email" { return .Person(SENDS_MAIL.clone()) }
     if order == "send-pack" { return .Person(FAR_PUSH.clone()) }
     if order != "push" { return .Free }
-    // Settings in the command itself can make it send more than it names. `-C` is only another folder.
-    for i in 0..rest.len() { if rest[i] == "push" { break }; if rest[i] == "-c" && (rest.get_cloned(i + 1) ?? "").contains("=") || ["--config-env", "--git-dir", "--work-tree", "--namespace", "--exec-path"].any({ way => rest[i].starts_with(way) }) { return .Person(FAR_PUSH.clone()) } }
+    for i in 0..rest.len() { if rest[i] == "push" { break }; if ["--config-env", "--git-dir", "--work-tree", "--namespace", "--exec-path"].any({ way => rest[i].starts_with(way) }) { return .Person(FAR_PUSH.clone()) } }
     let named: Vec<str> = []
     let behind = false
     for word in rest {
@@ -300,7 +308,8 @@ priv const NOT_ON_MAIN: str = "Nobody can tell which branch this reaches"
 /// the project, and only right after all of its checks passed. If one fails, nothing is pushed and nobody is asked.
 priv fn beyond_words(desk: Desk, command: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, Others } fails { Refused } {
     let named = match reaches(command) { .Free => return "", .Person(why) => return why, .Push(branch) => branch.clone() }
-    let folder = desk.workspace.clone()
+    let folder = push_folder(command, desk.workspace)
+    if folder.is_empty() { return FAR_PUSH }
     let here = std.text.ascii_lower_str(git_line(folder, ["symbolic-ref", "--short", "-q", "HEAD"]))
     let main = std.text.ascii_lower_str(git_line(folder, ["rev-parse", "--abbrev-ref", "origin/HEAD"]))
     if main.starts_with("origin/") { main = main["origin/".len()..main.len()].clone() }
@@ -332,6 +341,24 @@ priv fn beyond_words(desk: Desk, command: str) -> str needs { std.sys.Fs, std.sy
     if here.is_empty() || pieces(line).len() != 1 || !hides_more(line).is_empty() || !pushes_head(command, here) { return TO_MAIN }
     pass_checks(desk, open)?
     ""
+}
+
+/// The folder in which a line pushes, or "" if its words do not say that.
+priv fn push_folder(command: str, workspace: str) -> str needs { std.sys.Fs } {
+    let folder = workspace.clone()
+    for part in pieces(command) {
+        let words = exact_words_of(part)
+        if words.is_empty() { continue }
+        let next = ""
+        if one_of(["cd", "pushd", "set-location", "sl", "chdir"][..], std.text.ascii_lower_str(words[0])) { for word in words.slice(1, words.len()) { if !word.starts_with("-") && std.text.ascii_lower_str(word) != "/d" { next = word.clone() } }; if next.is_empty() { return "" } }
+        for i in 0..words.len() { if words[i] == "-C" && i + 1 < words.len() && words.contains("push") { next = if next.is_empty() { words[i + 1].clone() } else { std.path.join(next, words[i + 1]) } } }
+        if next.is_empty() { continue }
+        if next.contains("$$") || next.contains("%") || next.contains("~") || next.contains("*") { return "" }
+        let there = std.path.normalize(if is_full(next) { forward(next) } else { std.path.join(forward(folder), forward(next)) })
+        if !(std.sys.Fs.exists(there) ?? false) { return "" }
+        folder = there
+    }
+    folder
 }
 
 /// Whether a simple push sends the commit that is checked out.
