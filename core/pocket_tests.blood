@@ -43,6 +43,46 @@ test "the page of a bot says how it works, and is another one after a change" {
     }
 }
 
+test "a job that waits stands on the page of its bot, and only this one can be turned on there" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Board.Memory } {
+        let home = test_home()
+        home.prepare()?
+        (Config { acts_news: true }).save(home)?
+        let own = home.of(make_bot(home, Bot { name: "Scout" }, "Be short.", 5)?.id)
+        let job = Job { id: "j1", text: "Read the news", on: false, flag: .Some(Flag { title: INJECTION, from: [Outside { kind: "mail", name: "letter.eml" }] }), outside: [Outside { kind: "mail", name: "letter.eml" }], waits: "scout/s-1" }
+        save_json<Vec<Job>>(own.jobs_path(), [job.clone(), Job { id: "j2", text: "Off by hand", on: false }, Job { id: "j3", text: "Runs" }])?
+        let says = pocket_for(home, "", "x", "/work", PocketAsk { bot: "scout" })
+        assert says.acts_news && says.can == POCKET_CAN
+        let .Some(about) = says.about else { assert false; return }
+        assert about.jobs.len() == 1 && about.jobs[0].text == "Read the news" && about.jobs[0].flag.from[0].name == "letter.eml" && !about.jobs[0].when.is_empty()
+        let print = about.jobs[0].print.clone()
+        assert !let_job_go(own, "j2", print)?.is_empty() && !let_job_go(own, "j1", "other")?.is_empty() && !load_jobs(own)?[0].on
+        // Its bot changed it since the phone looked.
+        save_json<Vec<Job>>(own.jobs_path(), [Job { text: "Send the news", ..job.clone() }])?
+        assert !let_job_go(own, "j1", print)?.is_empty() && !load_jobs(own)?[0].on
+        save_json<Vec<Job>>(own.jobs_path(), [job.clone()])?
+        assert let_job_go(own, "j1", print)?.is_empty()
+        let now = load_jobs(own)?[0].clone()
+        assert now.on && now.flag is .None && now.waits.is_empty() && now.told_from.len() == 1
+        assert (pocket_for(home, "", "x", "/work", PocketAsk { bot: "scout" }).about ?? PocketAbout {}).jobs.is_empty()
+    }
+}
+
+test "a phone chooses only among those that really can work, and one alone is no choice" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Board.Memory } {
+        let rows: Vec<WorkRow> = [WorkRow { id: "bloody", name: "Bloody" }, WorkRow { id: "codex", name: "Codex", can: false, why: "Nobody is signed in there" }]
+        assert pocket_workers([]).is_empty() && pocket_workers(rows).is_empty()
+        rows.push(WorkRow { id: "pi", name: "Pi" })
+        let all = pocket_workers(rows)
+        assert all.len() == 2 && all[1].id == "pi"
+        let home = test_home()
+        home.prepare()?
+        let says = pocket_for(home, "", "x", "/work", PocketAsk { works: true }, all)
+        // One more of them is something new, although nothing else changed.
+        assert says.works == all && !pocket_for(home, "", "x", "/work", PocketAsk { works: true, mark: says.mark.clone() }, []).same
+    }
+}
+
 priv fn runs(detail: str, ends: str) -> Question { Question { tool: "run_command", kind: "run", title: "Run this command?", detail: detail.clone(), ends: ends.clone() } }
 test "only a question that stands there as a whole can be answered without its session" {
     assert stands_alone(runs("git status", "")) && !stands_alone(runs("git status\ngit push", "")) && !stands_alone(runs("git push", "send it"))

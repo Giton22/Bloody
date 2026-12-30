@@ -1,0 +1,140 @@
+/// Small orders to the server that need no page of their own: a job that waits for the person goes on, the note about bots that
+/// act by themselves was read, and the files of a long run go back. One at a time, and each has an answer.
+namespace bloody.phone
+
+/// The server did it, with what came of it, or it did not.
+pub const DID: i32 = 33
+pub const DID_NOT: i32 = 34
+
+@derive(std.Json)
+priv struct JobName { id: str = "" }
+@derive(std.Json)
+pub struct SmallOrder { pub bot: str = "", pub session: str = "", pub turn: i64 = 0, pub again: bool = false, pub choice: str = "", pub text: str = "", pub job: JobName = JobName {} }
+@derive(std.Json)
+priv struct CameOf { undo: bloody.UndoPlan = bloody.UndoPlan {}, left: Vec<str> = [] }
+
+/// An undo below an answer: `state` is "sure" before it went out, "plan" if a command changed something, which has to be seen
+/// first, "done", or "back" after that was taken back.
+pub struct Undoing { pub session: str = "", pub turn: str = "", pub from: i64 = 0, pub state: str = "", pub plan: bloody.UndoPlan = bloody.UndoPlan {}, pub left: Vec<str> = [], pub why: str = "" }
+
+priv fn App.small_order(mut app: App, what: str, order: SmallOrder) {
+    app.small = what.clone()
+    app.out.push(Ask { what: what.clone(), body: std.json.encode(order) })
+}
+
+/// Turns on a job that its bot made after words from outside. `print` is what stood there.
+pub fn App.let_job(mut app: App, bot: str, id: str, print: str) {
+    if !app.small.is_empty() { return }
+    app.trouble = ""
+    app.small_order("job", SmallOrder { bot: bot.clone(), text: print.clone(), job: JobName { id: id.clone() } })
+}
+/// "ask" brings the questions back for all bots, and "fine" leaves it.
+pub fn App.heard_news(mut app: App, how: str) {
+    if !app.small.is_empty() { return }
+    app.pocket.acts_news = false
+    app.small_order("news", SmallOrder { choice: "acts_news", text: how.clone() })
+}
+
+/// Puts back what a run changed. The first press asks, since nobody sees the files here.
+pub fn App.undo_run(mut app: App, turn: str) {
+    if !app.small.is_empty() || app.view.live().busy { return }
+    for one in app.view.turns() {
+        if one.id != turn || one.undo == 0 { continue }
+        let same = app.undoing.turn == turn && app.undoing.from == one.undo && app.undoing.session == app.view.says.session
+        if !same || app.undoing.state != "sure" && app.undoing.state != "plan" { app.undoing = Undoing { session: app.view.says.session.clone(), turn: turn.clone(), from: one.undo, state: "sure" }; return }
+        app.undoing.why = ""
+        let seen = app.undoing.state == "plan"
+        app.small_order("undo", SmallOrder { bot: app.view.says.bot.clone(), session: app.undoing.session.clone(), turn: one.undo, again: seen })
+        return
+    }
+}
+pub fn App.redo_run(mut app: App) {
+    if !app.small.is_empty() || app.undoing.state != "done" || app.view.live().busy { return }
+    app.undoing.why = ""
+    app.small_order("redo", SmallOrder { bot: app.view.says.bot.clone(), session: app.undoing.session.clone() })
+}
+
+pub fn App.did(mut app: App, data: str) -> bool {
+    let what = std.mem.take(mut app.small)
+    let came = std.json.decode<CameOf>(data) ?? CameOf {}
+    match what {
+        "undo" => {
+            app.undoing.left = came.left.clone()
+            app.undoing.state = if came.undo.commands.is_empty() { "done" } else { "plan" }
+            app.undoing.plan = came.undo.clone()
+        },
+        "redo" => { app.undoing.left = came.left.clone(); app.undoing.state = "back" },
+        "job" | "news" => { app.pocket.mark = ""; app.look(0) },
+        _ => return false,
+    }
+    app.stale = true
+    if app.talks() { app.look(0) }
+    true
+}
+pub fn App.did_not(mut app: App, why: str) -> bool {
+    let what = std.mem.take(mut app.small)
+    if what == "undo" || what == "redo" { app.undoing.why = why.clone(); return true }
+    if what.is_empty() { return false }
+    app.trouble = why.clone()
+    app.pocket.mark = ""
+    true
+}
+
+// ---------- How it looks
+
+/// The Undo below what a long run came to. After a short one it stays in the window and in the browser.
+pub fn draw_undo(mut v: ui.View<Msg>, app: App, turn: bloody.TurnView, t: draw.Ink, wide: f32) {
+    let now = app.undoing
+    let here = now.turn == turn.id && now.session == app.view.says.session
+    if app.view.live().busy || !here && turn.undo == 0 || app.lacks(1) { return }
+    let state = if here && (turn.undo == now.from || now.state == "done") { now.state.clone() } else { "" }
+    if state.is_empty() && (turn.undo == 0 || turn.sum.is_empty()) { return }
+    v.col("undoing", ui.Box { w: .Fixed(wide), gap: 8.0 }) { mut v =>
+        if here && !now.why.is_empty() { say(mut v, "why", now.why, 15.0, draw.MEDIUM, t.ink) }
+        if state == "plan" {
+            say(mut v, "about", now.plan.about, 15.0, draw.REGULAR, t.ink)
+            let most = std.num.min(now.plan.rows.len(), 8)
+            for i in 0..most { let row = now.plan.rows[i]; say(mut v, "row-$i", if row.note.is_empty() { row.label } else { "${row.label}: ${row.note}" }, 14.5, draw.REGULAR, t.second) }
+            if now.plan.rows.len() > most { say(mut v, "more", "And ${now.plan.rows.len() - most} more", 14.5, draw.REGULAR, t.second) }
+            if !now.plan.rest.is_empty() { say(mut v, "rest", now.plan.rest, 14.5, draw.REGULAR, t.second) }
+        }
+        if state == "sure" { say(mut v, "sure", "This puts the files back to what they were before this work", 14.5, draw.REGULAR, t.second) }
+        if state == "done" { say(mut v, "done", undone_words(now.left, true), 15.0, draw.REGULAR, t.ink) }
+        if state == "back" { say(mut v, "back", undone_words(now.left, false), 15.0, draw.REGULAR, t.ink) }
+        if state == "done" { strong(mut v, "redo", if app.small == "redo" { "One moment" } else { "Take the Undo back" }, .Fill, t, false, .RedoRun) }
+        else if turn.undo != 0 { strong(mut v, "undo", if app.small == "undo" { "One moment" } else if state == "plan" { "Undo all of this" } else if state == "sure" { "Yes, undo it" } else { "Undo what it changed" }, .Fill, t, false, .UndoRun { turn: turn.id.clone() }) }
+    }
+}
+/// What came of it, with the files that somebody changed since.
+pub fn undone_words(left: Vec<str>, undone: bool) -> str {
+    let said = if undone { "The files are back" } else { "The changes are there again" }
+    if left.is_empty() { return said }
+    let names = [folder_name(one.replace("\\", "/")) for one in left]
+    "$said, but ${if names.len() == 1 { "${names[0]} was changed since and stays as it is" } else { "${names.len()} files were changed since and stay as they are: ${std.text.join([names[i].clone() for i in 0..std.num.min(names.len(), 3)], ", ")}" }}"
+}
+
+/// Says once that bots stopped asking first.
+priv fn draw_news(mut v: ui.View<Msg>, p: Pen) {
+    let half = (p.w - 2.0 * EDGE - 46.0) / 2.0
+    v.col("acts-news", ui.Box { pad: draw.around(0.0, 6.0, 0.0, 10.0) }) { mut v => plate(mut v, p, "card", ui.Insets.all(18.0), 8.0) { mut v =>
+        wide_text(mut v, p, "title", bloody.ACTS_TITLE, 17.0, draw.HEAD, p.t.ink)
+        wide_text(mut v, p, "text", bloody.ACTS_TEXT, 14.5, draw.REGULAR, p.t.second)
+        v.row("acts", ui.Box { gap: 10.0, pad: draw.around(0.0, 4.0, 0.0, 0.0) }) { mut v =>
+            big_button(mut v, p, "ask", "Ask me first", .Fixed(half), (p.t.raise, p.t.ink), .News { how: "ask" })
+            big_button(mut v, p, "fine", "Fine", .Fixed(half), (p.t.white, p.t.on_white), .News { how: "fine" })
+        }
+    } }
+}
+
+/// The jobs of a bot that wait for the person, because it had read words from outside when it made them.
+priv fn draw_waiting_jobs(mut v: ui.View<Msg>, app: App, p: Pen, bot: str, jobs: Vec<bloody.PocketJob>) {
+    if jobs.is_empty() { return }
+    part_name(mut v, p, "off-jobs", if jobs.len() == 1 { "A job that is off" } else { "Jobs that are off" }, "", .None)
+    for one in jobs { v.col("job-${one.id}", ui.Box { pad: draw.around(0.0, 0.0, 0.0, 12.0) }) { mut v => plate(mut v, p, "card", ui.Insets.all(18.0), 8.0) { mut v =>
+        wide_text(mut v, p, "text", one.text, 16.0, draw.MEDIUM, p.t.ink)
+        wide_text(mut v, p, "when", one.when, 14.0, draw.REGULAR, p.t.second)
+        wide_text(mut v, p, "why", "Off until you turn it on. ${bloody.JOB_WHY}", 14.0, draw.REGULAR, p.t.muted)
+        draw.flag(mut v, app.page(), "job-${one.id}", one.flag, p.t, p.w - 2.0 * EDGE - 36.0, taps)
+        big_button(mut v, p, "on", if app.small == "job" { "One moment" } else { "Turn it on" }, .Fill, if one.flag.orders.is_empty() { (p.t.red, p.t.on_red) } else { (p.t.raise, p.t.ink) }, .LetJob { bot: bot.clone(), id: one.id.clone(), print: one.print.clone() })
+    } } }
+}

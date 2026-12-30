@@ -1,0 +1,94 @@
+/// Small orders of the phone: a job that waits, the note about bots that act, an undo, and who works in a new session.
+namespace bloody.phone
+
+fn some_app() -> App {
+    let app = App.new()
+    let _ = app.hear(HELLO, "{\"address\":\"home.example.ts.net\",\"now_ms\":5000}", 0)
+    let _ = app.hear(SAID, "\n{\"mark\":\"a\",\"bot\":\"bloody\",\"name\":\"Bloody\"}", 0)
+    let _ = app.hear(POCKET, std.json.encode(a_pocket()), 0)
+    app.out = []
+    app
+}
+fn a_pocket() -> bloody.PocketSays {
+    let rows: Vec<bloody.WorkRow> = [bloody.WorkRow { id: "bloody", name: "Bloody", note: "With your models" }, bloody.WorkRow { id: "codex", name: "Codex" }, bloody.WorkRow { id: "pi", name: "Pi" }]
+    let bots: Vec<bloody.PocketBot> = [bloody.PocketBot { id: "bloody", name: "Bloody" }, bloody.PocketBot { id: "scout", name: "Scout", first: "Pi" }, bloody.PocketBot { id: "quill", name: "Quill" }, bloody.PocketBot { id: "orbit", name: "Orbit", first: "OpenCode" }]
+    bloody.PocketSays { mark: "p1", can: bloody.POCKET_CAN, chat: "bloody", folders: ["/work"], bots, works: rows, acts_news: true }
+}
+fn small_ones(app: App, what: str) -> Vec<SmallOrder> { [std.json.decode<SmallOrder>(ask.body) ?? SmallOrder {} for ask in app.out if ask.what == what] }
+
+test "who works in a new session goes with its first message, and a choice for one bot is none for another" {
+    let app = some_app()
+    app.act(.Go { place: Place { spot: .New, bot: "scout" } })
+    assert app.out.any({ ask => ask.what == "pocket" && ask.body.contains("\"works\":true") })
+    // Without a tap it is what the bot begins with, and the server knows that itself.
+    assert app.by_now() == "pi"
+    app.act(.By { id: "codex" })
+    assert app.by_now() == "codex"
+    app.act(.Who { bot: "scout" })
+    assert app.by_now() == "codex"
+    app.act(.Who { bot: "quill" })
+    assert app.by_now() == bloody.BY_BLOODY
+    // What cannot work right now is not shown as if it did.
+    app.act(.Who { bot: "orbit" })
+    assert app.by_now().is_empty()
+    app.act(.Who { bot: "quill" })
+    app.act(.By { id: "codex" })
+    // Also after Android ended the app.
+    let next = App.new()
+    next.bring_back(app.save())
+    assert next.by == "codex"
+    app.entry.set("Fix the test", 12, 12)
+    app.act(.Send)
+    let sent = [std.json.decode<bloody.ChatAsk>(ask.body) ?? bloody.ChatAsk {} for ask in app.out if ask.what == "chat"]
+    assert sent.len() == 1 && sent[0].by == "codex" && sent[0].choice == bloody.BEGINS && sent[0].bot == "quill" && app.by.is_empty()
+    // If the server says no, the choice is still there.
+    let _ = app.hear(HEARD, "{\"mark\":\"b\",\"problem\":\"Not now.\"}", 0)
+    app.act(.Edit { at: 0 })
+    assert app.at().spot == .New && app.by == "codex" && app.entry.value == "Fix the test"
+}
+
+test "a job goes on once, and the note is gone after an answer" {
+    let app = some_app()
+    app.act(.LetJob { bot: "scout", id: "j1", print: "abc" })
+    app.act(.LetJob { bot: "scout", id: "j1", print: "abc" })
+    app.act(.News { how: "fine" })
+    let sent = small_ones(app, "job")
+    assert sent.len() == 1 && sent[0].bot == "scout" && sent[0].text == "abc" && app.out.any({ ask => ask.what == "job" && ask.body.contains("\"job\":{\"id\":\"j1\"}") }) && small_ones(app, "news").is_empty()
+    let _ = app.hear(DID, "{}", 0)
+    assert app.pocket.mark.is_empty() && app.small.is_empty() && app.pocket.acts_news
+    app.act(.News { how: "ask" })
+    assert small_ones(app, "news")[0].choice == "acts_news" && small_ones(app, "news")[0].text == "ask" && !app.pocket.acts_news
+    // Without an answer the next look brings the note back.
+    let _ = app.hear(DID_NOT, "No connection to your server", 0)
+    assert app.trouble == "No connection to your server" && app.pocket.mark.is_empty()
+    let _ = app.hear(POCKET, std.json.encode(a_pocket()), 0)
+    assert app.pocket.acts_news
+}
+
+test "an undo asks once, shows what commands did before it goes on, and can be taken back" {
+    let app = some_app()
+    let row: Vec<bloody.SumRow> = [bloody.SumRow { kind: "files", label: "Changed", text: "a.txt" }]
+    let _ = app.hear(SAID, "\n${std.json.encode(bloody.ChatSays { mark: "b", bot: "bloody", session: "s-1", turns: [bloody.TurnView { id: "turn-3", at_ms: 7, state: "done", sum: row, undo: 7 }] })}", 0)
+    assert !app.rests_as_is(0)
+    app.act(.UndoRun { turn: "turn-3" })
+    assert small_ones(app, "undo").is_empty() && app.undoing.state == "sure"
+    app.act(.UndoRun { turn: "turn-3" })
+    app.act(.UndoRun { turn: "turn-3" })
+    let first = small_ones(app, "undo")
+    assert first.len() == 1 && first[0].session == "s-1" && first[0].turn == 7 && !first[0].again
+    let _ = app.hear(DID, "{\"undo\":{\"rows\":[{\"path\":\"a.txt\",\"label\":\"a.txt\",\"state\":\"back\"}],\"commands\":[\"make\"],\"about\":\"make ran\",\"rest\":\"\"},\"left\":[]}", 0)
+    assert app.undoing.state == "plan"
+    app.act(.UndoRun { turn: "turn-3" })
+    assert small_ones(app, "undo").len() == 2 && small_ones(app, "undo")[1].again
+    let _ = app.hear(DID, "{\"left\":[\"C:\\\\x\\\\b.txt\"]}", 0)
+    assert app.undoing.state == "done" && undone_words(app.undoing.left, true) == "The files are back, but b.txt was changed since and stays as it is"
+    app.act(.RedoRun)
+    let _ = app.hear(DID_NOT, "The session went on since, so the files stay as they are.", 0)
+    assert app.undoing.state == "done" && !app.undoing.why.is_empty()
+    app.act(.RedoRun)
+    let _ = app.hear(DID, "{}", 0)
+    assert app.undoing.state == "back" && undone_words([], false) == "The changes are there again"
+    // Another turn begins with the question again, and nothing goes back while the bot works.
+    app.act(.UndoRun { turn: "turn-9" })
+    assert app.undoing.turn == "turn-3"
+}
