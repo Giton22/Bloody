@@ -1272,7 +1272,12 @@ pub layer BoardFront(home: Home, session: str): Front needs { Board, std.sys.Fs,
     fn blind(choice: Choice, model: str) -> bool { is_blind(Board.catalogs(), choice, model) }
     fn sees(choice: Choice, model: str) -> bool { does_see(Board.catalogs(), choice, model) }
     fn reads(choice: Choice, model: str) -> Option<u64> { reads_at_once(Board.catalogs(), choice, model) }
-    fn learned(catalog: Catalog) { Board.set_catalog(catalog) }
+    fn learned(catalog: Catalog) {
+        let next = catalog.clone()
+        // The usage can be there without the list, and then the list from before still counts.
+        if next.models.is_empty() { if Board.catalog(next.choice) is .Some(known) { next.models = known.models.clone(); next.problem = known.problem.clone() } }
+        Board.set_catalog(next)
+    }
     fn cancelled(branch: str) -> bool { Board.stopping(session) || (!branch.is_empty() && Board.help_stopped(session, branch)) }
     fn key_ruling(mark: str, to: str, fresh: bool) -> Option<bool> { Board.key_ruling(session, mark, to, fresh) }
     fn rule_key(mark: str, to: str, yes: bool) { Board.rule_key(session, mark, to, yes) }
@@ -1377,7 +1382,7 @@ priv fn settle_answer(home: Home, session: str, id: u64, question: Question, cho
     for ask in Board.view(session).asks {
         let covered = Board.granted(session, ask.question)
         if !covered && choice == "like" && ask.question.kind == "run" && !ask.question.strict { covered = judge(load_rules(home)?, ask.question.detail, ask.question.folder) == .Allow }
-        if choice.starts_with("tool") && ask.question.asker == question.asker && ask.question.server == question.server && ask.question.server_tool == question.server_tool && ask.question.because != TO_MAIN { covered = true }
+        if choice.starts_with("tool") && ask.question.asker == question.asker && ask.question.server == question.server && ask.question.server_tool == question.server_tool && !ask.question.because.starts_with(TO_MAIN) { covered = true }
         if choice == "place" && ask.question.asker == question.asker && !ask.question.place.is_empty() && inside(question.place, ask.question.path) { covered = true }
         if covered { let _ = Board.answer(session, ask.id, Verdict { allow: true }) }
     }
@@ -1482,8 +1487,10 @@ pub fn run_claimed(home: Home, first: Turn)
             used = config.clone()
             let key = config.key(own) catch { e => fail CallFailed { why: e.explain() } }
             let payer = runs_with(config, key)
-            if !turn.goes.is_empty() && turn.payer != "?" && turn.payer != payer { fail CallFailed { why: "Something else would pay for this now than when it stopped, so nothing was sent." } }
-            Board.runs_on(turn.session, Once { choice: config.choice(), model: config.model.clone() }, payer)
+            if turn.payer != "?" && turn.payer != payer { fail CallFailed { why: "Something else would pay for this now than when it stopped, so nothing was sent." } }
+            let runs = Once { choice: config.choice(), model: config.model.clone() }
+            Board.runs_on(turn.session, runs, payer)
+            if coding { note_payer(home, turn.session, runs, payer) }
             if !terms_of(load_entries(own, turn.session) ?? []).brief {
                 let now = std.sys.Clock.wall().ns / 1000000
                 for id in [config.provider.clone(), "${(load_bot(own) ?? Bot {}).plugin}:", "${request_plugin(list_actions(home), turn.text)}:"] { if is_brought(id) { note_used(home, id, now) } }
@@ -1506,6 +1513,7 @@ pub fn run_claimed(home: Home, first: Turn)
             genai.Error.Http(429) => if used_up_plan(used) { halt = Halt { kind: "limit", choice: used.choice() }; ended = .Plan; "Usage limit reached." } else { ended = .Broken; explain_error(.Http(429)) },
             e => { ended = if passing(e) { .Broken } else { .Failed }; explain_error(e) },
         }
+        if !halt.kind.is_empty() { halt = Halt { payer: paid.clone(), ..halt.clone() } }
         // Whoever closes Bloody can break the connection a moment before the board knows about it.
         let broke = state == "failed" && error.starts_with(explain_error(.TransportFailed(.None)))
         for _ in 0..10 { if broke && !Board.stopping(turn.session) { std.sys.Clock.sleep(std.time.millis(50)) } }

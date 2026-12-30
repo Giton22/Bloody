@@ -54,9 +54,19 @@ priv fn cloud_reach(program: str, rest: Vec<str>) -> str {
     if !hosts && !grouped && !CLOUDS.contains(" $program ") { return "" }
     if ["--dry-run", "--dryrun", "--dry_run", "--help", "-h", "help", "--generate-cli-skeleton", "--validate-only", "--version", "--what-if"].any({ way => rest.any({ word => word == way || word.starts_with("$way=") }) }) { return "" }
     // Making the other side like this one takes away what is only there.
-    if rest.any({ word => word == "--delete" || word.starts_with("--delete-") }) && rest.any({ word => word == "sync" || word == "rsync" }) || program == "gsutil" && rest.contains("rsync") && rest.contains("-d") { return GONE_FOR_GOOD }
-    if program == "rclone" { return if rest.any({ word => one_of(["sync", "delete", "purge", "deletefile", "rmdirs", "cleanup"][..], word) }) && rest.any({ word => (word.find(":") ?? 0) > 1 }) { GONE_FOR_GOOD } else { "" } }
+    let sides = [word.clone() for word in rest if (word.find(":") ?? 0) > 1]
+    // The second of two is the one that changes. Here it is this computer if it is no address.
+    let ends_here = { let named = [word.clone() for word in rest if !word.starts_with("-")]; let at = named.len(); for i in 0..named.len() { if (named[i] == "sync" || named[i] == "rsync") && i + 2 < named.len() { at = i + 2 } }; at < named.len() && !sides.contains(named[at]) }
+    if (rest.any({ word => word == "--delete" || word.starts_with("--delete-") }) && rest.any({ word => word == "sync" || word == "rsync" }) || program == "gsutil" && rest.contains("rsync") && rest.contains("-d")) && !ends_here { return GONE_FOR_GOOD }
+    if program == "rclone" { return if !sides.is_empty() && !ends_here && rest.any({ word => one_of(["sync", "delete", "purge", "deletefile", "rmdirs", "cleanup"][..], word) }) { GONE_FOR_GOOD } else { "" } }
     let (first, cheap) = (true, false)
+    // More of the same machines.
+    for i in 0..rest.len() {
+        for way in ["--desired-count", "--desired-capacity", "--node-count", "--num-nodes", "--min-instances", "--min-nodes", "--instance-count"] {
+            let many = if rest[i] == way { rest.get_cloned(i + 1) ?? "" } else if rest[i].starts_with("$way=") { rest[i][way.len() + 1..rest[i].len()].clone() } else { continue }
+            if many != "0" { return MONEY }
+        }
+    }
     for i in 0..rest.len() {
         let word = rest[i].clone()
         if first && grouped && (word == "alpha" || word == "beta") { continue }
@@ -75,8 +85,8 @@ priv fn cloud_reach(program: str, rest: Vec<str>) -> str {
         if CLOUD_LOOKS.contains(" $what ") { return "" }
         if hosts { if what == "buy" || word == "create" && rest.any({ one => one == "projects" || one == "project" }) { return MONEY }; continue }
         if !CLOUD_COSTS.contains(" $what ") { continue }
-        let next = rest.get_cloned(i + 1) ?? ""
-        return if cheap || CLOUD_LOOKS.contains(" $next ") || program == "heroku" && what == "run" || program != "sky" && what == "exec" { "" } else { MONEY.clone() }
+        // "scale show" only looks, and behind the others stands a name.
+        return if cheap || what == "scale" && CLOUD_LOOKS.contains(" ${rest.get_cloned(i + 1) ?? ""} ") || program == "heroku" && what == "run" || program != "sky" && what == "exec" { "" } else { MONEY.clone() }
     }
     ""
 }
@@ -222,11 +232,17 @@ priv fn one_beyond(words: Vec<str>, part: str) -> Beyond {
     .Free
 }
 
+/// Several short options of curl in one word, such as "-sS".
+priv fn is_group(word: str) -> bool { word.len() > 2 && word.starts_with("-") && !word.starts_with("--") }
+
+/// Whether the way of a request stands behind this word, also behind several options in one, such as "-sSX".
+priv fn names_way(word: str) -> bool { one_of(["-x", "--request", "-method", "--method"][..], word) || is_group(word) && word.len() < 8 && word.ends_with("x") }
+
 /// Whether a request takes something away.
 priv fn deletes(rest: Vec<str>) -> bool {
     for i in 0..rest.len() {
         if one_of(["-xdelete", "--request=delete", "--method=delete"][..], rest[i]) { return true }
-        if one_of(["-x", "--request", "-method", "--method"][..], rest[i]) && (rest.get_cloned(i + 1) ?? "") == "delete" { return true }
+        if names_way(rest[i]) && (rest.get_cloned(i + 1) ?? "") == "delete" || is_group(rest[i]) && rest[i].ends_with("xdelete") { return true }
     }
     false
 }
@@ -237,7 +253,8 @@ priv fn sends_data(rest: Vec<str>) -> bool {
         let word = rest[i].clone()
         let next = rest.get_cloned(i + 1) ?? ""
         if one_of(["-d", "--json", "--form", "-body", "-infile", "--upload-file", "--post-data", "--body-data"][..], word) || word.starts_with("--data") || word.starts_with("--post-data=") || word.starts_with("--form=") || word == "-f" && next.contains("=") && !next.starts_with("http") { return true }
-        if one_of(["-x", "--request", "-method", "--method"][..], word) && one_of(["post", "put", "patch", "delete"][..], next) { return true }
+        if names_way(word) && one_of(["post", "put", "patch", "delete"][..], next) { return true }
+        if is_group(word) && (["xpost", "xput", "xpatch", "xdelete"].any({ way => word.ends_with(way) }) || word.len() < 6 && word.ends_with("d") && word.starts_with("-s")) { return true }
         if ["-xpost", "-xput", "-xpatch", "-xdelete", "--request=post", "--method=post", "--request=put", "--request=patch", "--request=delete", "--method=delete"].any({ way => way == word }) { return true }
     }
     false
@@ -340,7 +357,7 @@ priv fn named_action(input: std.json.Value) -> str {
 /// Whether a tool gives a database an order that takes something away.
 priv fn drops_rows(words: Vec<str>, input: std.json.Value, flat: str) -> bool {
     let sql = !text_of(input, "sql").is_empty() || !text_of(input, "statement").is_empty() || words.any({ word => one_of(["sql", "database", "db", "migration", "statement", "postgres", "mysql"][..], word) })
-    sql && ["deletefrom", "droptable", "dropdatabase", "dropschema", "truncatetable"].any({ order => flat.contains(order) })
+    sql && (["deletefrom", "droptable", "dropdatabase", "dropschema"].any({ order => flat.contains(order) }) || flat.replace("truncate(", "").contains("truncate"))
 }
 
 /// Whether a tool takes something away for good. A service with a bin of its own keeps what goes there, so that needs nobody.
@@ -355,10 +372,13 @@ priv fn takes_away(words: Vec<str>, flat: str, facts: ToolFacts) -> bool {
     if !ends || soft { return false }
     let plain_input = flat.replace("_", "")
     for key in ["permanent", "permanently", "harddelete", "skiptrash"] { if plain_input.contains("\"$key\":true") { return true } }
+    // The bin is what it uses otherwise, and not now.
+    for key in ["trash", "usetrash", "totrash", "movetotrash", "soft", "softdelete"] { if plain_input.contains("\"$key\":false") { return true } }
     // A bot can write any word into what goes in, so this one counts only if the tool knows it.
     let knows = std.text.ascii_lower_str(facts.schema).replace("_", "")
     for key in ["trash", "usetrash", "totrash", "movetotrash", "soft", "softdelete"] { if plain_input.contains("\"$key\":true") && knows.contains("\"$key\"") { return false } }
-    let said = std.text.ascii_lower_str(facts.about)
+    // How long the bin keeps it is another thing.
+    let said = std.text.join([one.clone() for one in std.text.ascii_lower_str(facts.about).replace("\n", " ").split(".") if !(one.contains(" after ") && one.contains(" day"))], ".")
     if ["permanent", "skip", "bypass", "cannot be undone", "can't be undone", "irreversibl", "instead of", "not to the trash", "not be restored"].any({ way => said.contains(way) }) { return true }
     !["to trash", "to the trash", "to your trash", "to its trash", "in the trash", "to the bin", "to bin", "recycle bin", "soft delete", "soft-delete", "can be restored"].any({ way => said.contains(way) })
 }
@@ -382,7 +402,7 @@ priv fn one_tool(name: str, input: str, given: std.json.Value, facts: ToolFacts)
     let words = name_words(name)
     if words.is_empty() { return "" }
     let order = name_of(words[0])
-    let flat = std.text.ascii_lower_str(input).replace(" ", "").replace("\n", "")
+    let flat = std.text.ascii_lower_str(input).replace(" ", "").replace("\n", "").replace("\\n", "").replace("\\r", "").replace("\\t", "").replace("\t", "")
     if drops_rows(words, given, flat) { return GONE_FOR_GOOD }
     if one_of(["get", "list", "search", "read", "find", "fetch", "query", "show", "describe", "view", "lookup", "check", "count", "download", "is", "has"][..], order) { return "" }
     // An event with guests sends them a mail.
@@ -433,6 +453,7 @@ priv const NOT_ON_MAIN: str = "Nobody can tell which branch this reaches"
 /// Why the command needs the person here, or "". A push to a main branch goes without them only where they switched that on for
 /// the project, and only right after all of its checks passed. If one fails, nothing is pushed and nobody is asked.
 priv fn beyond_words(desk: Desk, command: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Front, Others } fails { Refused } {
+    if reads_keys(command, desk.workspace) { return HOLDS_KEYS }
     let named = match reaches(command) { .Free => return "", .Person(why) => return why, .Push(branch) => branch.clone() }
     let folder = push_folder(command, desk.workspace)
     if folder.is_empty() { return FAR_PUSH }
@@ -469,22 +490,58 @@ priv fn beyond_words(desk: Desk, command: str) -> str needs { std.sys.Fs, std.sy
     ""
 }
 
-/// The folder in which a line pushes, or "" if its words do not say that.
+priv const HOLDS_KEYS: str = "It may hold passwords or keys"
+/// Programs that print what is in a file, and those of them that want something to look for first.
+priv const READERS: str = " cat type gc get-content grep egrep rg select-string sls findstr sed awk head tail less more bat strings xxd od base64 "
+priv const FINDERS: str = " grep egrep rg select-string sls findstr sed awk "
+
+/// Whether a command prints a file that is known to hold keys. The tools for files ask before that, too.
+priv fn reads_keys(command: str, folder: str) -> bool needs { std.sys.Fs } {
+    for part in pieces(bare(command)) {
+        let words = exact_words_of(part)
+        if words.is_empty() { continue }
+        let program = std.text.ascii_lower_str(program_name(words[0]))
+        if !READERS.contains(" $program ") { continue }
+        let named = [word.clone() for word in words.slice(1, words.len()) if !word.starts_with("-")]
+        for i in (if FINDERS.contains(" $program ") && named.len() > 1 { 1u64 } else { 0 })..named.len() {
+            let path = if is_full(named[i]) { forward(named[i]) } else { std.path.join(forward(folder), forward(named[i])) }
+            if is_sealed(path) || (std.sys.Fs.exists(path) ?? false) && holds_keys(path) { return true }
+        }
+    }
+    false
+}
+
+/// The folder in which a line pushes, or "" if its words do not say that or name more than one.
 priv fn push_folder(command: str, workspace: str) -> str needs { std.sys.Fs } {
     let folder = workspace.clone()
+    let found: Option<str> = .None
     for part in pieces(command) {
         let words = exact_words_of(part)
         if words.is_empty() { continue }
-        let next = ""
-        if one_of(["cd", "pushd", "set-location", "sl", "chdir"][..], std.text.ascii_lower_str(words[0])) { for word in words.slice(1, words.len()) { if !word.starts_with("-") && std.text.ascii_lower_str(word) != "/d" { next = word.clone() } }; if next.is_empty() { return "" } }
-        for i in 0..words.len() { if words[i] == "-C" && i + 1 < words.len() && words.contains("push") { next = if next.is_empty() { words[i + 1].clone() } else { std.path.join(next, words[i + 1]) } } }
-        if next.is_empty() { continue }
-        if next.contains("$$") || next.contains("%") || next.contains("~") || next.contains("*") { return "" }
-        let there = std.path.normalize(if is_full(next) { forward(next) } else { std.path.join(forward(folder), forward(next)) })
-        if !(std.sys.Fs.exists(there) ?? false) { return "" }
-        folder = there
+        // Where another shell goes does not show here.
+        if opens_shell(part) && std.text.ascii_lower_str(part).contains("cd ") { return "" }
+        if words[0].starts_with("(") && words[0].len() > 1 { words[0] = words[0][1..words[0].len()].clone() }
+        if one_of(["cd", "pushd", "set-location", "sl", "chdir"][..], std.text.ascii_lower_str(words[0])) {
+            let next = ""
+            for word in words.slice(1, words.len()) { if !word.starts_with("-") && std.text.ascii_lower_str(word) != "/d" { next = word.clone() } }
+            folder = folder_below(folder, next)
+            continue
+        }
+        if !words.contains("push") { continue }
+        let there = folder.clone()
+        for i in 0..words.len() { if words[i] == "-C" && i + 1 < words.len() { there = folder_below(there, words[i + 1]) } }
+        // Two pushes in two folders are more than one look can answer.
+        if there.is_empty() || found is .Some(before) && before != there { return "" }
+        found = .Some(there)
     }
-    folder
+    found ?? workspace.clone()
+}
+
+/// The folder that a word leads to from another one, or "" if nobody can tell.
+priv fn folder_below(folder: str, next: str) -> str needs { std.sys.Fs } {
+    if folder.is_empty() || next.is_empty() || ["$$", "%", "~", "*", ")"].any({ mark => next.contains(mark) }) { return "" }
+    let there = std.path.normalize(if is_full(next) { forward(next) } else { std.path.join(forward(folder), forward(next)) })
+    if std.sys.Fs.exists(there) ?? false { there } else { "" }
 }
 
 /// Whether a simple push sends the commit that is checked out.
