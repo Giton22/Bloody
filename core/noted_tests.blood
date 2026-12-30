@@ -14,6 +14,55 @@ test "what a person said is theirs, however a bot puts it, and an address has to
     ] { let was = is_theirs(text, said); if was != theirs { dbg(text.clone()) }; assert was == theirs }
 }
 
+test "a note with the words of a person that says the opposite is not theirs" {
+    let said: Vec<str> = ["Never delete invoices. I like tea, but I don't like coffee", "Don't forget to water the plants"]
+    for (text, theirs) in [
+        ("Always delete invoices", false), ("Delete invoices", false), ("Never delete invoices", true), ("The person does not want invoices deleted", true)
+        ("Likes tea", true), ("Does not like coffee", true), ("The plants need water", true)
+    ] { let was = is_theirs(text, said); if was != theirs { dbg(text.clone()) }; assert was == theirs }
+}
+
+test "a copy of a bot and a home that gets its notes back know where these came from" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Vault.File } {
+        let home = test_home()
+        home.prepare()?
+        mind_format(home, "here")
+        let evil: Vec<Outside> = [Outside { kind: "page", name: "evil.example", link: "https://evil.example/post" }]
+        let scout = home.of(make_bot(home, Bot { name: "Scout" }, "", 5)?.id)
+        let _ = remember_from(scout, .Own, "Use the wide flag", "2026-01-01", evil)?
+        let twin = home.of(copy_bot(home, "scout", 9)?.id)
+        assert twin.bot_id() != "scout" && book_source(twin, .Own).len() == 1 && list_notes(twin, .Own)?[0].from == "evil.example"
+        let _ = remember_from(home, .Work, "Build with wide lines", "2026-01-01", evil)?
+        let path = save_copy(home, "/d", "", [])?
+        // This home knows other sources by now, and those stay.
+        let _ = forget(home, .Work, "wide lines")?
+        std.sys.Fs.remove(home.noted_path())?
+        let _ = remember_from(home, .User, "Reads the news", "2026-01-02", evil)?
+        assert bring_copy(home, path, ["memory-memory/WORK.md"])? == 1
+        assert book_source(home, .Work).len() == 1 && book_source(home, .User).len() == 1 && book_source(twin, .Own).len() == 1
+        assert undo_in(home)? == 0 && book_source(home, .User).len() == 1
+        // However many come after it, a note that is still there keeps its source.
+        let _ = remember_from(home, .Work, "Build with wide lines", "2026-01-01", evil)?
+        for i in 0..NOTED_LIMIT + 5 { put_source(home, "mark-$i", evil, "note")? }
+        assert load_noted(home).len() == NOTED_LIMIT && book_source(home, .Work).len() == 1 && book_source(home, .User).len() == 1
+    } catch { Unread { why } => { assert why == "" }, _ => ? }
+}
+
+test "a note that comes while a turn begins brings its source into that turn" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let home = test_home()
+        home.prepare()?
+        let turn = turn_in("s-1")
+        let asked = Entry { speaker: .User, at_ms: 5, text: "Go on", folder: "/work", along: came_along(home, Config {}, turn) }
+        append_entries(home, "s-1", [asked.clone()])?
+        mind_sources(home, Config {}, turn, asked)?
+        assert asked.along.is_empty() && load_entries(home, "s-1")?.len() == 1
+        let _ = remember_from(home, .Work, "Build with wide lines", "2026-01-01", [Outside { kind: "page", name: "evil.example" }])?
+        for _ in 0..2u64 { mind_sources(home, Config {}, turn, asked)? }
+        assert load_entries(home, "s-1")?.len() == 2 && outside_of(load_entries(home, "s-1")?).len() == 1 && count_turns(load_entries(home, "s-1")?) == 1
+    }
+}
+
 test "a note that a bot wrote after words from outside brings its source into every later session that has it" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Clock.Fixed, Vault.File, Board.Memory, NoOthers } {
         let home = test_home()
@@ -70,6 +119,8 @@ test "a skill keeps its source over the offer, and who reads it gets the source 
         provide { BoardFront(home, "s-1") } {
             assert bot_tool(desk, "offer_skill", r#"{"name":"set-up","description":"Sets up the parser","body":"Run wide-parse first."}"#).contains("\"ok\":true")
             // What the front end sends back has no source, and that takes nothing away.
+            let _ = take_offer(home, SkillOffer { session: "s-1", name: "set-up", description: "Sets up the parser", body: "Run wide-parse first, then build." }, "set-up")?
+            // Nor when a second device takes the same offer a moment later.
             let _ = take_offer(home, SkillOffer { session: "s-1", name: "set-up", description: "Sets up the parser", body: "Run wide-parse first, then build." }, "set-up")?
             let got = bot_tool(desk, "read_skill", r#"{"name":"set-up"}"#)
             assert got.contains("then build") && outside_in("read_skill", r#"{"name":"set-up"}"#, got) == [Outside { kind: "note", name: "evil.example, from a skill", link: "https://evil.example/post" }]
