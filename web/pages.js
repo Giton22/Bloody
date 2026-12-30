@@ -14,7 +14,7 @@ import { addedCards } from "/adding.js";
 import { alertRows } from "/alerts.js";
 import { askCard, serverPage } from "/far.js";
 import { shownDialog } from "/shown.js";
-import { MODES, approvalsName, approvalsNote, chatRow, chip, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
+import { MODES, approvalsName, approvalsNote, chatRow, chip, flagLine, helps, passages, phoneBotStart, phoneHome, session, start } from "/talk.js";
 
 const search = () => { S.drawer = false; S.palette = { text: "", at: 0, hits: [], notes: [] }; render(); };
 const enter = (act) => (event) => { if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); act(); } };
@@ -120,8 +120,8 @@ function brief() {
 function jobs() {
   const list = S.bot.jobs, edit = S.edit?.kind === "job" ? S.edit.job.id ?? "" : undefined;
   return [h("div.card", {}, !list.length && edit === undefined && h("p.none", {}, "Nothing. Give it something to do every day"),
-    list.map(({ job, when, ran, cheap, there }) => edit === job.id ? jobForm(cheap, there) : h("div.entry.job", { key: job.id, class: [!job.on && "off", ran && "has-run"].filter(Boolean).join(" ") }, button({ class: "open", onclick: () => editJob(job, when) }, h("span", {}, job.text), h("small", {}, `${when}${cheap?.state === "taken" ? ", without a model" : job.folder ? ` in ${folderName(job.folder)}` : ""}`)),
-      ran && button({ class: `ran ${ran.stuck ? "stuck" : ""}`, disabled: !ran.session, onclick: () => goSession(S.route.bot, ran.session) }, h("span.cut", {}, ran.text), h("small", {}, agoWords(ran.at_ms)), ran.session && icon("right", 12)), h("div.on-hover", {}, small("Run now", () => runJob(job))), toggle(job.on ? "On" : "Off", job.on, () => saveJob({ ...job, on: !job.on })))), edit === "" && jobForm()),
+    list.map(({ job, when, ran, cheap, there }) => edit === job.id ? jobForm(cheap, there) : [h("div.entry.job", { key: job.id, class: [!job.on && "off", ran && "has-run"].filter(Boolean).join(" ") }, button({ class: "open", onclick: () => editJob(job, when) }, h("span", {}, job.text), h("small", {}, `${when}${cheap?.state === "taken" ? ", without a model" : job.folder ? ` in ${folderName(job.folder)}` : ""}`)),
+      ran && button({ class: `ran ${ran.stuck ? "stuck" : ""}`, disabled: !ran.session, onclick: () => goSession(S.route.bot, ran.session) }, h("span.cut", {}, ran.text), h("small", {}, agoWords(ran.at_ms)), ran.session && icon("right", 12)), h("div.on-hover", {}, small("Run now", () => runJob(job))), toggle(job.on ? "On" : "Off", job.on, () => saveJob({ ...job, on: !job.on }))), job.flag && h("div.why-off", { key: `off-${job.id}` }, h("p", {}, "Off until you turn it on. The bot made it after it had read words from outside"), flagLine(job.flag, job.id))]), edit === "" && jobForm()),
     S.bot.stalls && h("p.hint.stalls", {}, icon("shield", 14), S.bot.stalls),
     list.some(({ job }) => job.on) && h("p.hint", {}, S.home.server ? "Your server is always on, so they go on without you. They read, search and write down what they would change" : S.home.config.tray ? "Bloody stays next to the clock when its window is closed, so jobs go on" : "Only while Bloody is open"),
     (list.length > 0 || edit !== undefined) && farTime() && h("p.hint", {}, farTime())];
@@ -309,7 +309,7 @@ function permissions() {
   const add = (of) => { S.edit = { kind: "rule", of, text: "" }; render(); };
   return [title("Permissions", "What bots may do without asking you first. A bot can have its own answer, on its page."),
     h("div.modes", { role: "radiogroup", "aria-label": "Permissions" }, MODES.map((mode) => button({ role: "radio", "aria-checked": String(mode === now), onclick: () => setting("approvals", mode) }, h("b", {}, approvalsName(mode)), h("span", {}, approvalsNote(mode))))),
-    !S.home.server && h("p.hint", {}, "Messages to others, payments, releases and what a service deletes for good wait for your yes, however a bot works. A command can do whatever you can do on this computer. Undo covers files in the folder of the session, but not what a command did elsewhere. A rule with “Never” always counts."),
+    !S.home.server && h("p.hint", {}, "Messages to others, payments, releases and what a service deletes for good wait for your yes, however a bot works. Once a bot has read a page, a mail or a document, sending something to a place that you did not name waits too, and so does a job that it makes. Private words inside of an address or a search, and a script or a package that sends by itself, still get through. A command can do whatever you can do on this computer. Undo covers files in the folder of the session, but not what a command did elsewhere. A rule with “Never” always counts."),
     S.home.server ? [label("Commands"), h("div.card", {}, h("p.none", {}, "Bots run no commands on a server yet"))] : [label("Commands", small("Add a rule", () => add(""))), listed("", "The words a command starts with, such as git push", "Command", "None. “Always allow” in a question makes one too"),
     h("div.card.try", {}, h("input.plain.mono", { value: S.trial?.text ?? "", placeholder: "Try a command to see what happens", "aria-label": "Try a command", autocapitalize: "off", autocomplete: "off", spellcheck: "false", oninput: (event) => tryCommand(event.target.value) }), S.trial?.action && h("p", { role: "status" }, h("b", {}, S.trial.action), S.trial.because))],
     label("Websites", small("Add a site", () => add("site"))), listed("site", "docs.rs, or * for every site", "Site", now === "auto" ? "None. Bots that act by themselves read every site that you do not forbid here" : "None. A bot asks before it reads a site for the first time"),

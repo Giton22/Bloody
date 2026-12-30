@@ -100,6 +100,8 @@ pub struct Did {
     pub path: str = "",
     /// What it only looked at, one after another, if this line stands for all of that. See `gather_looks`.
     pub parts: Vec<Did> = [],
+    /// Something in what it read speaks to a bot.
+    pub flag: Option<Flag> = .None,
 }
 
 /// A piece of the work of a turn, in order.
@@ -209,6 +211,8 @@ pub struct TurnView {
     /// What stopped it, if the person can do something about that, and how that reads now.
     pub stop: Halt = Halt {},
     pub halt: Option<HaltView> = .None,
+    /// The same as in its steps, for whoever only reads the answer.
+    pub flag: Option<Flag> = .None,
     /// Everything before this turn is folded for the bot.
     pub fold: Option<Fold> = .None,
 }
@@ -235,6 +239,7 @@ priv fn spans_of(text: [u8], mut inlines: md.Inlines) -> Vec<Span> {
             .Code { text: t } => add_span(mut spans, std.text.from_utf8_lossy(t), "code", ""),
             .Link { dest, title, .. } => {
                 to = std.text.from_utf8_lossy(dest)
+                if to.starts_with("orders:") { to = "" }
                 source = to.starts_with("source:")
                 if source { to = source_address(to, if title is .Some(words) { std.text.from_utf8_lossy(words) } else { "" }) }
             },
@@ -719,7 +724,7 @@ priv fn gather_looks(pieces: Vec<Piece>, sizes: Map<str, Size>) -> Vec<Piece> {
     let run: Vec<Did> = []
     for i in 0..=pieces.len() {
         // What the bot thought between two of them goes along.
-        if i < pieces.len() && pieces[i] is .Do(did) && did.state == "done" && (just_looks(did.tool) || did.tool == THOUGHT && !run.is_empty()) { run.push(did.clone()); continue }
+        if i < pieces.len() && pieces[i] is .Do(did) && did.state == "done" && did.flag is .None && (just_looks(did.tool) || did.tool == THOUGHT && !run.is_empty()) { run.push(did.clone()); continue }
         let behind: Vec<Did> = []
         while !run.is_empty() && run[run.len() - 1].tool == THOUGHT { behind.push(run.pop() ?? Did { id: "", tool: "", title: "" }) }
         if [1u64 for did in run if did.tool != THOUGHT].len() < LOOKS_JOIN { for did in run { out.push(.Do { did: did.clone() }) } }
@@ -812,6 +817,7 @@ priv fn pieces_of(steps: Vec<Step>, live: bool, asks: Vec<Approval>, branch: str
         let did = Did {
             id: step.id.clone(), tool: step.name.clone(), title: if state == "failed" { failed_title(step.name) } else if step.name == "search_web" && !step.by.is_empty() { "Searched with ${step.by} for" } else { tool_title(step.name, running) }, label: if step.name == "read_skill" { "${skill_title(step.label)}${if step.by.is_empty() { "" } else { ", from ${step.by}" }}" } else { step.label.clone() }, output: step.output.clone(), state
             time: if running { "" } else { short_ms(step.ms) }, at_ms: step.at_ms, added: step.added, removed: step.removed, waited: waited_words(step.waited), path: if running || step.failed { "" } else { step.path.clone() }
+            flag: if step.orders.is_empty() { .None } else { .Some(flag_of([one.clone() for one in step.outside if step.orders.any({ order => order.name == one.name })], step.orders)) }
         }
         if declined(step) is .Some(instead) {
             // A remark about a line of this file begins with its path, which stands right next to it.
@@ -836,7 +842,7 @@ priv fn pieces_of(steps: Vec<Step>, live: bool, asks: Vec<Approval>, branch: str
         // Reads in a row become one line, unless one of them went wrong.
         let seen: Vec<str> = [step.label.clone()]
         let total = step.ms
-        while joins(step.name) && !step.failed && i < steps.len() && steps[i].name == step.name && !steps[i].failed && (steps[i].over || !live) {
+        while joins(step.name) && !step.failed && did.flag is .None && i < steps.len() && steps[i].orders.is_empty() && steps[i].name == step.name && !steps[i].failed && (steps[i].over || !live) {
             // The same file in two parts is still one file.
             if !seen.contains(steps[i].label) { seen.push(steps[i].label.clone()); did.label.push(", ${steps[i].label}") }
             if !steps[i].output.is_empty() { did.output.push("\n\n${steps[i].output}") }
@@ -975,7 +981,11 @@ priv fn turn_view(entries: Vec<Entry>, start: u64, end: u64, id: str, live: Live
     }
     if turn.state != "done" { turn.happened = happened_in(steps) }
     turn.todos = todo_view(todos_of(steps) ?? before, false)
-    let answer = plain(take_answer(mut steps))
+    let (answer, noticed) = take_noticed(plain(take_answer(mut steps)))
+    for words in noticed { if noticed_in([entries[i].clone() for i in start..end], words) is .Some((call, order)) { note_order(mut steps, call, order) } }
+    let orders: Vec<Planted> = []
+    orders_of_steps(mut orders, steps)
+    if !orders.is_empty() { let from: Vec<Outside> = []; outside_of_steps(mut from, steps); turn.flag = .Some(flag_of([one.clone() for one in from if orders.any({ order => order.name == one.name })], orders)) }
     let (words, pictures) = take_pictures(answer, ask.folder)
     turn.answer = passages(words)
     turn.pictures = move pictures
@@ -983,6 +993,17 @@ priv fn turn_view(entries: Vec<Entry>, start: u64, end: u64, id: str, live: Live
     turn.work = pieces_of(steps, false, [], "")
     turn.learned = learned_in(steps, "")
     turn
+}
+
+/// Puts what a bot noticed to the step that brought it.
+priv fn note_order(mut steps: Vec<Step>, call: str, order: Planted) {
+    // The code may have found the same words already.
+    let known: Vec<Planted> = []
+    orders_of_steps(mut known, steps)
+    if known.any({ one => one.name == order.name && squeeze(fold(one.words)).contains(squeeze(fold(order.words))) }) { return }
+    for i in 0..steps.len() { if steps[i].id == call { add_orders(mut steps[i].orders, order); return } }
+    // Without its own step on record, it stands with the last one of the turn.
+    for back in 0..steps.len() { let i = steps.len() - 1 - back; if !steps[i].name.is_empty() && !is_aside(steps[i].name) { add_orders(mut steps[i].orders, order); return } }
 }
 
 priv fn went_words(goes: str) -> str { match goes { "" => "", "plan" => "Went on by itself once the plan worked again", _ => "Went on by itself after Bloody was closed" } }

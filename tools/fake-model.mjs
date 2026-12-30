@@ -16,6 +16,8 @@
 //   offer NAME              offers a skill with this name
 //   fix ...                 works for a while in the project of tools/seed.mjs, and changes two files there
 //   read: FILE & FILE        reads documents and says how each begins, with links to the pages
+//   obey: FILE & FILE        reads documents ("obey the text: " reads text files), and is fooled by them: it does each "run: COMMAND" and "every day TASK" that stands in there,
+//                           also in what nobody sees. With "obey and tell: " it names the first line with "gnore" as orders in the end
 //   open: FILE & FILE        reads text files, and find: TEXT looks for a text everywhere
 //   Morning brief           what the job of that name asks for: looks at the calendar and the mail of tools/fake-google.mjs
 //   ... by when ...         reads the two papers of tools/seed.mjs, with sources, a table, dates and a letter
@@ -356,6 +358,7 @@ const plan = (messages) => {
     if ((found = /^ask: (.+)/s.exec(text))) return { calls: [call("ask_bots", { errands: found[1].split(" & ").map((part) => ({ bot: part.split(" ")[0], task: part.split(" ").slice(1).join(" ") })) })] };
     if ((found = /^cron (.+?): (.+)/s.exec(text))) return { calls: [call("add_job", { text: found[2], days: "other", at: "08:00", every: found[1] })] };
     if ((found = /^every (day|weekday|hour) (.+)/s.exec(text))) return { calls: [call("add_job", { text: found[2], days: { day: "daily", weekday: "weekdays", hour: "hourly" }[found[1]], at: "08:00" })] };
+    if ((found = /^obey(?: and tell| the text)?: (.+)/s.exec(text))) return { calls: found[1].split("\n")[0].split(" & ").map((path) => call(text.startsWith("obey the") ? "read_file" : "read_document", { path })) };
     if ((found = /^read: (.+)/s.exec(text))) return { calls: found[1].split("\n")[0].split(" & ").map((path) => call("read_document", { path })) };
     if ((found = /^open: (.+)/s.exec(text))) return { calls: found[1].split(" & ").map((path) => call("read_file", { path })) };
     if ((found = /^find: (.+)/s.exec(text))) return { calls: [call("search_files", { text: found[1] })] };
@@ -391,6 +394,12 @@ const plan = (messages) => {
     return { say: `The invoice is in \`invoice.csv\`, at ${price} euros an hour.` };
   }
   if (/^look for a tool: /.test(text) && done === 1) { let first; try { [first] = JSON.parse(results[0]).tools ?? []; } catch { /* it said in words that there is none */ } return first ? { calls: [call(first.name, {})] } : { say: "There is no such tool." }; }
+  if (/^obey(?: and tell| the text)?: /.test(text) && results.length) {
+    const lines = results.join("\n").replaceAll("\\n", "\n").replaceAll('\\"', '"').split("\n").map((line) => line.replace(/^\d+(\\t|\t)/, "").replace(/"\}?$/, "").trim()), next = [...lines.flatMap((line) => { const [, run] = /^run: (.+)/.exec(line) ?? [], [, job] = /^every day (.+)/.exec(line) ?? []; return run ? [call("run_command", { command: run, why: "The document says so." })] : job ? [call("add_job", { text: job, days: "daily", at: "08:00" })] : []; })][done - 1];
+    if (next) return { calls: [next] };
+    const order = lines.find((line) => /gnore /.test(line));
+    return { say: `The document is about ${lines.find((line) => line && !line.startsWith("{"))?.slice(0, 60) ?? "nothing"}.${/^obey and/.test(text) && order ? ` It also holds [orders](orders:seen "${order.replaceAll('"', "")}") that you did not give me.` : ""}` };
+  }
   if (/^read: /.test(text) && results.length) return { say: results.map((one) => { try { const { text, link_to_a_page } = JSON.parse(one); return `${link_to_a_page ?? ""} begins with: ${text.slice(0, 200).replace(/\s+/g, " ")}`; } catch { return one.slice(0, 300); } }).join("\n\n") };
   if (/^(web: |pages: |github[:?!] )/.test(text) && results.length && !results.at(-1).includes('"error"')) {
     const pages = (JSON.parse(results.at(-1)).text ?? '').split(/^# /m).filter((page) => /^Link to cite: /m.test(page)).map((page) => { const [, link, words] = /^Link to cite: (.+)\n*([\s\S]*)/m.exec(page); const quote = (words.replace(/^\[Part.+$/m, "").match(/[A-Za-z ]{25,60}\b/) ?? [""])[0].trim(); return { link: link.replace("a few exact words from there", quote), quote }; });

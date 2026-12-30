@@ -322,6 +322,7 @@ function did(one) {
     h(folds || there ? "button" : "div", { key: one.id, class: `step ${live ? "live" : ""} ${bad ? "bad" : ""} ${no ? "no" : ""} ${folds ? "more" : there ? "there" : ""}`, type: folds || there ? "button" : undefined, title: there ? "Show the change" : undefined, "aria-expanded": folds ? String(open) : undefined, onclick: folds ? () => unfold(one.id) : there ? () => { S.farJob = ""; S.showChanges = true; S.openedChanges = false; S.file = one.path; loadChanges(); render(); } : undefined },
       h("span.pic", {}, icon(bad || no ? "x" : TOOL[one.tool] ?? (one.tool.includes("__") ? "link" : "file"), 15), folds && icon(open ? "down" : "right", 15, { class: "fold" })), h("b", {}, one.tool === "told" ? `Told ${openBot().name}` : one.title), h("span.what-for.cut", { class: one.tool === "told" ? "said-it" : "" }, one.label), one.instead && h("span.said-no.cut", {}, `“${one.instead}”`), one.waited && h("small.waited", {}, one.waited), h("small", {}, one.added + one.removed > 0 ? [h("span.add", {}, `+${one.added}`), one.removed > 0 && h("span.del", {}, ` −${one.removed}`)] : live ? lasts(one.at_ms) : one.time)),
     open && h("pre.output", { key: `${one.id}-output` }, lines.slice(0, 200).map((line, i) => [i > 0 && "\n", /error|failed|cannot find/i.test(line) ? h("span.del", {}, line) : line]), lines.length > 200 && h("span.dim", {}, `\n… and ${lines.length - 200} more lines`)),
+    flagLine(one.flag, one.id),
   ];
 }
 
@@ -549,7 +550,7 @@ function turnView(turn, last) {
       h("div.said", {}, passages(turn.answer, true, done)),
       // It stays from the first moment to the first words of the answer, whatever the bot does in between.
       live && !writes && h("div.thinks", { key: "thinks" }, bleeding("Working", `${S.route.id} ${turn.id}`), h("span", {}, S.talk?.waits || lasts(S.talk?.began_ms || turn.at_ms))),
-      done && sites(turn.sites), done && turn.codes.map(codeCard), done && shots(turn.pictures, turn.ended_ms), done && proof(turn, last), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.made.map((one) => madeCard(one, turn)), done && turn.plans.map(planned), done && last && !busy() && S.talk?.page?.ready && readyCard(), done && want?.goal.state === "offered" && want.goal.turn === turn.at_ms && !(S.edit?.kind === "goal") && wanted(want), done && S.talk?.cheap?.turn === turn.at_ms && S.talk.cheap.state !== "no" && cheaper(S.talk.cheap), done && ending(turn, last), done && turn.state !== "done" && sums(turn)));
+      done && sites(turn.sites), done && turn.codes.map(codeCard), done && shots(turn.pictures, turn.ended_ms), done && flagLine(turn.flag, turn.id), done && proof(turn, last), done && turn.learned.map((one) => learned(one, turn)), done && turn.offers.map(offered), done && turn.made.map((one) => madeCard(one, turn)), done && turn.plans.map(planned), done && last && !busy() && S.talk?.page?.ready && readyCard(), done && want?.goal.state === "offered" && want.goal.turn === turn.at_ms && !(S.edit?.kind === "goal") && wanted(want), done && S.talk?.cheap?.turn === turn.at_ms && S.talk.cheap.state !== "no" && cheaper(S.talk.cheap), done && ending(turn, last), done && turn.state !== "done" && sums(turn)));
 }
 
 // ---------- A question that waits for the person
@@ -584,6 +585,14 @@ function wantCard(ask) {
     pointList(`ask-${ask.id}`, q, { own: S.instead, change: (text) => { S.instead = text; }, send: (said) => { S.instead = said; decide(ask.id, "no"); }, skip: () => refuse(ask) }));
 }
 
+/** One calm line that says that words from outside may have told a bot what to do. It opens for the words, as plain text, for where they stood and for what would go where. */
+export function flagLine(flag, about) {
+  if (!flag?.title) return undefined;
+  const key = `flag-${about}`, open = S.unfolded.has(key), page = (one) => (/^https?:\/\//.test(one.link) ? h("a.word", { href: one.link, target: "_blank", rel: "noopener noreferrer" }, h("span.cut", {}, one.name), icon("globe", 13)) : one.link.startsWith("source:") ? button({ class: "word", title: "Show the place", onclick: () => openSource(one.link.slice(7)) }, h("span.cut", {}, one.name), icon("file", 13)) : h("p", {}, one.name));
+  return h("div.flagged", { key }, button({ class: "flag-line", "aria-expanded": String(open), onclick: () => unfold(key) }, icon("flag", 14), h("span", {}, flag.title), icon(open ? "down" : "right", 12)),
+    open && h("div.flag-more", {}, flag.orders.map((one) => [h("small", {}, one.name ? `${one.how}: ${one.name}` : one.how), h("p", {}, `“${one.words}”`)]), flag.from.length > 0 && [h("small", {}, "What it read before"), flag.from.map(page)], flag.goes && [h("small", {}, "Would go"), h("p", {}, flag.goes)], h("p.flag-foot", {}, "This mark only informs. Where it is missing, that does not mean that something is safe")));
+}
+
 function askCard(ask) {
   if (ask.question.kind === "ask") return wantCard(ask);
   const q = ask.question, run = q.kind === "run", diff = q.diff.lines.length > 0, who = q.bot ? mate(q.bot).bot : openBot(), narrow = phone(), inside = diff && !roomy();
@@ -600,7 +609,7 @@ function askCard(ask) {
     h("h2", {}, h("span.grow", {}, q.bot ? `${who.name}: ${q.title}` : q.title), S.talk.asks.length > 1 && h("small", {}, `1 of ${S.talk.asks.length}`)), q.why && h("p", {}, q.why),
     h("div.about-it", {}, q.items.length ? itemList(q) : q.detail && !diff && h("pre", {}, q.detail), inside && diffView(q.diff),
     h("div.facts", {}, diff ? [h("span.add", {}, `+${q.diff.added}`), q.diff.removed > 0 && h("span.del", {}, `−${q.diff.removed}`), S.showChanges && !inside ? "Shown on the right" : button({ class: "word", onclick: () => { S.farJob = ""; S.showChanges = true; S.file = ""; loadChanges(); render(); } }, inside ? "Show it larger" : "Show the change")]
-      : [q.sum && h("span.sum", {}, q.sum), q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), q.note && h("span", {}, icon(["hand", "press"].includes(q.kind) ? "globe" : "undo", 14), q.note), run && q.shell && h("span", {}, icon("term", 14), `${q.shell}${q.stays ? ", runs until you stop it" : q.timeout_s ? `, stops after ${span(q.timeout_s)}` : ""}`)], q.because && h("span.because", {}, icon("shield", 14), q.because))),
+      : [q.sum && h("span.sum", {}, q.sum), q.folder && h("span", {}, icon("folder", 14), folderName(q.folder)), q.note && h("span", {}, icon(["hand", "press"].includes(q.kind) ? "globe" : "undo", 14), q.note), run && q.shell && h("span", {}, icon("term", 14), `${q.shell}${q.stays ? ", runs until you stop it" : q.timeout_s ? `, stops after ${span(q.timeout_s)}` : ""}`)], q.because && h("span.because", {}, icon("shield", 14), q.because)), flagLine(q.flag, `ask-${ask.id}`)),
     narrow ? [h("div.acts", {}, ends(q) && slide({ id: ask.id, question: q, act: () => decide(ask.id, "once") }), button({ class: "big", onclick: () => refuse(ask) }, no), !ends(q) && button({ class: "big yes", onclick: agree }, yes)), ways, always, instead]
       : [h("div.acts", {}, button({ class: "big yes", onclick: agree }, yes, (own || !saysInstead()) && h("kbd", {}, `${CTRL} Enter`)), ways.filter((_, i) => near(q.ways[i])), button({ class: "big", onclick: () => refuse(ask) }, no, h("kbd", {}, "Esc")), h("span.grow"), ways.filter((_, i) => !near(q.ways[i])), always), instead]);
 }
