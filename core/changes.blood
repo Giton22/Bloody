@@ -361,7 +361,10 @@ priv fn change_words(row: FileChange, thing: Thing) -> str {
 pub fn list_changes(home: Home, session: str, folder: str) -> Vec<FileChange> needs { std.sys.Fs } fails { std.sys.IoError } {
     let found: Vec<FileChange> = []
     let all = load_changes(home, session)?
-    for thing in things_in(all) {
+    let roots = run_roots(home, session)
+    for one in things_in(all) {
+        let thing = one.clone()
+        for (at, root) in roots { if thing.turns.contains(at) && !thing.turns.contains(root) { thing.turns.push(root) } }
         // A deleted folder stands for everything in it.
         if thing.binned && !thing.moved { continue }
         let away = thing.moved && thing.place != thing.path
@@ -540,7 +543,7 @@ pub fn undo_changes(home: Home, session: str, path: str, turn: i64 = 0, later: b
 priv fn put_back(home: Home, session: str, path: str, turn: i64, later: bool, seen: bool) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let all = load_changes(home, session)?
     let ghost = Ghost {}
-    let went = walk_back(home, all, path, turn, later, seen, mut ghost)
+    let went = walk_back(home, all, path, turn, later, seen, run_from(home, session, turn), mut ghost)
     save_changes(home, session, went.left)?
     let back = [all[i].clone() for i in 0..all.len() if went.done[i] && !went.rested[i]]
     let rested = [all[i].clone() for i in 0..all.len() if went.rested[i]]
@@ -600,16 +603,33 @@ pub struct UndoPlan {
     pub rest: str = "",
 }
 
+/// The turns that went on by themselves, with the one where their run began. Undo takes a run back as one.
+priv fn run_roots(home: Home, session: str) -> Vec<(i64, i64)> needs { std.sys.Fs } {
+    let roots: Vec<(i64, i64)> = []
+    let root: i64 = 0
+    for entry in load_entries(home, session) ?? [] { if entry.is_prompt() { if entry.goes.is_empty() || root == 0 { root = entry.at_ms } else { roots.push((entry.at_ms, root)) } } }
+    roots
+}
+
+/// This turn, and those that went on from it by themselves.
+priv fn run_from(home: Home, session: str, turn: i64) -> Vec<i64> needs { std.sys.Fs } {
+    let run: Vec<i64> = [turn]
+    if turn == 0 { return run }
+    for (at, root) in run_roots(home, session) { if root == turn { run.push(at) } }
+    run
+}
+
 /// Finds out what `undo_changes` would do with the same words, and touches nothing.
 pub fn undo_plan(home: Home, session: str, folder: str, path: str, turn: i64 = 0) -> UndoPlan needs { std.sys.Fs } fails { std.sys.IoError } {
     let all = load_changes(home, session)?
     let ghost = Ghost { dry: true, kept: kept_dir(home) }
-    let went = walk_back(home, all, path, turn, false, true, mut ghost)
+    let run = run_from(home, session, turn)
+    let went = walk_back(home, all, path, turn, false, true, run, mut ghost)
     let plan = UndoPlan {}
     let programs = false
     for thing in things_in(all) {
         let mine = [i for i in thing.steps if went.done[i]]
-        let stays = thing.steps.any({ i => !went.done[i] && went.stayed.contains(all[i].path) && (turn == 0 || all[i].turn == turn) })
+        let stays = thing.steps.any({ i => !went.done[i] && went.stayed.contains(all[i].path) && (turn == 0 || run.contains(all[i].turn)) })
         if (mine.is_empty() && !stays) || (!path.is_empty() && thing.path != path) { continue }
         let row = UndoRow { path: thing.path.clone(), label: short_in(folder, thing.path), state: "stays" }
         for i in mine { if !all[i].command.is_empty() { row.command = all[i].command.clone(); if !all[i].by.is_empty() { programs = true }; if !plan.commands.contains(all[i].command) { plan.commands.push(all[i].command.clone()) } } }
@@ -630,7 +650,7 @@ pub fn undo_plan(home: Home, session: str, folder: str, path: str, turn: i64 = 0
         plan.rows.push(row)
     }
     plan.about = if plan.commands.is_empty() { "" } else {
-        let what = if plan.commands.len() > 1 { if programs { "other programs worked" } else { "${plan.commands.len()} commands ran" } } else if programs { "${plan.commands[0]} worked" } else { "“${one_line(plan.commands[0], 60)}” ran" }
+        let what = if plan.commands.len() > 1 { if programs { "other programs worked" } else { "${plan.commands.len()} commands ran" } } else if programs { "${plan.commands[0]} worked" } else if plan.commands[0] == SEVERAL { "$SEVERAL ran" } else { "“${one_line(plan.commands[0], 60)}” ran" }
         "These files changed while $what. If you saved one of them yourself in that time, that goes back too."
     }
     if !plan.commands.is_empty() { plan.rest = "Commits, packages and files that Git leaves out stay as they are." }
@@ -648,10 +668,10 @@ priv fn same_ground(one: Change) -> bool needs { std.sys.Fs } {
 }
 
 /// Goes through the changes from the last one on and takes back what it may.
-priv fn walk_back(home: Home, whole: Vec<Change>, path: str, turn: i64, later: bool, seen: bool, mut ghost: Ghost) -> Undone needs { std.sys.Fs } {
+priv fn walk_back(home: Home, whole: Vec<Change>, path: str, turn: i64, later: bool, seen: bool, run: Vec<i64>, mut ghost: Ghost) -> Undone needs { std.sys.Fs } {
     let all = whole.clone()
     let count = all.len()
-    let mine: Vec<bool> = [(seen || one.command.is_empty()) && (if later { one.turn >= turn } else { turn == 0 || one.turn == turn }) for one in all]
+    let mine: Vec<bool> = [(seen || one.command.is_empty()) && (if later { one.turn >= turn } else { turn == 0 || run.contains(one.turn) }) for one in all]
     // What each file held before the first change that is taken back.
     let start: Vec<u64> = [i for i in 0..count]
     for thing in things_in(all) {
