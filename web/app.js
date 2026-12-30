@@ -147,11 +147,13 @@ export function configOf(bot) {
   const every = S.home.config;
   return { model: bot.model || every.model, provider: bot.model ? bot.provider : every.provider, base_url: bot.model ? bot.base_url : every.base_url, approvals: bot.approvals || every.approvals, limits: bot.limits || every.limits };
 }
+/** The same for the open chat, where a program may work instead. */
+export const configHere = () => { const config = configOf(openBot()), agent = chatAgent(); return agent ? { ...config, provider: agent.provider, base_url: "", model: agent.models.find((one) => one.on)?.id ?? "own" } : config; };
 export const sameChoice = (a, b) => a.provider === b.provider && (a.provider !== "compatible" || a.base_url === b.base_url);
 /** The name and the place of a service, which the page has from the start. */
 export const serviceName = (choice) => S.home?.services.find((one) => sameChoice(one.choice, choice)) ?? { name: choice.provider, title: choice.provider, here: false };
 export function modelName(choice, id) {
-  const agent = bots().find((row) => row.bot.provider === choice.provider)?.agent;
+  const agent = [chatAgent(), ...bots().map((row) => row.agent)].find((one) => one?.provider === choice.provider);
   if (agent && (id === "own" || agent.models.find((one) => one.on)?.id === id)) return id === "own" ? agent.models[0].name : agent.model;
   if (id === "own") return `As set in ${serviceName(choice).name}`;
   for (const catalog of S.home?.catalogs ?? []) if (sameChoice(catalog.choice, choice)) for (const model of catalog.models) if (model.id === id) return model.name;

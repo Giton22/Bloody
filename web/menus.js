@@ -1,6 +1,6 @@
 // Menus, the search over everything, and the picker for a folder. On a phone they come up from the lower edge.
 import { ALT, CTRL, ago, face, focused, folderName, h, icon, small } from "/kit.js";
-import { chat, goChat, inChat, agentOf, chatAgent, loadWorks, pickFirst, pickWorks, tuneWorks, worker, setAgentFolder, capOf, goMemory, dropGoal, goalOf, writeGoal, S, act, pauseAll, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, dropPlace, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, mate, matters, modelName, openBot, openSource, phone, readAs, remind, render, sameChoice, serviceName, saveBot, saveRules, search, setPlace, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
+import { chat, goChat, inChat, agentOf, chatAgent, loadWorks, pickFirst, pickWorks, tuneWorks, worker, setAgentFolder, capOf, goMemory, dropGoal, goalOf, writeGoal, S, act, pauseAll, bots, catalogOf, chooseModel, configOf, copyBot, decide, deleteBot, deleteSession, dropPlace, folders, findHere, fitting, fresh, goBot, goFound, goPage, goSession, goSettings, goWaiting, hasModel, info, loadChanges, loadGoes, loadHome, mate, matters, modelName, openBot, openSource, phone, readAs, remind, render, sameChoice, serviceName, saveBot, saveRules, search, setPlace, setTerms, setting, terms, turnOf, wantAllModels } from "/app.js";
 import { settleSearch } from "/plugins.js";
 import { codeModel } from "/coding.js";
 import { whoItems } from "/adding.js";
@@ -112,8 +112,8 @@ function modelItems({ whose, search: text }) {
   // With a program chosen, only what it offers itself is left to choose.
   if (program && !query) list.push({ group: "Model", title: modelName(choice, "own"), on: model === "own", act: () => chooseModel(whose, choice, "own") });
   if (!query && every.model && !program) {
-    if (whose === "bot" || whose === "draft") list.push({ title: "The same as new bots", side: modelName(every, every.model), on: !model, act: () => chooseModel(whose, {}, "") });
-    if (whose === "coder" || whose === "reader") list.push({ title: "The bot’s own model", side: "Of the bot that you talk to", on: !model, act: () => chooseModel(whose, {}, "") });
+    if (whose === "bot" || whose === "draft") list.push({ group: rows.length ? `Model, for all of ${openBot().name}’s sessions` : undefined, title: "The same as new bots", side: modelName(every, every.model), on: !model, act: () => chooseModel(whose, {}, "") });
+    if (whose === "coder" || whose === "reader") list.push({ group: rows.length ? "Model" : undefined, title: "The bot’s own model", side: "Of the bot that you talk to", on: !model, act: () => chooseModel(whose, {}, "") });
     if (whose === "small") {
       list.push({ title: "None", side: "Titles are the first line", on: !model, act: () => chooseModel(whose, {}, "") });
       for (const from of ready()) { const { small, name } = serviceName(from.choice), one = from.models.find((other) => other.id === small); if (one) list.push({ group: "Small and quick", title: one.name, side: name, on: one.id === model && sameChoice(from.choice, choice), act: () => chooseModel(whose, from.choice, one.id) }); }
@@ -303,7 +303,7 @@ export function menu() {
     kind !== "mention" && h("div.veil", { class: sheet ? "dim" : "", onclick: close, oncontextmenu: (event) => { event.preventDefault(); close(); } }),
     h("div.menu", { key: `menu-${kind}`, role: "menu", "aria-label": S.menu.title ?? TITLE[kind] ?? "Menu", "aria-describedby": scoped ? "menu-scope" : undefined, ref: (node) => { place(node); requestAnimationFrame(() => { if (node.isConnected && S.menu) place(node); }); } },
       sheet && h("div.grip", {}, h("b", {}, S.menu.title ?? TITLE[kind] ?? (kind === "bot" ? bots().find((row) => row.bot.id === S.menu.id)?.bot.name : info(S.menu.id)?.title) ?? "")),
-      scoped && h("p.scope.cut", { id: "menu-scope" }, chatAgent() ? "Only for this chat" : `For all of ${openBot().name}’s sessions`),
+      scoped && !list.some((one) => one.group?.startsWith("Model, for all")) && h("p.scope.cut", { id: "menu-scope" }, chatAgent() ? "Only for this chat" : `For all of ${openBot().name}’s sessions`),
       kind === "model" && h("label.find", {}, icon("search", 16), h("input", { value: S.menu.search, placeholder: `Search ${agent ? agent.models.length - 1 : countModels(S.menu.whose)} models`, "aria-label": "Search models", "aria-describedby": scoped ? "menu-scope" : undefined, autocomplete: "off", ref: phone() ? undefined : focused, oninput: (event) => { S.menu.search = event.target.value; S.menu.at = event.target.value ? 0 : -1; render(); } })),
       kind === "goes" && !sheet && h("b.about", {}, TITLE.goes), kind === "goes" && goesLines(),
       h("div.list", {}, itemList(list, S.menu.at, kind === "model" ? S.menu.search.trim() : "", TALL.has(kind), take)),
