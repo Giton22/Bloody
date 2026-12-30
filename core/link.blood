@@ -177,6 +177,16 @@ priv fn open_asks() -> Vec<(str, str, Approval, i64)> needs { Board } {
     all
 }
 
+/// The questions that still wait although nobody works in their session any more, or that Bloody went on without.
+priv fn late_there(home: Home) -> Vec<(str, str, Approval, i64)> needs { std.sys.Fs, Board } {
+    let all: Vec<(str, str, Approval, i64)> = []
+    for one in list_ended(home) {
+        if !one.asks || Board.view(one.session).busy { continue }
+        for (id, question) in late_asks(load_entries(home.of(one.bot), one.session) ?? []) { all.push((one.bot.clone(), one.session.clone(), Approval { id, question: question.clone() }, one.at_ms)) }
+    }
+    all
+}
+
 /// What waits here for a word about GitHub, each as a question. The words of a draft are part of its mark, so a yes
 /// is only ever about what the phone showed.
 priv fn event_asks(home: Home, run: str) -> Vec<(EventRow, FarAsk)> needs { std.sys.Fs } {
@@ -245,7 +255,9 @@ priv fn pc_says(home: Home, link: Link, run: str) -> PcSays needs { std.sys.Cloc
     let (bots, tasks, back) = far_out(home, AT_SERVER)
     let says = PcSays { name: computer_name(), phones: link.phones.clone(), rings: !alert_address(home).is_empty(), bots, tasks, back, projects: open_there(home), notes: notes_there(home, link), code: jobs_there(home, std.sys.Clock.wall().ns / 1000000), shown: Board.code_sight().shown.clone() }
     if link.phones.is_empty() { return says }
-    for (bot, session, ask, at_ms) in open_asks() {
+    let asks = open_asks()
+    asks.append_cloned(late_there(home))
+    for (bot, session, ask, at_ms) in asks {
         let who = load_bot(home.of(if ask.question.bot.is_empty() { bot } else { ask.question.bot })) ?? Bot {}
         let title = describe(session, load_entries(home.of(bot), session) ?? []).title
         says.asks.push(far_ask(run, session, ask, who, title, at_ms))
@@ -276,14 +288,36 @@ priv fn take_tap(home: Home, run: str, phones: Vec<LinkPhone>, tap: Tap) -> bool
         let text = if ask.question.kind == "ask" { clip(plain(tap.text).trim(), 4000) } else { one_line(plain(tap.text), 4000) }
         if ask.question.kind == "ask" { if !tell_answer(session, ask, text) { return false } }
         else if !Board.answer(session, ask.id, Verdict { allow, way: choice, instead: if allow { "" } else { text.clone() } }) { return false }
-        let phone = phone_name(phones, tap.phone)
-        let who = load_bot(home.of(if ask.question.bot.is_empty() { bot } else { ask.question.bot })) ?? Bot {}
-        let what = one_line(if ask.question.kind == "run" { ask.question.detail } else { ask.question.title }, 160)
-        note_answer(home, PhoneAnswer { at_ms: std.sys.Clock.wall().ns / 1000000, phone: phone.clone(), bot: who.name.clone(), what, said: if allow { "Allowed" } else if text.is_empty() { "Declined" } else { "Said: $text" } })
-        Board.tell(bot, session, "phone", "${if allow { "Allowed" } else if text.is_empty() { "Declined" } else { "Answered" }} on $phone", false, false, 0)
+        // The bot went on without it, so it hears the answer like any message.
+        if ask.question.kind != "ask" && Board.is_put_off(session, ask.id) { tell_later(session, ask.question, allow, text) }
+        tapped(home, phones, tap, bot, session, ask, allow, text)
         return true
     }
     false
+}
+
+/// The same for a question whose turn is over. `go` sends the turn that goes on with the answer.
+priv fn take_late_tap(home: Home, run: str, phones: Vec<LinkPhone>, tap: Tap, go: |Turn| -> bool) -> bool needs { std.sys.Fs, std.sys.Clock, Board } {
+    if !is_late(tap.id) || !load_link(home).phones.contains(tap.phone) { return false }
+    for (bot, session, ask, _) in late_there(home) {
+        if ask.id != tap.id || session != tap.session || mark_ask(run, session, ask) != tap.mark { continue }
+        if !far_ask(run, session, ask, Bot {}, "", 0).here.is_empty() || !(tap.choice == "once" || tap.choice == "no") { return false }
+        let allow = tap.choice == "once"
+        let text = if ask.question.kind == "ask" { clip(plain(tap.text).trim(), 4000) } else { one_line(plain(tap.text), 4000) }
+        let turn = answer_late(home, bot, session, ask.id, tap.choice, if allow { "" } else { text.clone() }) catch { _ => return false }
+        if turn is .Some(next) { if !go(next.clone()) { return false } }
+        tapped(home, phones, tap, bot, session, ask, allow, text)
+        return true
+    }
+    false
+}
+
+priv fn tapped(home: Home, phones: Vec<LinkPhone>, tap: Tap, bot: str, session: str, ask: Approval, allow: bool, text: str) needs { std.sys.Fs, std.sys.Clock, Board } {
+    let phone = phone_name(phones, tap.phone)
+    let who = load_bot(home.of(if ask.question.bot.is_empty() { bot } else { ask.question.bot })) ?? Bot {}
+    let what = one_line(if ask.question.kind == "run" { ask.question.detail } else { ask.question.title }, 160)
+    note_answer(home, PhoneAnswer { at_ms: std.sys.Clock.wall().ns / 1000000, phone: phone.clone(), bot: who.name.clone(), what, said: if allow { "Allowed" } else if text.is_empty() { "Declined" } else { "Said: $text" } })
+    Board.tell(bot, session, "phone", "${if allow { "Allowed" } else if text.is_empty() { "Declined" } else { "Answered" }} on $phone", false, false, 0)
 }
 
 /// Everything that a phone did here stays on a list, the last one first.
@@ -415,20 +449,20 @@ pub fn link_state(home: Home) -> LinkState needs { std.sys.Fs, Board } {
 }
 
 /// Keeps the two in touch until the board closes. Start one.
-pub fn keep_server(home: Home) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, Board, Vault } {
+pub fn keep_server(queue: std.sync.Channel<Turn>, home: Home) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, Board, Vault } {
     if home.server { return }
     let run = std.text.to_hex(std.sys.Random.bytes(16) catch { _ => return })
     while !Board.closing() {
         let link = load_link(home)
         let key = if link.address.is_empty() { "" } else { get_key(home, LINK_KEY) ?? "" }
-        let refused = if key.is_empty() { false } else { provide { NoFront } { provide { Runner.Real("") } { stay_linked(home, link, key, run) } } }
+        let refused = if key.is_empty() { false } else { provide { NoFront } { provide { Runner.Real("") } { stay_linked(queue, home, link, key, run) } } }
         // Who has no key there any more does not knock all the time.
         for i in 0..400 { if Board.closing() || (i >= 10 && (!refused || load_link(home) != link)) { break }; std.sys.Clock.sleep(std.time.millis(150)) }
     }
 }
 
 /// What the server said last, taken in. Returns whether it knows how things are here.
-priv fn hear_server(home: Home, run: str, line: str, mark: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Board, Vault } {
+priv fn hear_server(queue: std.sync.Channel<Turn>, home: Home, run: str, line: str, mark: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Board, Vault } {
     let says = std.json.decode<ServerSays>(line) catch { std.json.Bad { .. } => return true }
     let was = Board.link_now()
     let now = LinkNow { up: true, phones: [LinkPhone { name: one_line(plain(one.name), 40), ..one.clone() } for one in says.phones] }
@@ -437,13 +471,13 @@ priv fn hear_server(home: Home, run: str, line: str, mark: str) -> bool needs { 
     take_errands(home, now.phones, says.code)
     answer_looks(home, says.looks)
     Board.chat_news(says.chat)
-    for tap in says.taps { if !take_event_tap(home, run, now.phones, tap, { id => post_event(home, id) }) { let _ = take_tap(home, run, now.phones, tap) } }
+    for tap in says.taps { if !take_event_tap(home, run, now.phones, tap, { id => post_event(home, id) }) { if !take_late_tap(home, run, now.phones, tap, { turn => send(queue, home, turn).is_empty() }) { let _ = take_tap(home, run, now.phones, tap) } } }
     says.mark == mark
 }
 
 /// One curl asks again and again over one connection. It is started again when the pace changes, and when it ends.
 /// Returns true if the server does not know the key.
-priv fn stay_linked(home: Home, link: Link, key: str, run: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Board, Vault, Runner } {
+priv fn stay_linked(queue: std.sync.Channel<Turn>, home: Home, link: Link, key: str, run: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Board, Vault, Runner } {
     let name = server_name(link.address)
     let header = "Authorization: Bearer $key"
     let text = std.json.encode(pc_says(home, link, run))
@@ -459,7 +493,7 @@ priv fn stay_linked(home: Home, link: Link, key: str, run: str) -> bool needs { 
     let refused = false
     while !Board.closing() && !pipe.ended && !refused {
         draw(mut pipe, 200)
-        while take_line(mut pipe.out) is .Some(line) { let knew = known; known = hear_server(home, run, line, mark_said(text)); if known && !knew { note_synced(home, text) } }
+        while take_line(mut pipe.out) is .Some(line) { let knew = known; known = hear_server(queue, home, run, line, mark_said(text)); if known && !knew { note_synced(home, text) } }
         while take_line(mut pipe.err) is .Some(line) {
             let status = std.num.parse_u64(line[0..line.find(" ") ?? line.len()]) ?? 0
             if status == 200 { continue }
@@ -481,7 +515,7 @@ priv fn stay_linked(home: Home, link: Link, key: str, run: str) -> bool needs { 
         }
         if !known && Board.link_now().up {
             let (status, said) = post_link(link.address, "/api/link/say", header, text)
-            if status == 200 { known = hear_server(home, run, said, mark_said(text)); if known { note_synced(home, text) } } else { Board.set_link_now(LinkNow { problem: link_problem(name, status, said), lost: status == 401, phones: Board.link_now().phones }) }
+            if status == 200 { known = hear_server(queue, home, run, said, mark_said(text)); if known { note_synced(home, text) } } else { Board.set_link_now(LinkNow { problem: link_problem(name, status, said), lost: status == 401, phones: Board.link_now().phones }) }
         }
     }
     let Piped { child, .. } = move pipe

@@ -526,6 +526,9 @@ export async function loadTalk(from) {
     S.talk = next;
     if (S.back) takeSpot();
     // Somebody answered on another device, or it was over by itself. What was being written stays.
+    // Words for one question are never an answer to another one that came in front of it.
+    if (asked && ask && ask.id !== asked && next.asks.some((one) => one.id === asked)) { S.kept = { ...S.kept, [asked]: S.instead }; S.instead = ""; }
+    if (ask && ask.id !== asked && !S.instead.trim() && S.kept?.[ask.id]) { S.instead = S.kept[ask.id]; S.kept = { ...S.kept, [ask.id]: "" }; }
     if (S.instead.trim() && !(asked ? next.asks.some((one) => one.id === asked) : ask)) {
       S.text = [S.text.trim(), S.instead.trim()].filter(Boolean).join("\n\n");
       S.instead = "";
@@ -1613,8 +1616,8 @@ function keys(event) {
   if (mod && key === "enter") {
     if (S.shown) return;
     const ask = S.route.page === "talk" && S.talk?.asks[0];
-    // A question that holds nothing up leaves the keys to the message that the person writes.
-    if (ask?.question.later && document.activeElement?.id === "write" && (S.text.trim() || S.files.length) && !S.palette && !S.menu) { event.preventDefault(); send(); return; }
+    // Whoever writes a message sends it. A question that came up in this moment is not answered by that.
+    if (ask && document.activeElement?.id === "write" && (S.text.trim() || S.files.length) && !S.palette && !S.menu) { event.preventDefault(); send(); return; }
     if (S.route.page === "waiting" && !S.palette && !S.menu && !S.ask && !S.drawer && !S.draft) {
       const one = matters().find(byKeys);
       if (/^(input|textarea)$/i.test(document.activeElement?.tagName ?? "")) return;

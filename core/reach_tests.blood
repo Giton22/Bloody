@@ -10,6 +10,24 @@ test "words for others, money and releases need the person, and looking does not
     for command in ["npm test", "gh pr view 3", "gh pr list", "gh pr diff 4", "gh api repos/a/b", "gh run watch 3", "gh release list", "npm publish --dry-run", "cargo build --release", "dotnet publish -c Release", "docker build -t a .", "vercel ls", "grep -r smtplib .", "echo git push", "rg 'gh pr create' docs", "git commit -m \"npm publish; git push\"", "git log --grep push", "make", "python deploy_test.py", "terraform plan", "git push --dry-run origin main", "ls deploy", "npm run build", ""] { assert reaches(command) == .Free }
 }
 
+test "a command says it also in quotes, in another shell and to the address of a service" {
+    for (command, why) in [
+        ("aws ses send-email --to a@example.com", SENDS_MAIL.clone()), ("aws sesv2 send-email --x", SENDS_MAIL.clone()), ("curl -X POST https://graph.microsoft.com/v1.0/me/sendMail -d @a.json", SENDS_MAIL.clone())
+        ("curl https://api.stripe.com/v1/charges -d amount=5", MONEY.clone()), ("curl -s -XPOST https://api.stripe.com/v1/charges", MONEY.clone()), ("curl -d '{}' https://api.github.com/repos/a/b/issues", TELLS_OTHERS.clone())
+        ("cmd /c npm publish", RELEASES.clone()), ("powershell -NoProfile -Command npm publish", RELEASES.clone()), ("bash -c 'cd a; npm publish'", RELEASES.clone()), ("gh -R a/b pr comment 3 -b hi", TELLS_OTHERS.clone())
+    ] { assert reaches(command) == Beyond.Person(why.clone()) }
+    for command in ["gh -R a/b pr status", "gh pr status --repo a/b", "curl -f https://api.stripe.com/v1/charges?limit=3", "curl https://api.github.com/repos/a/b", "curl -d x=1 http://localhost:3000/comments", "aws s3 ls", "bash test.sh", "cmd /c dir", "git commit -m \"send-email and npm publish\""] { assert reaches(command) == Beyond.Free }
+    assert reaches("git -C \"C:/My Repo\" push origin main") == Beyond.Push("main") && reaches("cmd /c git push origin main") == Beyond.Push("main")
+}
+
+test "a rule stands for a yes only if it names what reaches others" {
+    for (text, command, counts) in [("gh", "gh pr comment 3 -b hi", false), ("gh pr comment", "gh pr comment 3 -b hi", true), ("npm", "npm publish", false), ("npm publish", "npm publish", true), ("git push", "git push origin main", false), ("git push origin main", "git push origin main", false), ("git push --force", "git push --force origin main", false)] {
+        assert named_by_rules([Rule { text: text.clone() }], command, "C:/a") == counts
+        assert (try_command([Rule { text: text.clone() }], command, "auto").action == "Allow") == counts && try_command([Rule { text: text.clone() }], command, "ask").action == "Allow"
+    }
+    assert !named_by_rules([Rule { text: "npm publish" }], "npm publish && gh pr comment 3 -b hi", "C:/a")
+}
+
 test "names of branches that others build on" {
     for name in ["main", "master", "Release/2", "gh-pages", "production"] { assert main_branch(name) }
     for name in ["topic", "main-menu", "fix/main", "bloody/a1"] { assert !main_branch(name) }
@@ -18,6 +36,9 @@ test "names of branches that others build on" {
 test "the name of a tool says whether it reaches other people" {
     for name in ["send_message", "sendEmail", "reply_to_thread", "create_issue", "createPullRequest", "post-tweet", "pay_invoice", "book_table", "merge_pull_request", "publishPage", "send_draft", "add_comment", "deploy"] { assert !tool_reaches(name, "{}").is_empty() }
     for name in ["get_message", "list_orders", "search_issues", "create_draft", "create_reply_draft", "create_event", "update_page", "delete_file", "add_row", "readPost", ""] { assert tool_reaches(name, "{}").is_empty() }
+    for name in ["mark_order_as_read", "update_order_note", "set_book_title"] { assert tool_reaches(name, "{}").is_empty() }
+    for name in ["place_order", "create_booking", "order_food", "transfer"] { assert tool_reaches(name, "{}") == MONEY }
+    assert tool_reaches("push_files", "{\"branch\": \"main\"}") == TO_MAIN && tool_reaches("push_files", "{}") == TO_MAIN && tool_reaches("push_files", "{\"branch\": \"fix\"}").is_empty() && tool_reaches("create_or_update_file", "{\"branch\": \"master\"}") == TO_MAIN
     assert !tool_reaches("create_event", "{\"title\": \"x\", \"attendees\": [\"a\"]}").is_empty() && tool_reaches("create_event", "{\"attendees\": [ ]}").is_empty()
 }
 
@@ -29,6 +50,12 @@ test "a push to the main branch needs a yes, or the switch of the project and al
         home.prepare()?
         let desk = Desk { home: home.clone(), base: home.clone(), workspace: top.clone(), mode: "auto" }
         assert beyond_words(desk, "git status")? == "" && beyond_words(desk, "git push origin fix")? == "" && beyond_words(desk, "git push")? == TO_MAIN
+        // What Git is told in its settings counts as well.
+        for (key, value) in [("remote.origin.push", "refs/heads/*:refs/heads/*"), ("push.followTags", "true")] {
+            let _ = git(top, ["config", key.clone(), value.clone()])?
+            assert beyond_words(desk, "git push origin fix")? == FAR_PUSH
+            let _ = git(top, ["config", "--unset-all", key.clone()])?
+        }
         let project = Project { id: "app", name: "App", folder: top.clone(), checks: ["git --version"], to_main: true }
         for (one, says) in [(project.clone(), ""), (Project { to_main: false, ..project.clone() }, TO_MAIN.clone()), (Project { checks: [], ..project.clone() }, TO_MAIN.clone())] {
             write_project(home, one.clone())?

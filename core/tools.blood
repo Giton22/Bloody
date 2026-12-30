@@ -585,12 +585,13 @@ priv fn ask_first(desk: Desk, move question: Question) -> Verdict needs { std.sy
     let free = desk.free()
     if judged.ruling is .Never { fail Refused { why: "The person's rules never allow this command. Do not look for a way around it." } }
     if leaves && !free { question.strict = true; question.ways = []; question.because = "It sends work away from this computer" }
-    if judged.ruling is .Allow && !errand && !leaves && again is .None { Front.begins(question); return Verdict { allow: true } }
+    if judged.ruling is .Allow && !errand && !leaves && again is .None && (!question.person || named_by_rules(rules, question.detail, desk.workspace)) { Front.begins(question); return Verdict { allow: true } }
     if judged.ruling is .Ask { question.strict = true; question.person = true }
     if free && !question.person {
         // Nobody knows whether it happened, so the bot has to look before it does that again.
         if again is .Some(one) {
-            if !looked_since(Front.steps(), desk.branch) { fail Refused { why: LOOK_FIRST } }
+            let words = look_words(question)
+            if !looked_since(Front.steps(), desk.branch, words) { fail Refused { why: words } }
             let _ = try rule_on(desk.base, desk.session, Spoken { turn: one.turn, step: one.step.clone(), say: "yes" }, desk.turn)
         }
         Front.begins(question)
@@ -617,14 +618,32 @@ priv fn ask_first(desk: Desk, move question: Question) -> Verdict needs { std.sy
 /// What a bot hears that wants to do once more what may have happened already.
 priv const LOOK_FIRST: str = "Bloody closed while exactly this ran, and nobody knows whether it was done. Nothing was done now. Look first whether it happened, with a step that only reads. If it did not, do it again. If you cannot find out, leave it and say so in your last message."
 
-/// Whether the bot looked at something after it heard that.
-priv fn looked_since(steps: Vec<Step>, branch: str) -> bool {
+/// The same with what it is about, so that a look counts only for what was named before it.
+priv fn look_words(question: Question) -> str { "$LOOK_FIRST It is about this: ${one_line(plain(if question.detail.is_empty() { question.title } else { question.detail }), 200)}" }
+
+/// Words of commands that only ask for something, behind the name of the program.
+priv const ASKING_WORDS: str = " view list ls show status info get describe log logs ps diff check search cat inspect history whoami outdated "
+
+/// Whether a step only looked at something, as far as its name and its words tell.
+priv fn only_looked(step: Step) -> bool {
+    if step.name == "run_command" {
+        let all = pieces(bare(step.label))
+        return !all.is_empty() && all.all({ part => {
+            let words = command_words(part)
+            only_shows_it(part) || (reaches(part) is .Free && words.len() > 1 && words.slice(1, std.num.min(words.len(), 4)).any({ word => ASKING_WORDS.contains(" $word ") }))
+        } })
+    }
+    !step.name.is_empty() && !is_aside(step.name) && !only_notes(step.name) && !may_change(step.name, "") && !one_of(["save_skill", "add_job", "hand_over", ASK_PERSON][..], step.name)
+}
+
+/// Whether the bot looked at something after it heard these words.
+priv fn looked_since(steps: Vec<Step>, branch: str, words: str) -> bool {
     let mine = if branch.is_empty() { steps.clone() } else { Vec<Step>.new() }
     if !branch.is_empty() { for step in steps { if step.id == branch { mine = step.inner.clone() } } }
     let told = false
     for step in mine {
-        if step.output == LOOK_FIRST { told = true }
-        else if told && step.over && !step.failed && !step.name.is_empty() && !is_aside(step.name) && !only_notes(step.name) { return true }
+        if step.output == words { told = true }
+        else if told && step.over && !step.failed && only_looked(step) { return true }
     }
     false
 }
@@ -1383,7 +1402,7 @@ pub layer DeskTools(desk: Desk): genai.Tools needs { std.sys.Fs, std.sys.Dns, st
         if quiet { return with_note(json, mind_step(desk, call.name, call.arguments, output, failed)) }
         if failed { Front.count(fault_of(value, output)) }
         // What waits for the person is no failure of the bot, and it is not to be tried again.
-        let word = if output.starts_with(LATER) { "" } else { mind_step(desk, call.name, call.arguments, output, failed) }
+        let word = mind_step(desk, call.name, call.arguments, output, failed)
         step.output = move output
         step.failed = failed
         step.over = true

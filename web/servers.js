@@ -5,7 +5,7 @@ import { S, act, bots, call, copyText, goSettings, loadHome, mate, render, tell,
 import { openMenu } from "/menus.js";
 
 /** Like `choice_title` and `choice_note` in the core. */
-export const CHOICE = { away: ["Always", "Without a question, also while you are away"], allow: ["Allow", "Without a question while you are there"], ask: ["Like the bot", "As freely as the bot works. What reaches other people, costs money or goes out for everybody asks you"], each: ["Ask", "Shows you what goes out before every use"], off: ["Off", "Bots do not know that it is there"] };
+export const CHOICE = { away: ["Always", "Without a question, also while you are away"], allow: ["Allow", "Without a question while you are there"], ask: ["Like the bot", "As freely as the bot works. What reaches other people, costs money or goes out for everybody asks you"], get like() { return this.ask; }, each: ["Ask", "Shows you what goes out before every use"], off: ["Off", "Bots do not know that it is there"] };
 /** How many tools a card shows before somebody asks for the rest. */
 const FIRST = 7;
 
@@ -14,7 +14,8 @@ const found = (server) => (node, fresh) => { const at = S.sought; if (at?.text =
 const page = () => (S.reach ??= { paste: "", problem: "", busy: "", whose: "", values: {}, whole: new Set(), seen: new Set() });
 export const servers = () => S.home?.servers ?? [];
 /** What the person chose for one bot, or "" if it does what every bot does. */
-const own = (bot, server, tool) => (bot.tools ?? []).find((one) => one.server === server && one.tool === tool)?.choice ?? (bot.tools ?? []).find((one) => one.server === server && !one.tool)?.choice ?? "";
+const own = (bot, server, tool) => { const said = ownWord(bot, server, tool); return said === "ask" ? "each" : said; };
+const ownWord = (bot, server, tool) => (bot.tools ?? []).find((one) => one.server === server && one.tool === tool)?.choice ?? (bot.tools ?? []).find((one) => one.server === server && !one.tool)?.choice ?? "";
 export const choiceOf = (whose, server, tool) => (tool.trouble ? "off" : (whose && own(mate(whose).bot, server.id, tool.name)) || tool.choice);
 
 export async function tend(order) {
@@ -31,7 +32,7 @@ export async function choose(server, tools, choice, said) {
 }
 export const toolItems = ({ server, tool }) => {
   const { whose } = page(), mine = whose ? own(mate(whose).bot, server.id, tool.name) : tool.choice, pick = (choice) => () => { S.menu = undefined; choose(server, [tool], choice); };
-  return [...(whose ? [{ title: "Like every bot", note: `${CHOICE[tool.choice][0]}, right now`, on: !mine, act: pick("") }] : []), ...Object.entries(CHOICE).filter(([choice]) => choice !== "away" || (whose && tool.reads)).map(([choice, [title, note]]) => ({ title, note, on: mine === choice, act: pick(choice) }))];
+  return [...(whose ? [{ title: "Like every bot", note: `${CHOICE[tool.choice][0]}, right now`, on: !mine, act: pick("") }] : []), ...Object.entries(CHOICE).filter(([choice]) => (choice !== "away" || (whose && tool.reads)) && choice !== (whose ? "ask" : "like")).map(([choice, [title, note]]) => ({ title, note, on: mine === choice, act: pick(choice) }))];
 };
 export const whoseItems = () => [{ title: "Every bot", on: !page().whose, act: () => { page().whose = ""; } }, ...bots().map(({ bot }) => ({ title: bot.name, side: (bot.tools ?? []).length ? "Has its own" : "", on: page().whose === bot.id, act: () => { page().whose = bot.id; } }))];
 
@@ -218,7 +219,7 @@ function toolRow(server, tool) {
 function running(server) {
   const at = page(), { whose, whole } = at, bot = whose && mate(whose).bot, starting = server.state === "starting" || (!server.checked_ms && !server.problem), waits = server.login === "waits", bad = server.problem && !starting && !waits, again = wantsSign(server);
   const list = [...server.tools.filter((tool) => tool.change), ...server.tools.filter((tool) => !tool.change)], open = whole.has(server.id) || list.length <= FIRST + 1, shown = open ? list : list.slice(0, FIRST);
-  const looks = server.tools.filter((tool) => tool.reads && !tool.trouble && !tool.change && choiceOf(whose, server, tool) === "ask"), mine = bot && (bot.tools ?? []).some((one) => one.server === server.id), off = bot && server.tools.every((tool) => choiceOf(whose, server, tool) === "off");
+  const looks = server.tools.filter((tool) => tool.reads && !tool.trouble && !tool.change && ["ask", "like"].includes(choiceOf(whose, server, tool))), mine = bot && (bot.tools ?? []).some((one) => one.server === server.id), off = bot && server.tools.every((tool) => choiceOf(whose, server, tool) === "off");
   const note = waits ? "Waits for you in the browser" : starting ? (server.host ? "Looking at it" : "Starting") : bad ? [server.problem, server.checked_ms && `It last worked ${agoWords(server.checked_ms)}`].filter(Boolean).join(". ") : `${server.tools.length === 1 ? "1 tool" : `${server.tools.length} tools`} · checked ${agoWords(server.checked_ms)}${origin(server)}`;
   return h("section.card.reach.server", { key: server.id, "aria-label": server.name, ref: found(server) },
     h("div.setting.place", {}, icon(server.host ? "globe" : "link", 18), h("div.about", {}, h("b", {}, server.name), h("span", { class: bad ? "plain" : "", role: bad ? "alert" : undefined }, note)), button({ class: "small", onclick: () => tend({ what: "off", id: server.id }).then((done) => done && tell(`${server.name} is off`, () => tend({ what: "on", id: server.id }))) }, "Switch off"), bad && (again ? small(server.login === "wanted" ? "Sign in" : "Sign in again", () => signIn(server), true) : small("Try again", () => tend({ what: "on", id: server.id }), true))),

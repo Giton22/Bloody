@@ -44,8 +44,9 @@ test "what may have happened already is looked at before it runs again" {
         let question = Question { tool: "run_command", kind: "run", title: "x", detail: "make", folder: "/work" }
         append_entries(home, "s-1", [Entry { speaker: .User, at_ms: 5, text: "do it" }, Entry { speaker: .Note, at_ms: 6, end: .Some(TurnEnd { state: "cut", steps: [Step { id: "a", name: "run_command", label: "make", over: true, unclear: deed_of(question) }] }) }])?
         let desk = Desk { home: home.clone(), base: home.clone(), session: "s-1", workspace: "/work", mode: "auto", unclear: true }
-        assert ask_as(desk, question) == LOOK_FIRST && ask_as(desk, question, true, false, [Step { id: "b", name: "run_command", output: LOOK_FIRST, failed: true, over: true }]) == LOOK_FIRST
-        let looked: Vec<Step> = [Step { id: "b", name: "run_command", output: LOOK_FIRST, failed: true, over: true }, Step { id: "c", name: "read_file", over: true }]
+        let words = look_words(question)
+        assert ask_as(desk, question) == words && ask_as(desk, question, true, false, [Step { id: "b", name: "run_command", output: words.clone(), failed: true, over: true }]) == words
+        let looked: Vec<Step> = [Step { id: "b", name: "run_command", output: words.clone(), failed: true, over: true }, Step { id: "c", name: "read_file", over: true }]
         assert ask_as(desk, question, true, false, looked) == "went" && asked_now().is_empty()
         // After that it is a command like any other.
         assert ask_as(desk, question) == "went"
@@ -76,6 +77,12 @@ priv fn free_use(home: Home, name: str, alone: bool) -> str needs { std.sys.Fs, 
 test "in the browser only a last step that counts waits" {
     for name in ["Accept all cookies", "Next", "Apply filter", "Cancel", "Sign in", "Register", "Show more"] { assert weigh_press("ask", true, Aim { kind: "button", name: name.clone() }, true) == "go" }
     for name in ["Buy now", "Send", "Place order", "Delete account", "Accept and pay", "Publish", "Sign contract"] { assert weigh_press("ask", true, Aim { kind: "button", name: name.clone() }, true) == "ask" }
+    // What sends what stands in a field is the same, and one that only opens the field is not.
+    for name in ["Comment", "Reply", "Antworten"] {
+        assert weigh_press("ask", true, Aim { kind: "button", name: name.clone(), fields: [["Write a comment", "Looks good"]] }, true) == "ask"
+        assert weigh_press("ask", true, Aim { kind: "button", name: name.clone() }, true) == "go"
+    }
+    assert weigh_press("ask", true, Aim { kind: "button", name: "Comments (3)", fields: [["Filter", "x"]] }, true) == "go"
     // Whoever keeps the last step for themselves keeps it, and one that only looks presses nothing.
     assert weigh_press("ready", true, Aim { kind: "button", name: "Send" }, true).contains("last step") && weigh_press("look", true, Aim { kind: "button", name: "Next" }, true).contains("only look")
 }
@@ -101,7 +108,7 @@ test "a question that nobody answers goes on the list, and the yes comes later a
             let told = Board.view("s-1").queue
             assert told.len() == 1 && told[0].now && told[0].text == "Yes: One" && told[0].allows is .Some(_)
             // That yes counts for exactly this, and once.
-            assert Front.approve(mail_question("One")).allow && Front.approve(mail_question("One")).late
+            assert Front.approve(mail_question("One")).allow && Board.view("s-1").queue[0].allows is .None && Front.approve(mail_question("One")).late
             assert decide(home, "s-1", Board.view("s-1").asks[2].id, "no", "Not to them")? && Board.view("s-1").queue[1].text == "No: One\nNot to them" && Board.view("s-1").queue[1].allows is .None
         }
         // What is left stays when the turn is over, and each has an answer of its own.
@@ -117,6 +124,52 @@ test "a question that nobody answers goes on the list, and the yes comes later a
         let .Some(turn) = answer_late(home, FIRST_BOT, "s-1", left[0].0, "once", "")? else { assert false; return }
         assert turn.text == GO_ON && (turn.allowed ?? Question { tool: "", title: "" }).title == "Two"
     }
+}
+
+test "an answer that crosses with the end of the wait is not lost, and what cannot be tried any more is no choice" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, Board.Memory, Vault.File } {
+        let home = test_home()
+        home.prepare()?
+        assert Board.begin(FIRST_BOT, "s-1", 5)
+        let id = Board.ask("s-1", Question { ways: [Way { label: "Try one first", choice: "one" }, Way { label: "Add it", choice: "place" }], ..mail_question("One") })
+        assert !Board.is_put_off("s-1", id) && Board.put_off("s-1", id)
+        // Whoever saw it before that still has the old one on the screen.
+        assert !decide(home, "s-1", id, "one", "")? && Board.view("s-1").asks[0].question.ways.len() == 1
+        assert decide(home, "s-1", id, "once", "")? && Board.view("s-1").queue.len() == 1 && !Board.put_off("s-1", id)
+        // One that was answered in time is no message.
+        let two = Board.ask("s-1", mail_question("Two"))
+        assert decide(home, "s-1", two, "once", "")? && !Board.put_off("s-1", two) && Board.view("s-1").queue.len() == 1 && Board.answered("s-1", two) is .Some(_)
+    }
+}
+
+test "a yes to an address counts once, also where the question was strict" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, Board.Memory, Vault.File } {
+        let home = test_home()
+        home.prepare()?
+        assert Board.begin(FIRST_BOT, "s-1", 5)
+        let open = Question { tool: "open_page", kind: "site", title: "Open this address?", detail: "https://a.example/confirm", sites: ["a.example"], strict: true, person: true, flows: true }
+        provide { BoardFront(home, "s-1") } {
+            assert Front.approve(open).late && decide(home, "s-1", Board.view("s-1").asks[0].id, "once", "")?
+            assert Front.approve(open).allow && Front.approve(open).late
+            // Another page of that site is another question.
+            assert !Board.granted("s-1", Question { detail: "https://a.example/delete", ..open.clone() })
+        }
+    }
+}
+
+test "a stop counts more than closing right after it" {
+    provide { Board.Memory } {
+        assert Board.begin(FIRST_BOT, "s-1", 5) && Board.begin(FIRST_BOT, "s-2", 5)
+        Board.stop("s-1")
+        Board.close()
+        Board.stop("s-2")
+        assert Board.stopping("s-1") && Board.stopping("s-2") && Board.was_stopped("s-1") && !Board.was_stopped("s-2")
+    }
+}
+
+test "a message of the person is no part of the run before it" {
+    let next = turn_after(Turn { session: "s-1", text: GO_ON, workspace: "/a", goes: CLOSED_KIND, payer: "claude", by_itself: true, job: "j" }, Waiting { text: "Now something else" })
+    assert next.goes.is_empty() && next.payer == "?" && !next.by_itself && next.job.is_empty() && next.once is .None
 }
 
 test "a failure keeps what waits for the person and drops what the bot only wanted to know" {
