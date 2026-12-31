@@ -540,7 +540,7 @@ function turnView(turn, last) {
   const helped = turn.work.some(helps_now), want = goalOf(S.route.id);
   const writes = live && writing(turn, end);
   const work = steps === "hidden" && !done ? turn.work.filter((piece) => !piece.Do || piece.Do.did.state === "live" || piece.Do.did.tool === "told") : turn.work;
-  return h("article.turn", { key: turn.id, id: turn.id, class: `${turn.state} ${helped ? "helped" : ""}` }, turn.fold && foldRow(turn.fold), mine(turn),
+  return h("article.turn", { key: turn.id, id: turn.id, class: `${turn.state} ${helped ? "helped" : ""}` }, turn.fold && foldRow(turn.fold), mine(turn), turn.aside && h("p.aside", { key: "aside" }, turn.aside),
     h("div.work", {}, !done && h("i.vein"), live && !helped && h("div.at-end", {}, face(openBot().shape, 26, "live")),
       // What the person said in between is a part of the talk, also when the work is folded.
       !shows && turn.work.some((piece) => keeps(turn, piece)) && h("div.steps", {}, pieces(turn.work.filter((piece) => keeps(turn, piece)))),

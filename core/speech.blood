@@ -15,6 +15,8 @@ enum Said {
     Answer { line: str },
     /// It is what it should be, and takes the first message.
     Ready,
+    /// The same, but only after a moment.
+    Later { line: str, ms: i64 },
     /// It is not what it should be. Nothing more goes there.
     Wrong { kind: str, why: str },
     /// It asks its model.
@@ -61,6 +63,15 @@ struct Speech {
     /// Why the maker did not let it in.
     trouble: str = "",
     // For a program that stays itself.
+    /// The end of `before` that its conversation did not hear, for one that goes on, and whether it did go on.
+    late: Vec<(genai.Role, Vec<Block>)> = [], went: bool = false,
+    /// `system` has a place of its own there, so it does not stand in the message.
+    apart: bool = false,
+    knows: Knows = Knows {},
+    /// The name of the chat, and what stands in it once the first message goes out, see kept.blood.
+    title: str = "", tell: str = "",
+    /// Its conversation did not open the last time, and how often it was tried now. Whether the program can copy one, and whether this one is a copy.
+    stuck: bool = false, blank: bool = false, tries: u64 = 0, fetched: bool = false, copies: bool = false, copied: bool = false,
     /// The message that it writes, by its ID.
     message: str = "",
     /// How it should work, and what it can choose from.
@@ -75,6 +86,8 @@ struct Speech {
     open: u64 = 0, quiet: bool = false,
     /// It said something already, and the person stopped it.
     told: bool = false, stopped: bool = false,
+    /// Its conversation has the message, also if nothing comes back.
+    took: bool = false,
     /// What we asked, by its number.
     asked: u64 = 0, waits: Map<str, str> = Map.new(),
     /// What it does, by its own ID.
@@ -176,6 +189,8 @@ struct Asking {
     pass: Pass = Pass {},
     /// How a program that stays itself should work, and in which folder.
     mode: str = "", folder: str = "",
+    /// All that the session has before this message, and the name of it.
+    entries: Vec<Entry> = [], title: str = "",
     /// Counts the messages that Bloody sends for one of the person, see steady.blood.
     round: u64 = 0,
 }
@@ -208,13 +223,20 @@ priv fn talks_dir(home: Home) -> str { "${home.root}/makers" }
 /// The folder that a talk knows of. The other container of a server has none for it, so it is the one that nobody can write to.
 priv fn talk_cwd(home: Home, maker: Maker) -> str { if home.server { "/" } else { "${talks_dir(home)}/${maker.id}" } }
 
-/// `thread` is a conversation that it had already, for a program that has to know that when it starts.
-priv fn new_start(home: Home, ask: Asking, key: str, id: str, thread: str = "") -> TalkStart needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+/// `go` has a conversation that it had already, for a program that has to know that when it starts.
+priv fn new_start(home: Home, ask: Asking, key: str, id: str, go: Onward = Onward {}) -> TalkStart needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     if home.server { return annex_start(home, ask, key, id)? }
     let folder = talks_dir(home)
     let cwd = "$folder/${ask.maker.id}"
     std.sys.Fs.make_dir_all(cwd)?
     let files: Vec<str> = []
+    // What the bot is, for programs that take such words from a file. This one is only about the conversation, because
+    // OpenCode tells its model about each file that is new or gone.
+    let words = if !ask.maker.itself || ask.system.is_empty() && !(ask.maker.engine is .Claude) { "" } else { "$folder/${std.enc.hex_32(std.hash.blake3(std.bytes.of_str(if ask.maker.engine is .Acp { "words $key" } else { id })))[0..16]}.md" }
+    if !words.is_empty() && has_place(ask.maker) && !(ask.maker.engine is .Codex) {
+        std.sys.write_text(words, if ask.maker.engine is .Claude { "$CLAUDE_FOLDER\n\n${ask.system}".trim() } else { ask.system.clone() })?
+        if !(ask.maker.engine is .Acp) { files.push(words.clone()) }
+    } else { words = "" }
     let args = match ask.maker.engine {
         .Codex => codex_args(),
         .Acp => ask.maker.args.clone(),
@@ -223,12 +245,12 @@ priv fn new_start(home: Home, ask: Asking, key: str, id: str, thread: str = "") 
             // It starts the server with our tools right away, so they have to be there before.
             std.sys.write_text(gate, pi_gate(id, ask.mode, lay_bridge(home, id, ask.tools)?))?
             files.push(gate.clone())
-            pi_args(gate)
+            pi_args(gate, if words.is_empty() { "" } else { native(words) })
         },
         .Claude if ask.maker.itself => {
             let tools = "$folder/claude-tools.json"
             std.sys.write_text(tools, CLAUDE_TOOLS)?
-            claude_whole_args(ask, native(tools), thread)
+            claude_whole_args(ask, native(tools), go.thread, native(words), !go.plain && !go.thread.is_empty() && !go.knows.words.is_empty() && go.knows.words != words_mark(ask.system))
         },
         _ => {
             // Windows would read a part of these words as an order if they stood in the command.
@@ -241,7 +263,7 @@ priv fn new_start(home: Home, ask: Asking, key: str, id: str, thread: str = "") 
         },
     }
     let env = ask.maker.surroundings(ask.as_it_is)
-    let more = whole_env(ask.maker, ask.mode, if ask.tools.is_empty() || !ask.maker.itself { "" } else { name_of(bridge_folder(home, id)) })
+    let more = whole_env(ask.maker, ask.mode, if ask.tools.is_empty() || !ask.maker.itself { "" } else { name_of(bridge_folder(home, id)) }, if words.is_empty() { "" } else { native(words) })
     if !more.is_empty() {
         let all = env ?? ["${one.0}=${one.1}" for one in std.sys.Env.vars()]
         all = [line.clone() for line in all if !more.any({ one => std.text.ascii_upper_str(line).starts_with("${one.0}=") })]
@@ -260,7 +282,7 @@ priv const HELLO_S: i64 = 90
 priv const SILENT_S: i64 = 900
 
 /// What a program made of a turn.
-priv struct Talked { messages: Vec<genai.Message>, id: str, thread: str }
+priv struct Talked { messages: Vec<genai.Message>, id: str, thread: str, knows: Knows = Knows {} }
 
 /// Runs one turn with a program. It starts one if none is left that knows this session. The talk stays busy until the caller
 /// gives it back with `Others.talk_rest`, once everything is written down.
@@ -268,22 +290,10 @@ priv fn talk_through(desk: Desk, ask: Asking) -> Talked needs { std.sys.Fs, std.
     let key = "${desk.session}/${desk.branch}"
     let id = Others.talk_again(key, ask.mark(), ask.said)
     let fresh = id.is_empty()
-    let thread = if fresh && ask.maker.itself && desk.branch.is_empty() { kept_thread(desk.base, key, thread_kind(ask.maker, ask.tools, ask.words(desk)), real_path(desk.workspace), ask.said) } else { "" }
+    if ask.maker.itself { return itself_again(desk, ask, key, id, fresh)? }
     if fresh {
         id = "$key#${std.sys.Clock.wall().ns}"
-        Others.talk_open(new_start(desk.base, ask, key, id, thread)?)
-    }
-    if ask.maker.itself {
-        return itself_through(desk, ask, id.clone(), fresh, thread) catch {
-            CallFailed { why, kind, back_ms } => {
-                if kind != LOST_THREAD { fail CallFailed { why, kind, back_ms } }
-                // Nothing was sent. A new conversation hears what was said in the old one.
-                id = "$key#${std.sys.Clock.wall().ns}n"
-                Others.talk_open(new_start(desk.base, ask, key, id)?)
-                itself_through(desk, ask, id, true, "")?
-            },
-            e => fail e,
-        }
+        Others.talk_open(new_start(desk.base, ask, key, id)?)
     }
     errdefer Others.talk_end(id)
     let speech = Speech { maker: ask.maker.clone(), model: ask.model.clone(), system: ask.system.clone(), tools: ask.tools.clone(), as_it_is: ask.as_it_is, cwd: talk_cwd(desk.base, ask.maker), before: if fresh { said_before(ask.history) } else { [] }, thread: if fresh { "" } else { Others.talk_memo(id).thread } }
@@ -345,7 +355,7 @@ priv fn have_turn(desk: Desk, ask: Asking, mut s: Speech, fresh: bool, who: str)
     let looked: i64 = 0
     mind_limits(desk.reins, desk.branch)?
     take_login(desk, s.maker, who)?
-    let ready = !fresh
+    let (ready, noted) = (!fresh, !s.maker.itself || !desk.branch.is_empty())
     if fresh { for line in hello(mut s) { Lines.say(line) } } else { Lines.say(message_line(mut s, uuid_of("$who ${desk.turn}${if ask.round == 0 { "" } else { " ${ask.round}" }}"), blocks_of(ask.message))) }
     let far = Sofar {}
     let quiet_since = std.sys.Clock.wall().ns / 1000000000
@@ -366,12 +376,19 @@ priv fn have_turn(desk: Desk, ask: Asking, mut s: Speech, fresh: bool, who: str)
             continue
         }
         quiet_since = std.sys.Clock.wall().ns / 1000000000
-        for said in understand(mut s, line) {
+        let all = understand(mut s, line)
+        if !noted && !s.thread.is_empty() && (ready || all.any({ one => one is .Ready })) { noted = true; note_begun(desk, ask, s, fresh) }
+        for said in all {
             // Nothing goes there and nothing happens before it said who pays.
             if !ready && (said is .Call { .. } || said is .Wants { .. }) { fail CallFailed { why: "${s.maker.runs} wanted to do something before it said how it is paid, so Bloody stopped it." } }
             match said {
                 .Answer(line) => Lines.say(line),
-                .Ready => { ready = true; Lines.say(message_line(mut s, uuid_of("$who ${desk.turn}${if ask.round == 0 { "" } else { " ${ask.round}" }}"), blocks_of(ask.message))) },
+                .Later { line, ms } => {
+                    for _ in 0..ms / 20 { if Front.cancelled(desk.branch) { break }; std.sys.Clock.sleep(std.time.millis(20)) }
+                    Lines.say(line)
+                    quiet_since = std.sys.Clock.wall().ns / 1000000000
+                },
+                .Ready => { ready = true; if desk.branch.is_empty() { tell_line(desk.base, desk.session, std.mem.take(mut s.tell)) }; Lines.say(message_line(mut s, uuid_of("$who ${desk.turn}${if ask.round == 0 { "" } else { " ${ask.round}" }}"), blocks_of(ask.message))) },
                 .Wrong { why, kind } => fail CallFailed { why: why.clone(), kind: kind.clone() },
                 .Asks => { if !far.due.is_empty() { far.put_text(); far.put_due() }; Front.on_call() },
                 .Text(text) => { far.text.push(text); Front.on_text(desk.branch, text) },

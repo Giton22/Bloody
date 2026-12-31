@@ -90,7 +90,7 @@ priv fn acp_prompt(mut s: Speech, about: str, blocks: Vec<Block>) -> str {
     acp_ask(mut s, about, "session/prompt", params)
 }
 
-/// The instructions of the bot come first in here. A session begins without them, because it says only then who pays.
+/// If the program has no place for the instructions of the bot, they come first in here.
 priv fn acp_message(mut s: Speech, blocks: Vec<Block>) -> str {
     let all = opening(mut s, blocks)
     acp_prompt(mut s, "prompt", all)
@@ -99,7 +99,8 @@ priv fn acp_message(mut s: Speech, blocks: Vec<Block>) -> str {
 /// A message with everything in front of it that the program has to hear first.
 priv fn opening(mut s: Speech, blocks: Vec<Block>) -> Vec<Block> {
     let all: Vec<Block> = []
-    if !s.system.is_empty() { all.push(.Words(s.system.clone())); s.system = "" }
+    if !s.apart && !s.system.is_empty() { all.push(.Words(s.system.clone())) }
+    s.system = ""
     for block in with_before(mut s, blocks) { all.push(block.clone()) }
     all
 }
@@ -164,15 +165,22 @@ priv fn acp_answers(mut s: Speech, about: str, result: std.json.Value, trouble: 
             if !trouble.is_null() { return [acp_trouble(s, trouble)] }
             if (result.get("protocolVersion") ?? .Null).as_u64() != .Some(1) { return [.Wrong { kind: "failed", why: "${s.maker.runs} speaks another version than Bloody. Update both, then try again." }] }
             s.steers = deep(result, "_meta.steering.supported").as_bool() == .Some(true)
-            if s.thread.is_empty() || deep(result, "agentCapabilities.sessionCapabilities.resume").is_null() { s.thread = ""; return [.Answer(acp_new(mut s))] }
-            let params = "{\"sessionId\":${json_str(s.thread)},\"cwd\":${json_str(s.cwd)},\"mcpServers\":${acp_servers(s)}}"
-            [.Answer(acp_ask(mut s, "again", "session/resume", params))]
+            if s.thread.is_empty() { return [.Answer(acp_new(mut s))] }
+            if deep(result, "agentCapabilities.sessionCapabilities.resume").is_null() { begin_anew(mut s, "${s.maker.runs} cannot open a chat again in this version, so a new conversation begins there. $HEARS_ALL"); return [.Answer(acp_new(mut s))] }
+            s.copies = !deep(result, "agentCapabilities.sessionCapabilities.fork").is_null()
+            [.Answer(acp_opens(mut s, "again"))]
         },
-        "again" => {
-            // It does not know that session any more, or does not say who pays for it. A new one hears what was said there.
-            if !trouble.is_null() || !s.as_it_is && !payer_problem(s.maker, result).is_empty() { s.thread = ""; return [.Answer(acp_new(mut s))] }
-            s.before = []
-            s.system = ""
+        "again" | "copy" => {
+            if !trouble.is_null() { return acp_shut(mut s, about, trouble) }
+            if !s.as_it_is && !payer_problem(s.maker, result).is_empty() { begin_anew(mut s, "${s.maker.runs} does not say who pays for this chat, so a new conversation begins there. $HEARS_ALL"); return [.Answer(acp_new(mut s))] }
+            if about == "copy" {
+                let next = text_of(result, "sessionId")
+                if next.is_empty() { return [.Wrong { kind: "failed", why: "${s.maker.runs} did not begin a copy." }] }
+                s.thread = next
+                s.copied = true
+                s.tell = "${s.maker.runs} has this chat open somewhere else, so it goes on in a copy."
+            }
+            went_on(mut s)
             acp_begins(mut s, result)
         },
         "session" => {
@@ -211,6 +219,28 @@ priv fn acp_answers(mut s: Speech, about: str, result: std.json.Value, trouble: 
         },
         _ => [],
     }
+}
+
+/// Goes on in the session that is there already ("again"), or in a copy of it.
+priv fn acp_opens(mut s: Speech, way: str) -> str {
+    let params = "{\"sessionId\":${json_str(s.thread)},\"cwd\":${json_str(s.cwd)},\"mcpServers\":${acp_servers(s)}}"
+    acp_ask(mut s, way, if way == "copy" { "session/fork" } else { "session/resume" }, params)
+}
+
+/// It did not open the session. Only one that is truly gone makes room for a new one.
+priv fn acp_shut(mut s: Speech, way: str, trouble: std.json.Value) -> Vec<Said> {
+    let code = (trouble.get("code") ?? .Null).as_i64()
+    let said = acp_trouble(s, trouble)
+    // Nobody is signed in, or the plan has nothing left. Another session would hear the same.
+    if said is .Wrong { kind, .. } && kind != "failed" { return [said.clone()] }
+    let words = one_line(plain("${text_of(trouble, "message")} ${deep(trouble, "data.details").as_str() ?? ""}".trim()), 240)
+    let shut = why_shut(words)
+    if code == .Some(-32002) || shut is .Gone { begin_anew(mut s, "${s.maker.runs} does not have this chat any more, so a new conversation begins there. $HEARS_ALL"); return [.Answer(acp_new(mut s))] }
+    s.tries += 1
+    if s.tries < OPEN_TRIES { return [.Later { line: acp_opens(mut s, way), ms: OPEN_WAIT_MS }] }
+    if shut is .Held && way == "again" && s.copies { s.tries = 0; return [.Answer(acp_opens(mut s, "copy"))] }
+    if is_stuck(mut s, words) is .Some(wrong) { return [wrong] }
+    [.Answer(acp_new(mut s))]
 }
 
 /// The session is there. Before anything goes there, it has to say that the plan pays for it.

@@ -7,8 +7,9 @@ namespace bloody
 priv const CLAUDE_LEFT_OUT: str = "AskUserQuestion,ScheduleWakeup,CronCreate,Monitor,Workflow,SendMessage,EnterWorktree,ExitWorktree,RemoteTrigger,PushNotification"
 
 /// Settings that lie in the folder stay out, because they can have programs in them that run without a question. Whoever
-/// wrote the project would decide that.
-priv fn claude_whole_args(ask: Asking, tools: str, thread: str) -> Vec<str> {
+/// wrote the project would decide that. `words` is a file with what the bot is, for the instructions of Claude Code. It
+/// writes them down when a conversation begins and takes no others later, unless it hears that it should (`anew`).
+priv fn claude_whole_args(ask: Asking, tools: str, thread: str, words: str = "", anew: bool = false) -> Vec<str> {
     let args: Vec<str> = [
         "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--replay-user-messages"
         "--mcp-config", tools.clone(), "--setting-sources", "user", "--permission-prompt-tool", "stdio", "--disallowedTools", CLAUDE_LEFT_OUT.clone()
@@ -21,6 +22,8 @@ priv fn claude_whole_args(ask: Asking, tools: str, thread: str) -> Vec<str> {
         if !effort.is_empty() { more.push(("--effort", effort)) }
     }
     if !thread.is_empty() { more.push(("--resume", thread.clone())) }
+    if !words.is_empty() { more.push(("--append-system-prompt-file", words.clone())) }
+    if anew { more.push(("--system-prompt-snapshot", "off")) }
     for (name, value) in more { args.push(name.clone()); args.push(value.clone()) }
     args
 }
@@ -29,10 +32,9 @@ priv fn claude_whole_args(ask: Asking, tools: str, thread: str) -> Vec<str> {
 priv const CLAUDE_FOLDER: str = "If there is a CLAUDE.md or an AGENTS.md in your folder, read it before you begin. It has the rules of the project."
 
 priv fn claude_whole_message(mut s: Speech, id: str, blocks: Vec<Block>) -> str {
-    let first = s.thread.is_empty()
     s.turn = "ready"
     let all = opening(mut s, blocks)
-    claude_line(id, if first { let more: Vec<Block> = [.Words(CLAUDE_FOLDER.clone())]; for one in all { more.push(one.clone()) }; more } else { all }, "")
+    claude_line(id, all, "")
 }
 
 priv fn claude_whole_said(mut s: Speech, line: std.json.Value) -> Vec<Said> {
@@ -43,7 +45,7 @@ priv fn claude_whole_said(mut s: Speech, line: std.json.Value) -> Vec<Said> {
             if said.any({ one => one is .Ready }) {
                 s.turn = "ready"
                 // It goes on in a conversation that has all of this already.
-                if !s.thread.is_empty() { s.before = []; s.system = "" }
+                if !s.thread.is_empty() { went_on(mut s) }
             }
             said
         },
@@ -90,14 +92,18 @@ priv fn claude_whole_said(mut s: Speech, line: std.json.Value) -> Vec<Said> {
             }
             all
         },
-        // It ended before it said who pays. That is how it answers if it does not know the conversation any more.
-        "result" => if s.turn.is_empty() && !s.thread.is_empty() { [.Wrong { kind: LOST_THREAD.clone(), why: "Claude Code does not know this conversation any more." }] } else { claude_said(mut s, line) },
+        // It ended before it said who pays. That is how it answers if it cannot open the conversation again. It has to start
+        // once more for a new one.
+        "result" => {
+            if !s.turn.is_empty() || s.thread.is_empty() { return claude_said(mut s, line) }
+            let trouble = one_line(plain(std.text.join([one.as_str() ?? "" for one in rows_of(line, "errors")], " ")), 240)
+            if why_shut(trouble) is .Gone { return [.Wrong { kind: LOST_THREAD.clone(), why: "Claude Code does not have this chat any more, so a new conversation begins there. $HEARS_ALL" }] }
+            if is_stuck(mut s, trouble) is .Some(wrong) { return [wrong] }
+            [.Wrong { kind: LOST_THREAD.clone(), why: s.tell.clone() }]
+        },
         _ => claude_said(mut s, line),
     }
 }
-
-/// How a talk ends that wanted to go on with something that is not there any more. A new one takes its place.
-priv const LOST_THREAD: str = "lost"
 
 priv fn claude_whole_wants(mut s: Speech, request: str, name: str, ask: std.json.Value) -> Vec<Said> {
     let input = ask.get("input") ?? .Null

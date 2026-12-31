@@ -1,0 +1,218 @@
+/// The conversation that a session has in a program that stays itself, see agents.blood. The program keeps it, and Bloody
+/// remembers which one it is and what it heard. A new one in the middle of a chat is rare: only if the old one is truly
+/// gone, if the chat is another one now, or if it needs a tool that the old one can never get. The chat always says so.
+namespace bloody
+
+/// A tool as a conversation knows it, with a mark of what was said about it.
+@derive(std.Json, Eq)
+struct KnownTool { name: str, mark: str = "" }
+
+/// What a conversation knows besides the messages: a mark of the words of the bot, the tools that it can call, and the name
+/// that Bloody gave it there.
+@derive(std.Json, Eq)
+struct Knows { words: str = "", tools: Vec<KnownTool> = [], named: str = "" }
+
+@derive(std.Json, Eq)
+struct KeptThread {
+    key: str, maker: str = "", folder: str = "",
+    /// What `said_mark` says about the first `heard` entries of the session. It knows all of them. Both are empty for one
+    /// that just began, since nobody knows yet whether the message arrived.
+    said: str = "", heard: u64 = 0,
+    /// "" if it is of no use any more, although nobody chose that.
+    thread: str = "",
+    knows: Knows = Knows {},
+    /// The last time it could not be opened, and nobody knows why.
+    stuck: bool = false,
+}
+
+priv const MOST_THREADS: u64 = 1000
+priv fn kept_path(home: Home) -> str { "${talks_dir(home)}/threads.json" }
+priv fn load_kept(home: Home) -> Vec<KeptThread> needs { std.sys.Fs } { std.json.decode<Vec<KeptThread>>(read_or_empty(kept_path(home)) ?? "") ?? [] }
+priv fn save_kept(home: Home, all: Vec<KeptThread>) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(talks_dir(home))
+    let _ = try std.sys.Fs.write_atomic(kept_path(home), std.json.encode(all))
+}
+
+/// Older versions wrote marks of the tools and of the words behind the name of the program.
+priv fn KeptThread.is_of(one: KeptThread, key: str, maker: str) -> bool { one.key == key && one.maker.split(" ")[0] == maker }
+
+priv fn find_kept(home: Home, key: str, maker: str) -> Option<KeptThread> needs { std.sys.Fs } {
+    for one in load_kept(home) { if one.is_of(key, maker) { return .Some(one.clone()) } }
+    .None
+}
+
+/// Remembers it for the next message, also after Bloody was closed.
+fn keep_thread(home: Home, kept: KeptThread) needs { std.sys.Fs } {
+    let all = [one.clone() for one in load_kept(home) if !one.is_of(kept.key, kept.maker)]
+    if all.len() >= MOST_THREADS { all = all.slice(all.len() - MOST_THREADS + 1, all.len()) }
+    all.push(kept.clone())
+    save_kept(home, all)
+}
+
+priv fn change_kept(home: Home, key: str, maker: str, change: |mut KeptThread| -> ()) needs { std.sys.Fs } {
+    let all = load_kept(home)
+    for i in 0..all.len() { if all[i].is_of(key, maker) { change(mut all[i]) } }
+    save_kept(home, all)
+}
+
+/// What a session came to, for a conversation that heard all of it.
+fn heard_all(entries: Vec<Entry>) -> (str, u64) { (said_mark(entries), [1u64 for one in entries if one.speaker != .Note].len()) }
+
+priv fn words_mark(words: str) -> str { if words.is_empty() { "" } else { mark_said(words) } }
+priv fn tools_known(tools: Vec<genai.Tool>) -> Vec<KnownTool> { [KnownTool { name: tool.name.clone(), mark: mark_said("${tool.description}\n${tool.schema}") } for tool in tools] }
+
+// ---------- Whether it still fits
+
+/// Where a session goes on. `thread` is "" for a new conversation, and `why` says then what became of the old one. With
+/// `plain` new words of the bot stand in the message.
+///
+/// `blank` is one that may not have heard anything, so nothing is lost with it.
+struct Onward { thread: str = "", why: str = "", knows: Knows = Knows {}, late: u64 = 0, stuck: bool = false, plain: bool = false, blank: bool = false }
+
+/// `entries` is all that was said before the new message. What the old conversation did not hear of it, such as a message
+/// whose turn never began there, comes along with the new one: `late` says how many of the last entries that are.
+/// Its model, its rights and its words may be others now. Every program takes those again when it goes on.
+fn onward(home: Home, key: str, maker: Maker, folder: str, entries: Vec<Entry>, tools: Vec<genai.Tool>) -> Onward needs { std.sys.Fs } {
+    let real = [one.clone() for one in entries if one.speaker != .Note]
+    let .Some(kept) = find_kept(home, key, maker.id) else {
+        // Such as a copy of a chat, or one that came back from a backup.
+        return Onward { why: if real.any({ one => one.speaker == .Agent }) { "A new conversation begins in ${maker.runs}. $HEARS_ALL" } else { "" } }
+    }
+    let knows = kept.knows.clone()
+    let old = kept.maker.split(" ")
+    let from_before = kept.heard == 0 && !kept.said.is_empty()
+    if from_before && old.len() > 1 {
+        // From before Bloody wrote down each of these things.
+        if old.len() > 2 && old[old.len() - 2] == "for" { knows.words = old[old.len() - 1].clone() }
+        if maker.engine is .Codex && old[1] == talk_mark("", "", false, "", tools)[0..12] { knows.tools = tools_known(tools) }
+    }
+    let heard = if from_before { real.len() } else { kept.heard }
+    let why = if kept.thread.is_empty() { "${maker.runs} did not take in all that you said, so a new conversation begins there." }
+        else if heard > real.len() || heard > 0 && said_mark(real.slice(0, heard)) != kept.said { "This chat is not what it was, so a new conversation begins in ${maker.runs}." }
+        // Codex takes a folder with every turn. The others look for a conversation in the folder that it began in.
+        else if !(maker.engine is .Codex) && fold_path(kept.folder) != fold_path(folder) { "This chat works in another folder now, so a new conversation begins in ${maker.runs}." }
+        // A thread of Codex can only call what it began with. Fewer tools and other words about them are no reason.
+        else if maker.engine is .Codex && !tools.all({ tool => knows.tools.any({ one => one.name == tool.name }) }) { "Codex gets new tools only in a new conversation, so one begins there." }
+        else { "" }
+    if !why.is_empty() { return Onward { why: "$why $HEARS_ALL" } }
+    Onward { thread: kept.thread.clone(), knows, late: real.len() - heard, stuck: kept.stuck, blank: heard == 0 }
+}
+
+/// What stands behind every reason for a new one.
+priv const HEARS_ALL: str = "It hears what was said here."
+
+/// The last messages of a history that stand for these last entries of a session.
+priv fn last_messages(history: Vec<genai.Message>, entries: Vec<Entry>, late: u64) -> Vec<genai.Message> {
+    if late == 0 { return [] }
+    // A turn that failed left a message about that, too.
+    let (from, left) = (entries.len(), late)
+    while from > 0 && left > 0 { from -= 1; if entries[from].speaker != .Note { left -= 1 } }
+    let count = to_messages(entries.slice(from, entries.len()), false).len()
+    history.slice(history.len() - std.num.min(count, history.len()), history.len())
+}
+
+// ---------- What a program says about it
+
+/// Why a program did not open a conversation again. Codex has one number for all of it, so only the words tell.
+enum Shut { Gone, Held, Away, Else }
+
+priv fn why_shut(trouble: str) -> Shut {
+    let low = std.text.ascii_lower_str(trouble)
+    if low.contains("is archived") { return .Away }
+    if ["active writer", "already open", "already in use", "in use by", "locked by", "is locked"].any({ word => low.contains(word) }) { return .Held }
+    // A model or a method that is not found says nothing about the conversation.
+    let about = ["session", "conversation", "thread", "trajectory", "rollout"].any({ word => low.contains(word) })
+    if low.contains("no rollout found") || about && !low.contains("model") && !low.contains("method") && ["not found", "no conversation found", "does not exist", "no such", "unknown session", "unknown thread"].any({ word => low.contains(word) }) { return .Gone }
+    .Else
+}
+
+/// How often it asks again, and how long it waits before that. A program that was just closed needs a moment to let go.
+priv const OPEN_TRIES: u64 = 6
+priv const OPEN_WAIT_MS: i64 = 700
+
+/// Another talk may help, or the next message of the person. `STUCK` leaves the conversation where it is.
+priv const LOST_THREAD: str = "lost"
+priv const STUCK: str = "stuck"
+
+/// A new conversation takes the place of the one that was there.
+priv fn begin_anew(mut s: Speech, why: str) { s.thread = ""; s.late = []; s.tell = if s.blank { "" } else { why.clone() }; s.knows = Knows {} }
+
+/// Remembers a conversation as soon as it is there, so that a turn that fails or is cut short leaves it in its place.
+fn note_begun(desk: Desk, ask: Asking, s: Speech, fresh: bool) needs { std.sys.Fs } {
+    let key = "${desk.session}/"
+    let there = if find_kept(desk.base, key, s.maker.id) is .Some(kept) { kept.thread.clone() } else { "" }
+    if there == s.thread { return }
+    if s.copied { change_kept(desk.base, key, s.maker.id) { mut one => one.thread = s.thread.clone() }; return }
+    // Codex has taken all that was before the message by now. The others hear it together with that.
+    let (said, heard) = if s.maker.engine is .Codex && !ask.entries.is_empty() { heard_all(ask.entries) } else { ("", 0u64) }
+    keep_thread(desk.base, KeptThread { key, maker: s.maker.id.clone(), folder: real_path(desk.workspace), said: if heard == 0 { "" } else { said }, heard, thread: s.thread.clone(), knows: s.learned(ask, fresh) })
+}
+
+/// It goes on there, so it only needs to hear what is new.
+priv fn went_on(mut s: Speech) {
+    s.before = std.mem.take(mut s.late)
+    s.went = true
+    // Those with a place for the words of the bot have them there already.
+    if s.knows.words == words_mark(s.system) { s.system = "" }
+}
+
+/// Nobody knows why it does not open. The person hears that, and nothing is dropped. If the next message finds it like that
+/// as well, a new one begins, so that a chat never stays shut.
+priv fn is_stuck(mut s: Speech, trouble: str) -> Option<Said> {
+    let said = if trouble.is_empty() { "It gave no reason." } else if [".", "!", "?"].any({ end => trouble.ends_with(end) }) { trouble.clone() } else { "$trouble." }
+    if s.stuck { begin_anew(mut s, "${s.maker.runs} could not open this chat again, so a new conversation begins there. $HEARS_ALL ${s.maker.runs} says: $said"); return .None }
+    .Some(.Wrong { kind: STUCK.clone(), why: "${s.maker.runs} could not open this chat again, so nothing was sent. It says: $said" })
+}
+
+/// What the conversation knows once its turn is over.
+fn Speech.learned(s: Speech, ask: Asking, fresh: bool) -> Knows {
+    let knows = s.knows.clone()
+    // As long as the same process runs, none of it can be another one.
+    if !fresh { return knows }
+    // Claude Code keeps the words that a conversation began with, see `claude_whole_args`.
+    if !(ask.maker.engine is .Claude && s.went && !knows.words.is_empty()) { knows.words = words_mark(ask.system) }
+    if ask.maker.engine is .Codex {
+        let gone = [KnownTool { name: one.name.clone(), mark: GONE_TOOL.clone() } for one in knows.tools if !ask.tools.any({ tool => tool.name == one.name })]
+        knows.tools = tools_known(ask.tools)
+        for one in gone { knows.tools.push(one.clone()) }
+    }
+    knows
+}
+
+/// Stands for a tool that the conversation has and the bot has not.
+priv const GONE_TOOL: str = "gone"
+
+/// What a thread of Codex has to hear before the next message, because it was something else when it began, or "".
+priv fn changed_words(s: Speech) -> str {
+    let parts: Vec<str> = []
+    if !s.system.is_empty() && s.knows.words != words_mark(s.system) { parts.push("# Your instructions\n${s.system}") }
+    let now = tools_known(s.tools)
+    let rows: Vec<str> = []
+    for i in 0..now.len() { if s.knows.tools.any({ one => one.name == now[i].name && one.mark != now[i].mark }) { rows.push("- ${now[i].name}: ${s.tools[i].description}\n  It takes: ${s.tools[i].schema}") } }
+    for one in s.knows.tools { if one.mark != GONE_TOOL && !now.any({ tool => tool.name == one.name }) { rows.push("- ${one.name} is not there any more. Do not call it.") } }
+    if !rows.is_empty() { parts.push("# Your tools\nThese are not as they were:\n${std.text.join(rows, "\n")}") }
+    if parts.is_empty() { "" } else { "This counts from now on, in the place of what you were told before.\n\n${std.text.join(parts, "\n\n")}" }
+}
+
+/// Puts a quiet line into the chat, between the message and the work.
+fn tell_line(home: Home, session: str, line: str) needs { std.sys.Fs, std.sys.Clock } {
+    if line.is_empty() || session.is_empty() { return }
+    let _ = try append_entries(home, session, [Entry { speaker: .Note, at_ms: std.sys.Clock.wall().ns / 1000000, aside: line.clone() }])
+}
+
+// ---------- The name
+
+/// The name that somebody or Bloody gave a session, or "" as long as it only has its first words.
+fn title_in(entries: Vec<Entry>) -> str {
+    let title = ""
+    for one in entries { if !one.title.is_empty() { title = one.title.clone() } }
+    title
+}
+
+/// Gives a conversation that just began the name of its chat, for the list of the program. Returns the line for it, or "".
+fn name_kept(home: Home, session: str, title: str) -> str needs { std.sys.Fs } {
+    let .Some(kept) = find_kept(home, "$session/", "codex") else { return "" }
+    if kept.thread.is_empty() || !kept.knows.named.is_empty() { return "" }
+    change_kept(home, "$session/", "codex") { mut one => one.knows.named = title.clone() }
+    codex_names(kept.thread, title)
+}

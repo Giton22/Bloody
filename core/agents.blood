@@ -143,36 +143,6 @@ pub fn agent_goes_to(home: Home, bot: Bot, folder: str) -> str needs { std.sys.F
     wrong
 }
 
-// ---------- Conversations that go on
-
-/// The conversation that a session has in such a program. It goes on there as long as the session is the same.
-@derive(std.Json, Eq)
-priv struct KeptThread { key: str, maker: str = "", folder: str = "", said: str = "", thread: str = "" }
-
-priv const MOST_THREADS: u64 = 200
-priv fn kept_path(home: Home) -> str { "${talks_dir(home)}/threads.json" }
-priv fn load_kept(home: Home) -> Vec<KeptThread> needs { std.sys.Fs } { std.json.decode<Vec<KeptThread>>(read_or_empty(kept_path(home)) ?? "") ?? [] }
-
-priv fn kept_thread(home: Home, key: str, maker: str, folder: str, said: str) -> str needs { std.sys.Fs } {
-    for one in load_kept(home) { if one.key == key && one.maker == maker && fold_path(one.folder) == fold_path(folder) && one.said == said { return one.thread.clone() } }
-    ""
-}
-
-/// What a kept conversation has to fit to. A thread of Codex keeps the tools that it began with.
-/// `words` are those of the bot whose chat it is, which it heard at the beginning.
-priv fn thread_kind(maker: Maker, tools: Vec<genai.Tool>, words: str = "") -> str { "${maker.id}${if maker.engine is .Codex { " ${talk_mark("", "", false, "", tools)[0..12]}" } else { "" }}${if words.is_empty() { "" } else { " for ${mark_said(words)}" }}" }
-/// A coding job keeps its conversation also when its project says something new.
-fn Asking.words(ask: Asking, desk: Desk) -> str { if desk.terms.code.is_empty() { ask.system.clone() } else { "" } }
-
-/// Remembers it for the next message, also after Bloody was closed.
-fn keep_thread(home: Home, key: str, maker: str, folder: str, said: str, thread: str) needs { std.sys.Fs } {
-    let all = [one.clone() for one in load_kept(home) if one.key != key]
-    if all.len() >= MOST_THREADS { all = all.slice(all.len() - MOST_THREADS + 1, all.len()) }
-    if !thread.is_empty() { all.push(KeptThread { key: key.clone(), maker: maker.clone(), folder: folder.clone(), said: said.clone(), thread: thread.clone() }) }
-    let _ = try std.sys.Fs.make_dir_all(talks_dir(home))
-    let _ = try std.sys.Fs.write_atomic(kept_path(home), std.json.encode(all))
-}
-
 // ---------- The turn
 
 /// How a turn went, so that what it changed is written down in any case.
@@ -181,8 +151,33 @@ priv enum WentHow { Well { messages: Vec<genai.Message> }, Halted { error: genai
 /// A path as the programs of this computer write it.
 priv fn native(path: str) -> str { if std.os.target() is .Windows { path.replace("/", "\\") } else { path.clone() } }
 
-/// Runs one turn with a program that stays itself.
-priv fn itself_through(desk: Desk, ask: Asking, move id: str, fresh: bool, kept: str) -> Talked needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Front, Others, Progress, genai.Tools } fails { genai.Error, CallFailed, std.sys.IoError } {
+/// Runs one turn with a program that stays itself, in the conversation that it has with this session if that still fits.
+priv fn itself_again(desk: Desk, ask: Asking, key: str, id: str, fresh: bool) -> Talked needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Front, Others, Progress, genai.Tools } fails { genai.Error, CallFailed, std.sys.IoError } {
+    if !desk.branch.is_empty() { return itself_from(desk, ask, key, Onward {})? }
+    if !fresh { return itself_through(desk, ask, id.clone(), false, Onward { knows: if find_kept(desk.base, key, ask.maker.id) is .Some(kept) { kept.knows.clone() } else { Knows {} } })? }
+    let go = onward(desk.base, key, ask.maker, real_path(desk.workspace), ask.entries, ask.tools)
+    // The process before this one has to let go of it first.
+    for _ in 0..200 { if !Others.talk_left(key) || Front.cancelled("") { break }; std.sys.Clock.sleep(std.time.millis(25)) }
+    itself_from(desk, ask, key, go) catch {
+        CallFailed { why, kind, back_ms } => {
+            // Nothing was sent in any of these cases.
+            if kind == LOST_THREAD { return itself_from(desk, ask, key, Onward { why: if go.blank { "" } else { why } })? }
+            // Older versions of Claude Code do not know how to take new words. They hear them with the message.
+            if why.contains("system-prompt-snapshot") && !go.plain { return itself_from(desk, ask, key, Onward { plain: true, ..go })? }
+            if kind == STUCK { change_kept(desk.base, key, ask.maker.id) { mut one => one.stuck = true }; kind = "failed" }
+            fail CallFailed { why, kind, back_ms }
+        },
+        e => fail e,
+    }
+}
+
+priv fn itself_from(desk: Desk, ask: Asking, key: str, go: Onward) -> Talked needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Front, Others, Progress, genai.Tools } fails { genai.Error, CallFailed, std.sys.IoError } {
+    let id = "$key#${std.sys.Clock.wall().ns}"
+    Others.talk_open(new_start(desk.base, ask, key, id, go)?)
+    itself_through(desk, ask, id, true, go)?
+}
+
+priv fn itself_through(desk: Desk, ask: Asking, move id: str, fresh: bool, go: Onward) -> Talked needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Front, Others, Progress, genai.Tools } fails { genai.Error, CallFailed, std.sys.IoError } {
     let maker = ask.maker.clone()
     let speech = try {
         let wrong = agent_folder_problem(desk.base, desk.workspace, maker.runs)
@@ -200,10 +195,10 @@ priv fn itself_through(desk: Desk, ask: Asking, move id: str, fresh: bool, kept:
             }
         }
         let folder = real_path(desk.workspace)
-        let thread = if fresh { kept.clone() } else { Others.talk_memo(id).thread }
+        let thread = if fresh { go.thread.clone() } else { Others.talk_memo(id).thread }
         Speech {
             maker: maker.clone(), model: ask.model.clone(), system: if fresh { ask.system.clone() } else { "" }, as_it_is: ask.as_it_is, mode: ask.mode.clone(), mark: pi_mark(id), cwd: native(folder)
-            before: if fresh { said_before(ask.history) } else { [] }, thread, ledger: open_ledger(folder), tools: ask.tools.clone(), bridge: if maker.engine is .Acp || maker.engine is .Pi { lay_bridge(desk.base, id, ask.tools)? } else { [] }
+            before: if fresh { said_before(ask.history) } else { [] }, late: said_before(last_messages(ask.history, ask.entries, go.late)), apart: has_place(maker) && !go.plain, knows: go.knows.clone(), title: ask.title.clone(), tell: go.why.clone(), stuck: go.stuck, blank: go.blank, thread, ledger: open_ledger(folder), tools: ask.tools.clone(), bridge: if maker.engine is .Acp || maker.engine is .Pi { lay_bridge(desk.base, id, ask.tools)? } else { [] }
         }
     } catch {
         CallFailed { why, kind, back_ms } => { Others.talk_end(id); fail CallFailed { why, kind, back_ms } },
@@ -217,12 +212,15 @@ priv fn itself_through(desk: Desk, ask: Asking, move id: str, fresh: bool, kept:
         for _ in 0..200 { if !Others.talk_over(id).is_empty() { break }; std.sys.Clock.sleep(std.time.millis(40)) }
     }
     // After a stop or an error it still knows what was said, so the next message goes on there.
-    if desk.branch.is_empty() && !speech.thread.is_empty() && !(went is .Well { .. }) && speech.told { keep_thread(desk.base, "${desk.session}/", thread_kind(maker, ask.tools, ask.words(desk)), real_path(desk.workspace), said_mark(load_entries(desk.base, desk.session)?), speech.thread) }
+    if desk.branch.is_empty() && !speech.thread.is_empty() && !(went is .Well { .. }) && (speech.told || speech.took) {
+        let (said, heard) = heard_all(load_entries(desk.base, desk.session)?)
+        keep_thread(desk.base, KeptThread { key: "${desk.session}/", maker: maker.id.clone(), folder: real_path(desk.workspace), said, heard, thread: speech.thread.clone(), knows: speech.learned(ask, fresh) })
+    }
     // What it did not say, or not truly, still goes back if Git knows what was there.
     let known = note_marks(desk.base, desk.session, desk.turn, marks, maker.runs, maker.id)?
     for (path, state) in speech.ledger.loose() { if !known.any({ one => fold_path(one) == fold_path(path) }) { note_loose(desk.base, desk.session, desk.turn, path, state, maker.id)? } }
     match went {
-        .Well(messages) => Talked { messages: messages.clone(), id, thread: speech.thread },
+        .Well(messages) => Talked { messages: messages.clone(), id, thread: speech.thread, knows: speech.learned(ask, fresh) },
         .Halted(error) => fail error.clone(),
         .Failed(failure) => {
             let CallFailed { why, kind, back_ms } = failure.clone()

@@ -8,6 +8,9 @@
 //   limit     the plan has nothing left  expired   the sign-in ran out
 //   limit 60  the same, and it has something again after 60 seconds instead of 90 minutes
 //   late      asks for one more tool after a stop
+//   held      another program has the conversation open. Codex refuses it as long as this stands here, and copies it. The
+//             others let two programs in at once, like the real ones
+//   gone      the conversation is not there any more     busy, odd   it does not open, and nobody knows why
 // It writes what it heard to FOLDER/log.txt. Messages:
 //   use: TOOL {json}   uses a tool, then says what came back. Several lines are several steps
 //   slow WORDS         says one word after another and hears what comes in between
@@ -40,6 +43,8 @@ if (who === "install") {
 }
 
 const mode = () => { try { return readFileSync(join(folder, `${who}.txt`), "utf8").trim(); } catch { return "ready"; } };
+/** Why a conversation does not open again, in the words of the real programs. */
+const shut = (id) => ({ held: `thread ${id} already has an active writer`, gone: `no rollout found for thread id ${id}`, busy: "The server is busy", odd: "Invalid request: unknown variant `x`" })[mode()];
 const note = (what) => appendFileSync(join(folder, "log.txt"), `${who} ${process.pid} ${what}\n`);
 const say = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const again = () => Math.floor(Date.now() / 1000) + Number(/^limit (\d+)/.exec(mode())?.[1] ?? 5400);
@@ -153,7 +158,8 @@ if (who === "claude") {
   const whole = !args.includes("--strict-mcp-config"), after = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : ""), kept = join(folder, "claude-sessions.json");
   const sessions = (() => { try { return JSON.parse(readFileSync(kept, "utf8")); } catch { return []; } })(), session = after("--resume") || `00000000-0000-4000-a000-${String(process.pid).padStart(12, "0")}`;
   if (whole) note(`whole in ${process.cwd()} mode ${after("--permission-mode")} model ${after("--model")} ${after("--effort")} again ${after("--resume")}`);
-  if (after("--resume") && !sessions.includes(session)) { say({ type: "result", subtype: "error_during_execution", is_error: true, errors: [`No conversation found with session ID: ${session}`] }); await pause(50); process.exit(1); }
+  const lost = !sessions.includes(session) || mode() === "gone";
+  if (after("--resume") && (lost || /^(busy|odd)$/.test(mode()))) { say({ type: "result", subtype: "error_during_execution", is_error: true, errors: [lost ? `No conversation found with session ID: ${session}` : shut(session)] }); await pause(50); process.exit(1); }
   const ask = (request) => new Promise((done) => { const name = `r${++next}`; waits.set(name, done); say({ type: "control_request", request_id: name, request }); });
   const mcp = async (method, params) => (await ask({ subtype: "mcp_message", server_name: "app", message: { jsonrpc: "2.0", id: ++id, method, params } })).mcp_response.result;
   const event = (value) => say({ type: "stream_event", event: value, parent_tool_use_id: null });
@@ -259,12 +265,18 @@ if (who === "codex") {
     if (one.method === "account/read") return reply({ account: { out: null, key: { type: "apiKey" } }[mode()] === undefined ? { type: "chatgpt", email: "anna@example.com", planType: "plus" } : { out: null, key: { type: "apiKey" } }[mode()], requiresOpenaiAuth: true });
     if (one.method === "model/list") return reply({ data: [{ id: "astra", displayName: "Astra", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "medium" }, { reasoningEffort: "high" }], inputModalities: ["text", "image"], isDefault: true }, { id: "luna", displayName: "Luna", defaultReasoningEffort: "low", inputModalities: ["text"] }, { id: "old", displayName: "Old", hidden: true }] });
     if (one.method === "account/rateLimits/read") return reply({ rateLimits: wire.room(42) });
-    if (one.method === "thread/resume" && !threads.includes(p.threadId)) return say({ id: one.id, error: { code: -32600, message: "no rollout found for thread" } });
-    if (one.method === "thread/resume" || one.method === "thread/start" && !p.isolatedDynamicTools) {
+    if (one.method === "thread/name/set") { note(`calls it ${p.name}`); return reply({}); }
+    if (/^thread\/(resume|fork)$/.test(one.method)) {
+      const why = !threads.includes(p.threadId) ? `no rollout found for thread id ${p.threadId}` : one.method === "thread/fork" && mode() === "held" ? "" : shut(p.threadId);
+      if (why) return say({ id: one.id, error: { code: -32600, message: why } });
+      if (one.method === "thread/fork") { writeFileSync(kept, JSON.stringify([...threads, `copy${process.pid}`])); p.threadId = `copy${process.pid}`; }
+    }
+    if (/^thread\/(resume|fork)$/.test(one.method) || one.method === "thread/start" && !p.isolatedDynamicTools) {
       thread = p.threadId ?? `t${process.pid}`; cwd = p.cwd; wire.step = step;
       if (!p.threadId) writeFileSync(kept, JSON.stringify([...threads, thread]));
       note(`${one.method} in ${cwd} with ${p.approvalPolicy} ${p.sandbox} model ${p.model}`);
-      return reply({ thread: { id: thread } });
+      if (p.developerInstructions) note(`is told ${p.developerInstructions.replaceAll("\n", " | ").slice(0, 300)}`);
+      return reply({ thread: { id: thread, name: null } });
     }
     if (one.method === "thread/start") return reply({ thread: { id: "t1" }, instructionSources: [], ...(mode() === "extra" ? {} : { isolatedDynamicTools: p.isolatedDynamicTools }) });
     if (one.method === "thread/inject_items") { wire.told = true; note(`hears before ${JSON.stringify(p.items).slice(0, 400)}`); return reply({}); }
@@ -375,11 +387,12 @@ if (who === "agy" || who === "opencode") {
     const reply = (result) => say({ jsonrpc: "2.0", id: one.id, result });
     const refuse = (error) => say({ jsonrpc: "2.0", id: one.id, error });
     const p = one.params;
-    if (one.method === "initialize") return reply({ protocolVersion: 1, ...(open ? { _meta: { steering: { supported: true } } } : {}), agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } }, authMethods: [] });
+    if (one.method === "initialize") return reply({ protocolVersion: 1, ...(open ? { _meta: { steering: { supported: true } } } : {}), agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {}, ...(open ? { fork: {} } : {}) } }, authMethods: [] });
     if (mode() === "out") return refuse({ code: -32000, message: "Authentication required" });
     if (one.method === "session/new" || one.method === "session/resume") {
       const all = sessions();
-      if (p.sessionId && !all[p.sessionId]) return refuse({ code: -32002, message: "Session not found" });
+      if (p.sessionId && (!all[p.sessionId] || mode() === "gone")) return refuse(open ? { code: -32602, message: `Invalid params: session not found: ${p.sessionId}`, data: { sessionId: p.sessionId } } : { code: -32002, message: "Session not found" });
+      if (p.sessionId && /^(busy|odd)$/.test(mode())) return refuse({ code: -32603, message: shut(p.sessionId) });
       session = p.sessionId ?? `session-${process.pid}`; cwd = p.cwd; servers = p.mcpServers;
       all[session] ??= []; writeFileSync(kept, JSON.stringify(all));
       note(`${one.method} in ${cwd}`);
@@ -493,8 +506,9 @@ if (who === "pi") {
     const one = JSON.parse(line);
     if (one.type === "extension_ui_response") { note(`gets ${one.value ?? "nothing"}`); waits.get(one.id)?.(one.value); return waits.delete(one.id); }
     const reply = (data, more = {}) => say({ id: one.id, type: "response", command: one.type, success: true, data, ...more });
-    if (one.type === "get_state") return reply({ sessionFile: session, isStreaming: busy });
-    if (one.type === "switch_session") { if (!existsSync(one.sessionPath)) return reply(undefined, { success: false, error: "No such session" }); session = one.sessionPath; note(`goes on with ${session.split(/[\\/]/).at(-1)}`); await fire("session_start", {}); return reply({ cancelled: false }); }
+    if (one.type === "get_state") return reply({ sessionFile: session, isStreaming: busy, messageCount: existsSync(session) && mode() !== "gone" ? readFileSync(session, "utf8").split("\n").length - 1 : 0 });
+    // Like the real one, it says yes also to a file that is not there.
+    if (one.type === "switch_session") { if (/^(busy|odd)$/.test(mode())) return reply(undefined, { success: false, error: shut("") }); session = one.sessionPath; note(`goes on with ${session.split(/[\\/]/).at(-1)}`); await fire("session_start", {}); return reply({ cancelled: false }); }
     if (one.type === "set_model") { note(`model ${one.provider}/${one.modelId}`); return reply({}, one.modelId === "gone" ? { success: false, error: "Model not found" } : {}); }
     if (one.type === "set_thinking_level") { note(`thinks ${one.level}`); return reply({}); }
     if (one.type === "steer") { aside.push(one.message); note(`hears in between ${one.message}`); return reply({}); }

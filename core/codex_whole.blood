@@ -21,24 +21,56 @@ priv fn codex_rights(mode: str) -> str {
     }
 }
 
-/// Begins a thread, or goes on in the one that this session has there.
-priv fn codex_opens(mut s: Speech) -> str {
+/// Begins a thread, or goes on in the one that this session has there. `way` is what the answer will be about: "again", or
+/// "copy" for a copy of it with everything in it, and "thread" for a new one. The words of the bot have a place of their
+/// own there, so that a message is only what the person wrote.
+priv fn codex_opens(mut s: Speech, way: str) -> str {
     let (model, effort) = if s.model == OWN_MODEL || s.model.is_empty() { ("", "") } else { split_effort(s.maker, s.model) }
     s.effort = effort
-    let set = "\"cwd\":${json_str(s.cwd)}${if model.is_empty() { "" } else { ",\"model\":${json_str(model)}" }}${codex_rights(s.mode)}"
-    if !s.thread.is_empty() { return codex_ask("again", "thread/resume", "{\"threadId\":${json_str(s.thread)},\"excludeTurns\":true,$set}") }
+    let set = "\"cwd\":${json_str(s.cwd)}${if model.is_empty() { "" } else { ",\"model\":${json_str(model)}" }}${codex_rights(s.mode)}${if s.system.is_empty() { "" } else { ",\"developerInstructions\":${json_str(s.system)}" }}"
+    if way != "thread" { return codex_ask(way, if way == "copy" { "thread/fork" } else { "thread/resume" }, "{\"threadId\":${json_str(s.thread)},\"excludeTurns\":true,$set}") }
     let tools = ["{\"type\":\"function\",\"name\":${json_str(tool.name)},\"description\":${json_str(tool.description)},\"inputSchema\":${tool.schema}}" for tool in s.tools]
     codex_ask("thread", "thread/start", "{$set,\"dynamicTools\":[${std.text.join(tools, ",")}]}")
 }
 
-priv fn codex_opened(mut s: Speech, again: bool, result: std.json.Value, trouble: str) -> Vec<Said> {
+priv fn codex_names(thread: str, name: str) -> str { codex_ask("name", "thread/name/set", "{\"threadId\":${json_str(thread)},\"name\":${json_str(name)}}") }
+
+priv fn codex_opened(mut s: Speech, way: str, result: std.json.Value, trouble: str) -> Vec<Said> {
     let thread = deep(result, "thread.id").as_str() ?? ""
-    // It does not have that thread any more, so a new one hears what was said there.
-    if again && thread.is_empty() { s.thread = ""; return [.Answer(codex_opens(mut s))] }
-    if thread.is_empty() { return [.Wrong { kind: "failed", why: "Codex could not begin. It says: ${if trouble.is_empty() { "nothing" } else { trouble }}" }] }
-    if again { s.before = []; s.system = "" }
+    if thread.is_empty() && way == "thread" { return [.Wrong { kind: "failed", why: "Codex could not begin. It says: ${if trouble.is_empty() { "nothing" } else { trouble }}" }] }
+    if thread.is_empty() { return codex_shut(mut s, way, trouble) }
+    let news = ""
+    if way == "thread" { s.knows = Knows {} } else {
+        news = changed_words(s)
+        went_on(mut s)
+        if way == "copy" { s.copied = true; s.tell = "Codex has this chat open somewhere else, so it goes on in a copy." }
+    }
     s.thread = thread
-    [.Ready]
+    let said: Vec<Said> = []
+    // A name that the person gave there stays.
+    let there = deep(result, "thread.name").as_str() ?? ""
+    if !s.title.is_empty() && there != s.title && (there.is_empty() || there == s.knows.named) { said.push(.Answer(codex_names(s.thread, s.title))); s.knows.named = s.title.clone() }
+    // What it was told at the start stays in the thread, so what is new has to stand behind that.
+    s.system = news
+    if s.system.is_empty() && s.before.is_empty() { said.push(.Ready) } else { said.push(.Answer(codex_history(s))) }
+    said
+}
+
+/// It did not open the thread. Only one that is truly gone makes room for a new one.
+priv fn codex_shut(mut s: Speech, way: str, trouble: str) -> Vec<Said> {
+    let shut = why_shut(trouble)
+    match shut {
+        .Gone => { begin_anew(mut s, "Codex does not have this chat any more, so a new conversation begins there. $HEARS_ALL"); return [.Answer(codex_opens(mut s, "thread"))] },
+        // Whoever put it away wrote here again, so it comes back.
+        .Away if way == "again" && !s.fetched => { s.fetched = true; s.tell = "This chat was in the archive of Codex, and is back in its list."; return [.Answer(codex_ask("back", "thread/unarchive", "{\"threadId\":${json_str(s.thread)}}"))] },
+        _ => {},
+    }
+    s.tries += 1
+    if s.tries < OPEN_TRIES { return [.Later { line: codex_opens(mut s, way), ms: OPEN_WAIT_MS }] }
+    // Only one program at a time can write into a thread, but everybody can copy it.
+    if shut is .Held && way == "again" { s.tries = 0; return [.Answer(codex_opens(mut s, "copy"))] }
+    if is_stuck(mut s, trouble) is .Some(wrong) { return [wrong] }
+    [.Answer(codex_opens(mut s, "thread"))]
 }
 
 /// It asks us before it does something, or it wants one of our tools.
